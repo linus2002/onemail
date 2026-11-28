@@ -1,0 +1,164 @@
+/**
+ * SMTP submission (port 587 with STARTTLS, 465 with TLS) for mail apps.
+ *
+ * The app signs in like IMAP (app password when two-factor is on). The
+ * envelope sender and the From header must both be addresses the person may
+ * send as from one mailbox: their own (address, aliases, verified Send mail
+ * as) or a shared mailbox where they can send. The message then goes through
+ * the same steps as mail written on the web: mail policy limits, a Sent copy
+ * (an app's later IMAP APPEND of the same message is recognised as a
+ * duplicate), local delivery, queued remote delivery with retries and
+ * bounces, reports counters and recipient suggestions.
+ */
+import { simpleParser } from "mailparser";
+import { SMTPServer, type SMTPServerOptions } from "smtp-server";
+import addressparser from "nodemailer/lib/addressparser";
+import { and, eq, sql } from "drizzle-orm";
+import { getDb, schema } from "../db";
+import { AppError } from "../platform/errors";
+import { blobStore } from "../platform/storage";
+import { enqueue } from "../platform/jobs";
+import { publish } from "../platform/realtime";
+import { folderByKind } from "../org/provisioning";
+import { listAccessibleMailboxes } from "../auth/authz";
+import { allowedFromAddresses, bumpRecipientStats } from "../mail/compose-service";
+import { ingestRaw, resolveRecipient } from "../mail/ingest";
+import { checkOutbound } from "../mail/policy";
+import { bounce } from "../mail/delivery";
+import { sendAsFor } from "../mail/send-as";
+import { normalizeSubject } from "../mail/threading";
+import { makeSnippet, htmlToText, sanitizeEmailHtml } from "../mail/sanitize";
+import { recordStat } from "../reports/stats";
+import { authenticateClient, ClientAuthError, type ClientUser } from "./auth";
+
+const MAX_RCPT = 100;
+
+/** The mailbox this person may send `address` from, or null. */
+export async function mailboxForSender(userId: string, address: string) {
+  const a = address.toLowerCase();
+  for (const mb of await listAccessibleMailboxes(userId)) {
+    if (mb.permission !== "owner" && mb.permission !== "delegate") continue;
+    if ((await allowedFromAddresses(getDb(), mb.id, mb.address)).includes(a)) return mb;
+  }
+  return null;
+}
+
+function splitHead(raw: Buffer) {
+  const s = raw.toString("latin1");
+  const i = s.search(/\r?\n\r?\n/);
+  return i < 0 ? { head: s, rest: "" } : { head: s.slice(0, i), rest: s.slice(i) };
+}
+/** Remove Bcc headers (recipients must not see them); add Date / Message-ID / Sender when missing. */
+export function prepareRaw(raw: Buffer, opts: { messageIdDomain: string; sender?: string | null }): { raw: Buffer; messageId: string } {
+  let { head, rest } = splitHead(raw);
+  head = head.replace(/^bcc:.*(?:\r?\n[ \t].*)*\r?\n?/gim, "");
+  let messageId = /^message-id:\s*(<[^>\r\n]+>)/im.exec(head)?.[1];
+  const add: string[] = [];
+  if (!messageId) { messageId = `<${crypto.randomUUID()}@${opts.messageIdDomain}>`; add.push(`Message-ID: ${messageId}`); }
+  if (!/^date:/im.test(head)) add.push(`Date: ${new Date().toUTCString()}`);
+  if (opts.sender && !/^sender:/im.test(head)) add.push(`Sender: ${opts.sender}`);
+  const out = (add.length ? add.join("\r\n") + "\r\n" : "") + head.replace(/\r?\n$/, "") + rest;
+  return { raw: Buffer.from(out, "latin1"), messageId };
+}
+
+export async function submitRaw(user: ClientUser, mailFrom: string, rcptTo: string[], input: Buffer) {
+  const mb = await mailboxForSender(user.userId, mailFrom);
+  if (!mb) throw new AppError("forbidden", `You can't send as ${mailFrom}`);
+  const { head } = splitHead(input);
+  const fromHeader = /^from:\s*((?:.*)(?:\r?\n[ \t].*)*)/im.exec(head)?.[1]?.replace(/\r?\n[ \t]+/g, " ") ?? "";
+  const fromAddrs = (addressparser(fromHeader, { flatten: true }) as { address?: string }[]).map((x) => (x.address ?? "").toLowerCase()).filter(Boolean);
+  const allowed = await allowedFromAddresses(getDb(), mb.id, mb.address);
+  if (!fromAddrs.length || fromAddrs.some((f) => !allowed.includes(f))) throw new AppError("forbidden", "The From address must be one you're allowed to send as from this mailbox");
+  const to = [...new Set(rcptTo.map((r) => r.toLowerCase()))];
+  if (!to.length) throw new AppError("invalid_input", "Add at least one recipient");
+
+  const sendAs = await sendAsFor(mb.id, fromAddrs[0]!);
+  const viaUs = sendAs && !sendAs.smtpHost; // Send mail as without its own SMTP: name the mailbox in Sender:
+  const { raw, messageId } = prepareRaw(input, { messageIdDomain: mb.address.split("@")[1]!, sender: viaUs ? mb.address : null });
+  const parsed = await simpleParser(raw, { skipImageLinks: true, skipTextToHtml: true });
+  await checkOutbound(mb.id, to, parsed.attachments.map((a) => ({ filename: a.filename ?? "attachment", sizeBytes: a.size ?? a.content.length })));
+
+  const db = getDb();
+  const local: string[] = [], remote: string[] = [];
+  for (const r of to) ((await resolveRecipient(r)) ? local : remote).push(r);
+  const { key } = await blobStore().put(raw);
+  const text = parsed.text ?? (parsed.html ? htmlToText(parsed.html) : "");
+  const addrs = (o: typeof parsed.to) => (o ? (Array.isArray(o) ? o : [o]).flatMap((x) => x.value).filter((v) => v.address).map((v) => ({ name: v.name || undefined, address: v.address!.toLowerCase() })) : []);
+  const headerTo = addrs(parsed.to), headerCc = addrs(parsed.cc);
+  const listed = new Set([...headerTo, ...headerCc].map((a) => a.address));
+  const bcc = to.filter((r) => !listed.has(r)).map((address) => ({ address }));
+  const envFrom = viaUs ? mb.address : fromAddrs[0]!;
+
+  const messageRowId = await db.transaction(async (tx) => {
+    const sent = await folderByKind(tx, mb.id, "sent");
+    const [conv] = await tx.insert(schema.conversations).values({ mailboxId: mb.id, subjectKey: normalizeSubject(parsed.subject ?? ""), lastMessageAt: new Date() }).returning();
+    const [row] = await tx.insert(schema.messages).values({
+      mailboxId: mb.id, folderId: sent.id, conversationId: conv!.id, direction: "outbound", messageIdHeader: messageId, // stored with <> like everywhere else, so an app's APPEND to Sent is recognised
+      subject: (parsed.subject ?? "").slice(0, 998), fromAddress: fromAddrs[0]!, fromName: (addressparser(fromHeader, { flatten: true }) as { name?: string }[])[0]?.name || null,
+      toList: headerTo, ccList: headerCc, bccList: bcc, snippet: makeSnippet(text), textBody: text.slice(0, 2_000_000),
+      htmlBody: parsed.html ? sanitizeEmailHtml(parsed.html, { allowRemoteImages: true }).html : null, sizeBytes: raw.length, rawBlobKey: key,
+      sentAt: new Date(), receivedAt: new Date(), isRead: true, hasAttachments: parsed.attachments.some((a) => a.contentDisposition !== "inline"),
+    }).returning({ id: schema.messages.id });
+    await tx.update(schema.mailboxes).set({ usedBytes: sql`${schema.mailboxes.usedBytes} + ${raw.length}` }).where(eq(schema.mailboxes.id, mb.id));
+    if (remote.length) {
+      const rows = await tx.insert(schema.deliveries).values(remote.map((recipient) => ({ messageId: row!.id, recipient }))).returning({ id: schema.deliveries.id });
+      await enqueue("mail.deliver", { messageId: row!.id, deliveryIds: rows.map((r) => r.id) }, { tx, maxAttempts: 12 });
+    }
+    if (local.length) await tx.insert(schema.deliveries).values(local.map((recipient) => ({ messageId: row!.id, recipient, state: "sent" as const, remoteResponse: "local delivery" })));
+    await bumpRecipientStats(tx, user.userId, [...headerTo, ...headerCc, ...bcc]);
+    return row!.id;
+  });
+  await recordStat(mb.orgId, mb.id, "sent");
+  await recordStat(mb.orgId, mb.id, "external_recipients", remote.length);
+  if (local.length) {
+    const results = await ingestRaw(raw, { mailFrom: envFrom, rcptTo: local }, { trustedLocal: true });
+    const refused = results.filter((r) => r.status === "rejected");
+    for (const r of refused) await db.update(schema.deliveries).set({ state: "bounced", remoteResponse: r.reason ?? "refused" }).where(and(eq(schema.deliveries.messageId, messageRowId), eq(schema.deliveries.recipient, r.address.toLowerCase())));
+    if (refused.length) await bounce(mb.id, { subject: parsed.subject ?? "", fromAddress: fromAddrs[0]!, messageIdHeader: messageId }, refused.map((r) => ({ address: r.address, response: r.reason ?? "550 5.7.1 Message refused" })));
+  }
+  await publish({ type: "mail.changed", mailboxId: mb.id, messageIds: [messageRowId] });
+  return { messageId: messageRowId, mailboxId: mb.id };
+}
+
+export interface SubmissionOptions { tls?: { key: Buffer; cert: Buffer }; implicitTls?: boolean; allowPlaintext?: boolean; maxMessageBytes: number; hostname: string }
+
+const smtpError = (e: unknown, fallback = 451) => {
+  const msg = e instanceof Error ? e.message : String(e);
+  const code = e instanceof ClientAuthError ? 535 : e instanceof AppError ? (e.code === "forbidden" ? 550 : e.code === "quota_exceeded" ? 552 : e.code === "invalid_input" ? 554 : fallback) : fallback;
+  return Object.assign(new Error(msg), { responseCode: code });
+};
+
+export function createSubmissionServer(opts: SubmissionOptions) {
+  const users = new WeakMap<object, ClientUser>();
+  const config: SMTPServerOptions = {
+    name: opts.hostname, banner: "Relaymail submission", secure: Boolean(opts.implicitTls), ...(opts.tls ?? {}),
+    authMethods: ["PLAIN", "LOGIN"], authOptional: false, allowInsecureAuth: Boolean(opts.allowPlaintext), disabledCommands: opts.tls ? [] : ["STARTTLS"],
+    size: opts.maxMessageBytes, logger: false,
+    onAuth(auth, session, cb) {
+      authenticateClient(auth.username ?? "", auth.password ?? "", "smtp", session.remoteAddress).then(
+        (u) => { users.set(session, u); cb(null, { user: u.userId }); },
+        (e) => cb(smtpError(e, 535)),
+      );
+    },
+    onMailFrom(address, session, cb) {
+      const u = users.get(session);
+      if (!u) return cb(Object.assign(new Error("Authentication required"), { responseCode: 530 }));
+      mailboxForSender(u.userId, address.address).then((mb) => (mb ? cb() : cb(Object.assign(new Error(`5.7.1 You can't send as ${address.address}`), { responseCode: 550 }))), (e) => cb(smtpError(e)));
+    },
+    onRcptTo(_address, session, cb) {
+      if (session.envelope.rcptTo.length >= MAX_RCPT) return cb(Object.assign(new Error("Too many recipients"), { responseCode: 452 }));
+      cb();
+    },
+    onData(stream, session, cb) {
+      const chunks: Buffer[] = [];
+      stream.on("data", (c: Buffer) => chunks.push(c));
+      stream.on("end", () => {
+        if (stream.sizeExceeded) return cb(Object.assign(new Error("5.3.4 Message too large"), { responseCode: 552 }));
+        const u = users.get(session);
+        if (!u || !session.envelope.mailFrom) return cb(Object.assign(new Error("Authentication required"), { responseCode: 530 }));
+        submitRaw(u, session.envelope.mailFrom.address, session.envelope.rcptTo.map((r) => r.address), Buffer.concat(chunks)).then(() => cb(), (e) => cb(smtpError(e)));
+      });
+    },
+  };
+  return new SMTPServer(config);
+}

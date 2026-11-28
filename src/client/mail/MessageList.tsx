@@ -1,0 +1,181 @@
+"use client";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { Archive, Clock, Flag, Mail, MailOpen, Paperclip, Trash2 } from "lucide-react";
+import { EmptyState } from "./ui";
+import { displayFrom, formatSize, type ListItem, type Preferences, type Tag } from "./types";
+import { dayDiff, dayKey, fmt as fmtDate } from "../time";
+
+const ROW_H = { classic: 74, compact: 58, super_compact: 40 } as const;
+const GROUP_H = 34;
+const OVERSCAN_PX = 600;
+
+export interface ListProps {
+  grouped?: boolean;
+  items: ListItem[];
+  loading: boolean;
+  hasMore: boolean;
+  loadMore: () => void;
+  selected: Set<string>;
+  openId: string | null;
+  tags: Tag[];
+  prefs: Preferences;
+  emptyText: string;
+  onSelect: (ids: Set<string>, anchorId: string) => void;
+  onOpen: (item: ListItem) => void;
+  onContextMenu: (e: React.MouseEvent, item: ListItem) => void;
+  onToggleFlag: (item: ListItem, e: React.MouseEvent) => void;
+  onQuickAction: (item: ListItem, op: "trash" | "archive") => void;
+}
+
+/** Date buckets shown as section headers: Today, Yesterday, Last 7 days, This month, then month names. */
+function bucketOf(iso: string, now = new Date()): string {
+  const d = new Date(iso);
+  const days = dayDiff(now, d); // calendar days in the chosen time zone
+  if (days <= 0) return "Today";
+  if (days === 1) return "Yesterday";
+  if (days <= 7) return "Last 7 days";
+  if (dayKey(d).slice(0, 7) === dayKey(now).slice(0, 7)) return "Earlier this month";
+  return fmtDate(d, "monthYear");
+}
+
+function rowDate(iso: string, bucket: string, _time24h: boolean): string {
+  if (bucket === "Today") return fmtDate(iso, "time");
+  return `${fmtDate(iso, "weekdayShort")}, ${fmtDate(iso, "dayMonth")} ${fmtDate(iso, "time")}`;
+}
+
+type Entry = { kind: "group"; label: string; top: number; h: number } | { kind: "item"; item: ListItem; bucket: string; top: number; h: number };
+
+/** Windowed list: only rows near the viewport render, so large folders stay fast. */
+export function MessageList(p: ListProps) {
+  const ref = useRef<HTMLDivElement>(null);
+  const [scroll, setScroll] = useState({ top: 0, height: 800 });
+  const anchor = useRef<string | null>(null);
+  const rowH = ROW_H[p.prefs.appearance.density];
+  const grouped = p.grouped !== false; // date-bucket headers (Today / Yesterday / Last 7 days …); off when sorted by size
+
+  const { entries, total } = useMemo(() => {
+    const out: Entry[] = [];
+    let y = 0;
+    let last = "";
+    for (const item of p.items) {
+      const b = bucketOf(item.receivedAt);
+      if (grouped && b !== last) {
+        out.push({ kind: "group", label: b, top: y, h: GROUP_H });
+        y += GROUP_H;
+        last = b;
+      }
+      out.push({ kind: "item", item, bucket: b, top: y, h: rowH });
+      y += rowH;
+    }
+    return { entries: out, total: y };
+  }, [p.items, rowH, grouped]);
+
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const ro = new ResizeObserver(() => setScroll({ top: el.scrollTop, height: el.clientHeight }));
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  useEffect(() => {
+    // Keep the opened row visible when navigating with j/k.
+    const el = ref.current;
+    const e = entries.find((x) => x.kind === "item" && x.item.id === p.openId);
+    if (!el || !e) return;
+    if (e.top < el.scrollTop) el.scrollTop = e.top;
+    else if (e.top + e.h > el.scrollTop + el.clientHeight) el.scrollTop = e.top + e.h - el.clientHeight;
+  }, [p.openId, entries]);
+
+  const onScroll = () => {
+    const el = ref.current!;
+    setScroll({ top: el.scrollTop, height: el.clientHeight });
+    if (p.hasMore && !p.loading && el.scrollTop + el.clientHeight > el.scrollHeight - rowH * 10) p.loadMore();
+  };
+
+  const visible = entries.filter((e) => e.top + e.h >= scroll.top - OVERSCAN_PX && e.top <= scroll.top + scroll.height + OVERSCAN_PX);
+  const tagById = new Map(p.tags.map((t) => [t.id, t]));
+
+  function click(e: React.MouseEvent, item: ListItem) {
+    if (e.shiftKey && anchor.current) {
+      const a = p.items.findIndex((i) => i.id === anchor.current);
+      const b = p.items.findIndex((i) => i.id === item.id);
+      const [lo, hi] = a < b ? [a, b] : [b, a];
+      p.onSelect(new Set(p.items.slice(lo, hi + 1).map((i) => i.id)), anchor.current);
+      return;
+    }
+    if (e.ctrlKey || e.metaKey) {
+      toggle(item);
+      return;
+    }
+    anchor.current = item.id;
+    p.onSelect(new Set([item.id]), item.id);
+    p.onOpen(item);
+  }
+
+  function toggle(item: ListItem) {
+    const next = new Set(p.selected);
+    if (next.has(item.id)) next.delete(item.id); else next.add(item.id);
+    anchor.current = item.id;
+    p.onSelect(next, item.id);
+  }
+
+  function dragStart(e: React.DragEvent, item: ListItem) {
+    const ids = p.selected.has(item.id) ? [...p.selected] : [item.id];
+    e.dataTransfer.setData("application/x-relaymail-ids", JSON.stringify(ids));
+    e.dataTransfer.effectAllowed = "move";
+  }
+
+  if (!p.loading && p.items.length === 0) return <div className="list"><EmptyState kind={p.emptyText.includes("search") ? "search" : "inbox"} text={p.emptyText} /></div>;
+
+  return (
+    <div className={`list density-${p.prefs.appearance.density}`} ref={ref} onScroll={onScroll} role="listbox" aria-multiselectable="true">
+      <div style={{ height: total, position: "relative" }}>
+        {visible.map((e) => {
+          if (e.kind === "group") return <div key={`g-${e.label}-${e.top}`} className="group-head" style={{ top: e.top }}>{e.label}</div>;
+          const { item } = e;
+          const sel = p.selected.has(item.id);
+          const isOpen = p.openId === item.id;
+          return (
+            <div
+              key={item.id}
+              role="option"
+              aria-selected={sel}
+              className={`mrow${item.isRead ? "" : " unread"}${sel ? " selected" : ""}${isOpen ? " open" : ""}`}
+              style={{ top: e.top, height: e.h }}
+              onClick={(ev) => click(ev, item)}
+              onContextMenu={(ev) => { if (!p.selected.has(item.id)) p.onSelect(new Set([item.id]), item.id); p.onContextMenu(ev, item); }}
+              draggable
+              onDragStart={(ev) => dragStart(ev, item)}
+            >
+              <input className="check c-check" type="checkbox" checked={sel} onClick={(ev) => { ev.stopPropagation(); toggle(item); }} onChange={() => {}} aria-label="Select message" />
+              <span className="c-env" title={item.isRead ? "Read" : "Unread"}>{item.isRead ? <MailOpen size={17} strokeWidth={1.6} /> : <Mail size={17} strokeWidth={1.6} />}</span>
+              <div className="c-from">
+                <span className="name">{displayFrom(item)}</span>
+                {item.threadCount > 1 && <span className="count-badge">{item.threadCount}</span>}
+                {item.hasAttachments && <Paperclip size={15} strokeWidth={1.6} className="muted" aria-label="Has attachments" />}
+                {item.snoozedUntil && <span title={`Snoozed until ${fmtDate(item.snoozedUntil)}`}><Clock size={15} strokeWidth={1.6} className="muted" /></span>}
+              </div>
+              <div className="c-hover" onClick={(ev) => ev.stopPropagation()}>
+                <button className="icon-btn sm" title="Archive" onClick={() => p.onQuickAction(item, "archive")}><Archive size={16} strokeWidth={1.6} /></button>
+                <button className="icon-btn sm" title="Delete" onClick={() => p.onQuickAction(item, "trash")}><Trash2 size={16} strokeWidth={1.6} /></button>
+              </div>
+              <button className={`flagbtn c-flag flag-${item.flag}`} title={item.flag === "none" ? "Flag" : `Flag: ${item.flag}`} onClick={(ev) => { ev.stopPropagation(); p.onToggleFlag(item, ev); }}>
+                <Flag size={16} strokeWidth={1.6} fill={item.flag === "none" ? "none" : "currentColor"} />
+              </button>
+              <div className="c-subj">
+                {item.priority === "high" && <span title="High priority" className="error">! </span>}
+                {item.tagIds.map((t) => tagById.get(t)).filter(Boolean).map((t) => <span key={t!.id} className="chip" style={{ background: t!.color }}>{t!.name}</span>)}
+                {item.subject || "(no subject)"}
+                {p.prefs.appearance.showSnippet && item.snippet && <span className="snip"> — {item.snippet}</span>}
+              </div>
+              <span className="c-size">{formatSize(item.sizeBytes)}</span>
+              <span className="c-date" title={fmtDate(item.receivedAt)}>{rowDate(item.receivedAt, e.bucket, p.prefs.reading.time24h)}</span>
+            </div>
+          );
+        })}
+      </div>
+      {p.loading && <div className="empty" style={{ padding: 14 }}>Loading…</div>}
+    </div>
+  );
+}

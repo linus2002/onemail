@@ -1,0 +1,64 @@
+import { dayKey, fmt as fmtDate } from "../time";
+export type FolderKind = "inbox" | "drafts" | "templates" | "snoozed" | "sent" | "spam" | "trash" | "outbox" | "archive" | "custom";
+
+export interface Folder { id: string; name: string; kind: FolderKind; parentId: string | null; position: number; color: string | null; total: number; unread: number }
+export interface Tag { id: string; name: string; color: string; position: number }
+export interface Mailbox { id: string; address: string; displayName: string; kind: string; permission: string; quotaBytes: number; usedBytes: number; aliases?: string[]; sendAs?: string[]; unread?: number }
+export interface Address { name?: string; address: string }
+
+export interface ListItem {
+  id: string; conversationId: string | null; threadCount: number; folderId: string; subject: string; fromAddress: string | null; fromName: string | null;
+  toList: Address[]; snippet: string; receivedAt: string; isRead: boolean; flag: "none" | "info" | "important" | "followup"; priority: string;
+  hasAttachments: boolean; sizeBytes: number; isArchived: boolean; snoozedUntil: string | null; tagIds: string[];
+}
+
+export interface Attachment { id: string; filename: string; contentType: string; sizeBytes: number; contentId: string | null; isInline: boolean }
+
+export interface MessageDetail extends Omit<ListItem, "threadCount" | "tagIds"> {
+  ccList: Address[]; bccList: Address[]; replyTo: Address[]; htmlBody: string | null; textBody: string | null; sentAt: string | null;
+  messageIdHeader: string | null; direction: "inbound" | "outbound" | "local"; isAnswered: boolean; isForwarded: boolean;
+  readReceiptRequested: boolean; spamScore: number | null; authResults: Record<string, string> | null; headers: [string, string][] | null;
+  attachments: Attachment[]; tagIds: string[]; deliveries: { recipient: string; state: string; lastError: string | null }[]; scheduledSendAt: string | null;
+}
+
+export interface Preferences {
+  appearance: { theme: "system" | "light" | "dark"; accent: string; density: "classic" | "compact" | "super_compact"; readingPane: "vertical" | "horizontal" | "off"; showSnippet: boolean; fontSize: "small" | "medium" | "large" };
+  reading: { markRead: "on_open" | "after_delay" | "never"; markReadDelaySeconds: number; remoteImages: "always" | "ask"; time24h: boolean };
+  conversation: { enabled: boolean; latestOnTop: boolean; subjectGrouping: boolean };
+  compose: { editor: "rich" | "plain"; undoSendSeconds: 0 | 5 | 10 | 20 | 30; fontFamily: string; fontSize: string; showCcBcc: boolean; autoAddContacts: boolean };
+  general: { timezone: string; language: string; keyboardShortcuts: boolean; desktopNotifications: boolean; startup: "inbox" | "last" };
+  region: { timeZone: string; locale: string; dateOrder: "auto" | "dmy" | "mdy" | "ymd"; weekStart: "auto" | "0" | "1" | "6"; deviceTimeZone: string };
+  snoozePresets: { label: string; minutes: number }[];
+}
+
+export type View =
+  | { kind: "folder"; folderId: string }
+  | { kind: "unread" } | { kind: "flagged"; flag?: "info" | "important" | "followup" } | { kind: "archived" } | { kind: "attachments" } | { kind: "all" }
+  | { kind: "tag"; tagId: string };
+
+export type Action =
+  | { op: "mark_read" } | { op: "mark_unread" } | { op: "flag"; flag: ListItem["flag"] } | { op: "move"; folderId: string } | { op: "copy"; folderId: string }
+  | { op: "trash" } | { op: "restore" } | { op: "delete_forever" } | { op: "spam" } | { op: "not_spam" } | { op: "archive" } | { op: "unarchive" }
+  | { op: "snooze"; until: string } | { op: "unsnooze" } | { op: "tag_add"; tagId: string } | { op: "tag_remove"; tagId: string }
+  | { op: "restore_folders"; folders: { id: string; folderId: string }[] };
+
+
+/** Compact date for lists, in the chosen time zone and formats (the 12/24-hour choice comes from Language & region). */
+export function formatDate(iso: string, _time24h?: boolean): string {
+  const d = new Date(iso);
+  const now = new Date();
+  if (dayKey(d) === dayKey(now)) return fmtDate(d, "time");
+  if (dayKey(d).slice(0, 4) === dayKey(now).slice(0, 4)) return fmtDate(d, "dayMonth");
+  return fmtDate(d, "dateLong");
+}
+
+export function formatSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 ** 2) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 ** 3) return `${(bytes / 1024 ** 2).toFixed(1)} MB`;
+  return `${(bytes / 1024 ** 3).toFixed(2)} GB`;
+}
+
+export function displayFrom(m: { fromName: string | null; fromAddress: string | null }): string {
+  return m.fromName || m.fromAddress || "(unknown sender)";
+}

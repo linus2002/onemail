@@ -1,0 +1,56 @@
+{
+  "name": "relaymail",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "dev": "next dev",
+    "build": "next build",
+    "start": "next start",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "db:dev": "tsx scripts/dev-postgres.ts",
+    "db:generate": "drizzle-kit generate",
+    "db:migrate": "tsx scripts/migrate.ts",
+    "worker": "tsx services/worker/index.ts",
+    "smtp": "tsx services/smtp-inbound/index.ts",
+    "mail-access": "tsx services/mail-access/index.ts"
+  },
+  "dependencies": {
+    "@node-saml/node-saml": "5.2.0",
+    "@xmldom/xmldom": "0.8.15",
+    "drizzle-orm": "0.45.4",
+    "imapflow": "2.12.2",
+    "ldapts": "9.2.0",
+    "lucide-react": "1.80.0",
+    "mailauth": "8.1.0",
+    "mailparser": "3.15.0",
+    "next": "16.4.6",
+    "nodemailer": "10.6.1",
+    "pg": "8.23.1",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "sanitize-html": "2.18.2",
+    "smtp-server": "3.21.7",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.4",
+    "@types/nodemailer": "8.0.2",
+    "@types/pg": "8.23.1",
+    "@types/react": "19.3.3",
+    "@types/react-dom": "19.3.0",
+    "@types/sanitize-html": "2.16.2",
+    "@types/smtp-server": "3.5.13",
+    "drizzle-kit": "0.31.11",
+    "embedded-postgres": "18.7.0-beta.19",
+    "tsx": "4.23.15",
+    "typescript": "6.0.3",
+    "vitest": "5.1.2",
+    "xml-crypto": "6.4.0"
+  }
+}

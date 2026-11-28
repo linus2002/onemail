@@ -1,0 +1,133 @@
+/**
+ * Sign-in for mail apps (IMAP, POP, SMTP submission).
+ *
+ * - App passwords always work (they are the only option when two-factor is
+ *   on, because a mail app can't ask for a code). The account password works
+ *   only for accounts without two-factor.
+ * - The same protections as the web apply: failed-attempt throttling (shared
+ *   with web sign-in), suspended accounts, the organization's allowed IPs,
+ *   and "must change password" (finish that on the web first).
+ * - The person's own switch (Settings → Mail apps) and the organization's
+ *   mail policy decide whether IMAP / POP is allowed. SMTP sending is allowed
+ *   when IMAP or POP is.
+ */
+import { randomInt } from "node:crypto";
+import { and, count, desc, eq, gt, sql } from "drizzle-orm";
+import { getDb, schema } from "../db";
+import { AppError } from "../platform/errors";
+import { audit } from "../platform/audit";
+import { sha256Hex, verifyPassword } from "../security/crypto";
+import { ipAllowed, membershipOf, securityForOrg } from "../auth/security-policy";
+import { policyForMailbox } from "../mail/policy";
+import { checkDirectoryPassword } from "../directory/sync";
+import { passwordSignInBlocked } from "../sso/saml";
+
+export type Protocol = "imap" | "pop" | "smtp";
+export type ClientUser = { userId: string; email: string; displayName: string; mailboxId: string; orgId: string };
+
+const MAX_FAILED = 8;
+const WINDOW_MS = 15 * 60_000;
+const MAX_APP_PASSWORDS = 20;
+const LETTERS = "abcdefghijklmnopqrstuvwxyz";
+const normalizeAppPassword = (p: string) => p.replace(/[\s-]/g, "").toLowerCase();
+const hashAppPassword = (p: string) => sha256Hex(`app:${normalizeAppPassword(p)}`);
+
+/** Thrown for every sign-in failure; the message is safe to show in a mail app. */
+export class ClientAuthError extends Error {}
+
+const recordedRecently = new Map<string, number>();
+
+export async function authenticateClient(login: string, password: string, protocol: Protocol, ip: string | null): Promise<ClientUser> {
+  const db = getDb();
+  const email = login.trim().toLowerCase();
+  const record = (userId: string | null, success: boolean, reason: string) => db.insert(schema.loginEvents).values({ userId, email, success, reason: `${protocol}:${reason}`, ip, userAgent: `mail app (${protocol.toUpperCase()})` });
+  const [recent] = await db.select({ n: count() }).from(schema.loginEvents).where(and(
+    eq(schema.loginEvents.email, email), eq(schema.loginEvents.success, false), gt(schema.loginEvents.createdAt, new Date(Date.now() - WINDOW_MS)),
+    sql`${schema.loginEvents.createdAt} > coalesce((select max(le.created_at) from login_events le where le.email = ${email} and le.success), '-infinity'::timestamptz)`,
+  ));
+  if ((recent?.n ?? 0) >= MAX_FAILED) throw new ClientAuthError("Too many failed sign-in attempts. Try again in 15 minutes.");
+
+  const user = await db.query.users.findFirst({ where: eq(schema.users.email, email) });
+  // Check an app password first (fast, high entropy), else the account password (always hashed, so timing doesn't reveal accounts).
+  const app = user ? await db.query.appPasswords.findFirst({ where: and(eq(schema.appPasswords.userId, user.id), eq(schema.appPasswords.passwordHash, hashAppPassword(password))) }) : undefined;
+  let accountOk = false;
+  if (!app && user?.directoryManaged) {
+    try { accountOk = await checkDirectoryPassword(user, password); } catch (e) { await record(user.id, false, "directory_unavailable"); throw new ClientAuthError((e as Error).message); }
+  } else if (!app) accountOk = await verifyPassword(password, user?.passwordHash ?? "scrypt$32768$8$1$AAAAAAAAAAAAAAAAAAAAAA==$AAAA");
+  if (!user || (!app && !accountOk)) { await record(user?.id ?? null, false, "bad_credentials"); throw new ClientAuthError("Incorrect email address or password"); }
+  if (!app && user.totpEnabledAt) { await record(user.id, false, "app_password_required"); throw new ClientAuthError("Two-factor authentication is on for this account. Create an app password in Settings → Mail apps and use it here."); }
+  if (user.status !== "active") { await record(user.id, false, `status_${user.status}`); throw new ClientAuthError("This account is suspended. Contact your administrator."); }
+  if (!app && user.mustChangePassword) { await record(user.id, false, "password_change_required"); throw new ClientAuthError("Sign in on the web and choose a new password first."); }
+  const member = await membershipOf(user.id);
+  if (!member) throw new ClientAuthError("Incorrect email address or password");
+  if (!app && await passwordSignInBlocked(member.orgId, member.role)) { await record(user.id, false, "sso_required"); throw new ClientAuthError("Your organization uses single sign-on. Create an app password in Settings → Mail apps and use it here."); }
+  const security = await securityForOrg(member.orgId);
+  if (!ipAllowed(security.ipRestriction, ip)) { await record(user.id, false, "ip_blocked"); throw new ClientAuthError("Your organization doesn't allow sign-in from this network."); }
+
+  const mb = (await db.select({ id: schema.mailboxes.id }).from(schema.mailboxAccess).innerJoin(schema.mailboxes, eq(schema.mailboxes.id, schema.mailboxAccess.mailboxId))
+    .where(and(eq(schema.mailboxAccess.userId, user.id), eq(schema.mailboxAccess.permission, "owner"), sql`${schema.mailboxes.disabledAt} is null`)).limit(1))[0];
+  if (!mb) throw new ClientAuthError("This account has no mailbox");
+  const { rules } = await policyForMailbox(mb.id);
+  const allowed = protocol === "imap" ? user.imapEnabled && rules.imapAccess
+    : protocol === "pop" ? user.popEnabled && rules.popAccess
+      : (user.imapEnabled && rules.imapAccess) || (user.popEnabled && rules.popAccess);
+  if (!allowed) {
+    await record(user.id, false, "disabled");
+    const orgOff = protocol === "imap" ? !rules.imapAccess : protocol === "pop" ? !rules.popAccess : !rules.imapAccess && !rules.popAccess;
+    throw new ClientAuthError(orgOff ? `Your organization doesn't allow ${protocol.toUpperCase()} access.` : `${protocol === "smtp" ? "Mail app" : protocol.toUpperCase()} access is turned off. Turn it on in Settings → Mail apps.`);
+  }
+
+  if (app) await db.update(schema.appPasswords).set({ lastUsedAt: new Date(), lastUsedIp: ip }).where(eq(schema.appPasswords.id, app.id));
+  // Mail apps reconnect constantly: log a successful sign-in at most once an hour per protocol.
+  const key = `${user.id}:${protocol}`;
+  if ((recordedRecently.get(key) ?? 0) < Date.now() - 3600_000) { recordedRecently.set(key, Date.now()); await record(user.id, true, app ? "app_password" : "password"); }
+  return { userId: user.id, email: user.email, displayName: user.displayName, mailboxId: mb.id, orgId: member.orgId };
+}
+
+// ================================================================ settings + app passwords
+export async function clientSettings(userId: string) {
+  const db = getDb();
+  const u = await db.query.users.findFirst({ where: eq(schema.users.id, userId) });
+  if (!u) throw new AppError("not_found", "User not found");
+  const mb = (await db.select({ id: schema.mailboxes.id }).from(schema.mailboxAccess).innerJoin(schema.mailboxes, eq(schema.mailboxes.id, schema.mailboxAccess.mailboxId))
+    .where(and(eq(schema.mailboxAccess.userId, userId), eq(schema.mailboxAccess.permission, "owner"))).limit(1))[0];
+  const { rules } = mb ? await policyForMailbox(mb.id) : { rules: { imapAccess: false, popAccess: false } };
+  const passwords = await db.select({ id: schema.appPasswords.id, name: schema.appPasswords.name, createdAt: schema.appPasswords.createdAt, lastUsedAt: schema.appPasswords.lastUsedAt, lastUsedIp: schema.appPasswords.lastUsedIp })
+    .from(schema.appPasswords).where(eq(schema.appPasswords.userId, userId)).orderBy(desc(schema.appPasswords.createdAt));
+  const host = process.env.MAIL_CLIENT_HOST ?? process.env.SMTP_HOSTNAME ?? "localhost";
+  const port = (v: string | undefined, d: number) => Number(v ?? d);
+  return {
+    imapEnabled: u.imapEnabled, popEnabled: u.popEnabled, popDeleteAction: u.popDeleteAction,
+    orgAllows: { imap: rules.imapAccess, pop: rules.popAccess }, twoFactor: Boolean(u.totpEnabledAt), username: u.email,
+    servers: {
+      imap: { host, port: port(process.env.IMAPS_PORT, 993), security: "SSL/TLS" },
+      pop: { host, port: port(process.env.POP3S_PORT, 995), security: "SSL/TLS" },
+      smtp: { host, port: port(process.env.SUBMISSION_PORT, 587), security: "STARTTLS" },
+    },
+    appPasswords: passwords,
+  };
+}
+
+export async function updateClientSettings(userId: string, v: { imapEnabled?: boolean; popEnabled?: boolean; popDeleteAction?: "keep" | "read" | "trash" }) {
+  await getDb().update(schema.users).set({ ...v, updatedAt: new Date() }).where(eq(schema.users.id, userId));
+  await audit({ orgId: (await membershipOf(userId))?.orgId, actorUserId: userId, action: "user.mail_apps_update", targetType: "user", targetId: userId, meta: v });
+}
+
+/** Returns the password once, as 4 groups of 4 letters (spaces and dashes are ignored when typed). */
+export async function createAppPassword(userId: string, name: string) {
+  const db = getDb();
+  const clean = name.trim().slice(0, 60);
+  if (!clean) throw new AppError("invalid_input", "Give the app password a name, such as \"iPhone Mail\"");
+  const [{ n }] = await db.select({ n: count() }).from(schema.appPasswords).where(eq(schema.appPasswords.userId, userId)) as [{ n: number }];
+  if (n >= MAX_APP_PASSWORDS) throw new AppError("invalid_input", `You can have at most ${MAX_APP_PASSWORDS} app passwords. Revoke one you no longer use.`);
+  const raw = Array.from({ length: 16 }, () => LETTERS[randomInt(LETTERS.length)]).join("");
+  const [row] = await db.insert(schema.appPasswords).values({ userId, name: clean, passwordHash: hashAppPassword(raw) }).returning({ id: schema.appPasswords.id });
+  await audit({ orgId: (await membershipOf(userId))?.orgId, actorUserId: userId, action: "user.app_password_create", targetType: "user", targetId: userId, meta: { name: clean } });
+  return { id: row!.id, name: clean, password: raw.match(/.{4}/g)!.join(" ") };
+}
+
+export async function revokeAppPassword(userId: string, id: string) {
+  const [row] = await getDb().delete(schema.appPasswords).where(and(eq(schema.appPasswords.id, id), eq(schema.appPasswords.userId, userId))).returning();
+  if (!row) throw new AppError("not_found", "App password not found");
+  await audit({ orgId: (await membershipOf(userId))?.orgId, actorUserId: userId, action: "user.app_password_revoke", targetType: "user", targetId: userId, meta: { name: row.name } });
+}

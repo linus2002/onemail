@@ -1,0 +1,370 @@
+"use client";
+import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  AlignCenter, AlignLeft, AlignRight, Baseline, Bold, CalendarClock, Highlighter, Image as ImageIcon, IndentDecrease, IndentIncrease, Italic, Link2,
+  List, ListOrdered, Minus, Paperclip, Quote, Redo2, RemoveFormatting, Strikethrough, Table, Underline, Undo2, X,
+} from "lucide-react";
+
+const I = { size: 18, strokeWidth: 1.6 } as const;
+import { api, ApiError } from "../api";
+import { formatSize, type Preferences } from "./types";
+import { useToast } from "./ui";
+import { fmt as fmtDate, fromInput, toInput, zone } from "../time";
+
+export interface ComposeInit {
+  key: string;
+  draftId?: string;
+  from: string;
+  to?: string; cc?: string; bcc?: string; subject?: string; html?: string;
+  inReplyToMessageId?: string; forwardOfMessageId?: string; replyMode?: "reply" | "reply_all" | "forward";
+  attachments?: { id: string; filename: string; sizeBytes: number; contentId?: string | null; isInline?: boolean }[];
+  plainText?: boolean;
+}
+
+interface Props {
+  init: ComposeInit;
+  mailboxId: string;
+  fromAddresses: string[];
+  prefs: Preferences;
+  onClose: () => void;
+  onTitle: (t: string) => void;
+}
+
+type Upload = { id?: string; filename: string; sizeBytes: number; progress: number; error?: string };
+
+function RecipientField({ label, value, onChange, autoFocus }: { label: string; value: string; onChange: (v: string) => void; autoFocus?: boolean }) {
+  const [sugs, setSugs] = useState<{ address: string; name: string | null }[]>([]);
+  const [hi, setHi] = useState(0);
+  const timer = useRef<ReturnType<typeof setTimeout>>(undefined);
+  const lastToken = value.split(/[,;]/).pop()!.trim();
+
+  useEffect(() => {
+    clearTimeout(timer.current);
+    if (lastToken.length < 1) { setSugs([]); return; }
+    timer.current = setTimeout(() => {
+      api<{ address: string; name: string | null }[]>(`contacts/suggest?q=${encodeURIComponent(lastToken)}`).then((r) => { setSugs(r); setHi(0); }, () => setSugs([]));
+    }, 150);
+  }, [lastToken]);
+
+  const pick = (s: { address: string; name: string | null }) => {
+    const parts = value.split(/([,;])/);
+    parts[parts.length - 1] = ` ${s.name ? `"${s.name.replace(/"/g, "")}" <${s.address}>` : s.address}, `;
+    onChange(parts.join("").replace(/^\s+/, ""));
+    setSugs([]);
+  };
+
+  return (
+    <div className="field">
+      <label>{label}</label>
+      <input
+        value={value} autoFocus={autoFocus} aria-label={label} autoComplete="off"
+        onChange={(e) => onChange(e.target.value)}
+        onKeyDown={(e) => {
+          if (!sugs.length) return;
+          if (e.key === "ArrowDown") { e.preventDefault(); setHi((h) => Math.min(h + 1, sugs.length - 1)); }
+          if (e.key === "ArrowUp") { e.preventDefault(); setHi((h) => Math.max(h - 1, 0)); }
+          if (e.key === "Enter" || e.key === "Tab") { e.preventDefault(); pick(sugs[hi]!); }
+          if (e.key === "Escape") setSugs([]);
+        }}
+        onBlur={() => setTimeout(() => setSugs([]), 150)}
+      />
+      <span />
+      {sugs.length > 0 && (
+        <div className="suggest" role="listbox">
+          {sugs.map((s, i) => (
+            <button key={s.address} className={i === hi ? "on" : undefined} onMouseDown={(e) => { e.preventDefault(); pick(s); }}>
+              {s.name ? <><strong>{s.name}</strong> <span className="muted">{s.address}</span></> : s.address}
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTitle }: Props) {
+  const toast = useToast();
+  const [from, setFrom] = useState(init.from);
+  const [to, setTo] = useState(init.to ?? "");
+  const [cc, setCc] = useState(init.cc ?? "");
+  const [bcc, setBcc] = useState(init.bcc ?? "");
+  const [showCc, setShowCc] = useState(prefs.compose.showCcBcc || Boolean(init.cc || init.bcc));
+  const [subject, setSubject] = useState(init.subject ?? "");
+  const [plain, setPlain] = useState(init.plainText ?? prefs.compose.editor === "plain");
+  const [plainBody, setPlainBody] = useState("");
+  const [priority, setPriority] = useState<"high" | "normal" | "low">("normal");
+  const [receipt, setReceipt] = useState(false);
+  const [uploads, setUploads] = useState<Upload[]>(init.attachments?.map((a) => ({ ...a, progress: 1 })) ?? []);
+  const [draftId, setDraftId] = useState<string | undefined>(init.draftId);
+  const [status, setStatus] = useState<string>("");
+  const [busy, setBusy] = useState(false);
+  const [dragging, setDragging] = useState(false);
+  const [scheduleOpen, setScheduleOpen] = useState(false);
+  const [scheduleAt, setScheduleAt] = useState("");
+  const [signatures, setSignatures] = useState<{ id: string; name: string; html: string; defaultForNew: string[]; defaultForReply: string[] }[]>([]);
+  const editor = useRef<HTMLDivElement>(null);
+  const dirty = useRef(false);
+  const saving = useRef<Promise<unknown> | null>(null);
+  const fileInput = useRef<HTMLInputElement>(null);
+  const imageInput = useRef<HTMLInputElement>(null);
+
+  useEffect(() => { onTitle(subject || "New message"); }, [subject, onTitle]);
+
+  useEffect(() => {
+    if (editor.current && !plain) {
+      const byCid = new Map((init.attachments ?? []).filter((a) => a.contentId).map((a) => [a.contentId!, a.id]));
+      editor.current.innerHTML = (init.html ?? "").replace(/src="cid:([^"]+)"/gi, (m, cid: string) =>
+        byCid.has(cid) ? `src="/api/mailboxes/${mailboxId}/attachments/${byCid.get(cid)}" data-cid="${cid}"` : m);
+    }
+    if (plain) setPlainBody(init.html ? htmlToPlain(init.html) : "");
+    api<typeof signatures>("signatures").then((list) => {
+      setSignatures(list);
+      const def = list.find((s) => (init.replyMode ? s.defaultForReply : s.defaultForNew).includes(init.from));
+      if (def && !init.draftId && editor.current && !plain) {
+        // Signature goes above quoted text for replies, at the end for new messages.
+        const sig = `<div data-signature="1"><br>-- <br>${def.html}</div>`;
+        if (init.replyMode && editor.current.innerHTML) editor.current.innerHTML = `<br>${sig}${editor.current.innerHTML}`;
+        else editor.current.innerHTML += sig;
+      }
+    }, () => undefined);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const body = useCallback(() => {
+    if (plain) return plainBody;
+    // The editor shows inline images via authorized URLs; outgoing HTML references them as cid: parts.
+    const tmp = document.createElement("div");
+    tmp.innerHTML = editor.current?.innerHTML ?? "";
+    tmp.querySelectorAll<HTMLImageElement>("img[data-cid]").forEach((img) => {
+      img.setAttribute("src", `cid:${img.dataset.cid}`);
+      img.removeAttribute("data-cid");
+    });
+    return tmp.innerHTML;
+  }, [plain, plainBody]);
+  const payload = useCallback((extra: Record<string, unknown> = {}) => ({
+    draftId, from, to, cc, bcc, subject, html: body(), plainText: plain, priority, requestReadReceipt: receipt,
+    attachmentIds: uploads.filter((u) => u.id).map((u) => u.id!),
+    inReplyToMessageId: init.inReplyToMessageId, forwardOfMessageId: init.forwardOfMessageId, replyMode: init.replyMode, ...extra,
+  }), [draftId, from, to, cc, bcc, subject, body, plain, priority, receipt, uploads, init]);
+
+  const saveDraft = useCallback(async (manual = false) => {
+    if (saving.current) await saving.current;
+    const p = api<{ id: string }>(`mailboxes/${mailboxId}/drafts`, { body: payload() });
+    saving.current = p;
+    try {
+      const r = await p;
+      setDraftId(r.id);
+      dirty.current = false;
+      setStatus(`Draft saved ${fmtDate(new Date(), "time")}`);
+      if (manual) toast({ text: "Draft saved" });
+      return r.id;
+    } catch (e) {
+      setStatus(`Draft not saved: ${(e as Error).message}`);
+      return undefined;
+    } finally {
+      saving.current = null;
+    }
+  }, [mailboxId, payload, toast]);
+
+  // Autosave every 5s while there are unsaved changes.
+  useEffect(() => {
+    const t = setInterval(() => { if (dirty.current) void saveDraft(); }, 5000);
+    return () => clearInterval(t);
+  }, [saveDraft]);
+  useEffect(() => { dirty.current = true; }, [to, cc, bcc, subject, priority, receipt, plainBody, from]);
+
+  async function send(scheduledAt?: string) {
+    setBusy(true);
+    try {
+      const r = await api<{ messageId: string; sendAt: string }>(`mailboxes/${mailboxId}/send`, {
+        body: { message: payload(), scheduledAt: scheduledAt ? fromInput(scheduledAt)?.toISOString() : undefined },
+      });
+      onClose();
+      const seconds = Math.round((new Date(r.sendAt).getTime() - Date.now()) / 1000);
+      if (scheduledAt) toast({ text: `Scheduled for ${fmtDate(fromInput(scheduledAt))}`, action: { label: "Cancel", run: () => void api(`mailboxes/${mailboxId}/send/${r.messageId}/cancel`, { method: "POST" }).then(() => toast({ text: "Schedule cancelled — message moved to Drafts" })) } });
+      else if (seconds > 0) {
+        toast({ text: `Sending… (${seconds}s)`, ttl: seconds * 1000, action: { label: "Undo", run: () => void api(`mailboxes/${mailboxId}/send/${r.messageId}/cancel`, { method: "POST" }).then(() => toast({ text: "Sending cancelled — message moved to Drafts" }), (e: Error) => toast({ text: e.message })) } });
+      } else toast({ text: "Message sent" });
+    } catch (e) {
+      toast({ text: e instanceof ApiError ? e.message : "Could not send" });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function uploadFile(file: File, inline = false): Promise<Upload | undefined> {
+    return new Promise((resolve) => {
+      const entry: Upload = { filename: file.name, sizeBytes: file.size, progress: 0 };
+      if (!inline) setUploads((u) => [...u, entry]);
+      const form = new FormData();
+      form.append("file", file);
+      if (inline) form.append("inline", "1");
+      const xhr = new XMLHttpRequest();
+      xhr.open("POST", `/api/mailboxes/${mailboxId}/attachments`);
+      xhr.upload.onprogress = (e) => { if (e.lengthComputable && !inline) { entry.progress = e.loaded / e.total; setUploads((u) => [...u]); } };
+      xhr.onload = () => {
+        const data = JSON.parse(xhr.responseText || "{}");
+        if (xhr.status >= 300) entry.error = data?.error?.message ?? "Upload failed";
+        else { entry.id = data.id; entry.progress = 1; dirty.current = true; }
+        setUploads((u) => [...u]);
+        resolve(xhr.status < 300 ? { ...entry, ...data } : undefined);
+      };
+      xhr.onerror = () => { entry.error = "Network error"; setUploads((u) => [...u]); resolve(undefined); };
+      xhr.send(form);
+    });
+  }
+
+  async function insertImage(file: File) {
+    const r = (await uploadFile(file, true)) as (Upload & { contentId?: string }) | undefined;
+    if (!r?.id || !r.contentId) return toast({ text: "Image upload failed" });
+    setUploads((u) => [...u, { ...r, progress: 1, filename: `${r.filename} (inline)` }]);
+    editor.current?.focus();
+    document.execCommand("insertHTML", false, `<img src="/api/mailboxes/${mailboxId}/attachments/${r.id}" data-cid="${r.contentId}" alt="${r.filename.replace(/"/g, "")}" style="max-width:100%">`);
+    dirty.current = true;
+  }
+
+  const exec = (cmd: string, arg?: string) => { editor.current?.focus(); document.execCommand(cmd, false, arg); dirty.current = true; };
+
+  function togglePlain() {
+    if (!plain) {
+      if (!window.confirm("Switching to plain text removes all formatting and inline images. Continue?")) return;
+      setPlainBody(htmlToPlain(editor.current?.innerHTML ?? ""));
+      setPlain(true);
+    } else {
+      setPlain(false);
+      setTimeout(() => { if (editor.current) editor.current.innerHTML = plainBody.split("\n").map((l) => `<div>${escapeHtml(l) || "<br>"}</div>`).join(""); }, 0);
+    }
+  }
+
+  async function close() {
+    if (dirty.current && (to || subject || body().replace(/<[^>]+>/g, "").trim())) await saveDraft();
+    onClose();
+  }
+
+  async function discard() {
+    if (draftId) await api(`mailboxes/${mailboxId}/drafts/${draftId}`, { method: "DELETE" }).catch(() => undefined);
+    dirty.current = false;
+    onClose();
+    toast({ text: "Draft discarded" });
+  }
+
+  return (
+    <div
+      className={`composer${dragging ? " dropzone" : ""}`}
+      onDragOver={(e) => { if (e.dataTransfer.types.includes("Files")) { e.preventDefault(); setDragging(true); } }}
+      onDragLeave={() => setDragging(false)}
+      onDrop={(e) => { if (e.dataTransfer.files.length) { e.preventDefault(); setDragging(false); for (const f of e.dataTransfer.files) void uploadFile(f); } }}
+      onKeyDown={(e) => { if ((e.ctrlKey || e.metaKey) && e.key === "Enter") { e.preventDefault(); void send(); } if ((e.ctrlKey || e.metaKey) && e.key === "s") { e.preventDefault(); void saveDraft(true); } }}
+    >
+      <div className="fields">
+        <div className="field">
+          <label>From</label>
+          <select value={from} onChange={(e) => setFrom(e.target.value)} style={{ border: 0, background: "transparent", padding: "7px 0" }}>
+            {fromAddresses.map((a) => <option key={a}>{a}</option>)}
+          </select>
+          <span />
+        </div>
+        <RecipientField label="To" value={to} onChange={setTo} autoFocus={!init.to} />
+        {showCc ? (<><RecipientField label="Cc" value={cc} onChange={setCc} /><RecipientField label="Bcc" value={bcc} onChange={setBcc} /></>)
+          : <div style={{ padding: "2px 12px" }}><button className="btn btn-ghost" onClick={() => setShowCc(true)}>Cc / Bcc</button></div>}
+        <div className="field"><label>Subject</label><input value={subject} onChange={(e) => setSubject(e.target.value)} aria-label="Subject" maxLength={998} /><span /></div>
+      </div>
+      {!plain && (
+        <div className="fmtbar" role="toolbar" aria-label="Formatting">
+          <button title="Bold (Ctrl+B)" onClick={() => exec("bold")}><Bold {...I} /></button>
+          <button title="Italic (Ctrl+I)" onClick={() => exec("italic")}><Italic {...I} /></button>
+          <button title="Underline (Ctrl+U)" onClick={() => exec("underline")}><Underline {...I} /></button>
+          <button title="Strikethrough" onClick={() => exec("strikeThrough")}><Strikethrough {...I} /></button>
+          <span className="sep" />
+          <select title="Font" onChange={(e) => exec("fontName", e.target.value)} defaultValue={prefs.compose.fontFamily}>
+            {["Arial", "Verdana", "Georgia", "Times New Roman", "Courier New", "Tahoma", "Trebuchet MS"].map((f) => <option key={f}>{f}</option>)}
+          </select>
+          <select title="Size" onChange={(e) => exec("fontSize", e.target.value)} defaultValue="3">
+            {[["1", "8pt"], ["2", "10pt"], ["3", "12pt"], ["4", "14pt"], ["5", "18pt"], ["6", "24pt"], ["7", "36pt"]].map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+          </select>
+          <label title="Text colour" className="color"><Baseline {...I} /><input type="color" onChange={(e) => exec("foreColor", e.target.value)} /></label>
+          <label title="Highlight" className="color"><Highlighter {...I} /><input type="color" defaultValue="#ffff00" onChange={(e) => exec("hiliteColor", e.target.value)} /></label>
+          <span className="sep" />
+          <button title="Bulleted list" onClick={() => exec("insertUnorderedList")}><List {...I} /></button>
+          <button title="Numbered list" onClick={() => exec("insertOrderedList")}><ListOrdered {...I} /></button>
+          <button title="Align left" onClick={() => exec("justifyLeft")}><AlignLeft {...I} /></button>
+          <button title="Center" onClick={() => exec("justifyCenter")}><AlignCenter {...I} /></button>
+          <button title="Align right" onClick={() => exec("justifyRight")}><AlignRight {...I} /></button>
+          <button title="Increase indent" onClick={() => exec("indent")}><IndentIncrease {...I} /></button>
+          <button title="Decrease indent" onClick={() => exec("outdent")}><IndentDecrease {...I} /></button>
+          <button title="Quote" onClick={() => exec("formatBlock", "blockquote")}><Quote {...I} /></button>
+          <span className="sep" />
+          <button title="Insert link" onClick={() => { const url = window.prompt("Link URL (https://…)"); if (url && /^(https?:|mailto:)/i.test(url)) exec("createLink", url); }}><Link2 {...I} /></button>
+          <button title="Insert image" onClick={() => imageInput.current?.click()}><ImageIcon {...I} /></button>
+          <button title="Insert table" onClick={() => {
+            const r = Number(window.prompt("Rows", "2")), c = Number(window.prompt("Columns", "2"));
+            if (r > 0 && c > 0 && r <= 50 && c <= 20) exec("insertHTML", `<table border="1" cellpadding="4" style="border-collapse:collapse">${Array.from({ length: r }, () => `<tr>${"<td>&nbsp;</td>".repeat(c)}</tr>`).join("")}</table><br>`);
+          }}><Table {...I} /></button>
+          <button title="Horizontal line" onClick={() => exec("insertHorizontalRule")}><Minus {...I} /></button>
+          <button title="Remove formatting" onClick={() => exec("removeFormat")}><RemoveFormatting {...I} /></button>
+          <button title="Undo" onClick={() => exec("undo")}><Undo2 {...I} /></button>
+          <button title="Redo" onClick={() => exec("redo")}><Redo2 {...I} /></button>
+          {signatures.length > 0 && (
+            <select title="Insert signature" value="" onChange={(e) => { const s = signatures.find((x) => x.id === e.target.value); if (s) exec("insertHTML", `<div data-signature="1">-- <br>${s.html}</div>`); }}>
+              <option value="">Signature…</option>
+              {signatures.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
+            </select>
+          )}
+        </div>
+      )}
+      {plain
+        ? <textarea className="editor" value={plainBody} onChange={(e) => setPlainBody(e.target.value)} aria-label="Message body" />
+        : <div className="editor" ref={editor} contentEditable suppressContentEditableWarning role="textbox" aria-multiline="true" aria-label="Message body"
+            style={{ fontFamily: prefs.compose.fontFamily, fontSize: prefs.compose.fontSize }} onInput={() => { dirty.current = true; }}
+            onPaste={(e) => {
+              // Paste images as inline attachments; other content goes through the browser (sanitized server-side on save).
+              const img = [...e.clipboardData.files].find((f) => f.type.startsWith("image/"));
+              if (img) { e.preventDefault(); void insertImage(img); }
+            }} />}
+      {uploads.length > 0 && (
+        <div className="atts" style={{ padding: "0 24px 10px" }}>
+          {uploads.map((u, i) => (
+            <span className="att" key={i}>
+              <Paperclip size={16} strokeWidth={1.6} /> {u.filename} <span className="muted">{formatSize(u.sizeBytes)}</span>
+              {u.error ? <span className="error">{u.error}</span> : u.progress < 1 ? <span className="muted">{Math.round(u.progress * 100)}%</span> : null}
+              <button className="btn btn-ghost" style={{ padding: 0 }} onClick={() => { setUploads((list) => list.filter((x) => x !== u)); dirty.current = true; }} aria-label={`Remove ${u.filename}`}><X size={15} /></button>
+            </span>
+          ))}
+        </div>
+      )}
+      <div className="foot">
+        <button className="btn btn-primary" disabled={busy} onClick={() => void send()} title="Send (Ctrl+Enter)">Send</button>
+        <button className="btn" onClick={() => setScheduleOpen((v) => !v)}><CalendarClock {...I} />Send later</button>
+        {scheduleOpen && (
+          <span className="row">
+            <input type="datetime-local" className="input" style={{ width: "auto" }} value={scheduleAt} min={toInput(new Date(Date.now() + 60_000))} onChange={(e) => setScheduleAt(e.target.value)} />
+            <button className="btn" disabled={!scheduleAt || busy} onClick={() => void send(scheduleAt)}>Schedule</button>
+            <span className="muted" style={{ fontSize: 11 }}>{zone()}</span>
+          </span>
+        )}
+        <button className="btn" onClick={() => fileInput.current?.click()} title="Attach files (or drag & drop)"><Paperclip {...I} />Attach</button>
+        <select className="btn" value={priority} onChange={(e) => setPriority(e.target.value as typeof priority)} title="Priority">
+          <option value="high">High priority</option><option value="normal">Normal priority</option><option value="low">Low priority</option>
+        </select>
+        <label className="row muted"><input type="checkbox" checked={receipt} onChange={(e) => setReceipt(e.target.checked)} /> Ask receipt</label>
+        <button className="btn" onClick={togglePlain}>{plain ? "Rich text" : "Plain text"}</button>
+        <button className="btn" onClick={() => void saveDraft(true)} title="Save draft (Ctrl+S)">Save</button>
+        <button className="btn" onClick={async () => { await api(`mailboxes/${mailboxId}/drafts`, { body: { ...payload(), draftId: undefined, saveAsTemplate: true } }); toast({ text: "Saved to Templates" }); }}>Save as template</button>
+        <span className="muted" style={{ marginLeft: "auto" }}>{status}</span>
+        <button className="btn btn-ghost" onClick={() => void close()} title="Close (saves draft)">Close</button>
+        <button className="btn btn-ghost btn-danger" onClick={() => void discard()}>Discard</button>
+      </div>
+      <input ref={fileInput} type="file" multiple hidden onChange={(e) => { for (const f of e.target.files ?? []) void uploadFile(f); e.target.value = ""; }} />
+      <input ref={imageInput} type="file" accept="image/png,image/jpeg,image/gif,image/webp" hidden onChange={(e) => { const f = e.target.files?.[0]; if (f) void insertImage(f); e.target.value = ""; }} />
+    </div>
+  );
+}
+
+function escapeHtml(s: string) {
+  return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+function htmlToPlain(html: string): string {
+  const div = document.createElement("div");
+  div.innerHTML = html.replace(/<(br|\/p|\/div|\/li|\/tr)[^>]*>/gi, "\n");
+  return (div.textContent ?? "").replace(/\n{3,}/g, "\n\n");
+}

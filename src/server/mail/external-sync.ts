@@ -1,0 +1,258 @@
+/**
+ * External account sync: people connect an outside IMAP account and new mail
+ * is copied into Relaymail on a schedule.
+ *
+ * - Read-only on the source (folders are opened read-only; nothing is deleted
+ *   or marked), so the other provider keeps working as before.
+ * - Incremental: per source folder we keep UIDVALIDITY + the highest UID
+ *   fetched. A changed UIDVALIDITY re-reads the last 30 days; per-folder
+ *   Message-ID dedupe in ingest prevents copies.
+ * - Scheduling: each `external.sync` job returns { requeueAt } for the next
+ *   run (dedupe key `ext:<id>`, so there is never more than one waiting).
+ *   Maintenance re-creates a missing schedule; "Sync now" pulls it forward.
+ * - A rejected password stops the schedule (status "error") so we don't keep
+ *   hammering the provider; other errors are shown and retried next interval.
+ */
+import { and, eq, sql } from "drizzle-orm";
+import { z } from "zod";
+import { getDb, schema } from "../db";
+import { AppError, notFound } from "../platform/errors";
+import { audit } from "../platform/audit";
+import { enqueue, type JobHandler } from "../platform/jobs";
+import { publish } from "../platform/realtime";
+import { decryptSecret, encryptSecret } from "../security/crypto";
+import { folderByKind } from "../org/provisioning";
+import { ingestRaw } from "./ingest";
+import { policyForMailbox } from "./policy";
+import { normalizeEmail } from "./address";
+import { HOST_RE, SourceAuthError, sourceFactory, vetHost, type MailSource } from "../migration/source";
+import { ensureFolderPath, planFolders } from "../migration/engine";
+import type { MailboxContext } from "../auth/authz";
+
+export const SYNC_QUEUE = "external.sync";
+export const MAX_ACCOUNTS = 5;
+export const INTERVALS = [5, 10, 15, 30, 60] as const;
+const CHUNK = 25;
+const MAX_MESSAGE_BYTES = 50 * 1024 * 1024;
+const RECENT_DAYS = 30;
+let BUDGET_MS = 2 * 60_000;
+/** Tests: shorten the per-run time budget. */
+export function setSyncBudgetMs(ms: number) { BUDGET_MS = ms; }
+
+const X = schema.externalAccounts;
+const dedupe = (id: string) => `ext:${id}`;
+
+const interval = z.number().int().refine((n) => (INTERVALS as readonly number[]).includes(n), `Check every ${INTERVALS.join(", ")} minutes`);
+export const accountInput = z.object({
+  email: z.string().trim().toLowerCase().email("Enter the email address of the account").max(320),
+  host: z.string().trim().toLowerCase().max(253).regex(HOST_RE, "Enter a server name such as imap.gmail.com"),
+  port: z.number().int().min(1).max(65535).default(993),
+  secure: z.boolean().default(true),
+  username: z.string().trim().min(1).max(320),
+  password: z.string().min(1).max(1000),
+  folderScope: z.enum(["inbox", "all"]).default("inbox"),
+  deliverTo: z.enum(["folder", "inbox"]).default("folder"),
+  intervalMinutes: interval.default(10),
+  initialSync: z.enum(["new", "recent", "all"]).default("recent"),
+});
+// No defaults: a partial update must not reset settings that weren't sent.
+const patchInput = z.object({
+  password: z.string().min(1).max(1000),
+  intervalMinutes: interval,
+  folderScope: z.enum(["inbox", "all"]),
+  paused: z.boolean(),
+}).partial();
+
+async function assertAllowed(mailboxId: string) {
+  const { rules } = await policyForMailbox(mailboxId);
+  if (!rules.externalAccounts) throw new AppError("forbidden", "Your organization doesn't allow connecting outside mail accounts");
+}
+
+const publicAccount = (a: typeof X.$inferSelect, folderName: string | null) => ({
+  id: a.id, email: a.email, host: a.host, port: a.port, secure: a.secure, username: a.username, status: a.status,
+  folderScope: a.folderScope, intervalMinutes: a.intervalMinutes, initialSync: a.initialSync, targetFolderId: a.targetFolderId, targetFolderName: folderName ?? "Inbox",
+  messagesImported: a.messagesImported, lastSyncAt: a.lastSyncAt, lastSuccessAt: a.lastSuccessAt, lastError: a.lastError, createdAt: a.createdAt,
+});
+
+async function orgAccount(mailboxId: string, id: string) {
+  const a = await getDb().query.externalAccounts.findFirst({ where: and(eq(X.id, id), eq(X.mailboxId, mailboxId)) });
+  if (!a) throw notFound("External account");
+  return a;
+}
+
+/** Sign in and close; throws a friendly error on failure. */
+async function trySignIn(cfg: { host: string; port: number; secure: boolean; username: string; password: string }) {
+  let src: MailSource;
+  try {
+    src = await sourceFactory()(cfg);
+  } catch (e) {
+    if (e instanceof AppError) throw e;
+    throw new AppError("invalid_input", e instanceof SourceAuthError
+      ? "The server rejected the username or password. Gmail, Outlook and Yahoo need an app password when two-step verification is on."
+      : (e as Error).message);
+  }
+  try { return (await src.listFolders()).length; } finally { await src.close().catch(() => undefined); }
+}
+
+export async function listAccounts(mailboxId: string) {
+  const rows = await getDb().select({ a: X, folder: schema.folders.name }).from(X).leftJoin(schema.folders, eq(schema.folders.id, X.targetFolderId)).where(eq(X.mailboxId, mailboxId)).orderBy(X.createdAt);
+  const { rules } = await policyForMailbox(mailboxId);
+  return { allowed: rules.externalAccounts, maxAccounts: MAX_ACCOUNTS, accounts: rows.map((r) => publicAccount(r.a, r.folder)) };
+}
+
+export async function testAccount(mailboxId: string, raw: unknown) {
+  await assertAllowed(mailboxId);
+  const v = accountInput.pick({ host: true, port: true, secure: true, username: true, password: true }).parse(raw);
+  const folders = await trySignIn(v);
+  return { ok: true, folders };
+}
+
+export async function addAccount(ctx: MailboxContext, userId: string, raw: unknown) {
+  await assertAllowed(ctx.mailboxId);
+  const v = accountInput.parse(raw);
+  const db = getDb();
+  const existing = await db.select({ id: X.id, host: X.host, username: X.username }).from(X).where(eq(X.mailboxId, ctx.mailboxId));
+  if (existing.length >= MAX_ACCOUNTS) throw new AppError("invalid_input", `You can connect up to ${MAX_ACCOUNTS} accounts`);
+  if (existing.some((e) => e.host === v.host && e.username.toLowerCase() === v.username.toLowerCase())) throw new AppError("conflict", "This account is already connected");
+  if (normalizeEmail(v.email) === ctx.address) throw new AppError("invalid_input", "That's this mailbox's own address");
+  await vetHost(v.host);
+  await trySignIn(v); // only save details that work
+  const targetFolderId = v.deliverTo === "folder" ? await ensureFolderPath(ctx.mailboxId, null, [v.email.replace(/[/\\]/g, "-").slice(0, 100)]) : null;
+  const [a] = await db.insert(X).values({
+    mailboxId: ctx.mailboxId, email: v.email, host: v.host, port: v.port, secure: v.secure, username: v.username, passwordEnc: encryptSecret(v.password),
+    targetFolderId, folderScope: v.folderScope, intervalMinutes: v.intervalMinutes, initialSync: v.initialSync,
+  }).returning();
+  await enqueue(SYNC_QUEUE, { accountId: a!.id }, { dedupeKey: dedupe(a!.id), maxAttempts: 3 });
+  await audit({ orgId: ctx.orgId, actorUserId: userId, action: "user.external_account_add", targetType: "external_account", targetId: a!.id, meta: { email: v.email, host: v.host } });
+  return publicAccount(a!, targetFolderId ? v.email : null);
+}
+
+export async function updateAccount(ctx: MailboxContext, userId: string, id: string, raw: unknown) {
+  const a = await orgAccount(ctx.mailboxId, id);
+  const v = patchInput.parse(raw);
+  const set: Partial<typeof X.$inferInsert> = { updatedAt: new Date() };
+  if (v.password) {
+    await trySignIn({ host: a.host, port: a.port, secure: a.secure, username: a.username, password: v.password });
+    Object.assign(set, { passwordEnc: encryptSecret(v.password), status: "active", lastError: null });
+  }
+  if (v.intervalMinutes) set.intervalMinutes = v.intervalMinutes;
+  if (v.folderScope) set.folderScope = v.folderScope;
+  if (v.paused !== undefined) set.status = v.paused ? "paused" : "active";
+  if (set.status === "active") await assertAllowed(ctx.mailboxId);
+  await getDb().update(X).set(set).where(eq(X.id, a.id));
+  if (set.status === "active") await syncNow(ctx.mailboxId, a.id);
+  await audit({ orgId: ctx.orgId, actorUserId: userId, action: "user.external_account_update", targetType: "external_account", targetId: a.id, meta: { email: a.email, password: v.password ? "changed" : undefined, paused: v.paused } });
+}
+
+export async function removeAccount(ctx: MailboxContext, userId: string, id: string) {
+  const a = await orgAccount(ctx.mailboxId, id);
+  await getDb().delete(X).where(eq(X.id, a.id)); // its scheduled job finds nothing and stops
+  await audit({ orgId: ctx.orgId, actorUserId: userId, action: "user.external_account_remove", targetType: "external_account", targetId: a.id, meta: { email: a.email } });
+}
+
+/** Run as soon as possible: pull a waiting run forward, or queue one if none is waiting or running. */
+export async function syncNow(mailboxId: string, id: string) {
+  const a = await orgAccount(mailboxId, id);
+  if (a.status !== "active") throw new AppError("conflict", a.status === "paused" ? "Resume this account first" : "Update the password first");
+  const pulled = await getDb().update(schema.jobs).set({ runAt: new Date() })
+    .where(and(eq(schema.jobs.queue, SYNC_QUEUE), eq(schema.jobs.dedupeKey, dedupe(a.id)), eq(schema.jobs.status, "pending"))).returning({ id: schema.jobs.id });
+  if (!pulled.length) await enqueue(SYNC_QUEUE, { accountId: a.id }, { dedupeKey: dedupe(a.id), maxAttempts: 3 });
+}
+
+/** Maintenance: every active account has a run waiting or in progress. */
+export async function ensureSyncScheduled() {
+  const rows = await getDb().select({ id: X.id }).from(X).where(and(eq(X.status, "active"),
+    sql`not exists (select 1 from jobs j where j.queue = ${SYNC_QUEUE} and j.dedupe_key = 'ext:' || ${X.id}::text and j.status in ('pending','running'))`));
+  for (const r of rows) await enqueue(SYNC_QUEUE, { accountId: r.id }, { dedupeKey: dedupe(r.id), maxAttempts: 3 });
+}
+
+// ================================================================ the sync job
+type Target = { path: string; folderId: () => Promise<string>; direction: "inbound" | "outbound" };
+
+export const syncJob: JobHandler = async (payload) => {
+  const db = getDb();
+  const a = await db.query.externalAccounts.findFirst({ where: eq(X.id, String(payload.accountId ?? "")) });
+  if (!a || a.status !== "active") return; // removed, paused or needs attention: the schedule ends here
+  const next = () => ({ requeueAt: new Date(Date.now() + a.intervalMinutes * 60_000) });
+  const { rules } = await policyForMailbox(a.mailboxId);
+  if (!rules.externalAccounts) {
+    await db.update(X).set({ status: "paused", lastError: "Your organization turned off outside mail accounts", updatedAt: new Date() }).where(eq(X.id, a.id));
+    return;
+  }
+  const started = Date.now();
+  const state = { ...a.syncState };
+  let imported = a.messagesImported, newMail = 0;
+  let source: MailSource | null = null;
+  const save = (extra: Partial<typeof X.$inferInsert> = {}) => db.update(X).set({ syncState: state, messagesImported: imported, lastSyncAt: new Date(), updatedAt: new Date(), ...extra }).where(eq(X.id, a.id));
+
+  try {
+    source = await sourceFactory()({ host: a.host, port: a.port, secure: a.secure, username: a.username, password: decryptSecret(a.passwordEnc) });
+    const plans = planFolders(await source.listFolders(), { skipSpamTrash: true, since: null, excludeFolders: [] });
+    const root = async () => {
+      if (a.targetFolderId && (await db.query.folders.findFirst({ where: and(eq(schema.folders.id, a.targetFolderId), eq(schema.folders.mailboxId, a.mailboxId)) }))) return a.targetFolderId;
+      return (await folderByKind(db, a.mailboxId, "inbox")).id;
+    };
+    const targets: Target[] = [];
+    for (const p of plans) {
+      if ("skip" in p) continue;
+      if (p.kind === "inbox") targets.unshift({ path: p.path, folderId: root, direction: "inbound" });
+      else if (a.folderScope === "all") {
+        const segs = p.kind === "custom" ? p.segments : [p.path.split(/[/.]/).pop()!.slice(0, 100) || p.kind];
+        targets.push({ path: p.path, direction: p.direction, folderId: async () => ensureFolderPath(a.mailboxId, a.targetFolderId ? await root() : null, segs) });
+      }
+    }
+
+    for (const t of targets) {
+      const prev = state[t.path];
+      const all = await source.openFolder(t.path, 0, undefined).catch(() => null);
+      if (!all) continue; // folder vanished between LIST and SELECT
+      const fresh = !prev || prev.uidValidity !== all.uidValidity;
+      let uids: number[];
+      if (!fresh) uids = all.uids.filter((u) => u > prev.lastUid);
+      else if (!prev && a.initialSync === "new") {
+        state[t.path] = { uidValidity: all.uidValidity, lastUid: all.uids[all.uids.length - 1] ?? 0 };
+        continue;
+      } else if (prev || a.initialSync === "recent") {
+        uids = (await source.openFolder(t.path, 0, new Date(Date.now() - RECENT_DAYS * 86400_000))).uids;
+      } else uids = all.uids;
+      if (fresh) state[t.path] = { uidValidity: all.uidValidity, lastUid: 0 };
+      const fs = state[t.path]!;
+      if (!uids.length) { fs.lastUid = Math.max(fs.lastUid, all.uids[all.uids.length - 1] ?? 0); continue; }
+      const folderId = await t.folderId();
+
+      for (let i = 0; i < uids.length; i += CHUNK) {
+        if (i > 0 && Date.now() - started > BUDGET_MS) { await save(); return { requeueAt: new Date() }; } // more to do: continue right away
+        const chunk = uids.slice(i, i + CHUNK);
+        const sizes = await source.sizes(chunk);
+        const wanted = chunk.filter((u) => (sizes.get(u) ?? 0) <= MAX_MESSAGE_BYTES);
+        for await (const m of source.fetch(wanted)) {
+          const r = await ingestRaw(m.source, { mailFrom: "", rcptTo: [] }, {
+            importToFolderId: folderId, importMailboxId: a.mailboxId,
+            importMeta: { receivedAt: m.internalDate, isRead: m.flags.has("\\Seen"), flagged: m.flags.has("\\Flagged"), answered: m.flags.has("\\Answered"), direction: t.direction, silent: fresh },
+          }).catch(() => []);
+          const status = r[0]?.status;
+          if (status === "over_quota") {
+            await save({ lastError: "Your mailbox is full, so new mail from this account can't be copied. Free up space and it will continue." });
+            return next();
+          }
+          if (status === "delivered") { imported++; if (!fresh) newMail++; }
+        }
+        fs.lastUid = chunk[chunk.length - 1]!;
+        await save();
+      }
+    }
+    await save({ lastError: null, lastSuccessAt: new Date() });
+    if (newMail) await publish({ type: "folders.changed", mailboxId: a.mailboxId });
+    return next();
+  } catch (e) {
+    const message = (e instanceof Error ? e.message : String(e)).slice(0, 500);
+    if (e instanceof SourceAuthError) {
+      await save({ status: "error", lastError: "The server rejected the password. Enter the current password (or a new app password) to resume." });
+      return; // don't keep retrying a bad password
+    }
+    await save({ lastError: `Couldn't fetch mail: ${message}. Trying again in ${a.intervalMinutes} minutes.` }).catch(() => undefined);
+    return next();
+  } finally {
+    await source?.close().catch(() => undefined);
+  }
+};

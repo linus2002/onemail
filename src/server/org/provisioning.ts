@@ -1,0 +1,83 @@
+/**
+ * Multi-tenant organization engine: creates organizations, domains, users and
+ * mailboxes with their system folder sets, always inside one transaction.
+ */
+import { and, eq } from "drizzle-orm";
+import { getDb, schema, type DBOrTx } from "../db";
+import { randomToken } from "../security/crypto";
+import { AppError } from "../platform/errors";
+
+export const SYSTEM_FOLDERS: { kind: (typeof schema.folderKind.enumValues)[number]; name: string }[] = [
+  { kind: "inbox", name: "Inbox" },
+  { kind: "drafts", name: "Drafts" },
+  { kind: "templates", name: "Templates" },
+  { kind: "snoozed", name: "Snoozed" },
+  { kind: "sent", name: "Sent" },
+  { kind: "spam", name: "Spam" },
+  { kind: "trash", name: "Trash" },
+  { kind: "outbox", name: "Outbox" },
+];
+
+export async function createSystemFolders(tx: DBOrTx, mailboxId: string): Promise<void> {
+  await tx.insert(schema.folders).values(SYSTEM_FOLDERS.map((f, i) => ({ mailboxId, kind: f.kind, name: f.name, position: i })));
+}
+
+export async function createMailbox(
+  tx: DBOrTx,
+  input: { orgId: string; domainId: string | null; address: string; displayName: string; kind?: "user" | "shared" | "group"; quotaBytes: number; ownerUserId?: string },
+) {
+  const [mb] = await tx.insert(schema.mailboxes).values({
+    orgId: input.orgId,
+    domainId: input.domainId,
+    address: input.address.toLowerCase(),
+    displayName: input.displayName,
+    kind: input.kind ?? "user",
+    quotaBytes: input.quotaBytes,
+  }).returning();
+  if (!mb) throw new AppError("internal", "Mailbox creation failed");
+  await createSystemFolders(tx, mb.id);
+  if (input.ownerUserId) await tx.insert(schema.mailboxAccess).values({ mailboxId: mb.id, userId: input.ownerUserId, permission: "owner" });
+  return mb;
+}
+
+export function slugify(name: string): string {
+  return name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 40) || "org";
+}
+
+export async function createOrganizationWithOwner(input: {
+  orgName: string;
+  domain: string;
+  localPart: string;
+  displayName: string;
+  passwordHash: string;
+}) {
+  const db = getDb();
+  return db.transaction(async (tx) => {
+    const existingDomain = await tx.query.domains.findFirst({ where: eq(schema.domains.name, input.domain) });
+    if (existingDomain) throw new AppError("conflict", "This domain is already registered by another organization");
+
+    const address = `${input.localPart}@${input.domain}`.toLowerCase();
+    const existingUser = await tx.query.users.findFirst({ where: eq(schema.users.email, address) });
+    if (existingUser) throw new AppError("conflict", "An account with this address already exists");
+
+    let slug = slugify(input.orgName);
+    if (await tx.query.organizations.findFirst({ where: eq(schema.organizations.slug, slug) })) slug = `${slug}-${randomToken(4).toLowerCase()}`;
+
+    const [org] = await tx.insert(schema.organizations).values({ name: input.orgName, slug }).returning();
+    const [domain] = await tx.insert(schema.domains).values({
+      orgId: org!.id, name: input.domain.toLowerCase(), isPrimary: true, verificationToken: `relaymail-verify=${randomToken(16)}`,
+    }).returning();
+    const [user] = await tx.insert(schema.users).values({ email: address, passwordHash: input.passwordHash, displayName: input.displayName }).returning();
+    await tx.insert(schema.orgMembers).values({ orgId: org!.id, userId: user!.id, role: "super_admin" });
+    const mailbox = await createMailbox(tx, {
+      orgId: org!.id, domainId: domain!.id, address, displayName: input.displayName, quotaBytes: org!.defaultQuotaBytes, ownerUserId: user!.id,
+    });
+    return { org: org!, domain: domain!, user: user!, mailbox };
+  });
+}
+
+export async function folderByKind(tx: DBOrTx, mailboxId: string, kind: (typeof schema.folderKind.enumValues)[number]) {
+  const f = await tx.query.folders.findFirst({ where: and(eq(schema.folders.mailboxId, mailboxId), eq(schema.folders.kind, kind)) });
+  if (!f) throw new AppError("internal", `Mailbox is missing system folder ${kind}`);
+  return f;
+}

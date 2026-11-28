@@ -1,0 +1,116 @@
+/**
+ * Mail sources for admin migration. The engine only talks to the MailSource
+ * interface, so tests (and future sources such as POP or Microsoft Graph) can
+ * plug in without a network.
+ *
+ * Network safety: an admin types the server address, so before connecting we
+ * resolve it and refuse loopback, private, link-local and other internal
+ * ranges (otherwise the console could be used to probe the internal network).
+ * We then connect to the vetted IP and verify TLS against the typed hostname,
+ * so a DNS answer that changes between check and connect cannot bypass this.
+ * Set MIGRATION_ALLOW_PRIVATE_HOSTS=true for local development.
+ */
+import { lookup } from "node:dns/promises";
+import { BlockList, isIP } from "node:net";
+import { AppError } from "../platform/errors";
+
+export interface SourceConfig { host: string; port: number; secure: boolean; username: string; password: string }
+export interface SourceFolder { path: string; name: string; delimiter: string; specialUse?: string; selectable: boolean }
+export interface SourceMessage { uid: number; source: Buffer; flags: Set<string>; internalDate?: Date }
+export interface OpenedFolder { uidValidity: string; uids: number[] }
+
+export interface MailSource {
+  listFolders(): Promise<SourceFolder[]>;
+  /** UIDs greater than `afterUid` (optionally only mail since a date), ascending. */
+  openFolder(path: string, afterUid: number, since?: Date): Promise<OpenedFolder>;
+  /** Sizes for UIDs in the open folder, so oversized messages are skipped before download. */
+  sizes(uids: number[]): Promise<Map<number, number>>;
+  fetch(uids: number[]): AsyncIterable<SourceMessage>;
+  close(): Promise<void>;
+}
+
+export class SourceAuthError extends Error {}
+export type SourceFactory = (cfg: SourceConfig) => Promise<MailSource>;
+
+// ---------------------------------------------------------------- host vetting
+const internal = new BlockList();
+for (const [net, bits] of [["0.0.0.0", 8], ["10.0.0.0", 8], ["100.64.0.0", 10], ["127.0.0.0", 8], ["169.254.0.0", 16], ["172.16.0.0", 12], ["192.0.0.0", 24], ["192.168.0.0", 16], ["198.18.0.0", 15], ["224.0.0.0", 4], ["240.0.0.0", 4]] as const) internal.addSubnet(net, bits, "ipv4");
+for (const [net, bits] of [["::", 128], ["::1", 128], ["fc00::", 7], ["fe80::", 10], ["ff00::", 8]] as const) internal.addSubnet(net, bits, "ipv6");
+
+export function isInternalAddress(ip: string): boolean {
+  const v4mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(ip);
+  if (v4mapped) return internal.check(v4mapped[1]!, "ipv4");
+  return internal.check(ip, isIP(ip) === 6 ? "ipv6" : "ipv4");
+}
+
+export const HOST_RE = /^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$|^\d{1,3}(\.\d{1,3}){3}$/i;
+
+/** Resolve the host and return an address that is safe to connect to. */
+/** `allowPrivateOverride`: callers with their own setting (directory sync) decide whether internal addresses are allowed. */
+export async function vetHost(host: string, allowPrivateOverride?: boolean): Promise<string> {
+  if (!HOST_RE.test(host)) throw new AppError("invalid_input", "Enter a server name such as imap.example.com");
+  const allowPrivate = allowPrivateOverride ?? process.env.MIGRATION_ALLOW_PRIVATE_HOSTS === "true";
+  let addrs: { address: string }[];
+  try {
+    addrs = isIP(host) ? [{ address: host }] : await lookup(host, { all: true });
+  } catch {
+    throw new AppError("invalid_input", `The server ${host} could not be found`);
+  }
+  if (!addrs.length) throw new AppError("invalid_input", `The server ${host} could not be found`);
+  if (!allowPrivate && addrs.some((a) => isInternalAddress(a.address))) {
+    throw new AppError("invalid_input", "That server is on a private or internal network, which migration cannot connect to");
+  }
+  return addrs[0]!.address;
+}
+
+// ---------------------------------------------------------------- IMAP (imapflow)
+export const imapSource: SourceFactory = async (cfg) => {
+  const { ImapFlow } = await import("imapflow");
+  const address = await vetHost(cfg.host);
+  const client = new ImapFlow({
+    host: address, servername: isIP(cfg.host) ? undefined : cfg.host, port: cfg.port, secure: cfg.secure,
+    auth: { user: cfg.username, pass: cfg.password }, logger: false, disableAutoIdle: true,
+    connectionTimeout: 30_000, greetingTimeout: 20_000, socketTimeout: 5 * 60_000,
+  } as ConstructorParameters<typeof ImapFlow>[0]);
+  client.on("error", () => undefined); // surfaced through the awaited calls instead of crashing the worker
+  try {
+    await client.connect();
+  } catch (e) {
+    const err = e as { authenticationFailed?: boolean; responseText?: string; message?: string; code?: string };
+    if (err.authenticationFailed) throw new SourceAuthError("The server rejected the username or password");
+    throw new Error(`Could not connect to ${cfg.host}:${cfg.port} (${err.code ?? err.responseText ?? err.message ?? "connection failed"})`);
+  }
+  return {
+    async listFolders() {
+      const list = await client.list();
+      return list.map((f) => ({ path: f.path, name: f.name, delimiter: f.delimiter || "/", specialUse: f.specialUse, selectable: !f.flags.has("\\Noselect") && !f.flags.has("\\NonExistent") }));
+    },
+    async openFolder(path, afterUid, since) {
+      const box = await client.mailboxOpen(path, { readOnly: true });
+      if (!box.exists) return { uidValidity: String(box.uidValidity), uids: [] };
+      const query: Record<string, unknown> = { uid: `${afterUid + 1}:*` };
+      if (since) query.since = since;
+      const found = (await client.search(query, { uid: true })) || [];
+      return { uidValidity: String(box.uidValidity), uids: found.filter((u) => u > afterUid).sort((a, b) => a - b) };
+    },
+    async sizes(uids) {
+      const out = new Map<number, number>();
+      if (!uids.length) return out;
+      for await (const m of client.fetch(uids.join(","), { uid: true, size: true }, { uid: true })) out.set(m.uid, m.size ?? 0);
+      return out;
+    },
+    async *fetch(uids) {
+      if (!uids.length) return;
+      for await (const m of client.fetch(uids.join(","), { uid: true, flags: true, internalDate: true, source: true }, { uid: true })) {
+        if (!m.source) continue;
+        yield { uid: m.uid, source: m.source, flags: m.flags ?? new Set(), internalDate: m.internalDate ? new Date(m.internalDate) : undefined };
+      }
+    },
+    async close() { await client.logout().catch(() => client.close()); },
+  };
+};
+
+let factory: SourceFactory = imapSource;
+export const sourceFactory = () => factory;
+/** Tests: replace the network source. */
+export function setSourceFactory(f: SourceFactory | null) { factory = f ?? imapSource; }

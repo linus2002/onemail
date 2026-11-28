@@ -1,0 +1,55 @@
+/**
+ * Mail app access service: IMAP, POP3 and SMTP submission for Outlook, Apple
+ * Mail, Thunderbird and phones. Run with `npm run mail-access`.
+ *
+ * With MAIL_TLS_KEY / MAIL_TLS_CERT (falls back to SMTP_TLS_KEY / _CERT) it
+ * listens on the standard secure ports and offers STARTTLS on the plain
+ * ones; without certificates it refuses passwords unless
+ * MAIL_ALLOW_PLAINTEXT=true (development only). Run as many instances as
+ * needed: all state is in PostgreSQL, and changes reach IDLE sessions through
+ * the same LISTEN/NOTIFY channel as the web app.
+ */
+import "../load-env";
+import { readFileSync } from "node:fs";
+import type net from "node:net";
+import { env } from "../../src/server/env";
+import { createImapServer } from "../../src/server/access/imap";
+import { createPop3Server } from "../../src/server/access/pop3";
+import { createSubmissionServer } from "../../src/server/access/submission";
+import { getPool } from "../../src/server/db";
+
+const e = env();
+const keyPath = process.env.MAIL_TLS_KEY ?? e.SMTP_TLS_KEY;
+const certPath = process.env.MAIL_TLS_CERT ?? e.SMTP_TLS_CERT;
+const tls = keyPath && certPath ? { key: readFileSync(keyPath), cert: readFileSync(certPath) } : undefined;
+const allowPlaintext = process.env.MAIL_ALLOW_PLAINTEXT === "true";
+if (!tls && e.NODE_ENV === "production") console.warn("[mail-access] WARNING: no TLS certificate; mail apps can't sign in safely");
+if (allowPlaintext && e.NODE_ENV === "production") console.warn("[mail-access] WARNING: MAIL_ALLOW_PLAINTEXT=true sends passwords unencrypted");
+
+const port = (name: string, fallback: number) => Number(process.env[name] ?? fallback);
+const host = process.env.MAIL_ACCESS_HOST ?? "0.0.0.0";
+const hostname = e.SMTP_HOSTNAME;
+const servers: { name: string; server: net.Server | ReturnType<typeof createSubmissionServer>; port: number }[] = [
+  { name: "IMAP", server: createImapServer({ tls, allowPlaintext, hostname, maxMessageBytes: e.SMTP_MAX_MESSAGE_BYTES }), port: port("IMAP_PORT", 143) },
+  { name: "POP3", server: createPop3Server({ tls, allowPlaintext, hostname }), port: port("POP3_PORT", 110) },
+  { name: "SMTP submission", server: createSubmissionServer({ tls, allowPlaintext, hostname, maxMessageBytes: e.SMTP_MAX_MESSAGE_BYTES }), port: port("SUBMISSION_PORT", 587) },
+];
+if (tls) {
+  servers.push(
+    { name: "IMAPS", server: createImapServer({ tls, implicitTls: true, hostname, maxMessageBytes: e.SMTP_MAX_MESSAGE_BYTES }), port: port("IMAPS_PORT", 993) },
+    { name: "POP3S", server: createPop3Server({ tls, implicitTls: true, hostname }), port: port("POP3S_PORT", 995) },
+    { name: "SMTPS submission", server: createSubmissionServer({ tls, implicitTls: true, hostname, maxMessageBytes: e.SMTP_MAX_MESSAGE_BYTES }), port: port("SUBMISSIONS_PORT", 465) },
+  );
+}
+for (const s of servers) {
+  s.server.on("error", (err: Error) => console.error(`[mail-access] ${s.name} error:`, err.message));
+  s.server.listen(s.port, host, () => console.log(`[mail-access] ${s.name} listening on ${host}:${s.port}`));
+}
+
+const shutdown = async () => {
+  for (const s of servers) s.server.close();
+  setTimeout(() => process.exit(0), 3000).unref();
+  await getPool().end().catch(() => undefined);
+};
+process.on("SIGINT", shutdown);
+process.on("SIGTERM", shutdown);

@@ -1,0 +1,92 @@
+"use client";
+import { useCallback, useEffect, useState } from "react";
+import { Check, Copy, KeyRound, Trash2 } from "lucide-react";
+import { api, ApiError } from "../api";
+import { Modal, useToast } from "./ui";
+import { fmt as fmtDate } from "../time";
+
+const I = { size: 16, strokeWidth: 1.6 } as const;
+const errText = (e: unknown) => (e instanceof ApiError ? e.message : String(e));
+type Server = { host: string; port: number; security: string };
+interface Data {
+  imapEnabled: boolean; popEnabled: boolean; popDeleteAction: "keep" | "read" | "trash"; orgAllows: { imap: boolean; pop: boolean }; twoFactor: boolean; username: string;
+  servers: { imap: Server; pop: Server; smtp: Server };
+  appPasswords: { id: string; name: string; createdAt: string; lastUsedAt: string | null; lastUsedIp: string | null }[];
+}
+
+function CopyText({ value }: { value: string }) {
+  const [done, setDone] = useState(false);
+  return <button className="icon-btn sm" title="Copy" onClick={() => void navigator.clipboard.writeText(value).then(() => { setDone(true); setTimeout(() => setDone(false), 1500); })}>{done ? <Check size={14} /> : <Copy size={14} />}</button>;
+}
+
+export function MailApps() {
+  const toast = useToast();
+  const [d, setD] = useState<Data | null>(null);
+  const [name, setName] = useState("");
+  const [created, setCreated] = useState<{ name: string; password: string } | null>(null);
+  const load = useCallback(() => { void api<Data>("me/mail-apps").then(setD, (e) => toast({ text: errText(e) })); }, [toast]);
+  useEffect(load, [load]);
+  const save = (patch: Partial<Data>, ok: string) => void api("me/mail-apps", { method: "PATCH", body: patch }).then(() => { toast({ text: ok }); load(); }, (e) => toast({ text: errText(e) }));
+  if (!d) return <div className="muted">Loading…</div>;
+  const row = (label: string, s: Server) => (
+    <tr><td>{label}</td><td>{s.host} <CopyText value={s.host} /></td><td>{s.port}</td><td className="muted">{s.security}</td></tr>
+  );
+
+  return (
+    <>
+      <h2>Mail apps (IMAP, POP)</h2>
+      <div className="muted">Use Relaymail in Outlook, Apple Mail, Thunderbird or your phone&apos;s mail app. IMAP keeps everything in sync with the web; POP only downloads your Inbox.</div>
+
+      <div className="admin-card">
+        <label className="row" style={{ display: "flex" }}>
+          <input type="checkbox" className="check" disabled={!d.orgAllows.imap} checked={d.imapEnabled && d.orgAllows.imap} onChange={(e) => save({ imapEnabled: e.target.checked }, e.target.checked ? "IMAP access is on" : "IMAP access is off")} />
+          <strong>IMAP access</strong>{!d.orgAllows.imap && <span className="muted"> · turned off by your organization</span>}
+        </label>
+        <label className="row" style={{ display: "flex" }}>
+          <input type="checkbox" className="check" disabled={!d.orgAllows.pop} checked={d.popEnabled && d.orgAllows.pop} onChange={(e) => save({ popEnabled: e.target.checked }, e.target.checked ? "POP access is on" : "POP access is off")} />
+          <strong>POP access</strong>{!d.orgAllows.pop && <span className="muted"> · turned off by your organization</span>}
+        </label>
+        {d.popEnabled && d.orgAllows.pop && (
+          <label className="muted" style={{ maxWidth: 380 }}>When a POP app deletes a message
+            <select className="input" value={d.popDeleteAction} onChange={(e) => save({ popDeleteAction: e.target.value as Data["popDeleteAction"] }, "Saved")}>
+              <option value="keep">Keep it in Relaymail</option><option value="read">Keep it, marked as read</option><option value="trash">Move it to Trash</option>
+            </select>
+          </label>
+        )}
+      </div>
+
+      <h3>Server settings</h3>
+      <table className="table" style={{ maxWidth: 620 }}>
+        <thead><tr><th /><th>Server</th><th>Port</th><th>Security</th></tr></thead>
+        <tbody>{row("IMAP (incoming)", d.servers.imap)}{row("POP (incoming)", d.servers.pop)}{row("SMTP (outgoing)", d.servers.smtp)}</tbody>
+      </table>
+      <div className="muted" style={{ fontSize: 11.5 }}>User name: <strong>{d.username}</strong> <CopyText value={d.username} /> · Password: {d.twoFactor ? "an app password (below), because two-factor authentication is on" : "your Relaymail password, or an app password"}. Outgoing mail needs sign-in with the same details.</div>
+
+      <h3>App passwords</h3>
+      <div className="muted" style={{ fontSize: 11.5 }}>A separate password for each mail app. {d.twoFactor ? "Mail apps can't ask for your two-factor code, so they need one of these." : "Recommended: if a device is lost, revoke its password without changing your main one."}</div>
+      {d.appPasswords.length > 0 && (
+        <table className="table" style={{ maxWidth: 620 }}><tbody>
+          {d.appPasswords.map((p) => (
+            <tr key={p.id}>
+              <td><KeyRound size={14} style={{ marginRight: 6 }} />{p.name}</td>
+              <td className="muted" style={{ fontSize: 11.5 }}>Created {fmtDate(p.createdAt, "dateLong")} · {p.lastUsedAt ? `last used ${fmtDate(p.lastUsedAt)}${p.lastUsedIp ? ` from ${p.lastUsedIp}` : ""}` : "never used"}</td>
+              <td style={{ width: 1 }}><button className="icon-btn sm" title="Revoke" onClick={() => { if (confirm(`Revoke "${p.name}"? Apps using it will stop working until you give them a new one.`)) void api(`me/app-passwords/${p.id}`, { method: "DELETE" }).then(() => { toast({ text: "Revoked" }); load(); }, (e) => toast({ text: errText(e) })); }}><Trash2 size={15} /></button></td>
+            </tr>
+          ))}
+        </tbody></table>
+      )}
+      <form className="row" style={{ maxWidth: 480 }} onSubmit={(e) => { e.preventDefault(); void api<{ name: string; password: string }>("me/app-passwords", { body: { name } }).then((r) => { setCreated(r); setName(""); load(); }, (err) => toast({ text: errText(err) })); }}>
+        <input className="input" required maxLength={60} placeholder="App name, such as iPhone Mail" value={name} onChange={(e) => setName(e.target.value)} />
+        <button className="btn btn-primary"><KeyRound {...I} />Create</button>
+      </form>
+      {created && (
+        <Modal title={`App password for ${created.name}`} onClose={() => setCreated(null)}>
+          <div>Enter this as the password in the mail app. It won&apos;t be shown again.</div>
+          <div className="row"><code style={{ fontSize: 18, letterSpacing: 1 }}>{created.password}</code><CopyText value={created.password} /></div>
+          <div className="muted" style={{ fontSize: 11.5 }}>Spaces don&apos;t matter. Use it for both incoming (IMAP/POP) and outgoing (SMTP) mail.</div>
+          <div className="row" style={{ justifyContent: "flex-end" }}><button className="btn btn-primary" onClick={() => setCreated(null)}>Done</button></div>
+        </Modal>
+      )}
+    </>
+  );
+}

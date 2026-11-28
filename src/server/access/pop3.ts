@@ -1,0 +1,169 @@
+/**
+ * POP3 server (RFC 1939, CAPA/STLS RFC 2449/2595, AUTH PLAIN RFC 5034) for
+ * mail apps that download mail. It serves the Inbox of the person's own
+ * mailbox. What a client's "delete" does is the person's choice (Settings →
+ * Mail apps): keep the message, keep it marked read, or move it to Trash.
+ * POP never deletes outright, so retention and legal holds are unaffected.
+ */
+import net from "node:net";
+import tls from "node:tls";
+import { and, eq, inArray } from "drizzle-orm";
+import { getDb, schema } from "../db";
+import { publish } from "../platform/realtime";
+import { folderByKind } from "../org/provisioning";
+import { authenticateClient, type ClientUser } from "./auth";
+import { popMessages, rawOf } from "./imap-store";
+
+export interface Pop3Options { tls?: { key: Buffer; cert: Buffer }; implicitTls?: boolean; allowPlaintext?: boolean; hostname?: string }
+type Item = { id: string; rawBlobKey: string | null; size: number; deleted: boolean };
+
+/** Dot-stuffing and CRLF line endings for a multi-line response. */
+function multiline(body: Buffer): Buffer {
+  const s = body.toString("latin1").replace(/\r?\n/g, "\r\n").replace(/^\./gm, "..");
+  return Buffer.from(s.endsWith("\r\n") ? `${s}.\r\n` : `${s}\r\n.\r\n`, "latin1");
+}
+
+class PopSession {
+  private buf = "";
+  private user: ClientUser | null = null;
+  private pendingUser = "";
+  private items: Item[] = [];
+  private busy = false;
+  private secure: boolean;
+  private failures = 0;
+  private authWait = false;
+  private timer: ReturnType<typeof setTimeout> | undefined;
+
+  constructor(private socket: net.Socket | tls.TLSSocket, private opts: Pop3Options) {
+    this.secure = Boolean(opts.implicitTls);
+    socket.on("data", (d: Buffer) => { this.buf += d.toString("latin1"); this.touch(); void this.pump(); });
+    socket.on("error", () => clearTimeout(this.timer));
+    socket.on("close", () => clearTimeout(this.timer));
+    this.touch();
+    this.send(`+OK ${opts.hostname ?? "Relaymail"} POP3 ready`);
+  }
+  private touch() { clearTimeout(this.timer); this.timer = setTimeout(() => this.socket.end("-ERR Timed out\r\n"), 10 * 60_000); }
+  private send(line: string | Buffer) { this.socket.write(typeof line === "string" ? `${line}\r\n` : line); }
+  private canAuth() { return this.secure || this.opts.allowPlaintext; }
+
+  private async pump() {
+    if (this.busy) return;
+    this.busy = true;
+    try {
+      for (let nl = this.buf.indexOf("\n"); nl >= 0; nl = this.buf.indexOf("\n")) {
+        const line = this.buf.slice(0, nl).replace(/\r$/, "");
+        this.buf = this.buf.slice(nl + 1);
+        if (line.length > 512) { this.send("-ERR Line too long"); continue; }
+        await this.handle(line).catch((e: unknown) => { console.error("[pop3]", e); this.send("-ERR Something went wrong"); });
+      }
+    } finally { this.busy = false; }
+  }
+
+  private async signIn(user: string, pass: string) {
+    try {
+      this.user = await authenticateClient(user, pass, "pop", this.socket.remoteAddress ?? null);
+      const { rows } = await popMessages(this.user.mailboxId);
+      this.items = rows.map((r) => ({ id: r.id, rawBlobKey: r.rawBlobKey, size: r.sizeBytes, deleted: false }));
+      this.send(`+OK ${this.items.length} messages`);
+    } catch (e) {
+      this.send(`-ERR [AUTH] ${(e as Error).message}`);
+      if (++this.failures >= 3) this.socket.end();
+    }
+  }
+
+  private item(arg: string | undefined) {
+    const n = Number(arg);
+    const it = Number.isInteger(n) && n >= 1 ? this.items[n - 1] : undefined;
+    return it && !it.deleted ? { n, it } : null;
+  }
+
+  private async handle(line: string): Promise<void> {
+    if (this.authWait) {
+      this.authWait = false;
+      const parts = Buffer.from(line, "base64").toString("utf8").split("\x00");
+      return parts.length === 3 ? this.signIn(parts[1]!, parts[2]!) : this.send("-ERR Invalid PLAIN response");
+    }
+    const [cmdRaw, ...args] = line.split(" ");
+    const cmd = (cmdRaw ?? "").toUpperCase();
+    if (cmd === "QUIT") return this.quit();
+    if (cmd === "CAPA") return this.send(["+OK", "USER", "UIDL", "TOP", "RESP-CODES", "AUTH-RESP-CODE", ...(this.canAuth() ? ["SASL PLAIN"] : []), ...(!this.secure && this.opts.tls ? ["STLS"] : []), "IMPLEMENTATION Relaymail", "."].join("\r\n"));
+    if (!this.user) {
+      if (cmd === "STLS") {
+        if (this.secure || !this.opts.tls) return this.send("-ERR STLS isn't available");
+        this.send("+OK Begin TLS");
+        this.buf = "";
+        const sock = new tls.TLSSocket(this.socket, { isServer: true, key: this.opts.tls.key, cert: this.opts.tls.cert });
+        this.socket.removeAllListeners("data");
+        this.socket = sock; this.secure = true;
+        sock.on("data", (d: Buffer) => { this.buf += d.toString("latin1"); this.touch(); void this.pump(); });
+        return;
+      }
+      if (!this.canAuth() && (cmd === "USER" || cmd === "PASS" || cmd === "AUTH")) return this.send("-ERR Use STLS or the SSL/TLS port to sign in");
+      if (cmd === "USER") { this.pendingUser = args.join(" "); return this.send("+OK"); }
+      if (cmd === "PASS") { if (!this.pendingUser) return this.send("-ERR USER first"); return this.signIn(this.pendingUser, args.join(" ")); }
+      if (cmd === "AUTH") {
+        if ((args[0] ?? "").toUpperCase() !== "PLAIN") return this.send("-ERR Only PLAIN is supported");
+        if (args[1]) { this.authWait = true; return this.handle(args[1]); }
+        this.authWait = true; return this.send("+ ");
+      }
+      return this.send("-ERR Sign in first");
+    }
+    const live = this.items.filter((i) => !i.deleted);
+    switch (cmd) {
+      case "STAT": return this.send(`+OK ${live.length} ${live.reduce((s, i) => s + i.size, 0)}`);
+      case "NOOP": return this.send("+OK");
+      case "RSET": this.items.forEach((i) => (i.deleted = false)); return this.send("+OK");
+      case "LIST": case "UIDL": {
+        const col = (n: number, i: Item) => (cmd === "LIST" ? `${n} ${i.size}` : `${n} ${i.id}`);
+        if (args[0]) { const x = this.item(args[0]); return this.send(x ? `+OK ${col(x.n, x.it)}` : "-ERR No such message"); }
+        return this.send(["+OK", ...this.items.map((i, k) => (i.deleted ? null : col(k + 1, i))).filter(Boolean), "."].join("\r\n"));
+      }
+      case "RETR": case "TOP": {
+        const x = this.item(args[0]);
+        if (!x) return this.send("-ERR No such message");
+        let raw = await rawOf(x.it);
+        if (cmd === "TOP") {
+          const lines = Math.max(0, Number(args[1] ?? 0));
+          const s = raw.toString("latin1");
+          const cut = s.search(/\r?\n\r?\n/);
+          const head = cut < 0 ? s : s.slice(0, cut + (s[cut] === "\r" ? 4 : 2));
+          const body = cut < 0 ? "" : s.slice(head.length).split(/\r?\n/).slice(0, lines).join("\r\n");
+          raw = Buffer.from(head + body, "latin1");
+        }
+        this.send(`+OK ${cmd === "RETR" ? `${x.it.size} octets` : "top of message follows"}`);
+        return this.send(multiline(raw));
+      }
+      case "DELE": { const x = this.item(args[0]); if (!x) return this.send("-ERR No such message"); x.it.deleted = true; return this.send(`+OK Message ${x.n} deleted`); }
+      default: return this.send("-ERR Unknown command");
+    }
+  }
+
+  /** UPDATE state: apply the person's choice for messages the client deleted. */
+  private async quit() {
+    if (this.user) {
+      const ids = this.items.filter((i) => i.deleted).map((i) => i.id);
+      if (ids.length) {
+        const db = getDb();
+        const u = await db.query.users.findFirst({ where: eq(schema.users.id, this.user.userId), columns: { popDeleteAction: true } });
+        const action = u?.popDeleteAction ?? "keep";
+        const where = and(eq(schema.messages.mailboxId, this.user.mailboxId), inArray(schema.messages.id, ids));
+        if (action === "read") await db.update(schema.messages).set({ isRead: true }).where(where);
+        if (action === "trash") {
+          const [inbox, trash] = [await folderByKind(db, this.user.mailboxId, "inbox"), await folderByKind(db, this.user.mailboxId, "trash")];
+          await db.update(schema.messages).set({ folderId: trash.id, trashedAt: new Date(), trashedFromFolderId: inbox.id }).where(and(where, eq(schema.messages.folderId, inbox.id)));
+        }
+        if (action !== "keep") await publish({ type: "mail.changed", mailboxId: this.user.mailboxId });
+      }
+    }
+    this.socket.end("+OK Bye\r\n");
+  }
+}
+
+export function createPop3Server(opts: Pop3Options): net.Server {
+  const handler = (socket: net.Socket) => new PopSession(socket, opts);
+  if (opts.implicitTls) {
+    if (!opts.tls) throw new Error("Implicit TLS needs a key and certificate");
+    return tls.createServer({ key: opts.tls.key, cert: opts.tls.cert }, handler);
+  }
+  return net.createServer(handler);
+}

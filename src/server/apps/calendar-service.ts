@@ -1,0 +1,338 @@
+/**
+ * Calendar scheduling engine: event writes, reminders and iTIP invitations.
+ *
+ * Reminders: one delayed job per upcoming occurrence (versioned by updated_at so
+ * edits/deletes make stale jobs no-ops). Firing creates an in-app notification
+ * (real-time via NOTIFY/SSE) and a reminder email, then arms the next occurrence.
+ *
+ * Invitations (RFC 5546 iTIP over email, interoperable with other providers):
+ *  - organizer saves an event with attendees → METHOD:REQUEST to every attendee
+ *  - removed attendees / deleted event → METHOD:CANCEL
+ *  - attendee answers from the email → copy saved in their calendar + METHOD:REPLY
+ *  - incoming REPLY/CANCEL/updated REQUEST are applied automatically (job calendar.itip),
+ *    only when the sender is the matching attendee/organizer.
+ */
+import { and, eq, inArray } from "drizzle-orm";
+import { getDb, schema } from "../db";
+import type { Attendee } from "../db/schema";
+import { AppError, notFound } from "../platform/errors";
+import { enqueue, type JobHandler } from "../platform/jobs";
+import { publish } from "../platform/realtime";
+import { blobStore } from "../platform/storage";
+import { env } from "../env";
+import { composeMime, sendSystemMessage } from "../mail/system-send";
+import { ingestRaw } from "../mail/ingest";
+import { expand, parseRRule } from "./recurrence";
+import { buildItip, parseItip, type ItipEvent, type ItipMethod, type PartStat } from "./formats";
+
+type EventRow = typeof schema.events.$inferSelect;
+export interface EventInput {
+  calendarId: string; title: string; description: string; location: string; startsAt: Date; endsAt: Date; allDay: boolean;
+  timezone: string; rrule: string | null; reminderMinutes: number | null; attendees: Attendee[];
+}
+
+const STATUS_TO_PARTSTAT: Record<Attendee["status"], PartStat> = { needs_action: "NEEDS-ACTION", accepted: "ACCEPTED", declined: "DECLINED", tentative: "TENTATIVE" };
+const PARTSTAT_TO_STATUS: Record<PartStat, Attendee["status"]> = { "NEEDS-ACTION": "needs_action", ACCEPTED: "accepted", DECLINED: "declined", TENTATIVE: "tentative" };
+
+async function ownCalendar(userId: string, id: string) {
+  const c = await getDb().query.calendars.findFirst({ where: and(eq(schema.calendars.id, id), eq(schema.calendars.userId, userId)) });
+  if (!c) throw notFound("Calendar");
+  return c;
+}
+
+async function ownEvent(userId: string, id: string) {
+  const e = await getDb().query.events.findFirst({ where: eq(schema.events.id, id) });
+  if (!e) throw notFound("Event");
+  const cal = await ownCalendar(userId, e.calendarId);
+  return { event: e, calendar: cal };
+}
+
+/** The user's primary mailbox (organizer identity for invitations, reminder destination). */
+export async function primaryMailbox(userId: string) {
+  const rows = await getDb().select({ id: schema.mailboxes.id, address: schema.mailboxes.address, displayName: schema.mailboxes.displayName })
+    .from(schema.mailboxAccess).innerJoin(schema.mailboxes, eq(schema.mailboxes.id, schema.mailboxAccess.mailboxId))
+    .where(and(eq(schema.mailboxAccess.userId, userId), eq(schema.mailboxAccess.permission, "owner"))).orderBy(schema.mailboxes.createdAt).limit(1);
+  return rows[0] ?? null;
+}
+
+const dedupeAttendees = (list: Attendee[], organizer?: string) =>
+  [...new Map(list.filter((a) => a.email.toLowerCase() !== organizer?.toLowerCase()).map((a) => [a.email.toLowerCase(), { ...a, email: a.email.toLowerCase() }])).values()];
+
+function toItip(e: EventRow, organizer: { email: string; name?: string } | null): ItipEvent {
+  return {
+    uid: e.uid, title: e.title, description: e.description, location: e.location, startsAt: e.startsAt, endsAt: e.endsAt, allDay: e.allDay, rrule: e.rrule,
+    sequence: e.sequence, organizer, attendees: e.attendees.map((a) => ({ email: a.email, name: a.name, partstat: STATUS_TO_PARTSTAT[a.status] })),
+  };
+}
+
+// ================================================================ event writes
+export async function createEvent(userId: string, input: EventInput) {
+  await ownCalendar(userId, input.calendarId);
+  const me = await primaryMailbox(userId);
+  const attendees = dedupeAttendees(input.attendees.map((a) => ({ ...a, status: "needs_action" as const })), me?.address);
+  const [row] = await getDb().insert(schema.events).values({ ...input, attendees, uid: `${crypto.randomUUID()}@relaymail` }).returning();
+  await scheduleReminder(row!);
+  if (attendees.length) await enqueue("calendar.invite", { eventId: row!.id, method: "REQUEST", to: attendees.map((a) => a.email) });
+  return row!;
+}
+
+export async function updateEvent(userId: string, id: string, input: EventInput) {
+  const { event } = await ownEvent(userId, id);
+  await ownCalendar(userId, input.calendarId);
+  const db = getDb();
+  if (event.organizer) {
+    // Invitation copy: the organizer owns the details; the attendee may only move it or change their reminder.
+    const [row] = await db.update(schema.events).set({ calendarId: input.calendarId, reminderMinutes: input.reminderMinutes, updatedAt: new Date() }).where(eq(schema.events.id, id)).returning();
+    await scheduleReminder(row!);
+    return row!;
+  }
+  const me = await primaryMailbox(userId);
+  const prev = new Map(event.attendees.map((a) => [a.email.toLowerCase(), a]));
+  const attendees = dedupeAttendees(input.attendees, me?.address).map((a) => ({ ...a, status: prev.get(a.email)?.status ?? "needs_action" }));
+  const removed = event.attendees.filter((a) => !attendees.some((x) => x.email === a.email.toLowerCase())).map((a) => a.email);
+  const [row] = await db.update(schema.events).set({ ...input, attendees, sequence: event.sequence + 1, updatedAt: new Date() }).where(eq(schema.events.id, id)).returning();
+  await scheduleReminder(row!);
+  if (attendees.length) await enqueue("calendar.invite", { eventId: id, method: "REQUEST", to: attendees.map((a) => a.email) });
+  if (removed.length) await enqueue("calendar.invite", { method: "CANCEL", to: removed, snapshot: snapshot(row!), ownerId: userId });
+  return row!;
+}
+
+const snapshot = (e: EventRow) => ({ ...e, startsAt: e.startsAt.toISOString(), endsAt: e.endsAt.toISOString(), createdAt: e.createdAt.toISOString(), updatedAt: e.updatedAt.toISOString() });
+
+export async function deleteEvent(userId: string, id: string, occurrence: string | null) {
+  const { event } = await ownEvent(userId, id);
+  const db = getDb();
+  if (occurrence && event.rrule) {
+    await db.update(schema.events).set({ exdates: [...event.exdates, new Date(occurrence).toISOString()] }).where(eq(schema.events.id, id));
+    return;
+  }
+  await db.delete(schema.events).where(eq(schema.events.id, id));
+  if (!event.organizer && event.attendees.length) {
+    await enqueue("calendar.invite", { method: "CANCEL", to: event.attendees.map((a) => a.email), snapshot: snapshot({ ...event, sequence: event.sequence + 1 }), ownerId: userId });
+  }
+}
+
+// ================================================================ reminders
+export function nextReminderOccurrence(e: Pick<EventRow, "startsAt" | "endsAt" | "rrule" | "exdates" | "reminderMinutes"> & { timezone?: string }, after: Date): Date | null {
+  if (e.reminderMinutes === null) return null;
+  const lead = e.reminderMinutes * 60_000;
+  const earliestStart = new Date(after.getTime() + lead);
+  if (!e.rrule) return e.startsAt.getTime() > earliestStart.getTime() - 30_000 ? e.startsAt : null;
+  const occ = expand(e.startsAt, parseRRule(e.rrule), earliestStart, new Date(earliestStart.getTime() + 800 * 86400_000), 0, e.exdates, 1, e.timezone ?? "UTC");
+  return occ[0] ?? null;
+}
+
+export async function scheduleReminder(e: EventRow, after = new Date()) {
+  const occ = nextReminderOccurrence(e, after);
+  if (!occ) return;
+  const runAt = new Date(Math.max(Date.now(), occ.getTime() - e.reminderMinutes! * 60_000));
+  await enqueue("calendar.reminder", { eventId: e.id, occurrence: occ.toISOString(), version: e.updatedAt.toISOString() },
+    { runAt, dedupeKey: `rem:${e.id}:${occ.toISOString()}:${e.updatedAt.toISOString()}`, maxAttempts: 5 });
+}
+
+const fmtWhen = (start: Date, end: Date, allDay: boolean, tz: string) => {
+  const o: Intl.DateTimeFormatOptions = allDay ? { dateStyle: "full", timeZone: tz } : { dateStyle: "full", timeStyle: "short", timeZone: tz };
+  try {
+    return allDay ? new Intl.DateTimeFormat("en", o).format(start)
+      : `${new Intl.DateTimeFormat("en", o).format(start)} – ${new Intl.DateTimeFormat("en", { timeStyle: "short", timeZone: tz }).format(end)} (${tz})`;
+  } catch {
+    return start.toUTCString();
+  }
+};
+
+export const reminderJob: JobHandler = async (p) => {
+  const db = getDb();
+  const e = await db.query.events.findFirst({ where: eq(schema.events.id, String(p.eventId)) });
+  if (!e || e.updatedAt.toISOString() !== p.version || e.reminderMinutes === null) return; // deleted or edited since scheduling
+  const occurrence = new Date(String(p.occurrence));
+  if (e.exdates.includes(occurrence.toISOString())) { await scheduleReminder(e, occurrence); return; }
+  const cal = await db.query.calendars.findFirst({ where: eq(schema.calendars.id, e.calendarId) });
+  if (!cal) return;
+  const end = new Date(occurrence.getTime() + (e.endsAt.getTime() - e.startsAt.getTime()));
+  const when = fmtWhen(occurrence, end, e.allDay, e.timezone);
+  await db.insert(schema.notifications).values({ userId: cal.userId, kind: "calendar.reminder", title: `Reminder: ${e.title}`, body: `${when}${e.location ? ` · ${e.location}` : ""}`, link: `calendar:${e.id}` });
+  await publish({ type: "notification", userId: cal.userId, title: `Reminder: ${e.title}` });
+  const mb = await primaryMailbox(cal.userId);
+  if (mb) {
+    const host = env().SMTP_HOSTNAME;
+    const raw = await composeMime({
+      from: `"Calendar" <calendar@${host}>`, to: mb.address, subject: `Reminder: ${e.title} @ ${when}`,
+      text: [`${e.title}`, `When: ${when}`, e.location ? `Where: ${e.location}` : "", e.description ? `\n${e.description}` : ""].filter(Boolean).join("\n"),
+      headers: { "Auto-Submitted": "auto-generated" },
+    });
+    await ingestRaw(raw, { mailFrom: `calendar@${host}`, rcptTo: [mb.address] }, { trustedLocal: true });
+  }
+  if (e.rrule) await scheduleReminder(e, new Date(occurrence.getTime() - e.reminderMinutes * 60_000 + 1000));
+};
+
+// ================================================================ outgoing invitations
+export const inviteJob: JobHandler = async (p) => {
+  const db = getDb();
+  const method = String(p.method) as ItipMethod;
+  const to = (p.to as string[]) ?? [];
+  if (!to.length) return;
+  let event: EventRow | undefined;
+  let ownerId: string | undefined;
+  if (p.eventId) {
+    event = await db.query.events.findFirst({ where: eq(schema.events.id, String(p.eventId)) });
+    if (!event) return;
+    ownerId = (await db.query.calendars.findFirst({ where: eq(schema.calendars.id, event.calendarId) }))?.userId;
+  } else if (p.snapshot) {
+    const s = p.snapshot as Record<string, unknown>;
+    event = { ...(s as unknown as EventRow), startsAt: new Date(String(s.startsAt)), endsAt: new Date(String(s.endsAt)), createdAt: new Date(String(s.createdAt)), updatedAt: new Date(String(s.updatedAt)) };
+    ownerId = String(p.ownerId);
+  }
+  if (!event || !ownerId) return;
+  const mb = await primaryMailbox(ownerId);
+  if (!mb) return;
+  const organizer = { email: mb.address, name: mb.displayName };
+  const ics = buildItip(method, toItip(event, organizer));
+  const when = fmtWhen(event.startsAt, event.endsAt, event.allDay, event.timezone);
+  const prefix = method === "CANCEL" ? "Cancelled" : event.sequence > 0 ? "Updated invitation" : "Invitation";
+  const subject = `${prefix}: ${event.title} @ ${when}`;
+  const raw = await composeMime({
+    from: { name: mb.displayName, address: mb.address }, to, subject,
+    text: [
+      method === "CANCEL" ? `${mb.displayName} has cancelled this event.` : `${mb.displayName} has invited you to an event.`, "",
+      event.title, `When: ${when}`, event.location ? `Where: ${event.location}` : "", `Organizer: ${mb.displayName} <${mb.address}>`,
+      `Guests: ${event.attendees.map((a) => a.email).join(", ")}`, event.description ? `\n${event.description}` : "",
+    ].filter((l) => l !== "").join("\n"),
+    icalEvent: { method, filename: "invite.ics", content: ics },
+    headers: { "Auto-Submitted": "auto-generated" },
+  });
+  await sendSystemMessage(mb.id, raw, mb.address, to, { subject, snippet: method === "CANCEL" ? "Event cancelled" : "Event invitation" });
+};
+
+// ================================================================ incoming invitations
+async function messageItip(mailboxId: string, messageId: string) {
+  const db = getDb();
+  const msg = await db.query.messages.findFirst({ where: and(eq(schema.messages.id, messageId), eq(schema.messages.mailboxId, mailboxId)) });
+  if (!msg) throw notFound("Message");
+  const atts = await db.select().from(schema.attachments).where(eq(schema.attachments.messageId, messageId));
+  const ics = atts.find((a) => /^(text\/calendar|application\/ics)/i.test(a.contentType) || /\.ics$/i.test(a.filename));
+  if (!ics) return { msg, itip: null };
+  const parsed = parseItip((await blobStore().get(ics.blobKey)).toString("utf8"));
+  return { msg, itip: parsed.events[0] ? { method: parsed.method, event: parsed.events[0] } : null };
+}
+
+async function myAddresses(mailboxId: string) {
+  const db = getDb();
+  const mb = await db.query.mailboxes.findFirst({ where: eq(schema.mailboxes.id, mailboxId) });
+  const aliases = await db.select({ a: schema.mailboxAliases.address }).from(schema.mailboxAliases).where(eq(schema.mailboxAliases.mailboxId, mailboxId));
+  return [mb?.address ?? "", ...aliases.map((x) => x.a)].map((a) => a.toLowerCase()).filter(Boolean);
+}
+
+async function userEventsByUid(userId: string, uid: string) {
+  const cals = await getDb().select({ id: schema.calendars.id }).from(schema.calendars).where(eq(schema.calendars.userId, userId));
+  if (!cals.length) return [];
+  return getDb().select().from(schema.events).where(and(eq(schema.events.uid, uid), inArray(schema.events.calendarId, cals.map((c) => c.id))));
+}
+
+export async function getInvitation(userId: string, mailboxId: string, messageId: string) {
+  const { itip } = await messageItip(mailboxId, messageId);
+  if (!itip) return null;
+  const mine = await myAddresses(mailboxId);
+  const existing = (await userEventsByUid(userId, itip.event.uid))[0];
+  const meInInvite = itip.event.attendees.find((a) => mine.includes(a.email));
+  const myStatus = existing?.organizer ? existing.attendees.find((a) => mine.includes(a.email.toLowerCase()))?.status ?? null
+    : meInInvite ? PARTSTAT_TO_STATUS[meInInvite.partstat] : null;
+  const isOrganizer = Boolean(itip.event.organizer && mine.includes(itip.event.organizer.email));
+  return {
+    method: itip.method, uid: itip.event.uid, title: itip.event.title, description: itip.event.description, location: itip.event.location,
+    startsAt: itip.event.startsAt.toISOString(), endsAt: itip.event.endsAt.toISOString(), allDay: itip.event.allDay, rrule: itip.event.rrule,
+    organizer: itip.event.organizer, attendees: itip.event.attendees, myStatus, inCalendar: Boolean(existing && existing.organizer), isOrganizer,
+    outdated: Boolean(existing && existing.sequence > itip.event.sequence),
+  };
+}
+
+export async function rsvp(userId: string, mailboxId: string, messageId: string, status: "accepted" | "tentative" | "declined") {
+  const { itip } = await messageItip(mailboxId, messageId);
+  if (!itip || itip.method !== "REQUEST") throw new AppError("invalid_input", "This message is not an open invitation");
+  const ev = itip.event;
+  if (!ev.organizer) throw new AppError("invalid_input", "The invitation has no organizer");
+  const mine = await myAddresses(mailboxId);
+  if (mine.includes(ev.organizer.email)) throw new AppError("invalid_input", "You are the organizer of this event");
+  const myEmail = ev.attendees.find((a) => mine.includes(a.email))?.email ?? mine[0]!;
+  const attendees: Attendee[] = ev.attendees.map((a) => ({ email: a.email, name: a.name, status: a.email === myEmail ? status : PARTSTAT_TO_STATUS[a.partstat] }));
+  if (!attendees.some((a) => a.email === myEmail)) attendees.push({ email: myEmail, status });
+
+  const db = getDb();
+  const existing = (await userEventsByUid(userId, ev.uid)).find((e) => e.organizer);
+  if (status === "declined") {
+    if (existing) await db.delete(schema.events).where(eq(schema.events.id, existing.id));
+  } else {
+    const fields = {
+      title: ev.title, description: ev.description, location: ev.location, startsAt: ev.startsAt, endsAt: ev.endsAt, allDay: ev.allDay, rrule: ev.rrule,
+      attendees, organizer: ev.organizer.email, sequence: ev.sequence, updatedAt: new Date(),
+    };
+    const [row] = existing
+      ? await db.update(schema.events).set(fields).where(eq(schema.events.id, existing.id)).returning()
+      : await db.insert(schema.events).values({ ...fields, uid: ev.uid, calendarId: (await defaultCalendarId(userId)), reminderMinutes: 15 }).returning();
+    await scheduleReminder(row!);
+  }
+  const me = await db.query.mailboxes.findFirst({ where: eq(schema.mailboxes.id, mailboxId) });
+  const reply = buildItip("REPLY", { ...ev, attendees: [{ email: myEmail, name: me?.displayName, partstat: STATUS_TO_PARTSTAT[status] }] });
+  const verb = { accepted: "Accepted", tentative: "Tentatively accepted", declined: "Declined" }[status];
+  const raw = await composeMime({
+    from: { name: me?.displayName ?? myEmail, address: myEmail }, to: ev.organizer.email, subject: `${verb}: ${ev.title}`,
+    text: `${me?.displayName ?? myEmail} has ${verb.toLowerCase()} this invitation.`, icalEvent: { method: "REPLY", filename: "reply.ics", content: reply },
+    headers: { "Auto-Submitted": "auto-replied" },
+  });
+  await sendSystemMessage(mailboxId, raw, myEmail, [ev.organizer.email], { subject: `${verb}: ${ev.title}`, snippet: "Invitation reply" });
+  await db.update(schema.messages).set({ isAnswered: true }).where(eq(schema.messages.id, messageId));
+  return { status };
+}
+
+async function defaultCalendarId(userId: string) {
+  const db = getDb();
+  const cal = await db.query.calendars.findFirst({ where: and(eq(schema.calendars.userId, userId), eq(schema.calendars.isDefault, true)) });
+  if (cal) return cal.id;
+  const [row] = await db.insert(schema.calendars).values({ userId, name: "My Calendar", isDefault: true }).returning();
+  return row!.id;
+}
+
+/** Applies incoming REPLY / CANCEL / updated REQUEST messages (enqueued by ingest for mail with calendar parts). */
+export const itipJob: JobHandler = async (p) => {
+  const db = getDb();
+  const mailboxId = String(p.mailboxId);
+  const { msg, itip } = await messageItip(mailboxId, String(p.messageId));
+  if (!itip || !msg.fromAddress) return;
+  const owner = await db.query.mailboxAccess.findFirst({ where: and(eq(schema.mailboxAccess.mailboxId, mailboxId), eq(schema.mailboxAccess.permission, "owner")) });
+  if (!owner) return;
+  const sender = msg.fromAddress.toLowerCase();
+  const events = await userEventsByUid(owner.userId, itip.event.uid);
+
+  if (itip.method === "REPLY") {
+    // Organizer side: only the attendee themself may change their status.
+    const answer = itip.event.attendees.find((a) => a.email === sender);
+    if (!answer) return;
+    for (const e of events.filter((x) => !x.organizer)) {
+      const attendees = e.attendees.map((a) => (a.email.toLowerCase() === sender ? { ...a, status: PARTSTAT_TO_STATUS[answer.partstat] } : a));
+      if (!attendees.some((a) => a.email.toLowerCase() === sender)) continue;
+      await db.update(schema.events).set({ attendees }).where(eq(schema.events.id, e.id));
+      const verb = { ACCEPTED: "accepted", DECLINED: "declined", TENTATIVE: "tentatively accepted", "NEEDS-ACTION": "has not responded to" }[answer.partstat];
+      await db.insert(schema.notifications).values({ userId: owner.userId, kind: "calendar.reply", title: `${answer.name ?? sender} ${verb} "${e.title}"`, link: `calendar:${e.id}` });
+      await publish({ type: "notification", userId: owner.userId, title: `${answer.name ?? sender} ${verb} "${e.title}"` });
+    }
+    return;
+  }
+  // Attendee side: only the organizer may cancel or update their event.
+  const copies = events.filter((e) => e.organizer?.toLowerCase() === sender && itip.event.organizer?.email === sender);
+  if (itip.method === "CANCEL") {
+    for (const e of copies) await db.delete(schema.events).where(eq(schema.events.id, e.id));
+    if (copies.length) await publish({ type: "notification", userId: owner.userId, title: `Cancelled: ${itip.event.title}` });
+    return;
+  }
+  if (itip.method === "REQUEST") {
+    for (const e of copies.filter((x) => itip.event.sequence > x.sequence)) {
+      const mine = await myAddresses(mailboxId);
+      const myStatus = e.attendees.find((a) => mine.includes(a.email.toLowerCase()))?.status ?? "needs_action";
+      const [row] = await db.update(schema.events).set({
+        title: itip.event.title, description: itip.event.description, location: itip.event.location, startsAt: itip.event.startsAt, endsAt: itip.event.endsAt,
+        allDay: itip.event.allDay, rrule: itip.event.rrule, sequence: itip.event.sequence, updatedAt: new Date(),
+        attendees: itip.event.attendees.map((a) => ({ email: a.email, name: a.name, status: mine.includes(a.email) ? myStatus : PARTSTAT_TO_STATUS[a.partstat] })),
+      }).where(eq(schema.events.id, e.id)).returning();
+      await scheduleReminder(row!);
+    }
+  }
+};

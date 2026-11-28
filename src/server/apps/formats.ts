@@ -1,0 +1,233 @@
+/**
+ * Interchange formats (pure): iCalendar (RFC 5545) VEVENT import/export,
+ * vCard 3.0 (RFC 2426) and CSV for contacts.
+ */
+import { formatIcsDate, parseIcsDate } from "./recurrence";
+
+// ---------------------------------------------------------------- shared line folding
+function unfold(text: string): string[] {
+  return text.replace(/\r\n[ \t]/g, "").replace(/\n[ \t]/g, "").split(/\r?\n/).filter(Boolean);
+}
+function fold(line: string): string {
+  const out: string[] = [];
+  let rest = line;
+  while (rest.length > 74) { out.push(rest.slice(0, 74)); rest = " " + rest.slice(74); }
+  out.push(rest);
+  return out.join("\r\n");
+}
+const esc = (s: string) => s.replace(/\\/g, "\\\\").replace(/;/g, "\\;").replace(/,/g, "\\,").replace(/\r?\n/g, "\\n");
+const unesc = (s: string) => s.replace(/\\n/gi, "\n").replace(/\\([,;\\])/g, "$1");
+
+function parseLine(line: string): { name: string; params: Record<string, string>; value: string } {
+  const idx = line.indexOf(":");
+  const head = idx < 0 ? line : line.slice(0, idx);
+  const value = idx < 0 ? "" : line.slice(idx + 1);
+  const [name, ...params] = head.split(";");
+  return { name: name!.toUpperCase().replace(/^ITEM\d+\./, ""), params: Object.fromEntries(params.map((p) => { const [k, v] = p.split("="); return [k!.toUpperCase(), v ?? ""]; })), value };
+}
+
+// ---------------------------------------------------------------- iCalendar
+export interface IcsEvent {
+  uid: string; title: string; description: string; location: string; startsAt: Date; endsAt: Date; allDay: boolean; rrule: string | null;
+}
+
+export function toIcs(events: IcsEvent[], calName = "Relaymail"): string {
+  const lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Relaymail//Calendar//EN", "CALSCALE:GREGORIAN", `X-WR-CALNAME:${esc(calName)}`];
+  for (const e of events) {
+    lines.push("BEGIN:VEVENT", `UID:${e.uid}`, `DTSTAMP:${formatIcsDate(new Date())}`,
+      e.allDay ? `DTSTART;VALUE=DATE:${formatIcsDate(e.startsAt, true)}` : `DTSTART:${formatIcsDate(e.startsAt)}`,
+      e.allDay ? `DTEND;VALUE=DATE:${formatIcsDate(e.endsAt, true)}` : `DTEND:${formatIcsDate(e.endsAt)}`,
+      `SUMMARY:${esc(e.title)}`);
+    if (e.description) lines.push(`DESCRIPTION:${esc(e.description)}`);
+    if (e.location) lines.push(`LOCATION:${esc(e.location)}`);
+    if (e.rrule) lines.push(`RRULE:${e.rrule}`);
+    lines.push("END:VEVENT");
+  }
+  lines.push("END:VCALENDAR");
+  return lines.map(fold).join("\r\n") + "\r\n";
+}
+
+export function parseIcs(text: string): IcsEvent[] {
+  const out: IcsEvent[] = [];
+  let cur: Partial<IcsEvent> | null = null;
+  for (const raw of unfold(text)) {
+    const { name, params, value } = parseLine(raw);
+    if (name === "BEGIN" && value.toUpperCase() === "VEVENT") { cur = { description: "", location: "", rrule: null, allDay: false }; continue; }
+    if (name === "END" && value.toUpperCase() === "VEVENT") {
+      if (cur?.startsAt && cur.title !== undefined) {
+        const end = cur.endsAt ?? new Date(cur.startsAt.getTime() + (cur.allDay ? 86400_000 : 3600_000));
+        out.push({ uid: cur.uid ?? crypto.randomUUID(), title: cur.title || "(no title)", description: cur.description ?? "", location: cur.location ?? "", startsAt: cur.startsAt, endsAt: end, allDay: Boolean(cur.allDay), rrule: cur.rrule ?? null });
+      }
+      cur = null;
+      continue;
+    }
+    if (!cur) continue;
+    try {
+      if (name === "UID") cur.uid = value.slice(0, 255);
+      else if (name === "SUMMARY") cur.title = unesc(value).slice(0, 500);
+      else if (name === "DESCRIPTION") cur.description = unesc(value).slice(0, 20000);
+      else if (name === "LOCATION") cur.location = unesc(value).slice(0, 500);
+      else if (name === "RRULE") cur.rrule = value.slice(0, 500);
+      else if (name === "DTSTART") { cur.startsAt = parseIcsDate(value); cur.allDay = params.VALUE === "DATE" || /^\d{8}$/.test(value); }
+      else if (name === "DTEND") cur.endsAt = parseIcsDate(value);
+    } catch { /* skip malformed property */ }
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------- vCard
+export interface CardContact {
+  firstName: string; lastName: string; displayName: string; emails: string[]; phones: string[]; company: string | null; jobTitle: string | null;
+  address: string | null; birthday: string | null; notes: string | null; groups: string[];
+}
+
+export function toVcf(contacts: CardContact[]): string {
+  return contacts.map((c) => {
+    const lines = ["BEGIN:VCARD", "VERSION:3.0", `N:${esc(c.lastName)};${esc(c.firstName)};;;`, `FN:${esc(c.displayName)}`];
+    c.emails.forEach((e, i) => lines.push(`EMAIL;TYPE=INTERNET${i === 0 ? ",PREF" : ""}:${e}`));
+    c.phones.forEach((p) => lines.push(`TEL:${esc(p)}`));
+    if (c.company) lines.push(`ORG:${esc(c.company)}`);
+    if (c.jobTitle) lines.push(`TITLE:${esc(c.jobTitle)}`);
+    if (c.address) lines.push(`ADR:;;${esc(c.address)};;;;`);
+    if (c.birthday) lines.push(`BDAY:${c.birthday}`);
+    if (c.notes) lines.push(`NOTE:${esc(c.notes)}`);
+    if (c.groups.length) lines.push(`CATEGORIES:${c.groups.map(esc).join(",")}`);
+    lines.push("END:VCARD");
+    return lines.map(fold).join("\r\n");
+  }).join("\r\n") + "\r\n";
+}
+
+export function parseVcf(text: string): CardContact[] {
+  const out: CardContact[] = [];
+  let c: CardContact | null = null;
+  for (const raw of unfold(text)) {
+    const { name, value } = parseLine(raw);
+    if (name === "BEGIN" && value.toUpperCase() === "VCARD") { c = { firstName: "", lastName: "", displayName: "", emails: [], phones: [], company: null, jobTitle: null, address: null, birthday: null, notes: null, groups: [] }; continue; }
+    if (name === "END" && value.toUpperCase() === "VCARD") {
+      if (c) {
+        c.displayName ||= `${c.firstName} ${c.lastName}`.trim() || c.emails[0] || "Unnamed";
+        out.push(c);
+      }
+      c = null;
+      continue;
+    }
+    if (!c) continue;
+    if (name === "FN") c.displayName = unesc(value);
+    else if (name === "N") { const [last, first] = value.split(";"); c.lastName = unesc(last ?? ""); c.firstName = unesc(first ?? ""); }
+    else if (name === "EMAIL" && value.includes("@")) c.emails.push(value.trim().toLowerCase());
+    else if (name === "TEL") c.phones.push(unesc(value));
+    else if (name === "ORG") c.company = unesc(value.split(";")[0] ?? "");
+    else if (name === "TITLE") c.jobTitle = unesc(value);
+    else if (name === "ADR") c.address = value.split(";").map(unesc).filter(Boolean).join(", ");
+    else if (name === "BDAY") c.birthday = value;
+    else if (name === "NOTE") c.notes = unesc(value);
+    else if (name === "CATEGORIES") c.groups = value.split(",").map(unesc).filter(Boolean);
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------- CSV
+const CSV_COLS = ["First Name", "Last Name", "Display Name", "Email", "Other Emails", "Phone", "Company", "Job Title", "Address", "Birthday", "Groups", "Notes"];
+
+function csvCell(v: string): string {
+  // Neutralise spreadsheet formula injection and quote.
+  const safe = /^[=+\-@\t\r]/.test(v) ? `'${v}` : v;
+  return `"${safe.replace(/"/g, '""')}"`;
+}
+
+export function toCsv(contacts: CardContact[]): string {
+  const rows = contacts.map((c) => [c.firstName, c.lastName, c.displayName, c.emails[0] ?? "", c.emails.slice(1).join(" "), c.phones.join(" "), c.company ?? "", c.jobTitle ?? "", c.address ?? "", c.birthday ?? "", c.groups.join(";"), c.notes ?? ""].map(csvCell).join(","));
+  return [CSV_COLS.map(csvCell).join(","), ...rows].join("\r\n") + "\r\n";
+}
+
+export function parseCsvRows(text: string): string[][] {
+  const rows: string[][] = [];
+  let row: string[] = [], cell = "", q = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!;
+    if (q) {
+      if (ch === '"' && text[i + 1] === '"') { cell += '"'; i++; } else if (ch === '"') q = false; else cell += ch;
+    } else if (ch === '"') q = true;
+    else if (ch === ",") { row.push(cell); cell = ""; }
+    else if (ch === "\n" || ch === "\r") { if (ch === "\r" && text[i + 1] === "\n") i++; row.push(cell); rows.push(row); row = []; cell = ""; }
+    else cell += ch;
+  }
+  if (cell || row.length) { row.push(cell); rows.push(row); }
+  return rows.filter((r) => r.some((c) => c.trim()));
+}
+
+export function parseCsv(text: string): CardContact[] {
+  const [head, ...rows] = parseCsvRows(text.replace(/^\uFEFF/, ""));
+  if (!head) return [];
+  const idx = (...names: string[]) => head.findIndex((h) => names.some((n) => h.trim().toLowerCase() === n));
+  const col = {
+    first: idx("first name", "given name"), last: idx("last name", "family name"), display: idx("display name", "name", "full name"),
+    email: idx("email", "e-mail address", "email address", "e-mail 1 - value"), other: idx("other emails"), phone: idx("phone", "mobile phone", "phone 1 - value"),
+    company: idx("company", "organization 1 - name"), title: idx("job title", "organization 1 - title"), address: idx("address"), bday: idx("birthday"), groups: idx("groups", "categories"), notes: idx("notes"),
+  };
+  const get = (r: string[], i: number) => (i >= 0 ? (r[i] ?? "").trim().replace(/^'(?=[=+\-@])/, "") : "");
+  return rows.map((r) => {
+    const emails = [get(r, col.email), ...get(r, col.other).split(/[\s;]+/)].map((e) => e.toLowerCase()).filter((e) => e.includes("@"));
+    const firstName = get(r, col.first), lastName = get(r, col.last);
+    return {
+      firstName, lastName, displayName: get(r, col.display) || `${firstName} ${lastName}`.trim() || emails[0] || "Unnamed",
+      emails, phones: get(r, col.phone) ? [get(r, col.phone)] : [], company: get(r, col.company) || null, jobTitle: get(r, col.title) || null,
+      address: get(r, col.address) || null, birthday: get(r, col.bday) || null, groups: get(r, col.groups).split(";").map((g) => g.trim()).filter(Boolean), notes: get(r, col.notes) || null,
+    };
+  });
+}
+
+// ---------------------------------------------------------------- iTIP (RFC 5546) scheduling messages
+export type ItipMethod = "REQUEST" | "REPLY" | "CANCEL";
+export type PartStat = "NEEDS-ACTION" | "ACCEPTED" | "DECLINED" | "TENTATIVE";
+
+export interface ItipEvent extends IcsEvent {
+  sequence: number;
+  organizer: { email: string; name?: string } | null;
+  attendees: { email: string; name?: string; partstat: PartStat }[];
+}
+
+export interface ItipMessage { method: ItipMethod | null; events: ItipEvent[] }
+
+const mailto = (v: string) => v.replace(/^mailto:/i, "").trim().toLowerCase();
+const cn = (name?: string) => (name ? `;CN="${name.replace(/["\\r\n;:]/g, "")}"` : "");
+
+export function buildItip(method: ItipMethod, e: ItipEvent): string {
+  const lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Relaymail//Calendar//EN", "CALSCALE:GREGORIAN", `METHOD:${method}`, "BEGIN:VEVENT",
+    `UID:${e.uid}`, `SEQUENCE:${e.sequence}`, `DTSTAMP:${formatIcsDate(new Date())}`,
+    e.allDay ? `DTSTART;VALUE=DATE:${formatIcsDate(e.startsAt, true)}` : `DTSTART:${formatIcsDate(e.startsAt)}`,
+    e.allDay ? `DTEND;VALUE=DATE:${formatIcsDate(e.endsAt, true)}` : `DTEND:${formatIcsDate(e.endsAt)}`,
+    `SUMMARY:${esc(e.title)}`];
+  if (e.description) lines.push(`DESCRIPTION:${esc(e.description)}`);
+  if (e.location) lines.push(`LOCATION:${esc(e.location)}`);
+  if (e.rrule) lines.push(`RRULE:${e.rrule}`);
+  if (method === "CANCEL") lines.push("STATUS:CANCELLED");
+  if (e.organizer) lines.push(`ORGANIZER${cn(e.organizer.name)}:mailto:${e.organizer.email}`);
+  for (const a of e.attendees) lines.push(`ATTENDEE${cn(a.name)};ROLE=REQ-PARTICIPANT;PARTSTAT=${a.partstat}${method === "REQUEST" ? ";RSVP=TRUE" : ""}:mailto:${a.email}`);
+  lines.push("END:VEVENT", "END:VCALENDAR");
+  return lines.map(fold).join("\r\n") + "\r\n";
+}
+
+export function parseItip(text: string): ItipMessage {
+  let method: ItipMethod | null = null;
+  const events: ItipEvent[] = [];
+  const base = parseIcs(text);
+  let i = -1;
+  let inEvent = false;
+  for (const raw of unfold(text)) {
+    const { name, params, value } = parseLine(raw);
+    if (name === "METHOD") { const m = value.trim().toUpperCase(); if (m === "REQUEST" || m === "REPLY" || m === "CANCEL") method = m; continue; }
+    if (name === "BEGIN" && value.toUpperCase() === "VEVENT") { inEvent = true; i++; const b = base[i]; if (b) events.push({ ...b, sequence: 0, organizer: null, attendees: [] }); continue; }
+    if (name === "END" && value.toUpperCase() === "VEVENT") { inEvent = false; continue; }
+    const ev = events[i];
+    if (!inEvent || !ev) continue;
+    const cnName = params.CN?.replace(/^"|"$/g, "") || undefined;
+    if (name === "SEQUENCE") ev.sequence = Number(value) || 0;
+    else if (name === "ORGANIZER") ev.organizer = { email: mailto(value), name: cnName };
+    else if (name === "ATTENDEE") {
+      const ps = (params.PARTSTAT ?? "NEEDS-ACTION").toUpperCase();
+      ev.attendees.push({ email: mailto(value), name: cnName, partstat: (["ACCEPTED", "DECLINED", "TENTATIVE"].includes(ps) ? ps : "NEEDS-ACTION") as PartStat });
+    }
+  }
+  return { method, events };
+}

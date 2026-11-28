@@ -1,0 +1,199 @@
+/**
+ * Migration engine: copies one source account into one mailbox.
+ *
+ * - Resumable: per source folder we keep UIDVALIDITY and the last copied UID,
+ *   so a retry, a restart or "Sync again" only fetches newer mail. If the
+ *   server reports a new UIDVALIDITY the folder is re-read from the start and
+ *   ingest's per-folder Message-ID dedupe prevents duplicates.
+ * - Time-sliced: a job works for at most SLICE_MS, saves progress and queues
+ *   a continuation, so stop requests take effect quickly and no job outlives
+ *   the worker's stale-lock window.
+ * - Single runner: a job must claim the account (queued → running) first;
+ *   progress writes are conditional on status = 'running', so "Stop" wins.
+ */
+import { and, eq, sql, type SQL } from "drizzle-orm";
+import { getDb, schema } from "../db";
+import type { MigrationFolderState } from "../db/schema";
+import { enqueue, type JobHandler } from "../platform/jobs";
+import { publish } from "../platform/realtime";
+import { audit } from "../platform/audit";
+import { decryptSecret } from "../security/crypto";
+import { folderByKind } from "../org/provisioning";
+import { ingestRaw } from "../mail/ingest";
+import { SourceAuthError, sourceFactory, type MailSource, type SourceFolder } from "./source";
+
+export const MIGRATION_QUEUE = "migration.account";
+export const MAX_ATTEMPTS = 6;
+const CHUNK = 25;
+const MAX_MESSAGE_BYTES = 50 * 1024 * 1024;
+let SLICE_MS = 4 * 60_000;
+/** Tests: shorten the time slice. */
+export function setSliceMs(ms: number) { SLICE_MS = ms; }
+
+export type MigrationOptions = { skipSpamTrash: boolean; since: string | null; excludeFolders: string[] };
+export const defaultOptions = (o: Record<string, unknown> = {}): MigrationOptions => ({
+  skipSpamTrash: o.skipSpamTrash !== false,
+  since: typeof o.since === "string" && o.since ? o.since : null,
+  excludeFolders: Array.isArray(o.excludeFolders) ? o.excludeFolders.filter((x): x is string => typeof x === "string") : [],
+});
+
+type LocalKind = "inbox" | "sent" | "spam" | "trash" | "archive" | "custom";
+export type FolderPlan = { path: string; kind: LocalKind; segments: string[]; direction: "inbound" | "outbound" } | { path: string; skip: string };
+
+const SPECIAL: Record<string, LocalKind | null> = {
+  "\\Inbox": "inbox", "\\Sent": "sent", "\\Junk": "spam", "\\Trash": "trash", "\\Archive": "archive",
+  // Views over other folders (Gmail "All Mail", "Starred", "Important") would only create duplicates.
+  "\\All": null, "\\Flagged": null, "\\Important": null, "\\Drafts": null,
+};
+const SKIP_REASON: Record<string, string> = { "\\All": "Contains copies of mail in other folders", "\\Flagged": "Contains copies of mail in other folders", "\\Important": "Contains copies of mail in other folders", "\\Drafts": "Drafts are not migrated" };
+
+/** Decide where each source folder goes (pure; unit-tested). */
+export function planFolders(folders: SourceFolder[], opts: MigrationOptions): FolderPlan[] {
+  const excluded = new Set(opts.excludeFolders.map((f) => f.trim().toLowerCase()).filter(Boolean));
+  return folders.map((f): FolderPlan => {
+    const isInbox = f.path.toUpperCase() === "INBOX" || f.specialUse === "\\Inbox";
+    const special = isInbox ? "\\Inbox" : f.specialUse;
+    if (!f.selectable) return { path: f.path, skip: "Container folder" };
+    if (excluded.has(f.path.toLowerCase()) || excluded.has(f.name.toLowerCase())) return { path: f.path, skip: "Excluded" };
+    if (special && special in SPECIAL) {
+      const kind = SPECIAL[special];
+      if (!kind) return { path: f.path, skip: SKIP_REASON[special]! };
+      if (opts.skipSpamTrash && (kind === "spam" || kind === "trash")) return { path: f.path, skip: "Spam and Trash are skipped" };
+      return { path: f.path, kind, segments: [], direction: kind === "sent" ? "outbound" : "inbound" };
+    }
+    let segments = f.path.split(f.delimiter || "/").map((s) => s.replace(/[/\\]/g, "-").trim().slice(0, 100)).filter(Boolean);
+    if (segments.length > 1 && segments[0]!.toUpperCase() === "INBOX") segments = segments.slice(1); // INBOX/Projects → Projects
+    if (!segments.length) return { path: f.path, skip: "Unnamed folder" };
+    return { path: f.path, kind: "custom", segments, direction: "inbound" };
+  });
+}
+
+/** Find or create a chain of custom folders under `rootId` (null = top level). Shared with external account sync. */
+export async function ensureFolderPath(mailboxId: string, rootId: string | null, segments: string[]): Promise<string> {
+  const db = getDb();
+  let parentId: string | null = rootId;
+  let created = false;
+  for (const name of segments) {
+    const parentCond: SQL = parentId ? eq(schema.folders.parentId, parentId) : sql`${schema.folders.parentId} is null`;
+    const existing: { id: string } | undefined = await db.query.folders.findFirst({ where: and(eq(schema.folders.mailboxId, mailboxId), parentCond, sql`lower(${schema.folders.name}) = lower(${name})`) });
+    if (existing) { parentId = existing.id; continue; }
+    const inserted: { id: string }[] = await db.insert(schema.folders).values({ mailboxId, parentId, name, kind: "custom", position: 1000 }).onConflictDoNothing().returning({ id: schema.folders.id });
+    const row = inserted[0] ?? await db.query.folders.findFirst({ where: and(eq(schema.folders.mailboxId, mailboxId), parentCond, sql`lower(${schema.folders.name}) = lower(${name})`) });
+    if (!row) throw new Error(`Could not create folder ${name}`);
+    parentId = row.id;
+    created = true;
+  }
+  if (created) await publish({ type: "folders.changed", mailboxId });
+  if (!parentId) throw new Error("Empty folder path");
+  return parentId;
+}
+
+async function localFolder(mailboxId: string, plan: Extract<FolderPlan, { kind: LocalKind }>): Promise<string> {
+  if (plan.kind !== "custom") return (await folderByKind(getDb(), mailboxId, plan.kind)).id;
+  return ensureFolderPath(mailboxId, null, plan.segments);
+}
+
+const A = schema.migrationAccounts;
+
+async function claim(accountId: string) {
+  // Also reclaim a run whose worker died (no heartbeat for 10 minutes).
+  const rows = await getDb().update(A).set({ status: "running", updatedAt: new Date(), startedAt: sql`coalesce(${A.startedAt}, now())` })
+    .where(and(eq(A.id, accountId), sql`(${A.status} = 'queued' or (${A.status} = 'running' and ${A.updatedAt} < now() - interval '10 minutes'))`)).returning();
+  return rows[0];
+}
+
+/** Write progress only while still running; false means an admin stopped it. */
+async function saveProgress(accountId: string, patch: Partial<typeof A.$inferInsert>): Promise<boolean> {
+  const rows = await getDb().update(A).set({ ...patch, updatedAt: new Date() }).where(and(eq(A.id, accountId), eq(A.status, "running"))).returning({ id: A.id });
+  return rows.length > 0;
+}
+
+async function finish(accountId: string, status: "done" | "failed" | "queued", lastError: string | null) {
+  const db = getDb();
+  const [row] = await db.update(A).set({ status, lastError, updatedAt: new Date(), finishedAt: status === "queued" ? null : new Date() })
+    .where(and(eq(A.id, accountId), eq(A.status, "running"))).returning();
+  if (row && status !== "queued") {
+    const mig = await db.query.migrations.findFirst({ where: eq(schema.migrations.id, row.migrationId) });
+    await audit({ orgId: mig?.orgId, action: status === "done" ? "migration.account_done" : "migration.account_failed", targetType: "migration_account", targetId: accountId,
+      meta: { name: mig?.name, username: row.username, imported: row.messagesImported, skipped: row.messagesSkipped, error: lastError ?? undefined } });
+  }
+}
+
+export const migrationJob: JobHandler = async (payload, { attempt }) => {
+  const accountId = String(payload.accountId ?? "");
+  const acct = await claim(accountId);
+  if (!acct) return; // stopped, finished, or another job holds it
+  const db = getDb();
+  const mig = await db.query.migrations.findFirst({ where: eq(schema.migrations.id, acct.migrationId) });
+  if (!mig) return;
+  const opts = defaultOptions(mig.options);
+  const started = Date.now();
+  let chunksThisSlice = 0; // a slice always copies at least one chunk, so slow servers still make progress
+  let source: MailSource | null = null;
+  const state: Record<string, MigrationFolderState> = { ...acct.folderState };
+  let imported = acct.messagesImported, skipped = acct.messagesSkipped, bytes = acct.bytesImported;
+  const totals = () => Object.values(state).reduce((s, f) => s + f.total, 0);
+
+  try {
+    source = await sourceFactory()({ host: mig.host, port: mig.port, secure: mig.secure, username: acct.username, password: decryptSecret(acct.passwordEnc) });
+    const plans = planFolders(await source.listFolders(), opts);
+    const since = opts.since ? new Date(`${opts.since}T00:00:00Z`) : undefined;
+
+    for (const plan of plans) {
+      if ("skip" in plan) continue;
+      const prev = state[plan.path];
+      const opened = await source.openFolder(plan.path, 0, since).then(async (all) => {
+        const resume = prev && prev.uidValidity === all.uidValidity ? prev.lastUid : 0;
+        return { uidValidity: all.uidValidity, uids: all.uids.filter((u) => u > resume), resume, count: all.uids.length };
+      });
+      const fs: MigrationFolderState = prev && prev.uidValidity === opened.uidValidity
+        ? { ...prev, total: Math.max(prev.total, prev.imported + prev.skipped + opened.uids.length, opened.count) }
+        : { uidValidity: opened.uidValidity, lastUid: 0, total: opened.count, imported: 0, skipped: 0 };
+      fs.localFolderId = await localFolder(acct.mailboxId, plan);
+      state[plan.path] = fs;
+      if (!(await saveProgress(accountId, { folderState: state, messagesTotal: totals() }))) return;
+
+      for (let i = 0; i < opened.uids.length; i += CHUNK) {
+        if (chunksThisSlice > 0 && Date.now() - started > SLICE_MS) {
+          await finish(accountId, "queued", null);
+          await enqueue(MIGRATION_QUEUE, { accountId }, { maxAttempts: MAX_ATTEMPTS });
+          return;
+        }
+        const chunk = opened.uids.slice(i, i + CHUNK);
+        chunksThisSlice++;
+        const sizes = await source.sizes(chunk);
+        const wanted = chunk.filter((u) => (sizes.get(u) ?? 0) <= MAX_MESSAGE_BYTES);
+        const tooBig = chunk.length - wanted.length;
+        fs.skipped += tooBig; skipped += tooBig;
+        for await (const msg of source.fetch(wanted)) {
+          const r = await ingestRaw(msg.source, { mailFrom: "", rcptTo: [] }, {
+            importToFolderId: fs.localFolderId, importMailboxId: acct.mailboxId,
+            importMeta: { receivedAt: msg.internalDate, isRead: msg.flags.has("\\Seen"), flagged: msg.flags.has("\\Flagged"), answered: msg.flags.has("\\Answered"), direction: plan.direction, silent: true },
+          }).catch((e: unknown) => [{ status: "rejected" as const, reason: (e as Error).message }]);
+          const status = r[0]?.status;
+          if (status === "over_quota") {
+            await saveProgress(accountId, { folderState: state, messagesImported: imported, messagesSkipped: skipped, bytesImported: bytes });
+            await finish(accountId, "failed", "The destination mailbox is full. Raise its storage quota, then choose Resume.");
+            return;
+          }
+          if (status === "delivered") { fs.imported++; imported++; bytes += msg.source.length; } else { fs.skipped++; skipped++; }
+        }
+        fs.lastUid = chunk[chunk.length - 1]!;
+        if (!(await saveProgress(accountId, { folderState: state, messagesTotal: totals(), messagesImported: imported, messagesSkipped: skipped, bytesImported: bytes }))) return;
+      }
+    }
+    await saveProgress(accountId, { folderState: state, messagesTotal: totals(), messagesImported: imported, messagesSkipped: skipped, bytesImported: bytes });
+    await finish(accountId, "done", null);
+  } catch (e) {
+    const message = (e instanceof Error ? e.message : String(e)).slice(0, 500);
+    await saveProgress(accountId, { folderState: state, messagesImported: imported, messagesSkipped: skipped, bytesImported: bytes }).catch(() => undefined);
+    if (e instanceof SourceAuthError || attempt >= MAX_ATTEMPTS) {
+      await finish(accountId, "failed", message); // recorded on the account; the job itself is finished
+      return;
+    }
+    await finish(accountId, "queued", `${message} (retrying)`); // the job engine retries with backoff
+    throw e;
+  } finally {
+    await source?.close().catch(() => undefined);
+  }
+};

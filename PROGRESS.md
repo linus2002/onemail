@@ -1,0 +1,286 @@
+# Progress — development checkpoint
+
+_Last updated: 2026-11-26 (session 1)._ Read this first when resuming. Details live in FEATURE_PARITY_MATRIX.md (per-feature status) and IMPLEMENTATION_PLAN.md (roadmap).
+
+## Current state (verified)
+- `npx tsc --noEmit`: clean
+- `npx next build`: clean (no warnings)
+- `npm test`: 37/37 passing (unit + integration on a real Postgres test DB)
+- Live smoke test: 15/15 passing, run against `next start`, the worker and the SMTP service. It covered register, CSRF block, tenant isolation, send with undo window, worker delivery, SSE event, sanitization, flag action, SMTP accept, unknown-recipient 550, no open relay, and operator search.
+- **Not yet verified:** the React UI has been typechecked and builds, but has **not been click-tested in a real browser**. Do that first next session: register → compose → send → reply → filters → settings.
+
+## Completed
+- Phase 1: public-docs functional audit → FEATURE_PARITY_MATRIX.md.
+- Phase 2: architecture, schema (migrations 0000, 0001), API contract, security model.
+- Phase 3 core:
+  - auth with TOTP, throttling, sessions and login history
+  - multi-tenant provisioning, authz, audit log
+  - blob store, job engine, real-time (NOTIFY/SSE)
+  - inbound SMTP service, ingest pipeline (SPF/DKIM/DMARC, spam, dedupe, threading, rules, quota), outbound delivery (relay/direct-MX, DKIM, retries, bounces), worker
+- Phase 4 mail workspace:
+  - folders/views/tags pane, virtualized list, conversation reader (sandboxed)
+  - composer: rich/plain, attachments, inline images, autocomplete, signatures, templates, autosave, undo send, schedule send
+  - bulk actions with undo, drag-and-drop, search and advanced search, keyboard shortcuts
+  - settings: appearance, mail view, compose, signatures, filters, vacation, anti-spam, security
+  - responsive layout, light/dark
+
+## Productivity apps (session 1, part 3)
+- Calendar, ToDo, Notes, Contacts and Bookmarks are built:
+  - schema in migration 0002
+  - API in `src/server/apps/routes.ts`, all per-user scoped
+  - engines `src/server/apps/recurrence.ts` and `src/server/apps/formats.ts`
+  - UI in `src/client/apps/*`, with app-rail entries in `MailApp.tsx`
+- The Calendar API lives under `/api/calendar/events`, because `/api/events` is the SSE stream.
+- Verified: 45/45 tests (new unit tests for recurrence, ICS, vCard/CSV, duplicates, plus an occurrence-expansion DB test) and a 24-check live API run, including cross-user isolation.
+- Remaining work per module is listed in FEATURE_PARITY_MATRIX.md §G–L.
+
+## Calendar reminders & invitations (session 1, part 4)
+- `src/server/apps/calendar-service.ts` holds the event writes, the reminder scheduler, and the iTIP invite, RSVP and incoming-reply processing.
+- Job queues: `calendar.reminder`, `calendar.invite`, `calendar.itip`. Ingest enqueues `calendar.itip` for any mail with a text/calendar or .ics part.
+- Migration 0003 adds `events.organizer` (null = my event; otherwise an invitation copy) and `events.sequence`.
+- `src/server/mail/system-send.ts` holds the shared system-mail sending path (auto replies, forwards, invitations).
+- UI: InvitationCard in `Reader.tsx`; the bell shows server notifications (`/api/notifications`); EventEditor shows guest responses, and invitation copies are read-only.
+- Fixed a real Windows race in the blob store (concurrent identical writes → EPERM on rename).
+- Verified: 53/53 tests; 9/9 live checks (invite → card → accept → organizer updated → reminder fired on schedule → SSE notification).
+- Next: notify guests when a single occurrence is deleted; COUNTER and "propose new time".
+
+## Task reminders + text size (session 1, part 5)
+- Migration 0004 adds `tasks.reminder_at` and `tasks.reminder_via` (both | notification | email).
+- `src/server/apps/task-service.ts` adds the `task.reminder` job, keyed by reminder time so edits, completion and removal never fire stale reminders. The ToDo detail panel has a reminder picker with presets; task rows show a bell with the time.
+- Typography scaled down about 8% (base 14px; small 13px, large 15px); message list rows tightened to match.
+- Verified: 57/57 tests; live check (task reminder → notification + email via the worker).
+
+## Streams (session 1, part 6)
+- Migration 0005: `stream_groups`, `stream_members` (role, last_read_at), `stream_posts` (text, html, shared_email snapshot, pinned), `stream_comments`, `stream_likes`.
+- Service and routes in `src/server/apps/streams.ts`: all reads and writes check membership and return 404 for non-members; members must belong to the same organization.
+- The realtime `stream.changed` event goes only to group members, checked in `src/app/api/events/route.ts` with a 30 s membership cache.
+- UI in `src/client/apps/StreamsApp.tsx` (feed, composer with @mentions, post cards, members modal); "Share to Streams…" in the reader's More menu.
+- Verified: 62/62 tests; 10/10 live checks, including cross-org isolation of data and SSE.
+- Known gap (now resolved below): colleagues could only be added once they were in the same organization.
+
+## Admin console + invitations (session 1, part 7)
+- Server: `src/server/admin/admin.ts`. Every route requires an org super_admin/admin, and every mutation is audit-logged.
+- Pages: `/admin` (`src/client/admin/AdminApp.tsx`) with Dashboard, Users, Domains, Audit log and Organization; `/invite/[token]` for invitees.
+- Invitations: `auth_tokens` rows of kind `org_invite`, hashed and single-use (claimed atomically), 7-day expiry. Resending rotates the link; invitations can be revoked; the link can optionally be emailed to the person's current address.
+- User admin:
+  - change role; suspend/restore (revokes sessions); sign out everywhere; quota; delete (keeps data, disables mailbox)
+  - guards: no self-demotion or self-suspension; the super admin is protected
+- Domains: add; TXT ownership verification and live DNS checks (MX/SPF/DKIM/DMARC), with injectable resolvers for tests; DKIM key generation/rotation (enables outbound signing); set primary; remove when unused.
+- `/me` returns `orgRole`; the avatar menu shows "Admin console" for admins.
+- Verified: 16/16 live checks (invite → accept → sign-in, single-use link, suspend blocks access, admin API denied to users, DKIM, audit). Pending: dedicated vitest coverage for the admin module (the live checks are the current proof).
+
+## Next steps (in order)
+1. **Browser QA pass** of the whole mail UI; fix any defects found. Then add Playwright E2E (`tests/e2e`) covering login, send, receive, reply, search and filters.
+2. **Admin console, part 1** (`src/app/admin`, `src/server/admin/*`):
+   - domains: add, verify via TXT (`domains.verification_token`), DNS checker for MX/SPF/DKIM/DMARC, DKIM key generation into `dkim_private_key_enc`
+   - users: provision, suspend, delete, reset password
+   - aliases, catch-all, quotas, roles
+   - audit log viewer
+3. Send Mail As / alias management UI, plus account forwarding (verified destinations, max 3).
+4. IMAP sync engine (`imapflow` → `ingestRaw({ importToFolderId })`, state in `external_accounts.sync_state`), which then also powers IMAP migration.
+5. Contacts module (CRUD, groups, vCard/CSV import/export, duplicate merge), replacing autocomplete's dependence on `recipient_stats` alone.
+6. Saved searches, search highlighting, a permalink/sharing model, recurring schedule send, editable snooze presets.
+7. Calendar (with recurrence engine), Tasks, Notes, Bookmarks, Streams. Each gets an app-bar entry only once it works.
+8. Production hardening: S3 `BlobStore`, malware-scanning hook (ClamAV) on `attachments.scan_status`, rspamd classifier adapter, Redis-backed rate limiting for multi-instance, monitoring/metrics, backups.
+
+## UI design system (session 1, after user feedback)
+- Layout follows the reference product:
+  - header with brand, tabs, search box with scope label, sync, notifications and avatar
+  - light labelled app rail
+  - "New Mail" split button; text-only folders; sentence-case "Folders / Tags / Views" titles
+  - list header with unread link and layout icons; Views and Attachment options toolbar
+  - date-grouped rows (Today / Yesterday / Last 7 days) with an envelope icon for read state, size and date, and hover actions
+  - right utility rail
+- Typography and icons:
+  - Poppins (next/font, self-hosted), base 15px, weights 300–600 only (no bold), no uppercase text
+  - outlined Lucide icons only, no emojis
+- The app rail lists only working modules; add Calendar and the others when they are implemented.
+- Dev note: this machine runs another project on 127.0.0.1:3000, so Relaymail runs on **port 3100** (`npx next start -p 3100`, `APP_ORIGIN=http://localhost:3100` in `.env`).
+
+## Compact sizing + coloured app rail (session 1, part 8)
+- Base text is 13px (small 12, large 14). Every explicit font size is about 10% smaller, and buttons, inputs, the header (54px), the search box, the New Mail button (36px), icons and list rows (74/58/40, group headers 34) are all smaller.
+- The app rail gives each app its own colour through `data-app` in `MailApp.tsx` and the `--app` variable in `globals.css`. Icons stay outlined. The rail scrollbar is hidden.
+
+## Admin console: email aliases + groups (session 1, part 9)
+- Migration 0006 adds `mail_groups` (address, name, description, access public|org|members|moderators) and `mail_group_members` (role moderator|member).
+- `src/server/admin/groups.ts` holds the alias add/remove and group CRUD/member routes, all org-scoped and audit-logged. `assertAddressFree` now also covers group addresses, and a domain cannot be removed while it still has groups or aliases.
+- Delivery: `resolveRecipient` returns `{ mailboxIds, group? }`, so a group fans out to its members, deduplicated per envelope. `groupAllowsSender` enforces the posting policy, and anything stricter than public requires `trustedLocal`. The send job bounces refused local group recipients back to the sender.
+- `/me` mailboxes include `aliases`, which feed the composer From list.
+- UI: Admin console → Groups (list, create with member picker, detail with settings/members/roles) and Email aliases; Users → Manage → "Email aliases…". Code in `src/client/admin/GroupsAliases.tsx`.
+- Verified: 69/69 tests (new `tests/admin-groups.test.ts`, 7 tests) and 10/10 live HTTP checks.
+
+## Admin console: mail policies + spam control (session 1, part 10)
+- Migration 0007 adds `mail_policies` (named rule sets, one default per org via a partial unique index), `mailboxes.policy_id` (null = org default), `org_sender_lists` (allow/block; email | domain | ip) and `quarantined_messages`. Spam settings live in `organizations.policies.spam`.
+- `src/server/mail/policy.ts` holds the rule schemas (zod, `prefault` for nested defaults) and enforcement helpers:
+  - outbound `checkOutbound` in `sendMessage`: sending scope, recipients per message, hourly/daily limits, attachment size and blocked file types; outgoing-filter auto Cc/Bcc are checked too
+  - `sendSystemMessage` drops recipients outside the sending scope; the `mail.forward` job honours `externalForwarding`
+  - inbound (`ingest.ts`): receiving scope (internal only when `trustedLocal`, so forged internal senders are refused), blocked file types, then the org block list, then the classifier with the org settings
+- `spam.ts` classifier: threshold, high score + action, SPF/DKIM/DMARC failure actions (score | spam | quarantine | reject; these override personal allow lists), and an org allow list that skips filtering. Defaults keep the old behaviour.
+- RecipientResult carries a `reason`; local refusals bounce with it, and SMTP returns it as the 550/552 text.
+- Quarantine release re-ingests with `bypassSpam`, claiming the row first so a double release delivers once; "release and allow sender" also adds an allow entry.
+- Admin API in `src/server/admin/policies.ts`; UI in `src/client/admin/PoliciesSpam.tsx` (Mail policies list/detail/assign; Spam control tabs: Settings, Allowed and blocked senders, Quarantine).
+- Verified: 81/81 tests (new `tests/admin-policies.test.ts`, 12 tests). Note: run vitest from PowerShell. From Git Bash the drive letter (c: vs C:) loads vitest twice and every suite fails with "failed to find the runner".
+- Also in this part: near-black app rail (`--rail`, brighter app tints) and illustrated empty states (`EmptyState` in `src/client/mail/ui.tsx`) for the empty list, empty search and the reading pane.
+
+## Admin console: security policies (session 1, part 11)
+- Settings live in `organizations.policies.security` (`src/server/auth/security-policy.ts`, zod schema). Migration 0008 adds `users.password_history` (last 10 hashes) and `users.must_change_password`.
+- Password policy: minimum length (8-64, default 10), uppercase/lowercase/number/symbol, expiry in days, no reuse of the last N passwords. Enforced on password change and invitation acceptance; `passwordSchema` is now only a baseline of 8.
+- Two-factor: off | admins | everyone. People it applies to cannot disable TOTP.
+- Sessions: idle timeout (checked against `lastSeenAt`, so accurate to about 5 min) and maximum length; sessions past either are revoked in `resolveSession`.
+- Allowed IPs: addresses and CIDR ranges (IPv4/IPv6 via `net.BlockList`), enforced at login (logged as `ip_blocked`) and on every API request in `sessionUser`. Saving refuses a list that excludes the admin's own current IP. The IP comes from x-forwarded-for, so production must sit behind a proxy that sets it.
+- Required actions: `resolveSession` computes `requiredActions` (password_change, mfa_setup). API routes return 403 `action_required` except those registered with `{ restricted: true }` (GET me, POST me/password, me/mfa/setup, me/mfa/confirm). MailApp shows `SecureAccount.tsx` until they are done; the client redirects other pages to /mail.
+- Admin: Security policies page (`src/client/admin/Security.tsx`) with people status and org-wide sign-in activity; Users → Manage → "Require password change".
+- Verified: 89/89 tests (new `tests/admin-security.test.ts`, 8 tests); live check of enforcement and the lock-out guard.
+
+## Admin console: reports + retention (session 1, part 12)
+- Migration 0009 adds `mail_stats_daily` (org/day/metric/mailbox counters; unique on a coalesce expression, upserted with raw SQL), `retention_policies` and `retention_policy_members`, and `mailboxes.legal_hold_at` / `legal_hold_note`.
+- Counters (`src/server/reports/stats.ts` `recordStat`, which never throws) are written by ingest (received / spam / quarantined / rejected), the send job (sent, external_recipients) and `bounce()` (bounced). Reports therefore survive message deletion but start from this release. Bounce notices count as received mail.
+- `src/server/admin/reports.ts`: totals, a daily series, per-person activity and storage, top outside senders and recipients, and sign-ins for 7/30/90 days. UI in `src/client/admin/ReportsRetention.tsx`: stat tiles; a received-vs-sent line chart (validated palette tokens `--series-1/2` for light and dark, legend + end labels, crosshair tooltip, table view); CSV export.
+- `src/server/mail/retention.ts`:
+  - minimum retention (`organizations.policies.retention.minimumDays`) and legal hold both block permanent deletion: delete forever throws, emptying a folder keeps protected mail (or throws for a hold), and `purgeOldTrash` skips via `notProtectedSql`
+  - rules delete in batches of 2000, honour holds and the minimum, update `used_bytes`, and are audit-logged as `retention.purge`; they run from the hourly maintenance job or on demand
+  - rules cannot be shorter than the minimum, and the minimum cannot be raised above an enabled rule
+- Fix: the pg pool and the worker's LISTEN client now handle connection errors. Previously an idle-connection reset (ECONNRESET) crashed the worker.
+- Verified: 95/95 tests (new `tests/admin-reports-retention.test.ts`, 6 tests) plus live API checks.
+
+## Admin console: eDiscovery + migration (session 1, part 13)
+- Migration 0010 adds `migrations`, `migration_accounts` (encrypted source password, per-folder `folder_state` with UIDVALIDITY/last UID, counters), `ediscovery_cases`, `ediscovery_searches` and `ediscovery_exports`.
+- Migration engine `src/server/migration/engine.ts` (job `migration.account`): claims the account (queued → running), copies folder by folder in chunks of 25 through `ingestRaw` with new options `importMailboxId` + `importMeta` (original date, read/flagged/answered, sent = outbound, no realtime event). Imports dedupe per folder by Message-ID. 4-minute time slices re-queue themselves (each slice copies at least one chunk); progress writes require status = running, so Stop wins. Bad credentials or the last retry mark the account failed without failing the job. Over quota stops with a clear error.
+- `src/server/migration/source.ts`: `MailSource` interface (imapflow implementation, injectable for tests); hosts are resolved and refused if internal, then the vetted IP is used with TLS verified against the hostname. `MIGRATION_ALLOW_PRIVATE_HOSTS=true` for dev.
+- eDiscovery `src/server/admin/ediscovery.ts` (super admins only): `searchConditions(null, …)` now searches across mailboxes. The export job (`ediscovery.export`) writes an mboxrd file and a CSV manifest (formula-injection safe) to the blob store; drafts without a raw copy are rebuilt with MailComposer.
+- UI: Admin console → eDiscovery and Migration (`src/client/admin/MigrationDiscovery.tsx`), with audit-log labels and filters.
+- Fix: retention rule PATCH used `ruleSchema.partial()`, whose defaults reset `appliesToAll` to true. "Turn off/on" therefore widened a selected-people rule to everyone. It now uses a default-free patch schema (test added).
+- Verified: 103/103 tests (new `tests/admin-migration-ediscovery.test.ts`, 8 tests, with a fake IMAP source), `tsc` and `next build` clean. Not yet verified: against a real IMAP server, and click-testing in a browser.
+
+## Password reset + email verification (session 1, part 14)
+- Migration 0011 adds `users.recovery_email` and `users.recovery_email_verified_at`. Tokens use the existing `auth_tokens` kinds `password_reset` (1 h; 24 h when an admin creates the link) and `email_verify` (24 h). They are hashed, single-use (claimed atomically), and a new link cancels older ones of the same kind.
+- `src/server/auth/recovery.ts` holds the recovery email set/resend/remove/verify, forgot/lookup/reset, the admin reset link, and the invitation pre-fill (unconfirmed).
+- Account email: `queueAccountEmail` → job `account.email` → `deliverAccountEmail` in `delivery.ts`. It is DKIM-signed and sent from `SYSTEM_MAIL_FROM` or no-reply@primary domain. It skips mail policy, keeps no Sent copy, and the rendered message is encrypted in the job payload so reset links are never stored in plain text.
+- Login throttling now counts failures since the last success (a sign-in or a reset), so a reset unlocks a locked-out account.
+- Routes: public `auth/password/forgot`, `GET/POST auth/password/reset`, `auth/verify-email`; `me/recovery-email` (GET/PUT/DELETE, resend); `admin/users/:id/password-reset`. Pages: `/forgot-password`, `/reset-password/[token]`, `/verify-email/[token]`; "Forgot password?" on the login page; Settings → Security → Recovery email; Users → Manage → "Create password reset link…", plus a "no recovery email" hint in the Users list.
+- Verified: 112/112 tests (new `tests/auth-recovery.test.ts`, 9 tests), `tsc` and `next build` clean. Not click-tested in a browser yet.
+
+## External account sync (session 1, part 15)
+- Migration 0012 extends `external_accounts` (email, folder_scope, interval_minutes, initial_sync, messages_imported, last_success_at, updated_at, mailbox index). Mail policy gains `externalAccounts` (default on).
+- `src/server/mail/external-sync.ts`: account CRUD (owner capability only; the sign-in is tested before saving; host vetting shared with migration) and the `external.sync` job. It reuses the migration `MailSource`, `planFolders` and the new shared `ensureFolderPath`. Fetches are incremental per folder (UIDVALIDITY + last UID), with a 2-minute budget per run that continues immediately if more remain. Initial runs are silent; later runs publish to the UI. A rejected password sets status `error` and ends the schedule; other errors are shown and retried next interval.
+- Job engine: handlers may return `{ requeueAt }`, and the next run is queued after the current one is marked done. **Fixed a pre-existing bug:** `maintenance` re-enqueued itself while its own row was still `running`, so the dedupe index silently dropped it. Maintenance (Trash purge, retention rules, job cleanup) therefore ran only once per worker start. Maintenance now also re-creates any missing sync schedule.
+- UI: Settings → External accounts (`src/client/mail/ExternalAccounts.tsx`); Admin → Mail policies has the new checkbox.
+- Vitest `hookTimeout` raised to 60 s: on a loaded machine, setup hooks with several scrypt hashes exceeded 10 s.
+- Verified: 119/119 tests (new `tests/external-sync.test.ts`, 7 tests, including the maintenance reschedule), `tsc` and `next build` clean. Not tested against a real provider or in a browser yet.
+
+## Shared mailboxes (session 1, part 16)
+- No migration: uses `mailboxes.kind = 'shared'` and `mailbox_access` (read / write / delegate = send as). `src/server/admin/shared.ts` holds the admin CRUD and members; `listAccessibleMailboxes` now hides disabled mailboxes, orders the own mailbox first and returns inbox `unread`.
+- Security:
+  - new realtime event `access.changed` {userId}. The SSE route recomputes its allowed-mailbox set when it arrives. Before, the set was fixed at connect time, so removed access kept streaming that mailbox's `mail.new` events (subject and sender) until reconnect.
+  - filter changes and the vacation reply now need the `send` capability (they can forward or send as the mailbox), so "read and organize" members can't exfiltrate shared mail. Owners are unaffected.
+- Mail UI (`MailApp.tsx`): Mailboxes switcher; `switchMailbox` resets view, list and message tabs; compose tabs carry their `mailboxId`; `reloadMe` on `access.changed` and debounced on other mailboxes' new mail; New Mail hidden without send; Settings banner for shared mailboxes. Admin UI: `src/client/admin/SharedMailboxes.tsx`.
+- Verified: 125/125 tests (new `tests/shared-mailboxes.test.ts`, 6 tests), `tsc` and `next build` clean. Not click-tested in a browser yet.
+
+## Account forwarding (session 1, part 17)
+- Migration 0013: `forwarding_addresses` (mailbox, address, verified_at), `mailboxes.forward_enabled` / `forward_mode` (keep | read | trash), and the new token kind `forward_verify` (3 days, single use, newest link per address only, 10 per user per day).
+- `src/server/mail/forwarding.ts` holds the service, the public confirm flow (`/confirm-forwarding/[token]`, needs a click), `forwardPlan` used by ingest, and the loop guard (`X-Relaymail-Loop`; no forward if this mailbox is already listed or there are 5 or more hops).
+- Ingest: forwarding is decided once the folder is known (never for spam or imports); mode `trash` moves the copy to Trash with `trashedFromFolderId`, so it restores; job `mail.redirect`.
+- `deliverRedirect` (delivery.ts):
+  - re-checks the confirmed address and the policy at send time
+  - local recipients reuse the original authentication verdict; remote ones use the mailbox as envelope sender, with DKIM for its domain
+  - permanent failures bounce to the mailbox; temporary per-recipient failures re-queue only those addresses, so there are no duplicates
+- Routes: changes need "send"; GET needs "read". UI: Settings → Forwarding (`src/client/mail/Forwarding.tsx`); admin Users list shows "forwarding mail".
+- Verified: 132/132 tests (new `tests/forwarding.test.ts`, 7 tests), `tsc` and `next build` clean. One run had a native vitest worker crash on Windows (0xC0000409) in an unrelated file; the rerun was clean.
+
+## Send mail as (session 1, part 18)
+- Migration 0014: `send_as_addresses` (address, display name, Reply-To, verified_at, a hashed 6-digit code with expiry and attempt counter, optional smtp_* with an encrypted password, last_error). Mail policy gains `sendMailAs` (default on).
+- `src/server/mail/send-as.ts`:
+  - CRUD, code send/verify (attempts counted atomically before comparing; timing-safe compare)
+  - the injectable `UserSmtp` client (nodemailer, vetted IP with TLS servername)
+  - helpers `verifiedSendAs`, `sendAsFor`, `smtpConfigOf`
+  - domains registered in Relaymail are refused
+- compose-service: verified send-as addresses are allowed From addresses (so `prepareReply` picks them too). Drafts take the send-as name and Reply-To. `buildMime` adds Reply-To, and when sending through Relaymail adds a Sender: header naming the mailbox and uses it as envelope sender.
+- delivery `deliverRemote`: the person's SMTP when configured (errors noted on the address; 5xx bounces as before), otherwise our transport with the mailbox's DKIM key.
+- `/me` mailboxes carry `sendAs` for the composer's From list. UI: Settings → Send mail as (`src/client/mail/SendAs.tsx`, presets for Gmail/Outlook/Yahoo/iCloud/Zoho); Mail policies checkbox.
+- Verified: 139/139 tests (new `tests/send-as.test.ts`, 7 tests), `tsc` and `next build` clean. Not tested against a real provider's SMTP or in a browser yet.
+
+## Mail apps: IMAP, POP3, SMTP submission (session 1, part 19)
+- Migration 0015:
+  - `folders.uid_validity` / `uid_next` / `subscribed`, `messages.imap_uid` / `imap_deleted`, and a backfill
+  - trigger `rm_assign_imap_uid`: a new UID on insert and on every folder change, so every existing code path gets correct UIDs
+  - `app_passwords`; `users.imap_enabled` (default on) / `pop_enabled` (off) / `pop_delete_action`; mail policy `imapAccess` / `popAccess`
+- `src/server/access/`:
+  - `auth.ts`: sign-in, app passwords, settings
+  - `mime.ts`: modified UTF-7, sequence sets, MIME structure, ENVELOPE / BODYSTRUCTURE
+  - `imap-store.ts`: the folder tree including `Shared/<name>/…`, flags, copy/move (also across mailboxes), expunge, append, folders, search to SQL
+  - `imap.ts`: protocol, sessions, IDLE via realtime events
+  - `pop3.ts`, `submission.ts`
+  - service: `services/mail-access/index.ts`
+- Behaviour:
+  - EXPUNGE in Trash/Spam deletes permanently (minimum retention and legal holds keep mail, and \Deleted is cleared). Elsewhere it moves to Trash, or removes the original if the app already copied it to Trash.
+  - Read-only shared members get NO [NOPERM].
+  - Reading a body sets \Seen.
+  - Submission strips Bcc, checks the envelope sender and the From header against allowed addresses (own, aliases, Send mail as, shared mailboxes with send), applies mail policy, files the Sent copy (an app's later APPEND of the same Message-ID is a duplicate) and delivers like the web.
+- UI: Settings → Mail apps (server settings, switches, POP delete choice, app passwords shown once); Mail policies checkboxes.
+- Verified: 150/150 tests (new `tests/mail-access.test.ts`, 11 tests, using imapflow, nodemailer and a raw POP3 socket against the real servers), `tsc` and `next build` clean, and the service boots and greets. Not yet tried with Outlook, Apple Mail, Thunderbird or phones.
+
+## Language & region (session 1, part 20)
+- No migration: preferences gain `region` {timeZone "auto"|IANA, locale "auto"|BCP 47, dateOrder, weekStart, deviceTimeZone}. Invalid values fall back to "auto" via zod `.catch`, so one bad field never resets the whole document. The device zone is saved at sign-in so the server knows it when the choice is "auto". The older `general.timezone`/`language` fields are unused.
+- `src/lib/time.ts` (shared, Intl-only): `wallOf`, `fromWall` (DST gaps move forward; repeated times take the first), `offsetMinutes`, input value helpers, `formatDate` with styles, `localeWeekStart`.
+- `src/client/time.ts`: `configureRegion` (called by MailApp each render and once by AdminApp), `fmt`, `toInput`/`fromInput`, `toWallDate`/`fromWallDate`, `dayDiff`, `hourLabel`, `num`. All client `toLocale*` calls were replaced (exceptions: the pre-login invite page and the calendar's wall-date `sameDay`).
+- Calendar works on wall dates in the chosen zone (week start honoured, weekday names localized) and saves `timezone: zone()`.
+- **Fixed a pre-existing bug:** `expand()` ran in UTC, so repeating events drifted an hour after DST changes. It now expands on the event's zone clock (UTC events are unchanged), also for reminders. All-day invitation/reminder dates are formatted in the event's zone, not UTC.
+- Server text: `formatForUser`/`regionFor` in preferences.ts, used for the "On … wrote:" reply header, task reminder "Due …" and the password-reset notice.
+- **Fixed my own regression from earlier in the session:** PowerShell Get-Content/Set-Content edits had double-encoded UTF-8 in MailApp.tsx and Settings.tsx (UI showed "â€¦", "Â·"). Both files were restored byte-exactly. Never edit files with PowerShell here.
+- Verified: 158/158 tests (new `tests/region.test.ts`, 8 tests: DST gaps and repeats, half-hour zones, weekly/daily/monthly repeats across DST, preference fallbacks, the reply header in the person's zone), `tsc` and `next build` clean. Not click-tested in a browser yet.
+
+## Storage view (session 1, part 21)
+- No migration. `src/server/mail/storage.ts`: `storageOverview` (folders, largest 25, age buckets, top senders, non-inline attachments) computes the real total from messages and corrects `mailboxes.used_bytes` when it has drifted. `reconcileUsage` runs in hourly maintenance. **Why:** some paths that create mail, such as system-generated Sent copies in system-send.ts, never added to the counter, and quota checks read the counter.
+- Route `GET mailboxes/:mb/storage` (read). UI: Settings → Storage (`src/client/mail/Storage.tsx`); "Largest first" opens the folder sorted by size. New mail list sort menu (date/size, both directions); date group headers and conversation grouping are off when sorting by size.
+- Verified: 162/162 tests (new `tests/storage.test.ts`, 4 tests: breakdown, drift correction, quota uses the corrected figure, size sort), `tsc` and `next build` clean. Not click-tested in a browser yet.
+
+## Custom admin roles (session 1, part 22)
+- Migration 0016: `admin_roles` (org, name unique case-insensitive, description, permissions jsonb) and `org_members.custom_role_id` (set null on role delete).
+- `src/server/admin/roles.ts`: the permission catalog, `accessFor`, the route RULES table, `assertAllowed`, `assertCustomRoleTarget`, and role CRUD/assignment. `adminContext` now returns `full`, `permissions` and `customRoleName`, and admits anyone with at least one permission. `registerAdminRoutes` wraps the registrar so every admin/* route is checked (unknown routes need the super admin).
+  - GET admin/users and GET admin/domains are open to any console user (pickers).
+  - The dashboard's recent activity needs "audit".
+  - eDiscovery now checks the permission (super admin, or a role granted by the super admin).
+- `/me` returns `adminAccess`. The client loads access from admin/overview (`src/client/admin/Roles.tsx`: `setAccess`/`can`) to filter navigation and Users actions; the Admin roles section and the assign dialog are there too.
+- Verified: 167/167 tests (new `tests/admin-roles.test.ts`, 5 tests, through the real API dispatcher including a scan that every admin route has a rule), `tsc` and `next build` clean. Not click-tested in a browser yet.
+
+## Bulk CSV user import (session 1, part 23)
+- No migration. `src/server/admin/user-import.ts`: `parseImport` reads the headers flexibly (Name or First/Last name, Email as a full address or the part before @, Personal email, Role, Quota (GB), Admin role, Password) and checks each row with the single-add rules (org domain, `assertAddressFree`, duplicates in the file, password policy, admins and admin roles only by full admins, eDiscovery roles only by the super admin). `previewImport` changes nothing.
+- `runImport` modes:
+  - invite (≤1000 rows): uses `createInvitation`, which now takes extras `{ quotaBytes, customRoleId, sendEmail }`, stored in the invite meta and applied by `acceptInvitation` (the role only if it still exists)
+  - create (≤200 rows, scrypt cost): creates the user, membership and mailbox; `mustChangePassword`; a generated 16+ character password that meets any policy is returned once; a personal email becomes the unconfirmed recovery email
+- Rows are independent: errors are skipped, a failure doesn't stop the rest, and the address is re-checked at creation. One audit entry per run (`admin.user.import`).
+- Routes `POST admin/users/import/preview` and `POST admin/users/import` (the "users" permission). UI: Users → Import CSV (`src/client/admin/UserImport.tsx`: template, preview table, results CSV with links/passwords, formula-safe cells).
+- Verified: 171/171 tests (new `tests/user-import.test.ts`, 4 tests, including a Help desk role through the API), `tsc` and `next build` clean. Not click-tested in a browser yet.
+
+## User CSV export (session 1, part 24)
+- `src/server/admin/user-export.ts`, route `GET admin/users/export[?invitations=1]` (raw, "users" permission, audit `admin.user.export`).
+- Columns: the import headings first (Name, Email, Role, Admin role, Quota (GB), Personal email = recovery email), then Status, Aliases, Groups, Mail policy, Storage used (MB), Two-factor, Recovery email confirmed, Forwarding, Last sign-in and Created (ISO 8601 UTC, whole seconds).
+- The file has a UTF-8 BOM and CRLF, and formula-like cells are prefixed with '. UI: Users → Export CSV menu (all users / with pending invitations).
+- Verified: 174/174 tests (new `tests/user-export.test.ts`, 3 tests, including a re-import round trip and role permissions), `tsc` and `next build` clean.
+
+## LDAP directory sync (session 1, part 25)
+- New dependency `ldapts@9.2.0` (pinned; released 2026-09; one dependency). Migration 0017: `directory_configs` (one per org; bind password encrypted) and `users.directory_managed` / `directory_dn` / `directory_id` / `directory_suspended`.
+- `src/server/directory/ldap.ts`: the `DirectoryClient`/`DirectoryFactory` interface (injectable via `setDirectoryFactory`) and the ldapts implementation (vetted IP + TLS servername, `DIRECTORY_ALLOW_PRIVATE_HOSTS`, paged search, AD objectGUID to GUID string, userAccountControl disabled bit, `verifyPassword` refuses empty passwords), plus presets and `escapeFilter`.
+- `src/server/directory/sync.ts`: settings, test, `syncDirectory` (dry run / force; the rules and safeguards are described in the file header), the job `directory.sync` (requeues every intervalHours; maintenance re-schedules), and `checkDirectoryPassword`. Sign-in works whenever a directory is connected; "enabled" only controls the schedule.
+- Auth: `login` and `authenticateClient` use the directory for directory-managed users. `changePassword`, password reset links and the admin reset link are refused for them, and `requiredActions` never asks them for a password change.
+- Admin: the "Directory sync" section (`src/client/admin/Directory.tsx`), a new role permission "directory", routes in `src/server/directory/routes.ts` (through the central guard; the admin-roles route scan now covers this folder too), and a "from directory" marker in Users.
+- Verified: 183/183 tests (new `tests/directory-sync.test.ts`, 9 tests with a fake directory), `tsc` and `next build` clean. **Not yet tried against a real Active Directory or OpenLDAP server.**
+
+## Known limitations / decisions to remember
+- **Intermittent test-runner crash (open):** on this Windows machine (Node 24.15), a vitest worker sometimes exits with 0xC0000409 (a native abort) mid-run. Seen twice, in different files (shared-mailboxes, mail-access), both times while the machine was heavily loaded (full runs took 200 s or more instead of about 50 s). Each file passes alone and full reruns pass. If it keeps happening, try `--pool=threads`, a Node LTS update, or running suites in smaller batches.
+- TypeScript pinned to 6.0.3 (Next 16 needs the JS compiler API; TS 7 is native).
+- The composer uses `document.execCommand`. It works in all current browsers but is deprecated; plan to replace it with a structured editor.
+- The API has its rate limiting only on login. SMTP has a per-IP limit that lives in memory, so it is per process.
+- The keyboard shortcut set is Relaymail's own. The reference product's full key list isn't published publicly.
+- Outbound delivery needs `SMTP_RELAY_HOST` (relay mode) or port-25 egress with a PTR record (direct mode). Without either, remote deliveries stay deferred and retry, which is visible in the reader banner.
+
+## How to run (dev)
+```
+npm install
+npm run db:dev          # terminal 1: embedded Postgres on :54329 (keeps running)
+npm run db:migrate      # once (also for the test DB: DATABASE_URL=...relaymail_test npm run db:migrate)
+npm run dev             # terminal 2: web on :3000
+npm run worker          # terminal 3
+npm run smtp            # terminal 4: inbound SMTP on :2525
+npm test
+```

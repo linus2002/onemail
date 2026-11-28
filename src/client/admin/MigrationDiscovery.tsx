@@ -1,0 +1,553 @@
+"use client";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ArrowLeft, Download, FileSearch, Gavel, Paperclip, Play, Plug, Plus, RefreshCw, Search, Square, Trash2, Upload } from "lucide-react";
+import { api, ApiError } from "../api";
+import { Modal, useMenu, useToast } from "../mail/ui";
+import { formatSize } from "../mail/types";
+import { PeoplePicker, toggleIn, usePeople } from "./GroupsAliases";
+import { fmt as fmtDate, num } from "../time";
+
+const I = { size: 16, strokeWidth: 1.6 } as const;
+const errText = (e: unknown) => (e instanceof ApiError ? e.message : String(e));
+const fmt = (n: number) => num(n);
+const when = (d: string | null) => (d ? fmtDate(d) : "—");
+
+// ================================================================ migration
+type AccountStatus = "pending" | "queued" | "running" | "done" | "failed" | "stopped";
+interface MigrationRow { id: string; name: string; host: string; port: number; secure: boolean; createdAt: string; accounts: number; active: number; done: number; failed: number; messagesTotal: number; messagesImported: number }
+interface Account { id: string; mailboxId: string; address: string; displayName: string; username: string; status: AccountStatus; messagesTotal: number; messagesImported: number; messagesSkipped: number; bytesImported: number; lastError: string | null; startedAt: string | null; finishedAt: string | null; folders: { path: string; total: number; imported: number; skipped: number }[] }
+interface Options { skipSpamTrash: boolean; since: string | null; excludeFolders: string[] }
+interface MigrationDetail { id: string; name: string; host: string; port: number; secure: boolean; options: Options; accounts: Account[] }
+interface TestResult { ok: boolean; error: string | null; folders: { path: string; copy: boolean; note: string }[] }
+
+const STATUS: Record<AccountStatus, [string, string]> = {
+  pending: ["Not started", ""], queued: ["Waiting", "tentative"], running: ["Copying", "tentative"], done: ["Finished", "accepted"], failed: ["Failed", "declined"], stopped: ["Stopped", ""],
+};
+
+function Progress({ done, total }: { done: number; total: number }) {
+  const pct = total ? Math.min(100, Math.round((done / total) * 100)) : 0;
+  return (
+    <div style={{ display: "grid", gap: 3, minWidth: 120 }}>
+      <div className="meter" role="progressbar" aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100}><span style={{ width: `${pct}%` }} /></div>
+      <span className="muted" style={{ fontSize: 11 }}>{total ? `${fmt(done)} of ${fmt(total)} (${pct}%)` : done ? fmt(done) : "No mail counted yet"}</span>
+    </div>
+  );
+}
+
+export function MigrationSection() {
+  const toast = useToast();
+  const [rows, setRows] = useState<MigrationRow[] | null>(null);
+  const [open, setOpen] = useState<string | null>(null);
+  const [creating, setCreating] = useState(false);
+  const load = useCallback(() => { void api<MigrationRow[]>("admin/migrations").then(setRows, (e) => toast({ text: errText(e) })); }, [toast]);
+  useEffect(() => { if (!open) load(); }, [open, load]);
+  useEffect(() => {
+    if (open || !rows?.some((r) => r.active)) return;
+    const t = setInterval(load, 5000);
+    return () => clearInterval(t);
+  }, [open, rows, load]);
+
+  if (open) return <MigrationDetailView id={open} onBack={() => setOpen(null)} />;
+  return (
+    <div className="admin-page">
+      <div className="row" style={{ justifyContent: "space-between" }}><h2>Migration</h2><button className="btn btn-primary" onClick={() => setCreating(true)}><Plus {...I} />New migration</button></div>
+      <div className="muted">Copy existing mail into people's mailboxes from another provider over IMAP (Gmail, Microsoft 365, Yahoo, another Relaymail or any IMAP server). Folders, read and flagged state, and original dates are kept. You can run it again before switching over; it only copies mail that arrived since.</div>
+      {!rows ? <div className="empty">Loading…</div> : rows.length === 0 ? (
+        <div className="admin-card"><strong>No migrations yet</strong><div className="muted">Create a migration for the server you're moving from, add each person's sign-in for that server, then start it. Mail is copied in the background; people can keep working.</div></div>
+      ) : (
+        <table className="table">
+          <thead><tr><th>Migration</th><th>Server</th><th className="num">Accounts</th><th>Progress</th><th>Status</th></tr></thead>
+          <tbody>{rows.map((r) => (
+            <tr key={r.id} style={{ cursor: "pointer" }} onClick={() => setOpen(r.id)}>
+              <td><button className="link-btn" onClick={() => setOpen(r.id)}>{r.name}</button><div className="muted" style={{ fontSize: 11.5 }}>Created {fmtDate(r.createdAt, "dateLong")}</div></td>
+              <td className="muted">{r.host}:{r.port}</td>
+              <td className="num">{r.accounts}</td>
+              <td><Progress done={r.messagesImported} total={r.messagesTotal} /></td>
+              <td className="muted">{r.accounts === 0 ? "No accounts" : r.active ? `${r.active} copying` : r.failed ? <span className="error">{r.failed} failed</span> : r.done === r.accounts ? "Finished" : `${r.done} of ${r.accounts} finished`}</td>
+            </tr>
+          ))}</tbody>
+        </table>
+      )}
+      {creating && <MigrationModal onClose={() => setCreating(false)} onSaved={(id) => { setCreating(false); if (id) setOpen(id); }} />}
+    </div>
+  );
+}
+
+const PRESETS: [string, string, number, boolean][] = [["Gmail / Google Workspace", "imap.gmail.com", 993, true], ["Microsoft 365 / Outlook.com", "outlook.office365.com", 993, true], ["Yahoo Mail", "imap.mail.yahoo.com", 993, true], ["Zoho Mail", "imap.zoho.com", 993, true]];
+
+function MigrationModal({ existing, onClose, onSaved }: { existing?: MigrationDetail; onClose: () => void; onSaved: (id?: string) => void }) {
+  const [f, setF] = useState({ name: existing?.name ?? "", host: existing?.host ?? "", port: existing?.port ?? 993, secure: existing?.secure ?? true,
+    skipSpamTrash: existing?.options.skipSpamTrash ?? true, since: existing?.options.since ?? "", exclude: existing?.options.excludeFolders.join(", ") ?? "" });
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  return (
+    <Modal title={existing ? "Migration settings" : "New migration"} onClose={onClose}>
+      <form style={{ display: "grid", gap: 10 }} onSubmit={async (e) => {
+        e.preventDefault(); setError(null); setBusy(true);
+        const body = { name: f.name, host: f.host.trim(), port: Number(f.port), secure: f.secure, options: { skipSpamTrash: f.skipSpamTrash, since: f.since || null, excludeFolders: f.exclude.split(",").map((s) => s.trim()).filter(Boolean) } };
+        try {
+          if (existing) { await api(`admin/migrations/${existing.id}`, { method: "PATCH", body }); onSaved(); }
+          else onSaved((await api<{ id: string }>("admin/migrations", { body })).id);
+        } catch (err) { setError(errText(err)); } finally { setBusy(false); }
+      }}>
+        <label className="muted">Name<input className="input" required autoFocus value={f.name} onChange={(e) => setF({ ...f, name: e.target.value })} placeholder="Move from Gmail" /></label>
+        {!existing && <div className="row" style={{ flexWrap: "wrap", gap: 6 }}><span className="muted">Common servers:</span>{PRESETS.map(([l, host, port, secure]) => <button type="button" key={l} className="btn" onClick={() => setF({ ...f, host, port, secure, name: f.name || `Move from ${l.split(" /")[0]}` })}>{l}</button>)}</div>}
+        <div className="row" style={{ alignItems: "end" }}>
+          <label className="muted" style={{ flex: 1 }}>IMAP server<input className="input" required value={f.host} onChange={(e) => setF({ ...f, host: e.target.value })} placeholder="imap.example.com" /></label>
+          <label className="muted" style={{ width: 90 }}>Port<input className="input" type="number" min={1} max={65535} required value={f.port} onChange={(e) => setF({ ...f, port: Number(e.target.value) })} /></label>
+        </div>
+        <label className="row" style={{ display: "flex" }}><input type="checkbox" className="check" checked={f.secure} onChange={(e) => setF({ ...f, secure: e.target.checked, port: e.target.checked && f.port === 143 ? 993 : !e.target.checked && f.port === 993 ? 143 : f.port })} />Use SSL/TLS (port 993). Turn off for STARTTLS on port 143.</label>
+        <label className="row" style={{ display: "flex" }}><input type="checkbox" className="check" checked={f.skipSpamTrash} onChange={(e) => setF({ ...f, skipSpamTrash: e.target.checked })} />Skip Spam and Trash</label>
+        <label className="muted">Only copy mail since (optional)<input className="input" type="date" value={f.since} onChange={(e) => setF({ ...f, since: e.target.value })} style={{ maxWidth: 200 }} /></label>
+        <label className="muted">Folders to leave out (optional, comma-separated)<input className="input" value={f.exclude} onChange={(e) => setF({ ...f, exclude: e.target.value })} placeholder="Notes, Old/Receipts" /></label>
+        <div className="muted" style={{ fontSize: 11.5 }}>Drafts and views that repeat other folders (such as Gmail's All Mail, Starred and Important) are never copied. Gmail and Microsoft accounts with two-step verification need an app password.</div>
+        {error && <div className="error">{error}</div>}
+        <div className="row" style={{ justifyContent: "flex-end" }}><button type="button" className="btn" onClick={onClose}>Cancel</button><button className="btn btn-primary" disabled={busy}>{existing ? "Save" : "Create migration"}</button></div>
+      </form>
+    </Modal>
+  );
+}
+
+function MigrationDetailView({ id, onBack }: { id: string; onBack: () => void }) {
+  const toast = useToast();
+  const menu = useMenu();
+  const people = usePeople();
+  const [d, setD] = useState<MigrationDetail | null>(null);
+  const [adding, setAdding] = useState(false);
+  const [editing, setEditing] = useState(false);
+  const [test, setTest] = useState<{ title: string; r: TestResult | null } | null>(null);
+  const [detail, setDetail] = useState<Account | null>(null);
+  const load = useCallback(() => { void api<MigrationDetail>(`admin/migrations/${id}`).then(setD, (e) => toast({ text: errText(e) })); }, [id, toast]);
+  useEffect(load, [load]);
+  const active = d?.accounts.some((a) => a.status === "queued" || a.status === "running");
+  useEffect(() => { if (!active) return; const t = setInterval(load, 3000); return () => clearInterval(t); }, [active, load]);
+  const run = async (fn: () => Promise<unknown>, ok: string | ((r: unknown) => string)) => { try { const r = await fn(); toast({ text: typeof ok === "string" ? ok : ok(r) }); load(); } catch (e) { toast({ text: errText(e) }); } };
+  const runTest = async (title: string, body: unknown) => {
+    setTest({ title, r: null });
+    try { setTest({ title, r: await api<TestResult>(`admin/migrations/${id}/test`, { body }) }); } catch (e) { setTest(null); toast({ text: errText(e) }); }
+  };
+  if (!d) return <div className="empty">Loading…</div>;
+  const totals = d.accounts.reduce((t, a) => ({ done: t.done + a.messagesImported, total: t.total + a.messagesTotal }), { done: 0, total: 0 });
+  const startable = d.accounts.filter((a) => !["queued", "running"].includes(a.status));
+
+  return (
+    <div className="admin-page">
+      <div className="row" style={{ justifyContent: "space-between", flexWrap: "wrap" }}>
+        <div className="row"><button className="btn" onClick={onBack}><ArrowLeft {...I} />All migrations</button><h2 style={{ margin: 0 }}>{d.name}</h2></div>
+        <div className="row">
+          <button className="btn" onClick={() => setEditing(true)}>Settings</button>
+          <button className="btn btn-danger" onClick={() => { if (confirm(`Delete "${d.name}"? Copying stops and saved passwords are deleted. Mail already copied stays in people's mailboxes.`)) void api(`admin/migrations/${id}`, { method: "DELETE" }).then(onBack, (e) => toast({ text: errText(e) })); }}><Trash2 {...I} />Delete</button>
+        </div>
+      </div>
+      <div className="muted">{d.host}:{d.port} · {d.secure ? "SSL/TLS" : "STARTTLS"}{d.options.skipSpamTrash ? " · Spam and Trash skipped" : ""}{d.options.since ? ` · mail since ${d.options.since}` : ""}{d.options.excludeFolders.length ? ` · leaving out ${d.options.excludeFolders.join(", ")}` : ""}</div>
+
+      <div className="tiles">
+        <div className="stat-tile"><span className="muted">Accounts</span><span className="v">{d.accounts.length}</span></div>
+        <div className="stat-tile"><span className="muted">Messages copied</span><span className="v">{fmt(totals.done)}</span><span className="muted" style={{ fontSize: 11 }}>{totals.total ? `of ${fmt(totals.total)} found` : "Start to count"}</span></div>
+        <div className="stat-tile"><span className="muted">Data copied</span><span className="v">{formatSize(d.accounts.reduce((t, a) => t + a.bytesImported, 0))}</span></div>
+      </div>
+
+      <div className="row" style={{ justifyContent: "space-between", flexWrap: "wrap" }}>
+        <h3>Accounts</h3>
+        <div className="row">
+          {active && <button className="btn" onClick={() => void run(() => api(`admin/migrations/${id}/stop`, { body: {} }), (r) => `Stopped ${(r as { stopped: number }).stopped}`)}><Square {...I} />Stop all</button>}
+          {startable.length > 0 && <button className="btn" onClick={() => void run(() => api(`admin/migrations/${id}/start`, { body: {} }), (r) => `Started ${(r as { started: number }).started} account${(r as { started: number }).started === 1 ? "" : "s"}`)}><Play {...I} />{startable.every((a) => a.status === "pending") ? "Start all" : "Start or sync all"}</button>}
+          <button className="btn btn-primary" onClick={() => setAdding(true)}><Plus {...I} />Add accounts</button>
+        </div>
+      </div>
+      {d.accounts.length === 0 ? <div className="muted">Add the people to migrate and their sign-in for {d.host}.</div> : (
+        <table className="table">
+          <thead><tr><th>Person</th><th>Source account</th><th>Status</th><th>Progress</th><th /></tr></thead>
+          <tbody>{d.accounts.map((a) => (
+            <tr key={a.id}>
+              <td><div>{a.displayName}</div><div className="muted" style={{ fontSize: 11.5 }}>{a.address}</div></td>
+              <td className="muted" style={{ wordBreak: "break-all" }}>{a.username}</td>
+              <td><span className={`att-status ${STATUS[a.status][1]}`}>{STATUS[a.status][0]}</span>
+                {a.lastError && <div className={a.status === "failed" ? "error" : "muted"} style={{ fontSize: 11.5, maxWidth: 260 }}>{a.lastError}</div>}
+                {a.status === "done" && a.finishedAt && <div className="muted" style={{ fontSize: 11 }}>{when(a.finishedAt)}</div>}</td>
+              <td><Progress done={a.messagesImported} total={a.messagesTotal} />{a.messagesSkipped > 0 && <div className="muted" style={{ fontSize: 11 }}>{fmt(a.messagesSkipped)} skipped</div>}</td>
+              <td style={{ width: 1 }}><button className="btn" onClick={(e) => menu.openAt(e.currentTarget, [
+                ...(["queued", "running"].includes(a.status)
+                  ? [{ label: "Stop", onClick: () => void run(() => api(`admin/migrations/${id}/stop`, { body: { accountIds: [a.id] } }), "Stopping") }]
+                  : [{ label: a.status === "pending" ? "Start" : a.status === "done" ? "Sync again (new mail only)" : "Resume", onClick: () => void run(() => api(`admin/migrations/${id}/start`, { body: { accountIds: [a.id] } }), "Started") }]),
+                { label: "Test connection", onClick: () => void runTest(a.username, { accountId: a.id }) },
+                ...(a.folders.length ? [{ label: "Folder details…", onClick: () => setDetail(a) }] : []),
+                ...(["queued", "running"].includes(a.status) ? [] : [{ label: "Change password…", onClick: () => { const pw = prompt(`New password for ${a.username}`); if (pw) void run(() => api(`admin/migrations/${id}/accounts/${a.id}`, { method: "PATCH", body: { password: pw } }), "Password updated"); } }]),
+                { divider: true, label: "" },
+                { label: "Remove from migration", danger: true, onClick: () => { if (confirm(`Remove ${a.username}? Mail already copied is kept.`)) void run(() => api(`admin/migrations/${id}/accounts/${a.id}`, { method: "DELETE" }), "Account removed"); } },
+              ])}>Manage</button></td>
+            </tr>
+          ))}</tbody>
+        </table>
+      )}
+
+      {adding && <AddAccountsModal migrationId={id} people={people} onTest={(u, p) => void runTest(u, { username: u, password: p })} onClose={() => setAdding(false)} onAdded={(n, dup) => { setAdding(false); toast({ text: `Added ${n} account${n === 1 ? "" : "s"}${dup ? ` (${dup} already listed)` : ""}` }); load(); }} />}
+      {editing && <MigrationModal existing={d} onClose={() => setEditing(false)} onSaved={() => { setEditing(false); load(); }} />}
+      {test && (
+        <Modal title={`Test connection · ${test.title}`} onClose={() => setTest(null)}>
+          {!test.r ? <div className="muted">Signing in to {d.host}…</div> : !test.r.ok ? <div className="error">{test.r.error}</div> : (
+            <>
+              <div>Signed in. These folders would be copied:</div>
+              <div className="picker-list">{test.r.folders.map((f) => <div key={f.path} className="picker-row" style={f.copy ? undefined : { opacity: 0.55 }}><span>{f.path}<span className="muted" style={{ fontSize: 11.5 }}> · {f.copy ? `into ${f.note}` : f.note}</span></span></div>)}</div>
+            </>
+          )}
+          <div className="row" style={{ justifyContent: "flex-end" }}><button className="btn btn-primary" onClick={() => setTest(null)}>Close</button></div>
+        </Modal>
+      )}
+      {detail && (
+        <Modal title={`Folders · ${detail.username}`} onClose={() => setDetail(null)}>
+          <table className="table" style={{ fontSize: 12 }}><thead><tr><th>Source folder</th><th className="num">Copied</th><th className="num">Skipped</th><th className="num">Found</th></tr></thead>
+            <tbody>{detail.folders.map((f) => <tr key={f.path}><td style={{ wordBreak: "break-all" }}>{f.path}</td><td className="num">{fmt(f.imported)}</td><td className="num">{fmt(f.skipped)}</td><td className="num">{fmt(f.total)}</td></tr>)}</tbody></table>
+          <div className="muted" style={{ fontSize: 11.5 }}>Skipped messages were already in the mailbox, larger than 50 MB, or could not be read.</div>
+          <div className="row" style={{ justifyContent: "flex-end" }}><button className="btn btn-primary" onClick={() => setDetail(null)}>Close</button></div>
+        </Modal>
+      )}
+      {menu.node}
+    </div>
+  );
+}
+
+function AddAccountsModal({ migrationId, people, onTest, onClose, onAdded }: { migrationId: string; people: ReturnType<typeof usePeople>; onTest: (u: string, p: string) => void; onClose: () => void; onAdded: (n: number, dup: number) => void }) {
+  const [mode, setMode] = useState<"one" | "csv">("one");
+  const [one, setOne] = useState({ mailboxId: "", username: "", password: "" });
+  const [csv, setCsv] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const fileRef = useRef<HTMLInputElement>(null);
+  const byEmail = useMemo(() => new Map(people.flatMap((p) => [[p.email.toLowerCase(), p.mailboxId!], ...p.aliases.map((a) => [a.toLowerCase(), p.mailboxId!] as [string, string])])), [people]);
+  const parsed = useMemo(() => {
+    const rows: { mailboxId: string; username: string; password: string }[] = [];
+    const problems: string[] = [];
+    csv.split(/\r?\n/).forEach((line, i) => {
+      if (!line.trim() || /^\s*(destination|email|relaymail)/i.test(line)) return;
+      const [dest, username, ...pw] = line.split(",");
+      const mailboxId = byEmail.get((dest ?? "").trim().toLowerCase());
+      if (!mailboxId) problems.push(`Line ${i + 1}: no one here uses ${(dest ?? "").trim() || "(blank)"}`);
+      else if (!username?.trim() || !pw.join(",")) problems.push(`Line ${i + 1}: needs a source username and password`);
+      else rows.push({ mailboxId, username: username.trim(), password: pw.join(",").trim() });
+    });
+    return { rows, problems };
+  }, [csv, byEmail]);
+
+  const submit = async (accounts: typeof parsed.rows) => {
+    setError(null); setBusy(true);
+    try { const r = await api<{ added: number; duplicates: number }>(`admin/migrations/${migrationId}/accounts`, { body: { accounts } }); onAdded(r.added, r.duplicates); }
+    catch (e) { setError(errText(e)); } finally { setBusy(false); }
+  };
+  return (
+    <Modal title="Add accounts" onClose={onClose}>
+      <div className="seg" style={{ justifySelf: "start" }}><button className={mode === "one" ? "on" : ""} onClick={() => setMode("one")}>One person</button><button className={mode === "csv" ? "on" : ""} onClick={() => setMode("csv")}>Many (CSV)</button></div>
+      {mode === "one" ? (
+        <form style={{ display: "grid", gap: 10 }} onSubmit={(e) => { e.preventDefault(); void submit([one]); }}>
+          <label className="muted">Copy into the mailbox of<select className="input" required value={one.mailboxId} onChange={(e) => {
+            const p = people.find((x) => x.mailboxId === e.target.value);
+            setOne({ ...one, mailboxId: e.target.value, username: one.username || (p?.email ?? "") });
+          }}><option value="">Choose a person</option>{people.map((p) => <option key={p.mailboxId} value={p.mailboxId!}>{p.displayName} · {p.email}</option>)}</select></label>
+          <label className="muted">Username on the old server (usually their old email address)<input className="input" required value={one.username} onChange={(e) => setOne({ ...one, username: e.target.value })} autoComplete="off" /></label>
+          <label className="muted">Password or app password<input className="input" type="password" required value={one.password} onChange={(e) => setOne({ ...one, password: e.target.value })} autoComplete="new-password" /></label>
+          <div className="muted" style={{ fontSize: 11.5 }}>Passwords are stored encrypted, are never shown again, and are deleted with the migration.</div>
+          {error && <div className="error">{error}</div>}
+          <div className="row" style={{ justifyContent: "flex-end" }}>
+            <button type="button" className="btn" disabled={!one.username || !one.password} onClick={() => onTest(one.username, one.password)}><Plug {...I} />Test</button>
+            <button className="btn btn-primary" disabled={busy}><Plus {...I} />Add</button>
+          </div>
+        </form>
+      ) : (
+        <div style={{ display: "grid", gap: 10 }}>
+          <div className="muted">One account per line: <code>email here, username on old server, password</code></div>
+          <textarea className="input" rows={8} value={csv} onChange={(e) => setCsv(e.target.value)} placeholder={"ann@yourcompany.com, ann@oldmail.com, app-password\nben@yourcompany.com, ben@oldmail.com, app-password"} style={{ fontFamily: "monospace", fontSize: 12 }} />
+          <div className="row"><input ref={fileRef} type="file" accept=".csv,text/csv,text/plain" hidden onChange={(e) => { const f = e.target.files?.[0]; if (f) void f.text().then(setCsv); e.target.value = ""; }} />
+            <button className="btn" onClick={() => fileRef.current?.click()}><Upload {...I} />Load a CSV file</button>
+            <span className="muted">{parsed.rows.length} ready</span></div>
+          {parsed.problems.length > 0 && <div className="error" style={{ fontSize: 11.5 }}>{parsed.problems.slice(0, 6).map((p) => <div key={p}>{p}</div>)}{parsed.problems.length > 6 && <div>…and {parsed.problems.length - 6} more</div>}</div>}
+          {error && <div className="error">{error}</div>}
+          <div className="row" style={{ justifyContent: "flex-end" }}><button className="btn" onClick={onClose}>Cancel</button><button className="btn btn-primary" disabled={busy || !parsed.rows.length || parsed.problems.length > 0} onClick={() => void submit(parsed.rows)}><Plus {...I} />Add {parsed.rows.length || ""} accounts</button></div>
+        </div>
+      )}
+    </Modal>
+  );
+}
+
+// ================================================================ eDiscovery
+interface Case { id: string; name: string; description: string; status: "open" | "closed"; createdAt: string; updatedAt: string; closedAt: string | null; createdByName: string | null; searches: number }
+interface SavedSearch { id: string; name: string; query: string; allMailboxes: boolean; mailboxIds: string[]; includeSpamTrash: boolean; lastRunAt: string | null; lastCount: number | null }
+interface ExportRow { id: string; searchId: string | null; criteria: { name?: string; query?: string }; status: "pending" | "running" | "done" | "failed"; messageCount: number; sizeBytes: number; error: string | null; createdAt: string; finishedAt: string | null; createdByName: string | null }
+interface Hit { id: string; mailboxId: string; address: string; owner: string; folder: string; folderKind: string; subject: string; fromAddress: string | null; fromName: string | null; toList: { name?: string; address: string }[]; snippet: string; receivedAt: string; sizeBytes: number; hasAttachments: boolean }
+interface Viewed extends Hit { textBody: string | null; htmlBody: string | null; ccList: { address: string }[]; bccList: { address: string }[]; sentAt: string | null; hasSource: boolean; attachments: { id: string; filename: string; contentType: string; sizeBytes: number; contentId: string | null; isInline: boolean }[] }
+
+export function EdiscoverySection() {
+  const toast = useToast();
+  const [cases, setCases] = useState<Case[] | null>(null);
+  const [denied, setDenied] = useState(false);
+  const [open, setOpen] = useState<string | null>(null);
+  const [creating, setCreating] = useState(false);
+  const load = useCallback(() => { void api<Case[]>("admin/ediscovery/cases").then(setCases, (e) => { if (e instanceof ApiError && e.status === 403) setDenied(true); else toast({ text: errText(e) }); }); }, [toast]);
+  useEffect(() => { if (!open) load(); }, [open, load]);
+
+  if (denied) return <div className="admin-page"><h2>eDiscovery</h2><div className="admin-card"><strong>Super admin access needed</strong><div className="muted">eDiscovery lets you search and export anyone's mail, so only super admins can use it.</div></div></div>;
+  if (open) return <CaseView id={open} onBack={() => setOpen(null)} />;
+  return (
+    <div className="admin-page">
+      <div className="row" style={{ justifyContent: "space-between" }}><h2>eDiscovery</h2><button className="btn btn-primary" onClick={() => setCreating(true)}><Plus {...I} />New case</button></div>
+      <div className="muted">Search everyone's mail for legal, HR or compliance requests, review what you find, and export it. Each case keeps its searches and exports together, and every message you open or download is recorded in the audit log.</div>
+      {!cases ? <div className="empty">Loading…</div> : cases.length === 0 ? (
+        <div className="admin-card"><strong>No cases yet</strong><div className="muted">Create a case for each matter, then add searches to it.</div></div>
+      ) : (
+        <table className="table">
+          <thead><tr><th>Case</th><th className="num">Searches</th><th>Created</th><th>Status</th></tr></thead>
+          <tbody>{cases.map((c) => (
+            <tr key={c.id} style={{ cursor: "pointer", ...(c.status === "closed" ? { opacity: 0.65 } : {}) }} onClick={() => setOpen(c.id)}>
+              <td><button className="link-btn" onClick={() => setOpen(c.id)}>{c.name}</button>{c.description && <div className="muted" style={{ fontSize: 11.5 }}>{c.description.slice(0, 140)}</div>}</td>
+              <td className="num">{c.searches}</td>
+              <td className="muted">{fmtDate(c.createdAt, "dateLong")}{c.createdByName ? ` · ${c.createdByName}` : ""}</td>
+              <td><span className={`att-status ${c.status === "open" ? "accepted" : ""}`}>{c.status === "open" ? "Open" : "Closed"}</span></td>
+            </tr>
+          ))}</tbody>
+        </table>
+      )}
+      {creating && <CaseModal onClose={() => setCreating(false)} onSaved={(id) => { setCreating(false); if (id) setOpen(id); }} />}
+    </div>
+  );
+}
+
+function CaseModal({ existing, onClose, onSaved }: { existing?: Case; onClose: () => void; onSaved: (id?: string) => void }) {
+  const [f, setF] = useState({ name: existing?.name ?? "", description: existing?.description ?? "" });
+  const [error, setError] = useState<string | null>(null);
+  return (
+    <Modal title={existing ? "Edit case" : "New case"} onClose={onClose}>
+      <form style={{ display: "grid", gap: 10 }} onSubmit={async (e) => {
+        e.preventDefault(); setError(null);
+        try {
+          if (existing) { await api(`admin/ediscovery/cases/${existing.id}`, { method: "PATCH", body: f }); onSaved(); }
+          else onSaved((await api<{ id: string }>("admin/ediscovery/cases", { body: f })).id);
+        } catch (err) { setError(errText(err)); }
+      }}>
+        <label className="muted">Case name<input className="input" required autoFocus maxLength={120} value={f.name} onChange={(e) => setF({ ...f, name: e.target.value })} placeholder="Vendor contract dispute" /></label>
+        <label className="muted">Description (optional)<textarea className="input" rows={3} maxLength={2000} value={f.description} onChange={(e) => setF({ ...f, description: e.target.value })} placeholder="Matter number, requester, scope" /></label>
+        {error && <div className="error">{error}</div>}
+        <div className="row" style={{ justifyContent: "flex-end" }}><button type="button" className="btn" onClick={onClose}>Cancel</button><button className="btn btn-primary">{existing ? "Save" : "Create case"}</button></div>
+      </form>
+    </Modal>
+  );
+}
+
+function CaseView({ id, onBack }: { id: string; onBack: () => void }) {
+  const toast = useToast();
+  const menu = useMenu();
+  const people = usePeople();
+  const [d, setD] = useState<{ case: Case; searches: SavedSearch[]; exports: ExportRow[] } | null>(null);
+  const [selected, setSelected] = useState<string | null>(null);
+  const [editingSearch, setEditingSearch] = useState<SavedSearch | "new" | null>(null);
+  const [editingCase, setEditingCase] = useState(false);
+  const [holding, setHolding] = useState(false);
+  const load = useCallback(() => { void api<NonNullable<typeof d>>(`admin/ediscovery/cases/${id}`).then(setD, (e) => toast({ text: errText(e) })); }, [id, toast]);
+  useEffect(load, [load]);
+  const pending = d?.exports.some((e) => e.status === "pending" || e.status === "running");
+  useEffect(() => { if (!pending) return; const t = setInterval(load, 3000); return () => clearInterval(t); }, [pending, load]);
+  const run = async (fn: () => Promise<unknown>, ok: string) => { try { await fn(); toast({ text: ok }); load(); } catch (e) { toast({ text: errText(e) }); } };
+  if (!d) return <div className="empty">Loading…</div>;
+  const c = d.case, isOpen = c.status === "open";
+  const search = d.searches.find((s) => s.id === selected) ?? null;
+  const nameOf = (mid: string) => people.find((p) => p.mailboxId === mid)?.displayName ?? "1 person";
+  const base = `/api/admin/ediscovery/cases/${id}`;
+
+  return (
+    <div className="admin-page">
+      <div className="row" style={{ justifyContent: "space-between", flexWrap: "wrap" }}>
+        <div className="row"><button className="btn" onClick={onBack}><ArrowLeft {...I} />All cases</button><h2 style={{ margin: 0 }}>{c.name}</h2><span className={`att-status ${isOpen ? "accepted" : ""}`}>{isOpen ? "Open" : "Closed"}</span></div>
+        <div className="row">
+          {isOpen && <button className="btn" onClick={() => setHolding(true)}><Gavel {...I} />Place people on hold</button>}
+          <button className="btn" onClick={(e) => menu.openAt(e.currentTarget, [
+            { label: "Edit name and description…", onClick: () => setEditingCase(true) },
+            isOpen ? { label: "Close case", onClick: () => { if (confirm("Close this case? Searches, viewing and downloads are turned off until it is reopened. Legal holds stay in place; release them under Retention.")) void run(() => api(`admin/ediscovery/cases/${id}`, { method: "PATCH", body: { status: "closed" } }), "Case closed"); } }
+              : { label: "Reopen case", onClick: () => void run(() => api(`admin/ediscovery/cases/${id}`, { method: "PATCH", body: { status: "open" } }), "Case reopened") },
+            ...(!isOpen ? [{ divider: true, label: "" }, { label: "Delete case", danger: true, onClick: () => { if (confirm(`Delete "${c.name}" with its searches and exports? The audit log keeps its history. Mail itself is not affected.`)) void api(`admin/ediscovery/cases/${id}`, { method: "DELETE" }).then(onBack, (e) => toast({ text: errText(e) })); } }] : []),
+          ])}>Case</button>
+        </div>
+      </div>
+      {c.description && <div className="muted" style={{ whiteSpace: "pre-wrap" }}>{c.description}</div>}
+      {!isOpen && <div className="banner">This case is closed{c.closedAt ? ` since ${fmtDate(c.closedAt, "dateLong")}` : ""}. Reopen it to search, view or export mail.</div>}
+
+      <div className="row" style={{ justifyContent: "space-between" }}><h3>Searches</h3>{isOpen && <button className="btn btn-primary" onClick={() => setEditingSearch("new")}><Plus {...I} />New search</button>}</div>
+      {d.searches.length === 0 ? <div className="muted">No searches yet.</div> : (
+        <table className="table">
+          <thead><tr><th>Search</th><th>Mailboxes</th><th className="num">Matches</th><th /></tr></thead>
+          <tbody>{d.searches.map((s) => (
+            <tr key={s.id} style={selected === s.id ? { background: "var(--accent-soft)" } : undefined}>
+              <td><div>{s.name}</div><code style={{ fontSize: 11 }}>{s.query || "(all mail)"}</code>{!s.includeSpamTrash && <span className="muted" style={{ fontSize: 11 }}> · excludes Spam and Trash</span>}</td>
+              <td className="muted">{s.allMailboxes ? "Everyone" : s.mailboxIds.length === 1 ? nameOf(s.mailboxIds[0]!) : `${s.mailboxIds.length} people`}</td>
+              <td className="num">{s.lastCount === null ? "—" : fmt(s.lastCount)}{s.lastRunAt && <div className="muted" style={{ fontSize: 10.5 }}>{when(s.lastRunAt)}</div>}</td>
+              <td style={{ whiteSpace: "nowrap", width: 1 }}>
+                {isOpen && <button className="btn" onClick={() => setSelected(s.id)}><Search {...I} />Results</button>}{" "}
+                <button className="btn" onClick={(e) => menu.openAt(e.currentTarget, [
+                  ...(isOpen ? [
+                    { label: "Export results (mbox)", onClick: () => void api<{ messages: number }>(`admin/ediscovery/cases/${id}/searches/${s.id}/export`, { method: "POST" }).then((r) => { toast({ text: `Preparing an export of ${fmt(r.messages)} messages` }); load(); }, (e) => toast({ text: errText(e) })) },
+                    { label: "Edit search…", onClick: () => setEditingSearch(s) },
+                  ] : []),
+                  { label: "Delete search", danger: true, onClick: () => { if (confirm(`Delete the search "${s.name}"? Exports made from it are kept.`)) void run(() => api(`admin/ediscovery/cases/${id}/searches/${s.id}`, { method: "DELETE" }), "Search deleted").then(() => selected === s.id && setSelected(null)); } },
+                ])}>More</button>
+              </td>
+            </tr>
+          ))}</tbody>
+        </table>
+      )}
+
+      {search && isOpen && <Results key={`${search.id}:${search.query}:${search.mailboxIds.join()}:${search.includeSpamTrash}:${search.allMailboxes}`} caseId={id} search={search} onRan={load} />}
+
+      <h3>Exports</h3>
+      {d.exports.length === 0 ? <div className="muted">Exports appear here. Choose "Export results" on a search to make one.</div> : (
+        <table className="table">
+          <thead><tr><th>From search</th><th>Status</th><th className="num">Messages</th><th>Size</th><th /></tr></thead>
+          <tbody>{d.exports.map((e) => (
+            <tr key={e.id}>
+              <td><div>{e.criteria.name ?? "Search"}</div><div className="muted" style={{ fontSize: 11 }}>{when(e.createdAt)}{e.createdByName ? ` · ${e.createdByName}` : ""}</div></td>
+              <td>{e.status === "done" ? <span className="att-status accepted">Ready</span> : e.status === "failed" ? <><span className="att-status declined">Failed</span><div className="error" style={{ fontSize: 11.5 }}>{e.error}</div></> : <span className="att-status tentative">Preparing…</span>}</td>
+              <td className="num">{e.status === "done" ? fmt(e.messageCount) : "—"}</td>
+              <td className="muted">{e.status === "done" ? formatSize(e.sizeBytes) : "—"}</td>
+              <td style={{ whiteSpace: "nowrap", width: 1 }}>
+                {e.status === "done" && isOpen && <><a className="btn" href={`${base}/exports/${e.id}/mbox`}><Download {...I} />Mail (.mbox)</a>{" "}<a className="btn" href={`${base}/exports/${e.id}/manifest`}><Download {...I} />List (.csv)</a>{" "}</>}
+                <button className="icon-btn sm" title="Delete export" onClick={() => { if (confirm("Delete this export file?")) void run(() => api(`admin/ediscovery/cases/${id}/exports/${e.id}`, { method: "DELETE" }), "Export deleted"); }}><Trash2 size={15} /></button>
+              </td>
+            </tr>
+          ))}</tbody>
+        </table>
+      )}
+      <div className="muted" style={{ fontSize: 11.5 }}>Exports contain the original messages in mbox format, which opens in Thunderbird, Apple Mail and most review tools. The CSV lists each message with a SHA-256 fingerprint so you can show the copy is unchanged. Exports hold up to 10,000 messages or 500 MB; split larger searches.</div>
+
+      {editingSearch && <SearchModal caseId={id} search={editingSearch === "new" ? null : editingSearch} people={people} onClose={() => setEditingSearch(null)} onSaved={(sid) => { setEditingSearch(null); setSelected(sid); load(); }} />}
+      {editingCase && <CaseModal existing={c} onClose={() => setEditingCase(false)} onSaved={() => { setEditingCase(false); load(); }} />}
+      {holding && <HoldPeopleModal people={people} onClose={() => setHolding(false)} onHold={(ids) => void run(() => api(`admin/ediscovery/cases/${id}/holds`, { body: { mailboxIds: ids } }), `Placed ${ids.length} mailbox${ids.length === 1 ? "" : "es"} on legal hold`).then(() => setHolding(false))} />}
+      {menu.node}
+    </div>
+  );
+}
+
+const HINTS: [string, string][] = [["from:ann@example.com", "Sender"], ["to:legal@", "Recipient"], ['subject:"quarterly report"', "Subject"], ["after:2025-01-01 before:2025-07-01", "Date range"], ["has:attachment", "With attachments"], ["filename:contract", "Attachment name"], ["-word", "Leave out a word"]];
+
+function SearchModal({ caseId, search, people, onClose, onSaved }: { caseId: string; search: SavedSearch | null; people: ReturnType<typeof usePeople>; onClose: () => void; onSaved: (id: string) => void }) {
+  const [f, setF] = useState({ name: search?.name ?? "", query: search?.query ?? "", allMailboxes: search?.allMailboxes ?? true, includeSpamTrash: search?.includeSpamTrash ?? true });
+  const [members, setMembers] = useState<Set<string>>(new Set(search?.mailboxIds ?? []));
+  const [error, setError] = useState<string | null>(null);
+  return (
+    <Modal title={search ? "Edit search" : "New search"} onClose={onClose}>
+      <form style={{ display: "grid", gap: 10 }} onSubmit={async (e) => {
+        e.preventDefault(); setError(null);
+        const body = { ...f, mailboxIds: f.allMailboxes ? [] : [...members] };
+        try {
+          if (search) { await api(`admin/ediscovery/cases/${caseId}/searches/${search.id}`, { method: "PATCH", body }); onSaved(search.id); }
+          else onSaved((await api<{ id: string }>(`admin/ediscovery/cases/${caseId}/searches`, { body })).id);
+        } catch (err) { setError(errText(err)); }
+      }}>
+        <label className="muted">Search name<input className="input" required autoFocus maxLength={120} value={f.name} onChange={(e) => setF({ ...f, name: e.target.value })} placeholder="Messages with the vendor" /></label>
+        <label className="muted">Look for<input className="input" value={f.query} maxLength={1000} onChange={(e) => setF({ ...f, query: e.target.value })} placeholder='invoice from:vendor.com after:2025-01-01' style={{ fontFamily: "monospace" }} /></label>
+        <div className="row" style={{ flexWrap: "wrap", gap: 6 }}>{HINTS.map(([q, l]) => <button key={q} type="button" className="chip" title={q} onClick={() => setF({ ...f, query: `${f.query} ${q}`.trim() })}>{l}</button>)}</div>
+        <div className="muted" style={{ fontSize: 11.5 }}>Words match the subject, sender and message text. Leave it empty to find all mail in the chosen mailboxes.</div>
+        <label className="muted">Search in<select className="input" value={f.allMailboxes ? "all" : "some"} onChange={(e) => setF({ ...f, allMailboxes: e.target.value === "all" })}><option value="all">Everyone's mailbox</option><option value="some">Selected people</option></select></label>
+        {!f.allMailboxes && <PeoplePicker people={people} selected={members} onToggle={(mid) => setMembers((s) => toggleIn(s, mid))} />}
+        <label className="row" style={{ display: "flex" }}><input type="checkbox" className="check" checked={f.includeSpamTrash} onChange={(e) => setF({ ...f, includeSpamTrash: e.target.checked })} />Include Spam and Trash</label>
+        {error && <div className="error">{error}</div>}
+        <div className="row" style={{ justifyContent: "flex-end" }}><button type="button" className="btn" onClick={onClose}>Cancel</button><button className="btn btn-primary"><FileSearch {...I} />{search ? "Save and search" : "Search"}</button></div>
+      </form>
+    </Modal>
+  );
+}
+
+function Results({ caseId, search, onRan }: { caseId: string; search: SavedSearch; onRan: () => void }) {
+  const toast = useToast();
+  const [items, setItems] = useState<Hit[] | null>(null);
+  const [total, setTotal] = useState<{ count: number; bytes: number } | null>(null);
+  const [cursor, setCursor] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [viewing, setViewing] = useState<string | null>(null);
+  const url = `admin/ediscovery/cases/${caseId}/searches/${search.id}/results`;
+  useEffect(() => {
+    void api<{ items: Hit[]; nextCursor: string | null; total: { count: number; bytes: number } }>(url).then((r) => { setItems(r.items); setCursor(r.nextCursor); setTotal(r.total); onRan(); }, (e) => { setItems([]); toast({ text: errText(e) }); });
+    // onRan refreshes counts in the parent; running once per search is intended.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [url]);
+  const more = async () => {
+    setBusy(true);
+    try { const r = await api<{ items: Hit[]; nextCursor: string | null }>(`${url}?cursor=${encodeURIComponent(cursor!)}`); setItems((x) => [...(x ?? []), ...r.items]); setCursor(r.nextCursor); }
+    catch (e) { toast({ text: errText(e) }); } finally { setBusy(false); }
+  };
+  return (
+    <div className="admin-card">
+      <div className="row" style={{ justifyContent: "space-between" }}><strong>Results · {search.name}</strong>{total && <span className="muted">{fmt(total.count)} message{total.count === 1 ? "" : "s"} · {formatSize(total.bytes)}</span>}</div>
+      {!items ? <div className="muted">Searching…</div> : items.length === 0 ? <div className="muted">No mail matches this search.</div> : (
+        <>
+          <table className="table" style={{ fontSize: 12.5 }}>
+            <thead><tr><th>Date</th><th>Mailbox</th><th>From</th><th>Subject</th><th>Folder</th></tr></thead>
+            <tbody>{items.map((h) => (
+              <tr key={h.id} style={{ cursor: "pointer" }} onClick={() => setViewing(h.id)}>
+                <td className="muted" style={{ whiteSpace: "nowrap" }}>{fmtDate(h.receivedAt, "dateLong")}</td>
+                <td>{h.owner}<div className="muted" style={{ fontSize: 11 }}>{h.address}</div></td>
+                <td style={{ wordBreak: "break-all" }}>{h.fromName || h.fromAddress}</td>
+                <td><button className="link-btn" style={{ textAlign: "left" }} onClick={() => setViewing(h.id)}>{h.subject || "(no subject)"}</button>{h.hasAttachments && <Paperclip size={12} style={{ marginLeft: 4 }} />}<div className="muted" style={{ fontSize: 11 }}>{h.snippet.slice(0, 120)}</div></td>
+                <td className="muted">{h.folder}</td>
+              </tr>
+            ))}</tbody>
+          </table>
+          {cursor && <button className="btn" disabled={busy} onClick={() => void more()} style={{ justifySelf: "start" }}><RefreshCw {...I} />Load more</button>}
+        </>
+      )}
+      {viewing && <MessageViewer caseId={caseId} messageId={viewing} onClose={() => setViewing(null)} />}
+    </div>
+  );
+}
+
+function srcDoc(html: string) {
+  const csp = "default-src 'none'; style-src 'unsafe-inline'; font-src data:; img-src 'self' data:;";
+  return `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${csp}"><base target="_blank"><style>body{margin:0;font:13px/1.5 system-ui,Arial,sans-serif;color:#1d2330;overflow-wrap:anywhere}img{max-width:100%;height:auto}pre{white-space:pre-wrap}</style></head><body>${html}</body></html>`;
+}
+
+function MessageViewer({ caseId, messageId, onClose }: { caseId: string; messageId: string; onClose: () => void }) {
+  const toast = useToast();
+  const [m, setM] = useState<Viewed | null>(null);
+  const frame = useRef<HTMLIFrameElement>(null);
+  const [height, setHeight] = useState(200);
+  const base = `/api/admin/ediscovery/cases/${caseId}/messages/${messageId}`;
+  useEffect(() => { void api<Viewed>(`admin/ediscovery/cases/${caseId}/messages/${messageId}`).then(setM, (e) => { toast({ text: errText(e) }); onClose(); }); }, [caseId, messageId, toast, onClose]);
+  const html = useMemo(() => {
+    if (!m) return "";
+    const byCid = new Map(m.attachments.filter((a) => a.contentId).map((a) => [a.contentId!.replace(/^<|>$/g, ""), a.id]));
+    const body = m.htmlBody ?? `<pre>${(m.textBody ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;")}</pre>`;
+    // Remote images stay blocked (CSP): opening evidence must not notify the sender.
+    return body.replace(/src="cid:([^"]+)"/gi, (_s, cid: string) => { const id = byCid.get(cid); return id ? `src="${base}/attachments/${id}?inline=1"` : 'src=""'; });
+  }, [m, base]);
+  const list = (l: { name?: string; address: string }[]) => l.map((a) => (a.name ? `${a.name} <${a.address}>` : a.address)).join(", ");
+  return (
+    <Modal title={m?.subject || "Message"} onClose={onClose}>
+      {!m ? <div className="muted">Opening…</div> : (
+        <div style={{ display: "grid", gap: 8, minWidth: "min(720px, 82vw)" }}>
+          <div className="muted" style={{ fontSize: 12, display: "grid", gap: 2 }}>
+            <div><strong>From</strong> {m.fromName ? `${m.fromName} <${m.fromAddress}>` : m.fromAddress}</div>
+            <div><strong>To</strong> {list(m.toList) || "—"}</div>
+            {m.ccList.length > 0 && <div><strong>Cc</strong> {list(m.ccList)}</div>}
+            {m.bccList.length > 0 && <div><strong>Bcc</strong> {list(m.bccList)}</div>}
+            <div><strong>Date</strong> {fmtDate(m.sentAt ?? m.receivedAt)} · <strong>Mailbox</strong> {m.owner} ({m.address}) · <strong>Folder</strong> {m.folder}</div>
+          </div>
+          <iframe ref={frame} className="bodyframe" title="Message content" sandbox="allow-same-origin allow-popups allow-popups-to-escape-sandbox" srcDoc={srcDoc(html)} style={{ height, maxHeight: "55vh", border: "1px solid var(--border)", borderRadius: 8 }}
+            onLoad={() => { const doc = frame.current?.contentDocument; if (doc?.body) setHeight(Math.max(80, doc.documentElement.scrollHeight + 8)); }} />
+          {m.attachments.filter((a) => !a.isInline).length > 0 && (
+            <div className="row" style={{ flexWrap: "wrap" }}>{m.attachments.filter((a) => !a.isInline).map((a) => <a key={a.id} className="btn" href={`${base}/attachments/${a.id}`}><Paperclip {...I} />{a.filename} <span className="muted">{formatSize(a.sizeBytes)}</span></a>)}</div>
+          )}
+          <div className="row" style={{ justifyContent: "space-between" }}>
+            <span className="muted" style={{ fontSize: 11 }}>Opening this message was recorded in the audit log.</span>
+            <div className="row"><a className="btn" href={`${base}/source`}><Download {...I} />Original (.eml)</a><button className="btn btn-primary" onClick={onClose}>Close</button></div>
+          </div>
+        </div>
+      )}
+    </Modal>
+  );
+}
+
+function HoldPeopleModal({ people, onClose, onHold }: { people: ReturnType<typeof usePeople>; onClose: () => void; onHold: (ids: string[]) => void }) {
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  return (
+    <Modal title="Place people on legal hold" onClose={onClose}>
+      <div className="muted" style={{ fontSize: 11.5 }}>Nothing in a held mailbox can be permanently deleted until the hold is released under Retention. The hold reason names this case.</div>
+      <PeoplePicker people={people} selected={selected} onToggle={(mid) => setSelected((s) => toggleIn(s, mid))} />
+      <div className="row" style={{ justifyContent: "flex-end" }}><button className="btn" onClick={onClose}>Cancel</button><button className="btn btn-primary" disabled={!selected.size} onClick={() => onHold([...selected])}><Gavel {...I} />Place {selected.size || ""} on hold</button></div>
+    </Modal>
+  );
+}
