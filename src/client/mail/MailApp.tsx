@@ -739,7 +739,7 @@ function Workspace() {
             { divider: true, label: "" },
             ...accountList.filter((a) => !a.active).map((a) => ({ label: `Switch to ${a.displayName} · ${a.email}`, onClick: () => void api("auth/accounts/switch", { body: { userId: a.userId } }).then(() => { window.location.href = "/mail"; }, (e: Error) => { toast({ text: e.message }); void api<typeof accountList>("auth/accounts").then(setAccountList, () => undefined); }) })),
             { label: "Add another account", onClick: () => void api("auth/accounts/add", { method: "POST" }).then(() => { window.location.href = "/login?add=1"; }, (e: Error) => toast({ text: e.message })) },
-            { label: accountList.length > 1 ? `Sign out of ${me.user.email}` : "Sign out", onClick: () => { clearAllHistory(me.user.id); void api<{ next: { email: string } | null }>("auth/logout", { method: "POST" }).then((r) => { window.location.href = r.next ? "/mail" : "/login"; }); } },
+            { label: accountList.length > 1 ? `Sign out of ${me.user.email}` : "Sign out", onClick: () => { clearAllHistory(me.user.id); void api<{ next: { email: string } | null; redirect?: string | null }>("auth/logout", { method: "POST" }).then((r) => { window.location.href = r.redirect ?? (r.next ? "/mail" : "/login"); }); } },
             ...(accountList.length > 1 ? [{ label: "Sign out of all accounts", onClick: () => { clearAllHistory(); void api("auth/logout-all", { method: "POST" }).then(() => { window.location.href = "/login"; }); } }] : []),
           ])}>{initials}</button>
         </div>

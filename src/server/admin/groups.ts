@@ -127,7 +127,7 @@ export async function updateGroupPolicies(ctx: AdminCtx, groupId: string, raw: u
   const g = await orgGroup(ctx, groupId);
   const v = groupPoliciesSchema.parse(raw);
   const need = (perm: "policies" | "security" | "spam", what: string) => {
-    if (!ctx.full && !ctx.permissions.has(perm)) throw new AppError("forbidden", `Changing a group's ${what} needs the ${perm === "policies" ? "Mail policies" : perm === "security" ? "Security policies" : "Spam control"} admin permission`);
+    if (!ctx.full && (!ctx.permissions.has(perm) || ctx.readOnly.has(perm))) throw new AppError("forbidden", `Changing a group's ${what} needs the ${perm === "policies" ? "Mail policies" : perm === "security" ? "Security policies" : "Spam control"} admin permission`);
   };
   const patch: Partial<typeof schema.mailGroups.$inferInsert> = {};
   if (v.policyId !== undefined && v.policyId !== g.policyId) {

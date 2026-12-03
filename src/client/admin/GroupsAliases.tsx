@@ -8,7 +8,7 @@ const I = { size: 16, strokeWidth: 1.6 } as const;
 interface DomainOpt { id: string; name: string; isPrimary: boolean; verifiedAt: string | null }
 export interface AliasUser { id: string; email: string; displayName: string; status: "active" | "suspended" | "deleted"; mailboxId: string | null; aliases: string[] }
 type Access = "public" | "org" | "members" | "moderators";
-interface Group { id: string; name: string; address: string; description: string; access: Access; members: number; moderators: number; createdAt: string; policyId?: string | null; requireMfa?: boolean; spamThreshold?: number | null }
+interface Group { id: string; name: string; address: string; description: string; access: Access; members: number; moderators: number; createdAt: string; policyId?: string | null; requireMfa?: boolean; spamThreshold?: number | null; provisionedBy?: "scim" | "directory" | null }
 interface Member { mailboxId: string; address: string; displayName: string; disabled: boolean; role: "moderator" | "member"; addedAt: string }
 
 export const ACCESS: Record<Access, string> = {
@@ -267,6 +267,7 @@ function GroupDetail({ id, onBack }: { id: string; onBack: () => void }) {
         <div className="row" style={{ justifyContent: "flex-end" }}><button className="btn btn-primary" disabled={!dirty}>Save changes</button></div>
       </form>
 
+      {g.provisionedBy && <div className="banner">This group is managed by {g.provisionedBy === "scim" ? "your identity provider (SCIM)" : "directory sync"}: its name and members follow that source, and members added here are removed at the next sync. Address, sending rules and policies can be changed here.</div>}
       <GroupPolicies g={g} onSaved={load} />
 
       <div className="row" style={{ justifyContent: "space-between" }}><h3>Members ({g.members.length})</h3><button className="btn" onClick={() => setAdding(true)}><UserPlus {...I} />Add members</button></div>

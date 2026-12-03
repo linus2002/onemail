@@ -11,9 +11,10 @@ interface Cert { pem: string; subject: string; validFrom: string; validTo: strin
 interface Config {
   enabled: boolean; idpEntityId: string; idpSsoUrl: string; idpCerts: Cert[]; emailAttribute: string | null; nameAttribute: string | null;
   enforce: boolean; createUsers: boolean; lastLoginAt: string | null; lastError: string | null; lastErrorAt: string | null;
+  idpSloUrl: string | null; allowIdpInitiated: boolean; signRequests: boolean; spCert: Cert | null;
 }
-interface Overview { config: Config | null; sp: { entityId: string; acsUrl: string; metadataUrl: string }; canEdit: boolean }
-type Form = { enabled: boolean; idpEntityId: string; idpSsoUrl: string; idpCerts: string; emailAttribute: string; nameAttribute: string; enforce: boolean; createUsers: boolean };
+interface Overview { config: Config | null; sp: { entityId: string; acsUrl: string; metadataUrl: string; sloUrl: string }; canEdit: boolean }
+type Form = { enabled: boolean; idpEntityId: string; idpSsoUrl: string; idpCerts: string; emailAttribute: string; nameAttribute: string; enforce: boolean; createUsers: boolean; idpSloUrl: string; allowIdpInitiated: boolean; signRequests: boolean };
 
 const SOON_MS = 30 * 24 * 3600_000;
 
@@ -39,6 +40,7 @@ export function SingleSignOnSection() {
       setF({
         enabled: c?.enabled ?? false, idpEntityId: c?.idpEntityId ?? "", idpSsoUrl: c?.idpSsoUrl ?? "", idpCerts: c?.idpCerts.map((x) => x.pem).join("\n") ?? "",
         emailAttribute: c?.emailAttribute ?? "", nameAttribute: c?.nameAttribute ?? "", enforce: c?.enforce ?? false, createUsers: c?.createUsers ?? false,
+        idpSloUrl: c?.idpSloUrl ?? "", allowIdpInitiated: c?.allowIdpInitiated ?? false, signRequests: c?.signRequests ?? true,
       });
     }, (e) => toast({ text: errText(e) }));
   }, [toast]);
@@ -49,13 +51,13 @@ export function SingleSignOnSection() {
   const set = <K extends keyof Form>(k: K, v: Form[K]) => setF({ ...f, [k]: v });
   const act = async (key: string, fn: () => Promise<unknown>, ok?: string) => { setBusy(key); try { await fn(); if (ok) toast({ text: ok }); } catch (e) { toast({ text: errText(e) }); } finally { setBusy(null); } };
   const save = (patch: Partial<Form> = {}) => act("save", async () => {
-    const body = { ...f, ...patch, emailAttribute: (patch.emailAttribute ?? f.emailAttribute) || null, nameAttribute: (patch.nameAttribute ?? f.nameAttribute) || null };
+    const body = { ...f, ...patch, emailAttribute: (patch.emailAttribute ?? f.emailAttribute) || null, nameAttribute: (patch.nameAttribute ?? f.nameAttribute) || null, idpSloUrl: (patch.idpSloUrl ?? f.idpSloUrl) || null };
     await api("admin/sso", { method: "PUT", body });
     load();
   }, "Single sign-on settings saved");
   const importMetadata = (file: File) => act("import", async () => {
-    const m = await api<{ idpEntityId: string; idpSsoUrl: string; idpCerts: string[] }>("admin/sso/metadata", { body: { xml: await file.text() } });
-    setF({ ...f, idpEntityId: m.idpEntityId, idpSsoUrl: m.idpSsoUrl, idpCerts: m.idpCerts.join("\n") });
+    const m = await api<{ idpEntityId: string; idpSsoUrl: string; idpCerts: string[]; idpSloUrl: string | null }>("admin/sso/metadata", { body: { xml: await file.text() } });
+    setF({ ...f, idpEntityId: m.idpEntityId, idpSsoUrl: m.idpSsoUrl, idpCerts: m.idpCerts.join("\n"), idpSloUrl: m.idpSloUrl ?? f.idpSloUrl });
   }, "Read the identity provider's metadata. Check the details and save.");
 
   return (
@@ -71,6 +73,8 @@ export function SingleSignOnSection() {
         <CopyField label="Entity ID (Audience)" value={d.sp.entityId} />
         <CopyField label="Assertion Consumer Service (ACS / Reply URL)" value={d.sp.acsUrl} />
         <CopyField label="Metadata URL" value={d.sp.metadataUrl} />
+        <CopyField label="Single logout URL (SLO)" value={d.sp.sloUrl} />
+        {c?.spCert && <div className="muted" style={{ fontSize: 11.5 }}>Relaymail&apos;s signing and encryption certificate (in the metadata): {c.spCert.subject} · valid until {fmtDate(c.spCert.validTo)} · SHA-256 {c.spCert.fingerprint256.slice(0, 23)}…</div>}
       </div>
 
       <fieldset className="admin-card" disabled={ro || busy !== null} style={{ border: 0, margin: 0 }}>
@@ -93,7 +97,12 @@ export function SingleSignOnSection() {
           <label className="row" style={{ display: "flex" }}><input type="checkbox" className="check" checked={f.createUsers} onChange={(e) => set("createUsers", e.target.checked)} />Create an account and mailbox the first time someone on our domains signs in</label>
           <label className="row" style={{ display: "flex" }}><input type="checkbox" className="check" checked={f.enforce} disabled={!f.enabled} onChange={(e) => set("enforce", e.target.checked)} />Require single sign-on: turn off password sign-in for everyone except the super admin</label>
           {f.enforce && <div className="muted" style={{ fontSize: 11.5, marginLeft: 24 }}>Mail apps (IMAP, POP, SMTP) then need app passwords. Test a sign-in with another account before requiring it.</div>}
+          <label className="row" style={{ display: "flex" }}><input type="checkbox" className="check" checked={f.signRequests} onChange={(e) => set("signRequests", e.target.checked)} />Sign sign-in and logout requests (upload the metadata again after changing this)</label>
+          <label className="row" style={{ display: "flex" }}><input type="checkbox" className="check" checked={f.allowIdpInitiated} onChange={(e) => set("allowIdpInitiated", e.target.checked)} />Allow sign-in from the identity provider&apos;s app dashboard (IdP-initiated)</label>
+          {f.allowIdpInitiated && <div className="muted" style={{ fontSize: 11.5, marginLeft: 24 }}>Convenient, but such sign-ins can&apos;t be tied to a request from this browser. Each assertion is still checked (signature, audience, age) and accepted only once.</div>}
         </div>
+        <label className="muted">Single logout URL (SLO, HTTP-Redirect; optional)<input className="input" value={f.idpSloUrl} onChange={(e) => set("idpSloUrl", e.target.value)} placeholder="https://example.okta.com/app/…/slo/saml" />
+          <span style={{ fontSize: 11.5 }}>When set, signing out of Relaymail also signs out of the identity provider, and logging out there ends Relaymail sessions.</span></label>
         <div className="row" style={{ flexWrap: "wrap" }}>
           <button className="btn btn-primary" onClick={() => void save()}>Save</button>
           {c && !c.enabled && <button className="btn" onClick={() => void save({ enabled: true })}>Turn on</button>}

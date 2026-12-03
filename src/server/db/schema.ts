@@ -104,6 +104,11 @@ export const sessions = pgTable("sessions", {
   revokedAt: ts("revoked_at"),
   /** Wrong second-factor attempts on a sign-in waiting for two-factor; the sign-in is cancelled after 5. */
   mfaFailures: integer("mfa_failures").notNull().default(0),
+  /** Single sign-on sessions: who the identity provider said this is, for single logout. */
+  samlOrgId: uuid("saml_org_id"),
+  samlNameId: text("saml_name_id"),
+  samlNameIdFormat: text("saml_name_id_format"),
+  samlSessionIndex: text("saml_session_index"),
 }, (t) => [index("sessions_user_idx").on(t.userId)]);
 
 /**
@@ -193,6 +198,11 @@ export const adminRoles = pgTable("admin_roles", {
   name: text("name").notNull(),
   description: text("description").notNull().default(""),
   permissions: jsonb("permissions").$type<string[]>().notNull().default([]),
+  /** Of those permissions, the ones that only allow looking (no changes). */
+  readOnly: jsonb("read_only").$type<string[]>().notNull().default([]),
+  /** Scope: when either list is set, the role covers only people on these domains or in these groups. */
+  scopeDomainIds: jsonb("scope_domain_ids").$type<string[]>().notNull().default([]),
+  scopeGroupIds: jsonb("scope_group_ids").$type<string[]>().notNull().default([]),
   createdAt: createdAt(),
   updatedAt: updatedAt(),
 }, (t) => [uniqueIndex("admin_roles_unique_name").on(t.orgId, sql`lower(${t.name})`)]);
@@ -225,6 +235,10 @@ export const directoryConfigs = pgTable("directory_configs", {
   attributes: jsonb("attributes").$type<Record<string, string>>().notNull().default({}),
   /** Only sync members of this group (DN), optional. */
   groupDn: text("group_dn"),
+  /** Also sync the directory's groups (and their members) into Relaymail groups. */
+  syncGroups: boolean("sync_groups").notNull().default(false),
+  /** LDAP filter for the groups to sync; null = the preset's (groups in AD, groupOfNames / groupOfUniqueNames elsewhere). */
+  groupFilter: text("group_filter"),
   createUsers: boolean("create_users").notNull().default(true),
   linkExisting: boolean("link_existing").notNull().default(true),
   /** What happens to people who are removed or disabled in the directory: suspend | ignore */
@@ -256,6 +270,15 @@ export const ssoConfigs = pgTable("sso_configs", {
   enforce: boolean("enforce").notNull().default(false),
   /** Create an account and mailbox the first time someone on the organization's domains signs in. */
   createUsers: boolean("create_users").notNull().default(false),
+  /** Single logout endpoint of the identity provider (HTTP-Redirect); null = no single logout. */
+  idpSloUrl: text("idp_slo_url"),
+  /** Accept sign-ins started from the identity provider's dashboard (unsolicited responses). Off by default. */
+  allowIdpInitiated: boolean("allow_idp_initiated").notNull().default(false),
+  /** Sign the AuthnRequests we send (and logout messages). */
+  signRequests: boolean("sign_requests").notNull().default(true),
+  /** This organization's service-provider key pair: signs requests, decrypts encrypted assertions. */
+  spPrivateKeyEnc: text("sp_private_key_enc"),
+  spCert: text("sp_cert"),
   lastLoginAt: ts("last_login_at"),
   lastError: text("last_error"),
   lastErrorAt: ts("last_error_at"),
@@ -503,8 +526,11 @@ export const mailGroups = pgTable("mail_groups", {
   requireMfa: boolean("require_mfa").notNull().default(false),
   /** and a spam threshold for members' incoming mail (null = the organization's). */
   spamThreshold: doublePrecision("spam_threshold"),
+  /** Group provisioning (admin/group-provisioning.ts): "scim" or "directory" when an outside source manages the group, with its id there. */
+  provisionedBy: text("provisioned_by"),
+  externalId: text("external_id"),
   createdAt: createdAt(),
-}, (t) => [index("mail_groups_org_idx").on(t.orgId)]);
+}, (t) => [index("mail_groups_org_idx").on(t.orgId), uniqueIndex("mail_groups_provisioned").on(t.orgId, t.provisionedBy, t.externalId).where(sql`${t.provisionedBy} is not null`)]);
 
 /** Group members outside the organization: group mail is relayed to them. */
 export const mailGroupExternalMembers = pgTable("mail_group_external_members", {
@@ -562,6 +588,8 @@ export const folders = pgTable("folders", {
   uidValidity: integer("uid_validity").notNull().default(sql`(floor(random() * 2000000000) + 1)::int`),
   uidNext: integer("uid_next").notNull().default(1),
   subscribed: boolean("subscribed").notNull().default(true),
+  /** IMAP CONDSTORE: raised when a message leaves the folder, so HIGHESTMODSEQ moves on deletions too (migration 0057). */
+  modseqFloor: bigint("modseq_floor", { mode: "number" }).notNull().default(0),
   createdAt: createdAt(),
 }, (t) => [
   index("folders_mailbox_idx").on(t.mailboxId),
@@ -689,6 +717,8 @@ export const messages = pgTable("messages", {
   isArchived: boolean("is_archived").notNull().default(false),
   isAnswered: boolean("is_answered").notNull().default(false),
   isForwarded: boolean("is_forwarded").notNull().default(false),
+  /** IMAP CONDSTORE mod-sequence: from imap_modseq_seq, bumped by triggers on every flag, tag or folder change (migration 0057). */
+  imapModseq: bigint("imap_modseq", { mode: "number" }).notNull().default(sql`nextval('imap_modseq_seq')`),
   readReceiptRequested: boolean("read_receipt_requested").notNull().default(false),
   snoozedUntil: ts("snoozed_until"),
   snoozeReturnFolderId: uuid("snooze_return_folder_id"),
@@ -727,6 +757,7 @@ export const messages = pgTable("messages", {
   index("messages_snooze_idx").on(t.snoozedUntil).where(sql`${t.snoozedUntil} is not null`),
   index("messages_search_idx").using("gin", t.searchVector),
   index("messages_imap_idx").on(t.folderId, t.imapUid),
+  index("messages_folder_modseq_idx").on(t.folderId, t.imapModseq),
 ]);
 
 /** App passwords: for mail clients (IMAP, POP, SMTP), required when two-factor is on. Only a SHA-256 is stored. */

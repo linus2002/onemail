@@ -29,10 +29,12 @@ import { audit } from "../platform/audit";
 import { enqueue, type JobHandler } from "../platform/jobs";
 import { decryptSecret, encryptSecret } from "../security/crypto";
 import { createMailbox } from "../org/provisioning";
-import { directoryFactory, parseLdapUrl, PRESETS, type DirectoryConnection, type DirectoryEntry } from "./ldap";
+import { directoryFactory, parseLdapUrl, PRESETS, type DirectoryConnection, type DirectoryEntry, type DirectoryGroup } from "./ldap";
+import { deleteProvisionedGroup, findProvisioned, ownMailboxesOf, setProvisionedMembers, upsertProvisionedGroup } from "../admin/group-provisioning";
 
 export const DIRECTORY_QUEUE = "directory.sync";
 export const MAX_DIRECTORY_USERS = 10_000;
+export const MAX_DIRECTORY_GROUPS = 2_000;
 const REPORT_LIST_MAX = 200;
 /** Password hash for accounts that sign in through the directory: never matches any password. */
 export const DIRECTORY_PASSWORD_HASH = "!directory";
@@ -55,6 +57,8 @@ const configInput = z.object({
   userFilter: filter.optional(),
   attributes: z.object({ id: attrName, email: attrName, name: attrName, firstName: attrName, lastName: attrName }).partial().optional(),
   groupDn: z.string().trim().max(500).nullable().optional(),
+  syncGroups: z.boolean().default(false),
+  groupFilter: filter.nullable().optional(),
   createUsers: z.boolean().default(true),
   linkExisting: z.boolean().default(true),
   onRemoved: z.enum(["suspend", "ignore"]).default("suspend"),
@@ -69,7 +73,7 @@ const connectionOf = (c: typeof D.$inferSelect): DirectoryConnection => ({
 
 const publicConfig = (c: typeof D.$inferSelect | undefined) => c && ({
   enabled: c.enabled, url: c.url, startTls: c.startTls, bindDn: c.bindDn, hasBindPassword: true, baseDn: c.baseDn, userFilter: c.userFilter, attributes: c.attributes,
-  groupDn: c.groupDn, createUsers: c.createUsers, linkExisting: c.linkExisting, onRemoved: c.onRemoved, intervalHours: c.intervalHours,
+  groupDn: c.groupDn, syncGroups: c.syncGroups, groupFilter: c.groupFilter, createUsers: c.createUsers, linkExisting: c.linkExisting, onRemoved: c.onRemoved, intervalHours: c.intervalHours,
   lastRunAt: c.lastRunAt, lastStatus: c.lastStatus, lastError: c.lastError, lastReport: c.lastReport,
 });
 
@@ -91,6 +95,7 @@ export async function saveDirectoryConfig(orgId: string, actorUserId: string, ra
   const values = {
     url: v.url, startTls: v.startTls, bindDn: v.bindDn, bindPasswordEnc: v.bindPassword ? encryptSecret(v.bindPassword) : existing!.bindPasswordEnc, baseDn: v.baseDn,
     userFilter: v.userFilter ?? preset.userFilter, attributes: { ...preset.attributes, ...(v.attributes ?? {}) }, groupDn: v.groupDn || null,
+    syncGroups: v.syncGroups, groupFilter: v.groupFilter || null,
     createUsers: v.createUsers, linkExisting: v.linkExisting, onRemoved: v.onRemoved, intervalHours: v.intervalHours, enabled: v.enabled, updatedAt: new Date(),
   };
   const [row] = existing
@@ -127,6 +132,8 @@ type Item = { email: string; name?: string; reason?: string };
 export type SyncReport = {
   dryRun: boolean; directoryUsers: number; created: Item[]; linked: Item[]; updated: Item[]; suspended: Item[]; restored: Item[]; skipped: Item[];
   removalSkipped: string | null; counts: Record<string, number>;
+  /** Group sync (when on): Relaymail groups created, changed (name or members) and removed. */
+  groups?: { directoryGroups: number; created: Item[]; changed: Item[]; removed: Item[]; skipped: string | null };
 };
 
 export async function syncDirectory(orgId: string, actorUserId: string | null, opts: { dryRun?: boolean; force?: boolean } = {}): Promise<SyncReport> {
@@ -140,9 +147,16 @@ export async function syncDirectory(orgId: string, actorUserId: string | null, o
   const add = (k: keyof typeof tally, list: Item[], item: Item) => { tally[k]!++; push(list, item); };
 
   let entries: DirectoryEntry[];
+  let dirGroups: DirectoryGroup[] | null = null;
   try {
     const client = await directoryFactory().open(connectionOf(c));
-    try { entries = await client.users(MAX_DIRECTORY_USERS + 1); } finally { await client.close(); }
+    try {
+      entries = await client.users(MAX_DIRECTORY_USERS + 1);
+      if (c.syncGroups && client.groups) {
+        const presetFilter = (c.attributes as { id?: string }).id === "entryUUID" ? PRESETS.openldap.groupFilter : PRESETS.ad.groupFilter;
+        dirGroups = await client.groups(c.groupFilter ?? presetFilter, MAX_DIRECTORY_GROUPS + 1);
+      }
+    } finally { await client.close(); }
   } catch (e) {
     if (!dry) await db.update(D).set({ lastRunAt: new Date(), lastStatus: "error", lastError: (e as Error).message.slice(0, 500) }).where(eq(D.id, c.id));
     throw e;
@@ -231,6 +245,8 @@ export async function syncDirectory(orgId: string, actorUserId: string | null, o
     else for (const x of gone) await suspend(x, "No longer in the directory");
   }
 
+  if (dirGroups) report.groups = await syncGroups(orgId, dirGroups, dry);
+
   report.counts = tally;
   if (!dry) {
     await db.update(D).set({ lastRunAt: new Date(), lastStatus: report.removalSkipped ? "warning" : "ok", lastError: report.removalSkipped, lastReport: report as unknown as Record<string, unknown> }).where(eq(D.id, c.id));
@@ -266,4 +282,43 @@ export async function ensureDirectorySyncScheduled() {
   const rows = await getDb().select({ orgId: D.orgId }).from(D).where(and(eq(D.enabled, true),
     sql`not exists (select 1 from jobs j where j.queue = ${DIRECTORY_QUEUE} and j.dedupe_key = 'dir:' || ${D.orgId}::text and j.status in ('pending','running'))`));
   for (const r of rows) await enqueue(DIRECTORY_QUEUE, { orgId: r.orgId }, { dedupeKey: `dir:${r.orgId}`, maxAttempts: 3 });
+}
+
+/**
+ * Group sync: each directory group becomes (or updates) a Relaymail group provisioned by "directory",
+ * with the synced people among its members (matched by their directory DN). Directory groups that are
+ * gone are removed, unless the directory returned no groups at all (then nothing is removed).
+ */
+async function syncGroups(orgId: string, groups: DirectoryGroup[], dry: boolean): Promise<NonNullable<SyncReport["groups"]>> {
+  const db = getDb();
+  const out: NonNullable<SyncReport["groups"]> = { directoryGroups: groups.length, created: [], changed: [], removed: [], skipped: null };
+  if (groups.length > MAX_DIRECTORY_GROUPS) { out.skipped = `The directory returned more than ${MAX_DIRECTORY_GROUPS} groups. Narrow the group filter.`; return out; }
+  const people = await db.select({ id: schema.users.id, dn: schema.users.directoryDn }).from(schema.users)
+    .innerJoin(schema.orgMembers, eq(schema.orgMembers.userId, schema.users.id))
+    .where(and(eq(schema.orgMembers.orgId, orgId), eq(schema.users.directoryManaged, true)));
+  const userByDn = new Map(people.filter((p) => p.dn).map((p) => [p.dn!.toLowerCase(), p.id]));
+  const mailboxOf = await ownMailboxesOf(orgId, people.map((p) => p.id));
+  const seen = new Set<string>();
+  for (const g of groups) {
+    seen.add(g.id);
+    const mailboxIds = g.memberDns.map((dn) => userByDn.get(dn.toLowerCase())).filter((id): id is string => Boolean(id)).map((id) => mailboxOf.get(id)).filter((m): m is string => Boolean(m));
+    if (dry) {
+      const existing = await findProvisioned(orgId, "directory", g.id);
+      if (!existing) { if (out.created.length < 200) out.created.push({ email: g.email || g.name, name: g.name, reason: `${mailboxIds.length} members` }); }
+      continue;
+    }
+    const row = await upsertProvisionedGroup(orgId, "directory", { externalId: g.id, name: g.name, email: g.email || null });
+    const diff = await setProvisionedMembers(orgId, row.id, mailboxIds);
+    if (row.created) { if (out.created.length < 200) out.created.push({ email: row.address, name: row.name, reason: `${mailboxIds.length} members` }); }
+    else if (diff.added || diff.removed) { if (out.changed.length < 200) out.changed.push({ email: row.address, name: row.name, reason: `${diff.added} added, ${diff.removed} removed` }); }
+  }
+  const ours = await db.select({ id: schema.mailGroups.id, address: schema.mailGroups.address, name: schema.mailGroups.name, externalId: schema.mailGroups.externalId })
+    .from(schema.mailGroups).where(and(eq(schema.mailGroups.orgId, orgId), eq(schema.mailGroups.provisionedBy, "directory")));
+  const gone = ours.filter((g) => !seen.has(g.externalId ?? ""));
+  if (gone.length && !groups.length) out.skipped = "The directory returned no groups, so no groups were removed. Check the group filter.";
+  else for (const g of gone) {
+    if (!dry) await deleteProvisionedGroup(orgId, "directory", g.id);
+    if (out.removed.length < 200) out.removed.push({ email: g.address, name: g.name });
+  }
+  return out;
 }

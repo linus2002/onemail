@@ -28,7 +28,7 @@
  * sign in as anyone in the organization.
  */
 import { X509Certificate, createHash } from "node:crypto";
-import { and, eq, gt, lt, sql } from "drizzle-orm";
+import { and, eq, gt, isNull, lt, sql } from "drizzle-orm";
 import { z } from "zod";
 import { SAML, ValidateInResponseTo, type CacheProvider, type Profile } from "@node-saml/node-saml";
 import { DOMParser } from "@xmldom/xmldom";
@@ -36,7 +36,8 @@ import { getDb, schema } from "../db";
 import { env } from "../env";
 import { AppError, notFound } from "../platform/errors";
 import { audit } from "../platform/audit";
-import { randomToken } from "../security/crypto";
+import { decryptSecret, encryptSecret, hashToken, randomToken } from "../security/crypto";
+import { generateSpKeyPair } from "./sp-keys";
 import { createMailbox } from "../org/provisioning";
 import { ipAllowed, ipBlockedError, securityForOrg } from "../auth/security-policy";
 import { createSession, type ClientInfo } from "../auth/service";
@@ -53,7 +54,18 @@ const MAX_METADATA_BYTES = 512 * 1024;
 // ---------------------------------------------------------------- service provider identity
 export function spInfo(orgId: string) {
   const base = `${env().APP_ORIGIN.replace(/\/$/, "")}/api/auth/saml/${orgId}`;
-  return { entityId: `${base}/metadata`, acsUrl: `${base}/acs`, metadataUrl: `${base}/metadata` };
+  return { entityId: `${base}/metadata`, acsUrl: `${base}/acs`, metadataUrl: `${base}/metadata`, sloUrl: `${base}/slo` };
+}
+
+/** The organization's service-provider key pair (made on first use), decrypted. */
+async function spKeys(c: typeof S.$inferSelect): Promise<{ privateKey: string; cert: string }> {
+  if (c.spPrivateKeyEnc && c.spCert) return { privateKey: decryptSecret(c.spPrivateKeyEnc), cert: c.spCert };
+  const { privateKeyPem, certPem } = await generateSpKeyPair(c.orgId);
+  // Only the first writer's key is kept, so two requests at once can't leave mismatched halves.
+  const [row] = await getDb().update(S).set({ spPrivateKeyEnc: encryptSecret(privateKeyPem), spCert: certPem })
+    .where(and(eq(S.id, c.id), sql`${S.spPrivateKeyEnc} is null`)).returning();
+  const saved = row ?? (await getDb().query.ssoConfigs.findFirst({ where: eq(S.id, c.id) }))!;
+  return { privateKey: decryptSecret(saved.spPrivateKeyEnc!), cert: saved.spCert! };
 }
 
 // ---------------------------------------------------------------- certificates
@@ -97,7 +109,8 @@ export function parseIdpMetadata(xml: string) {
   if (!entityId) throw new AppError("invalid_input", "The metadata has no entityID");
   if (!sso?.getAttribute("Location")) throw new AppError("invalid_input", "The metadata has no sign-in URL for the HTTP-Redirect binding");
   if (!certs.length) throw new AppError("invalid_input", "The metadata has no signing certificate");
-  return { idpEntityId: entityId, idpSsoUrl: sso.getAttribute("Location")!, idpCerts: [...new Set(certs.flatMap(normalizeCerts))] };
+  const slo = byName(idp, "SingleLogoutService").find((e) => e.getAttribute("Binding") === "urn:oasis:names:tc:SAML:2.0:bindings:HTTP-Redirect");
+  return { idpEntityId: entityId, idpSsoUrl: sso.getAttribute("Location")!, idpCerts: [...new Set(certs.flatMap(normalizeCerts))], idpSloUrl: slo?.getAttribute("Location") ?? null };
 }
 
 // ---------------------------------------------------------------- admin settings
@@ -112,11 +125,16 @@ const configInput = z.object({
   nameAttribute: attr,
   enforce: z.boolean().default(false),
   createUsers: z.boolean().default(false),
+  idpSloUrl: z.string().trim().url().max(2000).refine((u) => u.startsWith("https://") || env().NODE_ENV !== "production", "The logout URL must use https://").nullable().optional(),
+  allowIdpInitiated: z.boolean().default(false),
+  signRequests: z.boolean().default(true),
 });
 
 const publicConfig = (c: typeof S.$inferSelect) => ({
   enabled: c.enabled, idpEntityId: c.idpEntityId, idpSsoUrl: c.idpSsoUrl, idpCerts: c.idpCerts.map((pem) => ({ pem, ...describeCert(pem) })),
   emailAttribute: c.emailAttribute, nameAttribute: c.nameAttribute, enforce: c.enforce, createUsers: c.createUsers,
+  idpSloUrl: c.idpSloUrl, allowIdpInitiated: c.allowIdpInitiated, signRequests: c.signRequests,
+  spCert: c.spCert ? { pem: c.spCert, ...describeCert(c.spCert) } : null,
   lastLoginAt: c.lastLoginAt, lastError: c.lastError, lastErrorAt: c.lastErrorAt,
 });
 
@@ -133,11 +151,14 @@ export async function saveSsoConfig(orgId: string, actorUserId: string, raw: unk
   const db = getDb();
   const values = {
     enabled: v.enabled, idpEntityId: v.idpEntityId, idpSsoUrl: v.idpSsoUrl, idpCerts, emailAttribute: v.emailAttribute || null, nameAttribute: v.nameAttribute || null,
-    enforce: v.enforce, createUsers: v.createUsers, updatedAt: new Date(),
+    enforce: v.enforce, createUsers: v.createUsers, idpSloUrl: v.idpSloUrl || null, allowIdpInitiated: v.allowIdpInitiated, signRequests: v.signRequests, updatedAt: new Date(),
   };
-  const [row] = await db.insert(S).values({ orgId, ...values }).onConflictDoUpdate({ target: S.orgId, set: values }).returning();
+  let [row] = await db.insert(S).values({ orgId, ...values }).onConflictDoUpdate({ target: S.orgId, set: values }).returning();
+  // Make the service-provider key pair now, so the metadata the admin downloads already has it.
+  if (!row!.spCert) { await spKeys(row!); row = (await db.query.ssoConfigs.findFirst({ where: eq(S.id, row!.id) }))!; }
   await audit({ orgId, actorUserId, action: "admin.sso.update", targetType: "org", targetId: orgId, meta: {
     enabled: v.enabled, enforce: v.enforce, createUsers: v.createUsers, idpEntityId: v.idpEntityId, certs: idpCerts.map((p) => describeCert(p).fingerprint256),
+    idpSloUrl: v.idpSloUrl ?? null, allowIdpInitiated: v.allowIdpInitiated, signRequests: v.signRequests,
   } });
   return publicConfig(row!);
 }
@@ -194,9 +215,15 @@ function cacheProvider(opts: { orgId: string; binding: string; returnTo?: string
   };
 }
 
-function samlFor(c: typeof S.$inferSelect, cache: CacheProvider) {
+async function samlFor(c: typeof S.$inferSelect, cache: CacheProvider, opts: { inResponseTo?: ValidateInResponseTo } = {}) {
   const sp = spInfo(c.orgId);
+  const keys = await spKeys(c);
   return new SAML({
+    // Our key signs requests (when on) and decrypts assertions the IdP encrypts to us.
+    ...(c.signRequests ? { privateKey: keys.privateKey } : {}),
+    decryptionPvk: keys.privateKey,
+    logoutUrl: c.idpSloUrl ?? undefined,
+    logoutCallbackUrl: sp.sloUrl,
     entryPoint: c.idpSsoUrl,
     issuer: sp.entityId,
     callbackUrl: sp.acsUrl,
@@ -206,7 +233,7 @@ function samlFor(c: typeof S.$inferSelect, cache: CacheProvider) {
     // The assertion carries the identity, so it must be signed; many IdPs don't sign the outer Response.
     wantAssertionsSigned: true,
     wantAuthnResponseSigned: false,
-    validateInResponseTo: ValidateInResponseTo.always,
+    validateInResponseTo: opts.inResponseTo ?? ValidateInResponseTo.always,
     requestIdExpirationPeriodMs: SSO_REQUEST_TTL_MS,
     rejectReplayedAssertions: true,
     acceptedClockSkewMs: CLOCK_SKEW_MS,
@@ -222,8 +249,14 @@ function samlFor(c: typeof S.$inferSelect, cache: CacheProvider) {
 /** Service provider metadata XML for the organization (to upload to the IdP). */
 export async function spMetadata(orgId: string) {
   const sp = spInfo(orgId);
-  const saml = new SAML({ issuer: sp.entityId, callbackUrl: sp.acsUrl, idpCert: "unused", identifierFormat: "urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress", wantAssertionsSigned: true });
-  return saml.generateServiceProviderMetadata(null);
+  const c = await getDb().query.ssoConfigs.findFirst({ where: eq(S.orgId, orgId) });
+  const keys = c ? await spKeys(c) : null;
+  const saml = new SAML({
+    issuer: sp.entityId, callbackUrl: sp.acsUrl, idpCert: "unused", identifierFormat: "urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress", wantAssertionsSigned: true,
+    ...(keys ? { logoutCallbackUrl: sp.sloUrl, decryptionPvk: keys.privateKey, ...(c!.signRequests ? { privateKey: keys.privateKey } : {}) } : {}),
+  });
+  // Our certificate: for signing (AuthnRequestsSigned) and for encrypting assertions to us.
+  return saml.generateServiceProviderMetadata(keys?.cert ?? null, keys && c!.signRequests ? keys.cert : null);
 }
 
 /** Only same-site paths, so a sign-in link can't send people elsewhere. */
@@ -244,7 +277,7 @@ async function configForEmail(email: string) {
 export async function startSso(email: string, returnTo?: string | null) {
   const c = await configForEmail(email);
   const binding = randomToken(32);
-  const saml = samlFor(c, cacheProvider({ orgId: c.orgId, binding: sha(binding), returnTo: safeReturnTo(returnTo) }));
+  const saml = await samlFor(c, cacheProvider({ orgId: c.orgId, binding: sha(binding), returnTo: safeReturnTo(returnTo) }));
   const url = new URL(await saml.getAuthorizeUrlAsync("", undefined, {}));
   // Okta, Entra ID and Google prefill the username with this.
   url.searchParams.set("login_hint", email.trim().toLowerCase());
@@ -270,7 +303,7 @@ export type SsoResult = { token: string; mfaPending: boolean; returnTo: string }
  * Validates the IdP's POSTed response and signs the person in.
  * Throws AppError with a message that is safe to show; details go to the admin's "last error".
  */
-export async function completeSso(orgId: string, samlResponse: string, binding: string | undefined, client: ClientInfo): Promise<SsoResult> {
+export async function completeSso(orgId: string, samlResponse: string, binding: string | undefined, client: ClientInfo, relayState?: string | null): Promise<SsoResult> {
   const db = getDb();
   const c = z.string().uuid().safeParse(orgId).success ? await db.query.ssoConfigs.findFirst({ where: eq(S.orgId, orgId) }) : undefined;
   if (!c?.enabled) throw new AppError("forbidden", "Single sign-on isn't turned on for this organization");
@@ -281,12 +314,17 @@ export async function completeSso(orgId: string, samlResponse: string, binding: 
     await db.update(S).set({ lastError: (adminDetail ?? message).slice(0, 500), lastErrorAt: new Date() }).where(eq(S.id, c.id));
     throw error ?? new AppError("forbidden", message);
   };
-  if (!binding) return fail("no_binding", "Your sign-in took too long or was started in another browser. Try again.", "A response arrived without the browser cookie set when sign-in started (expired, another browser, or an IdP-initiated sign-in, which isn't supported).");
+  // No browser cookie: either an IdP-initiated sign-in (only when the organization allows it) or an expired one.
+  const idpInitiated = !binding;
+  if (idpInitiated && !c.allowIdpInitiated) return fail("no_binding", "Your sign-in took too long or was started in another browser. Try again.", "A response arrived without the browser cookie set when sign-in started (expired, another browser, or an IdP-initiated sign-in, which is turned off).");
 
-  let returnTo = "/mail";
+  let returnTo = idpInitiated ? safeReturnTo(relayState) : "/mail";
   let profile: Profile | null;
   try {
-    const saml = samlFor(c, cacheProvider({ orgId, binding: sha(binding), onConsume: (m) => { returnTo = safeReturnTo(m.returnTo); } }));
+    // IdP-initiated: no request to match (InResponseTo is checked only if present, and then it must be ours);
+    // the signature, audience, recipient, age and one-time use of the assertion are still enforced.
+    const saml = await samlFor(c, cacheProvider({ orgId, binding: idpInitiated ? "idp-initiated" : sha(binding!), onConsume: (m) => { returnTo = safeReturnTo(m.returnTo); } }),
+      { inResponseTo: idpInitiated ? ValidateInResponseTo.ifPresent : ValidateInResponseTo.always });
     profile = (await saml.validatePostResponseAsync({ SAMLResponse: samlResponse })).profile;
   } catch (e) {
     const msg = (e as Error).message ?? String(e);
@@ -334,10 +372,64 @@ export async function completeSso(orgId: string, samlResponse: string, binding: 
 
   // Relaymail two-factor still applies on top of the IdP when the person turned it on.
   const mfaPending = await hasSecondFactor(user);
-  const { token } = await createSession(user.id, client, mfaPending);
-  await db.insert(schema.loginEvents).values({ userId: user.id, email, success: true, reason: mfaPending ? "sso_mfa_pending" : "sso", ip: client.ip, userAgent: client.userAgent?.slice(0, 500) ?? null });
+  const { token, session } = await createSession(user.id, client, mfaPending);
+  // Remembered for single logout (the IdP names the session by NameID and SessionIndex).
+  await db.update(schema.sessions).set({ samlOrgId: orgId, samlNameId: profile.nameID ?? null, samlNameIdFormat: profile.nameIDFormat ?? null, samlSessionIndex: profile.sessionIndex ?? null }).where(eq(schema.sessions.id, session.id));
+  await db.insert(schema.loginEvents).values({ userId: user.id, email, success: true, reason: mfaPending ? "sso_mfa_pending" : idpInitiated ? "sso_idp_initiated" : "sso", ip: client.ip, userAgent: client.userAgent?.slice(0, 500) ?? null });
   await db.update(S).set({ lastLoginAt: new Date() }).where(eq(S.id, c.id));
   return { token, mfaPending, returnTo };
+}
+
+// ---------------------------------------------------------------- single logout
+/**
+ * Signing out of a single sign-on session: the identity provider's logout URL (a LogoutRequest naming
+ * the person and their IdP session), when the organization has single logout set up; otherwise null.
+ * The caller ends the Relaymail session itself either way.
+ */
+export async function samlLogoutUrl(sessionToken: string | undefined): Promise<string | null> {
+  if (!sessionToken) return null;
+  const db = getDb();
+  const s = await db.query.sessions.findFirst({ where: eq(schema.sessions.tokenHash, hashToken(sessionToken)) });
+  if (!s?.samlOrgId || !s.samlNameId) return null;
+  const c = await db.query.ssoConfigs.findFirst({ where: eq(S.orgId, s.samlOrgId) });
+  if (!c?.enabled || !c.idpSloUrl) return null;
+  const saml = await samlFor(c, cacheProvider({ orgId: c.orgId, binding: "logout" }));
+  return saml.getLogoutUrlAsync({ issuer: c.idpEntityId, nameID: s.samlNameId, nameIDFormat: s.samlNameIdFormat ?? "urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress", sessionIndex: s.samlSessionIndex ?? undefined } as Profile, "", {});
+}
+
+/**
+ * The single logout endpoint (HTTP-Redirect or POST):
+ * - a LogoutRequest from the identity provider ends this organization's sessions for that person
+ *   (that IdP session only, when it names one) and answers with a signed LogoutResponse;
+ * - a LogoutResponse to our own request just finishes our sign-out.
+ * Returns where to send the browser.
+ */
+export async function handleSlo(orgId: string, input: { query?: string; form?: Record<string, string> }): Promise<{ redirect: string; ended: number }> {
+  const db = getDb();
+  const c = z.string().uuid().safeParse(orgId).success ? await db.query.ssoConfigs.findFirst({ where: eq(S.orgId, orgId) }) : undefined;
+  if (!c?.enabled) throw new AppError("forbidden", "Single sign-on isn't turned on for this organization");
+  const saml = await samlFor(c, cacheProvider({ orgId, binding: "logout" }), { inResponseTo: ValidateInResponseTo.ifPresent });
+  let result: { profile: Profile | null; loggedOut: boolean; relayState?: string };
+  try {
+    if (input.query !== undefined) result = await saml.validateRedirectAsync(input.query);
+    else if (input.form?.SAMLRequest) result = await saml.validatePostRequestAsync({ SAMLRequest: input.form.SAMLRequest });
+    else if (input.form?.SAMLResponse) result = await saml.validatePostResponseAsync({ SAMLResponse: input.form.SAMLResponse });
+    else throw new Error("No SAMLRequest or SAMLResponse");
+  } catch (e) {
+    await db.update(S).set({ lastError: `Logout message rejected: ${(e as Error).message}`.slice(0, 500), lastErrorAt: new Date() }).where(eq(S.id, c.id));
+    throw new AppError("forbidden", "The identity provider's logout message couldn't be verified");
+  }
+  const appLogin = `${env().APP_ORIGIN.replace(/\/$/, "")}/login`;
+  // A LogoutResponse to our request: we already ended the session before going to the IdP.
+  if (!result.profile) return { redirect: appLogin, ended: 0 };
+  // A LogoutRequest from the IdP: end the matching sessions in this organization.
+  const p = result.profile;
+  const ended = await db.update(schema.sessions).set({ revokedAt: new Date() })
+    .where(and(eq(schema.sessions.samlOrgId, orgId), eq(schema.sessions.samlNameId, p.nameID), isNull(schema.sessions.revokedAt),
+      p.sessionIndex ? eq(schema.sessions.samlSessionIndex, p.sessionIndex) : undefined))
+    .returning({ id: schema.sessions.id });
+  await audit({ orgId, action: "sso.single_logout", targetType: "org", targetId: orgId, meta: { nameId: p.nameID, sessions: ended.length } });
+  return { redirect: await saml.getLogoutResponseUrlAsync(p, result.relayState ?? "", {}, true), ended: ended.length };
 }
 
 /** Maintenance: drop expired requests and assertion IDs. */

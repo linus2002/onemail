@@ -12,7 +12,7 @@
  * - active = false (PUT / PATCH) or DELETE suspends the person and ends their sessions; nothing is deleted.
  *   active = true restores them. The super admin can't be suspended through SCIM.
  * - Email addresses aren't changed through SCIM (they are the mailbox address).
- * Groups aren't provisioned (ResourceTypes lists only User).
+ * Groups: see scim-groups.ts.
  */
 import { and, asc, eq, ilike, isNull, sql } from "drizzle-orm";
 import { NextResponse } from "next/server";
@@ -255,5 +255,6 @@ export function serviceProviderConfig() {
 }
 
 export function resourceTypes() {
-  return { schemas: [LIST_SCHEMA], totalResults: 1, Resources: [{ schemas: ["urn:ietf:params:scim:schemas:core:2.0:ResourceType"], id: "User", name: "User", endpoint: "/Users", schema: USER_SCHEMA }] };
+  const rt = (id: string, endpoint: string, schema: string) => ({ schemas: ["urn:ietf:params:scim:schemas:core:2.0:ResourceType"], id, name: id, endpoint, schema });
+  return { schemas: [LIST_SCHEMA], totalResults: 2, Resources: [rt("User", "/Users", USER_SCHEMA), rt("Group", "/Groups", "urn:ietf:params:scim:schemas:core:2.0:Group")] };
 }

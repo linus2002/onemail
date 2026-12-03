@@ -9,12 +9,13 @@ const I = { size: 16, strokeWidth: 1.6 } as const;
 const errText = (e: unknown) => (e instanceof ApiError ? e.message : String(e));
 type Attrs = { id: string; email: string; name: string; firstName: string; lastName: string };
 type Item = { email: string; name?: string; reason?: string };
-interface Report { dryRun: boolean; directoryUsers: number; created: Item[]; linked: Item[]; updated: Item[]; suspended: Item[]; restored: Item[]; skipped: Item[]; removalSkipped: string | null; counts: Record<string, number> }
+interface Report { dryRun: boolean; directoryUsers: number; created: Item[]; linked: Item[]; updated: Item[]; suspended: Item[]; restored: Item[]; skipped: Item[]; removalSkipped: string | null; counts: Record<string, number>;
+  groups?: { directoryGroups: number; created: Item[]; changed: Item[]; removed: Item[]; skipped: string | null } }
 interface Config {
-  enabled: boolean; url: string; startTls: boolean; bindDn: string; baseDn: string; userFilter: string; attributes: Attrs; groupDn: string | null;
+  enabled: boolean; url: string; startTls: boolean; bindDn: string; baseDn: string; userFilter: string; attributes: Attrs; groupDn: string | null; syncGroups?: boolean; groupFilter?: string | null;
   createUsers: boolean; linkExisting: boolean; onRemoved: "suspend" | "ignore"; intervalHours: number; lastRunAt: string | null; lastStatus: string | null; lastError: string | null; lastReport: Report | null;
 }
-interface Overview { config: Config | null; managedUsers: number; presets: Record<"ad" | "openldap", { userFilter: string; attributes: Attrs }> }
+interface Overview { config: Config | null; managedUsers: number; presets: Record<"ad" | "openldap", { userFilter: string; groupFilter: string; attributes: Attrs }> }
 
 const LABELS: [keyof Report["counts"], string][] = [["created", "New accounts"], ["linked", "Linked to existing accounts"], ["updated", "Names updated"], ["suspended", "Suspended"], ["restored", "Restored"], ["skipped", "Skipped"]];
 
@@ -24,6 +25,12 @@ function ReportView({ r }: { r: Report }) {
       <strong>{r.dryRun ? "Preview: nothing has been changed yet" : "Last sync"} · {r.directoryUsers} people in the directory</strong>
       {r.removalSkipped && <div className="error" style={{ fontSize: 12 }}>{r.removalSkipped}</div>}
       <div className="tiles">{LABELS.map(([k, l]) => <div key={k} className="stat-tile"><span className="muted">{l}</span><span className="v">{r.counts[k] ?? 0}</span></div>)}</div>
+      {r.groups && (
+        <div className="muted" style={{ fontSize: 12 }}>
+          Groups: {r.groups.directoryGroups} in the directory · {r.groups.created.length} created · {r.groups.changed.length} changed · {r.groups.removed.length} removed
+          {r.groups.skipped && <div className="error">{r.groups.skipped}</div>}
+        </div>
+      )}
       {LABELS.map(([k, l]) => {
         const list = r[k as "created"] as Item[];
         return list?.length ? (
@@ -51,6 +58,7 @@ export function DirectorySection() {
       setF({
         preset: c ? "custom" : "ad", bindPassword: "", enabled: c?.enabled ?? false, url: c?.url ?? "ldaps://", startTls: c?.startTls ?? false, bindDn: c?.bindDn ?? "", baseDn: c?.baseDn ?? "",
         userFilter: c?.userFilter ?? o.presets.ad.userFilter, attributes: (c?.attributes as Attrs) ?? o.presets.ad.attributes, groupDn: c?.groupDn ?? "",
+        syncGroups: c?.syncGroups ?? false, groupFilter: c?.groupFilter ?? "",
         createUsers: c?.createUsers ?? true, linkExisting: c?.linkExisting ?? true, onRemoved: c?.onRemoved ?? "suspend", intervalHours: c?.intervalHours ?? 6,
       });
     }, (e) => toast({ text: errText(e) }));
@@ -60,7 +68,7 @@ export function DirectorySection() {
   const c = d.config;
   const act = async (key: string, fn: () => Promise<unknown>, ok?: string) => { setBusy(key); try { await fn(); if (ok) toast({ text: ok }); } catch (e) { toast({ text: errText(e) }); } finally { setBusy(null); } };
   const save = (enabled = f.enabled) => act("save", async () => {
-    const body = { ...f, enabled, groupDn: f.groupDn || null, bindPassword: f.bindPassword || undefined };
+    const body = { ...f, enabled, groupDn: f.groupDn || null, groupFilter: f.groupFilter || null, bindPassword: f.bindPassword || undefined };
     await api("admin/directory", { method: "PUT", body });
     setF({ ...f, bindPassword: "", enabled });
     load();
@@ -88,6 +96,9 @@ export function DirectorySection() {
         </div>
         <label className="muted">Search under (base DN)<input className="input" value={f.baseDn} onChange={(e) => set("baseDn", e.target.value)} placeholder="OU=Staff,DC=example,DC=com" /></label>
         <label className="muted">Only members of this group (optional DN)<input className="input" value={f.groupDn ?? ""} onChange={(e) => set("groupDn", e.target.value)} placeholder="CN=Mail users,OU=Groups,DC=example,DC=com" /></label>
+        <label className="row" style={{ display: "flex" }}><input type="checkbox" className="check" checked={Boolean(f.syncGroups)} onChange={(e) => set("syncGroups", e.target.checked)} />Also sync groups: directory groups become Relaymail groups with the synced people as members</label>
+        {f.syncGroups && <label className="muted">Groups to sync (LDAP filter, optional)<input className="input" value={f.groupFilter ?? ""} onChange={(e) => set("groupFilter", e.target.value)} placeholder={d.presets.ad.groupFilter} />
+          <span style={{ fontSize: 11.5 }}>Empty uses (objectClass=group) for Active Directory, groupOfNames / groupOfUniqueNames for OpenLDAP. Groups keep the directory&apos;s mail address when it&apos;s on your domain, otherwise one is made from the name.</span></label>}
         <details open={f.preset === "custom"}>
           <summary className="muted">User filter and attributes</summary>
           <div style={{ display: "grid", gap: 8, marginTop: 8 }}>
@@ -162,7 +173,7 @@ function ScimSection() {
       <h3 style={{ margin: 0 }}>User provisioning (SCIM)</h3>
       <p className="muted" style={{ margin: 0 }}>
         Let Okta, Microsoft Entra ID, OneLogin or another identity provider create, update and suspend people here automatically.
-        People it creates get a mailbox on your domain and sign in with single sign-on. Deactivating someone suspends them (their mail is kept). Groups aren&apos;t provisioned.
+        People it creates get a mailbox on your domain and sign in with single sign-on. Deactivating someone suspends them (their mail is kept). Groups you push become Relaymail groups with their members, and stay in step.
       </p>
       <div className="row" style={{ flexWrap: "wrap" }}>
         <span className="muted">SCIM base URL</span><code style={{ userSelect: "all" }}>{baseUrl}</code>

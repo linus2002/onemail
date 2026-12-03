@@ -31,7 +31,7 @@ import { registerSharedRoutes } from "./shared";
 import { registerEdiscoveryRoutes } from "./ediscovery";
 import { assertPasswordAllowed, securityForOrg } from "../auth/security-policy";
 import { adminResetLink, adoptInvitationEmail } from "../auth/recovery";
-import { accessFor, assertAllowed, assertCustomRoleTarget, registerRoleRoutes, ruleFor } from "./roles";
+import { accessFor, assertAllowed, assertCustomRoleTarget, registerRoleRoutes, ruleFor, scopedUserIds } from "./roles";
 import { previewImport, runImport } from "./user-import";
 import { exportUsers } from "./user-export";
 import { cancelDkimRotation, dkimState, generateDkim, recordsFor, verifyDomain } from "./domain-dns";
@@ -48,7 +48,7 @@ export async function adminContext(userId: string) {
   if (!m) throw new AppError("forbidden", "Administrator privileges are required");
   const access = await accessFor(m);
   if (!access.permissions.size) throw new AppError("forbidden", "Administrator privileges are required");
-  return { orgId: m.orgId, role: m.role as Role, userId, full: access.full, permissions: access.permissions, customRoleName: access.customRoleName };
+  return { orgId: m.orgId, role: m.role as Role, userId, full: access.full, permissions: access.permissions, readOnly: access.readOnly, scope: access.scope, customRoleName: access.customRoleName };
 }
 export type AdminCtx = Awaited<ReturnType<typeof adminContext>>;
 
@@ -205,7 +205,7 @@ export function registerAdminRoutes(baseRoute: RouteRegistrar) {
   // Every admin/* route passes the permission table first (fails closed: unknown routes need the super admin).
   const route: RouteRegistrar = (method, pattern, handler, opts) => baseRoute(method, pattern, !pattern.startsWith("admin/") ? handler : async (c) => {
     const ctx = await adminContext(c.user.userId);
-    assertAllowed(ctx, ruleFor(method, pattern));
+    assertAllowed(ctx, ruleFor(method, pattern), method);
     await assertCustomRoleTarget(ctx, method, pattern, c.params, c.body);
     return handler(c);
   }, opts);
@@ -263,7 +263,9 @@ export function registerAdminRoutes(baseRoute: RouteRegistrar) {
       left join lateral (select b.* from mailbox_access a join mailboxes b on b.id = a.mailbox_id where a.user_id = u.id and a.permission = 'owner' order by b.created_at limit 1) mb on true
       where m.org_id = ${ctx.orgId}
       order by (u.status = 'deleted'), lower(u.display_name)`);
-    return rows.rows.map((r) => ({
+    // A scoped admin role sees only the people it covers.
+    const inScope = await scopedUserIds(ctx);
+    return rows.rows.filter((r) => !inScope || inScope.has(r.id as string)).map((r) => ({
       id: r.id, email: r.email, displayName: r.display_name, role: r.role, customRoleId: r.custom_role_id ?? null, customRoleName: r.custom_role_name ?? null, status: r.user_status === "deleted" ? "deleted" : r.status, mfa: r.mfa,
       createdAt: r.created_at, lastLogin: r.last_login, mailboxId: r.mailbox_id, usedBytes: Number(r.used_bytes ?? 0), quotaBytes: Number(r.quota_bytes ?? 0), isSelf: r.id === ctx.userId,
       aliases: (r.aliases as string[] | null) ?? [], recovery: Boolean(r.recovery), forwarding: Boolean(r.forwarding), directory: Boolean(r.directory_managed),
@@ -301,7 +303,9 @@ export function registerAdminRoutes(baseRoute: RouteRegistrar) {
     const ctx = await adminContext(user.userId);
     const rows = await db().select().from(schema.authTokens)
       .where(and(eq(schema.authTokens.orgId, ctx.orgId), eq(schema.authTokens.kind, "org_invite"), isNull(schema.authTokens.usedAt))).orderBy(desc(schema.authTokens.createdAt)).limit(200);
-    return rows.map((r) => { const m = r.meta as InviteMeta; return { id: r.id, address: r.email, displayName: m.displayName, role: m.role, notifyEmail: m.notifyEmail ?? null, createdAt: r.createdAt, expiresAt: r.expiresAt, expired: r.expiresAt < new Date() }; });
+    // A scoped admin role sees invitations on its own domains only.
+    const scopeDomains = ctx.scope ? new Set((await db().select({ name: schema.domains.name }).from(schema.domains).where(inArray(schema.domains.id, ctx.scope.domainIds.length ? ctx.scope.domainIds : ["00000000-0000-0000-0000-000000000000"]))).map((d) => d.name.toLowerCase())) : null;
+    return rows.filter((r) => !scopeDomains || scopeDomains.has(r.email.split("@")[1]?.toLowerCase() ?? "")).map((r) => { const m = r.meta as InviteMeta; return { id: r.id, address: r.email, displayName: m.displayName, role: m.role, notifyEmail: m.notifyEmail ?? null, createdAt: r.createdAt, expiresAt: r.expiresAt, expired: r.expiresAt < new Date() }; });
   });
   route("POST", "admin/invitations", async ({ user, body }) => createInvitation(await adminContext(user.userId), inviteSchema.parse(body)));
   route("POST", "admin/invitations/:id/resend", async ({ user, params }) => {

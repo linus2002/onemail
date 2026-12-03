@@ -30,7 +30,25 @@ export type Box = {
   path: string; mailboxId: string; folderId: string | null; kind: string | null; specialUse: string | null;
   readOnly: boolean; canSend: boolean; subscribed: boolean; hasChildren: boolean; uidValidity: number; uidNext: number;
 };
-export type Snap = { uid: number; id: string; seen: boolean; answered: boolean; flagged: boolean; deleted: boolean };
+export type Snap = { uid: number; id: string; seen: boolean; answered: boolean; flagged: boolean; deleted: boolean; forwarded: boolean; keywords: string[]; modseq: number };
+
+// ---------------------------------------------------------------- tags as IMAP keywords
+/**
+ * Relaymail tags are IMAP keywords (RFC 3501 flag-keyword): spaces become "_", other characters that
+ * can't be in an atom are dropped, and non-ASCII names use modified UTF-7 (as Thunderbird does).
+ * "$Forwarded" is the forwarded state. Other "$" keywords mail apps use for their own bookkeeping
+ * ($MDNSent, $Junk, $NotJunk, $label1…) are accepted but not stored, so they don't become tags.
+ */
+export function keywordOf(tagName: string): string {
+  return encodeMUtf7(tagName.trim().replace(/\s+/g, "_")).replace(/[(){%*"\\\]\x00-\x1f\x7f]/g, "") || "tag";
+}
+export function tagNameOf(keyword: string): string {
+  let name = keyword;
+  try { name = decodeMUtf7(keyword); } catch { /* not modified UTF-7: use as is */ }
+  return name.replace(/_/g, " ").trim().slice(0, 25) || "Tag";
+}
+const keywordsSql = sql<string[]>`coalesce((select array_agg(t.name order by t.name) from message_tags mt join tags t on t.id = mt.tag_id where mt.message_id = "messages"."id"), '{}')`; // qualified: a bare "id" would mean tags.id in here
+const toKeywords = (names: string[] | null) => (names ?? []).map(keywordOf);
 
 /** All folders the person can see, as IMAP paths (already modified-UTF-7 encoded). */
 export async function listBoxes(userId: string): Promise<Box[]> {
@@ -82,24 +100,30 @@ export async function refreshBox(box: Box): Promise<Box> {
 }
 
 export async function snapshot(folderId: string): Promise<Snap[]> {
-  const rows = await getDb().select({ uid: M.imapUid, id: M.id, seen: M.isRead, answered: M.isAnswered, flag: M.flag, deleted: M.imapDeleted })
+  const rows = await getDb().select({ uid: M.imapUid, id: M.id, seen: M.isRead, answered: M.isAnswered, flag: M.flag, deleted: M.imapDeleted, forwarded: M.isForwarded, tags: keywordsSql, modseq: M.imapModseq })
     .from(M).where(and(eq(M.folderId, folderId), sql`${M.imapUid} is not null`)).orderBy(asc(M.imapUid));
-  return rows.map((r) => ({ uid: r.uid!, id: r.id, seen: r.seen, answered: r.answered, flagged: r.flag !== "none", deleted: r.deleted }));
+  return rows.map((r) => ({ uid: r.uid!, id: r.id, seen: r.seen, answered: r.answered, flagged: r.flag !== "none", deleted: r.deleted, forwarded: r.forwarded, keywords: toKeywords(r.tags), modseq: Number(r.modseq) }));
+}
+
+/** CONDSTORE: the folder's HIGHESTMODSEQ (latest change to a message in it, or a message leaving it). */
+export async function highestModseq(folderId: string): Promise<number> {
+  const { rows } = await getDb().execute(sql`select greatest(coalesce((select max(imap_modseq) from messages where folder_id = ${folderId}), 0), f.modseq_floor, 1)::bigint as h from folders f where f.id = ${folderId}`);
+  return Number((rows[0] as { h: string | number } | undefined)?.h ?? 1);
 }
 
 export async function status(box: Box) {
   if (!box.folderId) throw new AppError("invalid_input", "That folder can't be selected");
   const [r] = await getDb().select({ n: sql<number>`count(*)::int`, unseen: sql<number>`count(*) filter (where not ${M.isRead})::int` }).from(M).where(eq(M.folderId, box.folderId));
   const fresh = await refreshBox(box);
-  return { messages: r?.n ?? 0, unseen: r?.unseen ?? 0, uidNext: fresh.uidNext, uidValidity: fresh.uidValidity };
+  return { messages: r?.n ?? 0, unseen: r?.unseen ?? 0, uidNext: fresh.uidNext, uidValidity: fresh.uidValidity, highestModseq: await highestModseq(box.folderId) };
 }
 
-export type MsgRow = { id: string; uid: number; mailboxId: string; rawBlobKey: string | null; sizeBytes: number; receivedAt: Date; seen: boolean; answered: boolean; flagged: boolean; deleted: boolean };
+export type MsgRow = { id: string; uid: number; mailboxId: string; rawBlobKey: string | null; sizeBytes: number; receivedAt: Date; seen: boolean; answered: boolean; flagged: boolean; deleted: boolean; forwarded: boolean; keywords: string[]; modseq: number };
 export async function messageRows(folderId: string, uids: number[]): Promise<MsgRow[]> {
   if (!uids.length) return [];
-  const rows = await getDb().select({ id: M.id, uid: M.imapUid, mailboxId: M.mailboxId, rawBlobKey: M.rawBlobKey, sizeBytes: M.sizeBytes, receivedAt: M.receivedAt, seen: M.isRead, answered: M.isAnswered, flag: M.flag, deleted: M.imapDeleted })
+  const rows = await getDb().select({ id: M.id, uid: M.imapUid, mailboxId: M.mailboxId, rawBlobKey: M.rawBlobKey, sizeBytes: M.sizeBytes, receivedAt: M.receivedAt, seen: M.isRead, answered: M.isAnswered, flag: M.flag, deleted: M.imapDeleted, forwarded: M.isForwarded, tags: keywordsSql, modseq: M.imapModseq })
     .from(M).where(and(eq(M.folderId, folderId), inArray(M.imapUid, uids))).orderBy(asc(M.imapUid));
-  return rows.map((r) => ({ ...r, uid: r.uid!, flagged: r.flag !== "none" }));
+  return rows.map(({ tags, ...r }) => ({ ...r, uid: r.uid!, flagged: r.flag !== "none", keywords: toKeywords(tags), modseq: Number(r.modseq) }));
 }
 
 /** The message as RFC 5322 bytes. Drafts written in the web app have no stored copy, so one is built. */
@@ -125,6 +149,8 @@ export async function storeFlags(box: Box, uids: number[], mode: "add" | "remove
     else if (has(f)) (set as Record<string, unknown>)[col] = mode === "add";
   };
   apply("\\Seen", "isRead"); apply("\\Answered", "isAnswered"); apply("\\Deleted", "imapDeleted");
+  if (mode === "set") set.isForwarded = has("$Forwarded");
+  else if (has("$Forwarded")) set.isForwarded = mode === "add";
   if (mode === "set" || has("\\Flagged")) set.flag = (mode === "remove" ? false : has("\\Flagged")) ? "important" : "none";
   const where = and(eq(M.folderId, box.folderId!), inArray(M.imapUid, uids));
   if (set.flag === "important") {
@@ -133,7 +159,53 @@ export async function storeFlags(box: Box, uids: number[], mode: "add" | "remove
     if (Object.keys(rest).length) await getDb().update(M).set(rest).where(where);
     await getDb().update(M).set({ flag: "important" }).where(and(where, eq(M.flag, "none")));
   } else if (Object.keys(set).length) await getDb().update(M).set(set).where(where);
+  await storeKeywords(box, uids, mode, flags.filter((f) => !f.startsWith("\\") && !f.startsWith("$")));
   await publish({ type: "mail.changed", mailboxId: box.mailboxId });
+}
+
+const TAG_COLOURS = ["#2563eb", "#16a34a", "#d4a106", "#e8710a", "#d92d20", "#9334e6", "#0891b2", "#4b5563"];
+
+/** The keywords' tags (made when missing, except when removing) as ids, by lower-case keyword. */
+async function tagIdsFor(mailboxId: string, keywords: string[], create: boolean): Promise<string[]> {
+  const db = getDb();
+  const tags = await db.select({ id: schema.tags.id, name: schema.tags.name }).from(schema.tags).where(eq(schema.tags.mailboxId, mailboxId));
+  const byKeyword = new Map(tags.map((t) => [keywordOf(t.name).toLowerCase(), t.id]));
+  const ids: string[] = [];
+  let created = false;
+  for (const k of [...new Set(keywords.map((x) => x.toLowerCase()))]) {
+    let id = byKeyword.get(k);
+    if (!id && create && tags.length + ids.length < 500) {
+      const original = keywords.find((x) => x.toLowerCase() === k)!;
+      const [row] = await db.insert(schema.tags).values({ mailboxId, name: tagNameOf(original), color: TAG_COLOURS[(tags.length + ids.length) % TAG_COLOURS.length]! })
+        .onConflictDoNothing().returning({ id: schema.tags.id });
+      id = row?.id ?? (await db.select({ id: schema.tags.id }).from(schema.tags).where(and(eq(schema.tags.mailboxId, mailboxId), sql`lower(${schema.tags.name}) = lower(${tagNameOf(original)})`)))[0]?.id;
+      created = created || Boolean(row);
+    }
+    if (id) ids.push(id);
+  }
+  if (created) await publish({ type: "folders.changed", mailboxId });
+  return ids;
+}
+
+async function storeKeywords(box: Box, uids: number[], mode: "add" | "remove" | "set", keywords: string[]) {
+  if (mode !== "set" && !keywords.length) return;
+  const db = getDb();
+  const msgIds = (await db.select({ id: M.id }).from(M).where(and(eq(M.folderId, box.folderId!), inArray(M.imapUid, uids)))).map((r) => r.id);
+  if (!msgIds.length) return;
+  const tagIds = await tagIdsFor(box.mailboxId, keywords, mode !== "remove");
+  const MT = schema.messageTags;
+  if (mode === "remove") {
+    if (tagIds.length) await db.delete(MT).where(and(inArray(MT.messageId, msgIds), inArray(MT.tagId, tagIds)));
+    return;
+  }
+  if (mode === "set") await db.delete(MT).where(and(inArray(MT.messageId, msgIds), tagIds.length ? sql`${MT.tagId} not in (${sql.join(tagIds.map((t) => sql`${t}`), sql`, `)})` : sql`true`));
+  if (tagIds.length) await db.insert(MT).values(msgIds.flatMap((messageId) => tagIds.map((tagId) => ({ messageId, tagId })))).onConflictDoNothing();
+}
+
+/** Every tag of the mailbox as a keyword (for the FLAGS / PERMANENTFLAGS lists). */
+export async function mailboxKeywords(mailboxId: string): Promise<string[]> {
+  const tags = await getDb().select({ name: schema.tags.name }).from(schema.tags).where(eq(schema.tags.mailboxId, mailboxId));
+  return [...new Set(tags.map((t) => keywordOf(t.name)))].sort();
 }
 
 // ---------------------------------------------------------------- copy / move / expunge
@@ -295,6 +367,8 @@ export async function setSubscribed(box: Box, subscribed: boolean) {
 export type Crit =
   | { k: "all" } | { k: "none" } | { k: "uids"; uids: number[] }
   | { k: "flag"; flag: "seen" | "answered" | "flagged" | "deleted" | "draft"; not: boolean }
+  | { k: "keyword"; keyword: string; not: boolean }
+  | { k: "modseq"; n: number }
   | { k: "text"; field: "from" | "to" | "cc" | "bcc" | "subject" | "body" | "text"; value: string }
   | { k: "header"; name: string; value: string }
   | { k: "date"; which: "internal" | "sent"; op: "before" | "on" | "since"; date: Date }
@@ -309,6 +383,17 @@ function toSql(c: Crit, kind: string | null): SQL {
     case "uids": return c.uids.length ? inArray(M.imapUid, c.uids) : sql`false`;
     case "flag": {
       const base = c.flag === "seen" ? sql`${M.isRead}` : c.flag === "answered" ? sql`${M.isAnswered}` : c.flag === "flagged" ? sql`${M.flag} <> 'none'` : c.flag === "deleted" ? sql`${M.imapDeleted}` : kind === "drafts" ? sql`true` : sql`false`;
+      return c.not ? sql`not (${base})` : base;
+    }
+    case "modseq": return sql`${M.imapModseq} >= ${c.n}`;
+    case "keyword": {
+      let base: SQL;
+      if (c.keyword.toLowerCase() === "$forwarded") base = sql`${M.isForwarded}`;
+      else if (c.keyword.startsWith("$")) base = sql`false`;
+      else {
+        const name = tagNameOf(c.keyword).toLowerCase();
+        base = sql`exists (select 1 from message_tags mt join tags t on t.id = mt.tag_id where mt.message_id = "messages"."id" and (lower(t.name) = ${name} or lower(t.name) = ${c.keyword.toLowerCase()}))`;
+      }
       return c.not ? sql`not (${base})` : base;
     }
     case "text": {
@@ -336,9 +421,14 @@ function toSql(c: Crit, kind: string | null): SQL {
 }
 
 export async function searchUids(box: Box, crit: Crit): Promise<number[]> {
-  if (!box.folderId) return [];
-  const rows = await getDb().select({ uid: M.imapUid }).from(M).where(and(eq(M.folderId, box.folderId), sql`${M.imapUid} is not null`, toSql(crit, box.kind))).orderBy(asc(M.imapUid));
-  return rows.map((r) => r.uid!);
+  return (await searchWithModseq(box, crit)).uids;
+}
+
+/** Matching UIDs, and the highest mod-sequence among them (for SEARCH MODSEQ). */
+export async function searchWithModseq(box: Box, crit: Crit): Promise<{ uids: number[]; maxModseq: number }> {
+  if (!box.folderId) return { uids: [], maxModseq: 0 };
+  const rows = await getDb().select({ uid: M.imapUid, modseq: M.imapModseq }).from(M).where(and(eq(M.folderId, box.folderId), sql`${M.imapUid} is not null`, toSql(crit, box.kind))).orderBy(asc(M.imapUid));
+  return { uids: rows.map((r) => r.uid!), maxModseq: rows.reduce((n, r) => Math.max(n, Number(r.modseq)), 0) };
 }
 
 /** POP: the Inbox of the person's own mailbox. */

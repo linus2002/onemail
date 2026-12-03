@@ -41,6 +41,7 @@ import * as pstImport from "../mail/pst-import";
 import * as passkeyLogin from "../auth/passkey-login";
 import * as largeFiles from "../mail/large-files";
 import * as scim from "../directory/scim";
+import * as scimGroups from "../directory/scim-groups";
 import { orgLogo, publicBranding } from "../admin/branding";
 import { toVcf } from "../apps/formats";
 import * as assignment from "../mail/assignment";
@@ -131,8 +132,10 @@ route("POST", "auth/mfa/passkey", async ({ req, body }) => {
 // Signing out of one account switches to the next account signed in on this browser, if any.
 route("POST", "auth/logout", async ({ req }) => {
   const res = NextResponse.json({ ok: true });
+  // A single sign-on session with single logout set up: also sign out at the identity provider.
+  const idpLogout = await (await import("../sso/saml")).samlLogoutUrl(req.cookies.get(SESSION_COOKIE)?.value).catch(() => null);
   const { next } = await accounts.signOutActive(req, res);
-  return withBody(res, { ok: true, next });
+  return withBody(res, { ok: true, next, redirect: idpLogout });
 }, { public: true });
 
 // ---------------------------------------------------------------- account switching (see auth/accounts.ts)
@@ -349,7 +352,12 @@ scimRoute("GET", "Users/:id", async (orgId, c) => scim.getUser(orgId, c.params.i
 scimRoute("PUT", "Users/:id", async (orgId, c, body) => scim.replaceUser(orgId, c.params.id!, body));
 scimRoute("PATCH", "Users/:id", async (orgId, c, body) => scim.patchUser(orgId, c.params.id!, body));
 scimRoute("DELETE", "Users/:id", async (orgId, c) => { await scim.deleteUser(orgId, c.params.id!); return null; }, 204);
-scimRoute("GET", "Groups", async () => ({ schemas: ["urn:ietf:params:scim:api:messages:2.0:ListResponse"], totalResults: 0, startIndex: 1, itemsPerPage: 0, Resources: [] }));
+scimRoute("GET", "Groups", async (orgId, c) => scimGroups.listGroups(orgId, c.query));
+scimRoute("POST", "Groups", async (orgId, _c, body) => scimGroups.createGroup(orgId, body), 201);
+scimRoute("GET", "Groups/:id", async (orgId, c) => scimGroups.getGroup(orgId, c.params.id!));
+scimRoute("PUT", "Groups/:id", async (orgId, c, body) => scimGroups.replaceGroup(orgId, c.params.id!, body));
+scimRoute("PATCH", "Groups/:id", async (orgId, c, body) => scimGroups.patchGroup(orgId, c.params.id!, body));
+scimRoute("DELETE", "Groups/:id", async (orgId, c) => { await scimGroups.deleteGroup(orgId, c.params.id!); return null; }, 204);
 
 // ---------------------------------------------------------------- large attachments (mail/large-files.ts)
 route("GET", "mailboxes/:mb/large-files", async (c) => largeFiles.listLargeFiles(await mb(c, "send")));

@@ -386,6 +386,34 @@
       "when": 1796280869574,
       "tag": "0054_ediscovery_zip",
       "breakpoints": true
+    },
+    {
+      "idx": 55,
+      "version": "7",
+      "when": 1796282362704,
+      "tag": "0055_group_provisioning",
+      "breakpoints": true
+    },
+    {
+      "idx": 56,
+      "version": "7",
+      "when": 1796282752317,
+      "tag": "0056_saml_slo",
+      "breakpoints": true
+    },
+    {
+      "idx": 57,
+      "version": "7",
+      "when": 1796283431515,
+      "tag": "0057_imap_condstore",
+      "breakpoints": true
+    },
+    {
+      "idx": 58,
+      "version": "7",
+      "when": 1796283806714,
+      "tag": "0058_scoped_roles",
+      "breakpoints": true
     }
   ]
 }

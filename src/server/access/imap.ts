@@ -125,6 +125,8 @@ const flagList = (s: store.Snap | store.MsgRow, kind: string | null) => {
   if (s.flagged) f.push("\\Flagged");
   if (s.deleted) f.push("\\Deleted");
   if (kind === "drafts") f.push("\\Draft");
+  if (s.forwarded) f.push("$Forwarded");
+  f.push(...s.keywords);
   return `(${f.join(" ")})`;
 };
 
@@ -142,6 +144,8 @@ class Session {
   private timer: ReturnType<typeof setTimeout> | undefined;
   private secure: boolean;
   private closed = false;
+  /** CONDSTORE turned on for this connection (ENABLE, SELECT (CONDSTORE), or a CONDSTORE command): FETCH responses then carry MODSEQ. */
+  private condstore = false;
 
   constructor(private socket: net.Socket | tls.TLSSocket, private opts: ImapOptions) {
     this.secure = Boolean(opts.implicitTls);
@@ -153,7 +157,7 @@ class Session {
   }
 
   private caps() {
-    const c = ["IMAP4rev1", "LITERAL+", "SASL-IR", "IDLE", "MOVE", "UIDPLUS", "SPECIAL-USE", "NAMESPACE", "ID", "UNSELECT", "CHILDREN"];
+    const c = ["IMAP4rev1", "LITERAL+", "SASL-IR", "IDLE", "MOVE", "UIDPLUS", "SPECIAL-USE", "NAMESPACE", "ID", "UNSELECT", "CHILDREN", "ENABLE", "CONDSTORE"];
     if (!this.secure && this.opts.tls) c.push("STARTTLS");
     if (this.secure || this.opts.allowPlaintext) c.push("AUTH=PLAIN"); else c.push("LOGINDISABLED");
     return c.join(" ");
@@ -259,7 +263,12 @@ class Session {
       case "NOOP": case "CHECK": if (this.sel) await this.sync(); this.write(`${tag} OK Done\r\n`); return;
       case "LOGOUT": this.write(`* BYE Logging out\r\n${tag} OK Done\r\n`); this.socket.end(); return;
       case "ID": this.write(`* ID ("name" "Relaymail")\r\n${tag} OK Done\r\n`); return;
-      case "ENABLE": this.write(`* ENABLED\r\n${tag} OK Done\r\n`); return;
+      case "ENABLE": {
+        const on = a.map((x) => tv(x).toUpperCase()).filter((x) => x === "CONDSTORE");
+        if (on.length) this.condstore = true;
+        this.write(`* ENABLED${on.length ? " CONDSTORE" : ""}\r\n${tag} OK Done\r\n`);
+        return;
+      }
       case "STARTTLS": {
         if (this.secure || !this.opts.tls) throw new ParseError("STARTTLS isn't available");
         this.write(`${tag} OK Begin TLS negotiation\r\n`);
@@ -295,11 +304,14 @@ class Session {
         const box = await this.box(tv(a[0]));
         const s = await store.status(box);
         const want = a[1]?.t === "list" ? a[1].v.map((x) => tv(x).toUpperCase()) : [];
-        const items = want.map((w) => (w === "MESSAGES" ? `MESSAGES ${s.messages}` : w === "UNSEEN" ? `UNSEEN ${s.unseen}` : w === "UIDNEXT" ? `UIDNEXT ${s.uidNext}` : w === "UIDVALIDITY" ? `UIDVALIDITY ${s.uidValidity}` : w === "RECENT" ? "RECENT 0" : "")).filter(Boolean);
+        const items = want.map((w) => (w === "MESSAGES" ? `MESSAGES ${s.messages}` : w === "UNSEEN" ? `UNSEEN ${s.unseen}` : w === "UIDNEXT" ? `UIDNEXT ${s.uidNext}` : w === "UIDVALIDITY" ? `UIDVALIDITY ${s.uidValidity}` : w === "RECENT" ? "RECENT 0" : w === "HIGHESTMODSEQ" ? `HIGHESTMODSEQ ${s.highestModseq}` : "")).filter(Boolean);
         this.write(joinParts(["* STATUS ", istr(box.path), ` (${items.join(" ")})\r\n${tag} OK Done\r\n`]));
         return;
       }
-      case "SELECT": case "EXAMINE": return this.select(tag, cmd === "EXAMINE", tv(a[0]));
+      case "SELECT": case "EXAMINE": {
+        if (a[1]?.t === "list" && a[1].v.some((x) => tv(x).toUpperCase() === "CONDSTORE")) this.condstore = true;
+        return this.select(tag, cmd === "EXAMINE", tv(a[0]));
+      }
       case "CREATE": await store.createFolder(userId, tv(a[0])); this.write(`${tag} OK Created\r\n`); return;
       case "DELETE": await store.deleteFolder(userId, await this.box(tv(a[0]))); this.write(`${tag} OK Deleted\r\n`); return;
       case "RENAME": await store.renameFolder(userId, await this.box(tv(a[0])), tv(a[1])); this.write(`${tag} OK Renamed\r\n`); return;
@@ -365,12 +377,15 @@ class Session {
     const readOnly = examine || box.readOnly;
     this.sel = { box: fresh, readOnly, snap };
     const firstUnseen = snap.findIndex((s) => !s.seen);
+    // Tags are keywords; new keywords become new tags (\*).
+    const keywords = (await store.mailboxKeywords(box.mailboxId)).join(" ");
     this.write([
-      "* FLAGS (\\Answered \\Flagged \\Deleted \\Seen \\Draft)",
-      `* OK [PERMANENTFLAGS (${readOnly ? "" : "\\Answered \\Flagged \\Deleted \\Seen"})] Flags permitted`,
+      `* FLAGS (\\Answered \\Flagged \\Deleted \\Seen \\Draft $Forwarded${keywords ? ` ${keywords}` : ""})`,
+      `* OK [PERMANENTFLAGS (${readOnly ? "" : `\\Answered \\Flagged \\Deleted \\Seen $Forwarded${keywords ? ` ${keywords}` : ""} \\*`})] Flags permitted`,
       `* ${snap.length} EXISTS`, "* 0 RECENT",
       ...(firstUnseen >= 0 ? [`* OK [UNSEEN ${firstUnseen + 1}] First unseen`] : []),
       `* OK [UIDVALIDITY ${fresh.uidValidity}] UIDs valid`, `* OK [UIDNEXT ${fresh.uidNext}] Predicted next UID`,
+      `* OK [HIGHESTMODSEQ ${await store.highestModseq(box.folderId)}] Highest`,
       `${tag} OK [${readOnly ? "READ-ONLY" : "READ-WRITE"}] ${examine ? "EXAMINE" : "SELECT"} completed`,
     ].join("\r\n") + "\r\n");
   }
@@ -384,9 +399,9 @@ class Session {
     for (let i = sel.snap.length - 1; i >= 0; i--) if (!nowByUid.has(sel.snap[i]!.uid)) { lines.push(`* ${i + 1} EXPUNGE`); sel.snap.splice(i, 1); }
     sel.snap.forEach((old, i) => {
       const cur = nowByUid.get(old.uid)!;
-      if (cur.seen !== old.seen || cur.answered !== old.answered || cur.flagged !== old.flagged || cur.deleted !== old.deleted) {
+      if (cur.modseq !== old.modseq || cur.seen !== old.seen || cur.answered !== old.answered || cur.flagged !== old.flagged || cur.deleted !== old.deleted || cur.forwarded !== old.forwarded || cur.keywords.join(" ") !== old.keywords.join(" ")) {
         sel.snap[i] = cur;
-        lines.push(`* ${i + 1} FETCH (UID ${cur.uid} FLAGS ${flagList(cur, sel.box.kind)})`);
+        lines.push(`* ${i + 1} FETCH (UID ${cur.uid} FLAGS ${flagList(cur, sel.box.kind)}${this.condstore ? ` MODSEQ (${cur.modseq})` : ""})`);
       }
     });
     const max = sel.snap.length ? sel.snap[sel.snap.length - 1]!.uid : 0;
@@ -410,15 +425,29 @@ class Session {
 
   // ---------------------------------------------------------------- FETCH
   private async fetch(tag: string, a: Tok[], byUid: boolean) {
-    const uids = this.uidsFor(tv(a[0]), byUid);
+    let uids = this.uidsFor(tv(a[0]), byUid);
     let items = a[1]?.t === "list" ? a[1].v.map(tv) : [tv(a[1])];
+    // CONDSTORE: FETCH … (CHANGEDSINCE n) returns only messages changed after n, with their MODSEQ.
+    let changedSince: number | null = null;
+    if (a[2]?.t === "list") {
+      const mods = a[2].v.map(tv);
+      const at = mods.findIndex((m) => m.toUpperCase() === "CHANGEDSINCE");
+      if (at < 0 || !/^\d+$/.test(mods[at + 1] ?? "")) throw new ParseError("Bad FETCH modifier");
+      changedSince = Number(mods[at + 1]);
+      this.condstore = true;
+      if (!items.some((x) => x.toUpperCase() === "MODSEQ")) items.push("MODSEQ");
+    }
+    if (items.some((x) => x.toUpperCase() === "MODSEQ")) this.condstore = true;
     const macro: Record<string, string[]> = { ALL: ["FLAGS", "INTERNALDATE", "RFC822.SIZE", "ENVELOPE"], FAST: ["FLAGS", "INTERNALDATE", "RFC822.SIZE"], FULL: ["FLAGS", "INTERNALDATE", "RFC822.SIZE", "ENVELOPE", "BODY"] };
     if (items.length === 1 && macro[items[0]!.toUpperCase()]) items = macro[items[0]!.toUpperCase()]!;
     if (byUid && !items.some((x) => x.toUpperCase() === "UID")) items.unshift("UID");
     const needsRaw = items.some((x) => /^(BODY|RFC822|ENVELOPE)/i.test(x) && x.toUpperCase() !== "RFC822.SIZE");
     const needsSize = items.some((x) => x.toUpperCase() === "RFC822.SIZE");
     const sel = this.sel!;
-    const rows = await store.messageRows(sel.box.folderId!, uids);
+    let rows = await store.messageRows(sel.box.folderId!, uids);
+    if (changedSince !== null) rows = rows.filter((r) => r.modseq > changedSince!);
+    // With CONDSTORE on, a response that carries FLAGS also carries MODSEQ.
+    if (this.condstore && items.some((x) => x.toUpperCase() === "FLAGS") && !items.some((x) => x.toUpperCase() === "MODSEQ")) items.push("MODSEQ");
     const markSeen: number[] = [];
     for (const row of rows) {
       const seq = this.seqOf(row.uid);
@@ -435,6 +464,7 @@ class Session {
         const up = item.toUpperCase();
         if (up === "UID") add(`UID ${row.uid}`);
         else if (up === "FLAGS") { flagsAt = parts.length; add(`FLAGS ${flagList(row, sel.box.kind)}`); }
+        else if (up === "MODSEQ") add(`MODSEQ (${row.modseq})`);
         else if (up === "INTERNALDATE") add(`INTERNALDATE "${imapDate(row.receivedAt)}"`);
         else if (up === "RFC822.SIZE") add(`RFC822.SIZE ${raw ? raw.length : row.sizeBytes}`);
         else if (up === "ENVELOPE") add("ENVELOPE ", ...envelope(tree()));
@@ -507,8 +537,8 @@ class Session {
       const date = (which: "internal" | "sent", op: "before" | "on" | "since"): store.Crit => ({ k: "date", which, op, date: parseDate(str()) });
       switch (k) {
         case "ALL": case "OLD": return { k: "all" };
-        case "RECENT": case "KEYWORD": if (k === "KEYWORD") next(); return { k: "none" };
-        case "UNKEYWORD": next(); return { k: "all" };
+        case "RECENT": return { k: "none" };
+        case "KEYWORD": case "UNKEYWORD": return { k: "keyword", keyword: str(), not: k === "UNKEYWORD" };
         case "NEW": case "UNSEEN": return { k: "flag", flag: "seen", not: true };
         case "SEEN": return { k: "flag", flag: "seen", not: false };
         case "ANSWERED": case "UNANSWERED": return { k: "flag", flag: "answered", not: k.startsWith("UN") };
@@ -525,6 +555,14 @@ class Session {
         case "NOT": return { k: "not", c: one() };
         case "OR": { const x = one(); return { k: "or", a: x, b: one() }; }
         case "UID": return { k: "uids", uids: byUidSet(str(), true) };
+        case "MODSEQ": {
+          // MODSEQ [entry-name entry-type] n: the optional entry (per-flag mod-sequences) is accepted and ignored.
+          let v = str();
+          if (!/^\d+$/.test(v)) { str(); v = str(); }
+          if (!/^\d+$/.test(v)) throw new ParseError("Bad MODSEQ");
+          this.condstore = true;
+          return { k: "modseq", n: Number(v) };
+        }
         default:
           if (/^[0-9*:,]+$/.test(k)) return { k: "uids", uids: byUidSet(k, false) };
           throw new ParseError(`Unknown search key ${k}`);
@@ -543,21 +581,39 @@ class Session {
     let toks = a;
     if (tv(toks[0]).toUpperCase() === "CHARSET") toks = toks.slice(2);
     const crit = this.parseSearch(toks.length ? toks : [{ t: "atom", v: "ALL" }], (s, uid) => this.uidsFor(s, uid));
-    const hits = new Set(await store.searchUids(this.sel!.box, crit));
+    const res = await store.searchWithModseq(this.sel!.box, crit);
+    const hits = new Set(res.uids);
     const out = this.sel!.snap.map((s, i) => (hits.has(s.uid) ? (byUid ? s.uid : i + 1) : 0)).filter(Boolean);
-    this.write(`* SEARCH${out.length ? " " + out.join(" ") : ""}\r\n${tag} OK SEARCH completed\r\n`);
+    // RFC 7162: a search with MODSEQ reports the highest mod-sequence of what it found.
+    const usedModseq = JSON.stringify(crit).includes('"k":"modseq"');
+    const tail = usedModseq && out.length ? ` (MODSEQ ${res.maxModseq})` : "";
+    this.write(`* SEARCH${out.length ? " " + out.join(" ") : ""}${tail}\r\n${tag} OK SEARCH completed\r\n`);
   }
 
   // ---------------------------------------------------------------- STORE / COPY / MOVE / EXPUNGE
   private async storeCmd(tag: string, a: Tok[], byUid: boolean) {
     const sel = this.sel!;
     if (sel.readOnly) throw new AppError("forbidden", "The folder is read-only");
-    const uids = this.uidsFor(tv(a[0]), byUid);
-    const what = tv(a[1]).toUpperCase();
+    let uids = this.uidsFor(tv(a[0]), byUid);
+    // CONDSTORE: STORE set (UNCHANGEDSINCE n) … changes only messages not changed since n; the rest are reported as MODIFIED.
+    let rest = a.slice(1);
+    let modified: number[] = [];
+    if (rest[0]?.t === "list") {
+      const mods = rest[0].v.map(tv);
+      const at = mods.findIndex((x) => x.toUpperCase() === "UNCHANGEDSINCE");
+      if (at < 0 || !/^\d+$/.test(mods[at + 1] ?? "")) throw new ParseError("Bad STORE modifier");
+      const limit = Number(mods[at + 1]);
+      this.condstore = true;
+      const now = new Map((await store.snapshot(sel.box.folderId!)).map((s) => [s.uid, s.modseq]));
+      modified = uids.filter((u) => (now.get(u) ?? 0) > limit);
+      uids = uids.filter((u) => !modified.includes(u));
+      rest = rest.slice(1);
+    }
+    const what = tv(rest[0]).toUpperCase();
     const m = /^([+-]?)FLAGS(\.SILENT)?$/.exec(what);
     if (!m) throw new ParseError("Bad STORE");
-    const flags = a[2]?.t === "list" ? a[2].v.map(tv) : a.slice(2).map(tv);
-    await store.storeFlags(sel.box, uids, m[1] === "+" ? "add" : m[1] === "-" ? "remove" : "set", flags);
+    const flags = rest[1]?.t === "list" ? rest[1].v.map(tv) : rest.slice(1).map(tv);
+    if (uids.length) await store.storeFlags(sel.box, uids, m[1] === "+" ? "add" : m[1] === "-" ? "remove" : "set", flags);
     const fresh = new Map((await store.snapshot(sel.box.folderId!)).map((s) => [s.uid, s]));
     const lines: string[] = [];
     for (const u of uids) {
@@ -565,9 +621,12 @@ class Session {
       const cur = fresh.get(u);
       if (i < 0 || !cur) continue;
       sel.snap[i] = cur;
-      if (!m[2]) lines.push(`* ${i + 1} FETCH (${byUid ? `UID ${u} ` : ""}FLAGS ${flagList(cur, sel.box.kind)})`);
+      // .SILENT drops FLAGS, but with CONDSTORE the new MODSEQ is still reported.
+      if (!m[2]) lines.push(`* ${i + 1} FETCH (${byUid ? `UID ${u} ` : ""}FLAGS ${flagList(cur, sel.box.kind)}${this.condstore ? ` MODSEQ (${cur.modseq})` : ""})`);
+      else if (this.condstore) lines.push(`* ${i + 1} FETCH (${byUid ? `UID ${u} ` : ""}MODSEQ (${cur.modseq}))`);
     }
-    this.write((lines.length ? lines.join("\r\n") + "\r\n" : "") + `${tag} OK STORE completed\r\n`);
+    const mod = modified.length ? `[MODIFIED ${modified.map((u) => (byUid ? u : this.seqOf(u))).join(",")}] ` : "";
+    this.write((lines.length ? lines.join("\r\n") + "\r\n" : "") + `${tag} OK ${mod}STORE completed\r\n`);
   }
 
   private async copyMove(tag: string, cmd: string, a: Tok[], byUid: boolean) {

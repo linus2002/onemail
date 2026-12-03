@@ -15,7 +15,7 @@ export const can = (perm: string) => access.permissions.includes(perm);
 export const accessNow = () => access;
 
 type Perm = { key: string; label: string; help: string; sensitive?: boolean };
-interface Role { id: string; name: string; description: string; permissions: string[]; members: number }
+interface Role { id: string; name: string; description: string; permissions: string[]; readOnly?: string[]; scopeDomainIds?: string[]; scopeGroupIds?: string[]; members: number }
 
 export function RolesSection() {
   const toast = useToast();
@@ -58,6 +58,16 @@ export function RolesSection() {
 function RoleModal({ catalog, role, onClose, onSaved }: { catalog: Perm[]; role: Role | null; onClose: () => void; onSaved: () => void }) {
   const [f, setF] = useState({ name: role?.name ?? "", description: role?.description ?? "" });
   const [perms, setPerms] = useState<Set<string>>(new Set(role?.permissions ?? []));
+  const [readOnly, setReadOnly] = useState<Set<string>>(new Set(role?.readOnly ?? []));
+  const [scopeDomains, setScopeDomains] = useState<Set<string>>(new Set(role?.scopeDomainIds ?? []));
+  const [scopeGroups, setScopeGroups] = useState<Set<string>>(new Set(role?.scopeGroupIds ?? []));
+  const [domains, setDomains] = useState<{ id: string; name: string }[]>([]);
+  const [groups, setGroups] = useState<{ id: string; name: string; address: string }[]>([]);
+  useEffect(() => {
+    void api<{ id: string; name: string; aliasOf?: { id: string } | null }[]>("admin/domains").then((d) => setDomains(d.filter((x) => !x.aliasOf)), () => undefined);
+    void api<{ id: string; name: string; address: string }[]>("admin/groups").then(setGroups, () => undefined);
+  }, []);
+  const toggle = (set: (f: (s: Set<string>) => Set<string>) => void, k: string) => set((s) => { const n = new Set(s); if (n.has(k)) n.delete(k); else n.add(k); return n; });
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const isSuper = accessNow().isSuper;
@@ -65,7 +75,7 @@ function RoleModal({ catalog, role, onClose, onSaved }: { catalog: Perm[]; role:
     <Modal title={role ? "Edit admin role" : "Create admin role"} onClose={onClose}>
       <form style={{ display: "grid", gap: 10 }} onSubmit={async (e) => {
         e.preventDefault(); setError(null); setBusy(true);
-        const body = { ...f, permissions: [...perms] };
+        const body = { ...f, permissions: [...perms], readOnly: [...readOnly].filter((p) => perms.has(p)), scopeDomainIds: [...scopeDomains], scopeGroupIds: [...scopeGroups] };
         try { await (role ? api(`admin/roles/${role.id}`, { method: "PATCH", body }) : api("admin/roles", { body })); onSaved(); }
         catch (err) { setError(errText(err)); } finally { setBusy(false); }
       }}>
@@ -78,12 +88,24 @@ function RoleModal({ catalog, role, onClose, onSaved }: { catalog: Perm[]; role:
             return (
               <label key={p.key} className="row" style={{ display: "flex", alignItems: "flex-start", opacity: locked ? 0.55 : 1 }}>
                 <input type="checkbox" className="check" disabled={locked} checked={perms.has(p.key)} onChange={() => setPerms((s) => { const n = new Set(s); if (n.has(p.key)) n.delete(p.key); else n.add(p.key); return n; })} />
-                <span><span>{p.label}</span>{p.sensitive && <ShieldAlert size={13} style={{ marginLeft: 6, color: "var(--danger)" }} aria-label="Sensitive" />}<div className="muted" style={{ fontSize: 11.5 }}>{p.help}</div></span>
+                <span style={{ flex: 1 }}><span>{p.label}</span>{p.sensitive && <ShieldAlert size={13} style={{ marginLeft: 6, color: "var(--danger)" }} aria-label="Sensitive" />}<div className="muted" style={{ fontSize: 11.5 }}>{p.help}</div></span>
+                {perms.has(p.key) && (
+                  <select className="input" style={{ width: "auto" }} aria-label={`${p.label}: what they can do`} value={readOnly.has(p.key) ? "view" : "change"}
+                    onClick={(e) => e.preventDefault()} onChange={(e) => setReadOnly((s) => { const n = new Set(s); if (e.target.value === "view") n.add(p.key); else n.delete(p.key); return n; })}>
+                    <option value="change">View and change</option><option value="view">View only</option>
+                  </select>
+                )}
               </label>
             );
           })}
         </div>
         <div className="muted" style={{ fontSize: 11.5 }}>Permissions marked with a shield give access to people&apos;s mail or can delete it. Everyone with any admin role can see the list of people and domains (needed to choose them in forms).</div>
+        <div className="muted">Only these people (optional)</div>
+        <div className="muted" style={{ fontSize: 11.5, marginTop: -6 }}>Leave empty for everyone. Otherwise the role sees and manages only people on the chosen domains or in the chosen groups, and can invite only on the chosen domains; CSV import and export are off for it.</div>
+        <div style={{ display: "grid", gap: 4, maxHeight: "22vh", overflowY: "auto" }}>
+          {domains.map((d) => <label key={d.id} className="row" style={{ display: "flex" }}><input type="checkbox" className="check" checked={scopeDomains.has(d.id)} onChange={() => toggle(setScopeDomains, d.id)} />People on {d.name}</label>)}
+          {groups.map((g) => <label key={g.id} className="row" style={{ display: "flex" }}><input type="checkbox" className="check" checked={scopeGroups.has(g.id)} onChange={() => toggle(setScopeGroups, g.id)} />Members of {g.name} <span className="muted" style={{ fontSize: 11.5 }}>{g.address}</span></label>)}
+        </div>
         {error && <div className="error">{error}</div>}
         <div className="row" style={{ justifyContent: "flex-end" }}><button type="button" className="btn" onClick={onClose}>Cancel</button><button className="btn btn-primary" disabled={busy || !perms.size}>{role ? "Save" : "Create role"}</button></div>
       </form>

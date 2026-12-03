@@ -5,6 +5,7 @@
  *   GET  auth/sso/start?email=&returnTo=   → redirect to the identity provider
  *   POST auth/saml/:orgId/acs              ← the IdP posts the SAMLResponse here (cross-site form post)
  *   GET  auth/saml/:orgId/metadata         → service provider metadata XML
+ *   GET/POST auth/saml/:orgId/slo          ↔ single logout (requests from the IdP, responses to ours)
  * Admin (registered through registerAdminRoutes; viewing needs a full admin, changes need the super admin):
  *   GET/PUT/DELETE admin/sso, POST admin/sso/metadata (reads IdP metadata XML, saves nothing)
  */
@@ -15,7 +16,7 @@ import type { RouteRegistrar } from "../api/router";
 import { clientInfo, setSessionCookie } from "../api/http";
 import { env } from "../env";
 import { AppError } from "../platform/errors";
-import { completeSso, parseIdpMetadata, removeSsoConfig, saveSsoConfig, spMetadata, ssoOverview, SSO_REQUEST_TTL_MS, startSso } from "./saml";
+import { completeSso, handleSlo, parseIdpMetadata, removeSsoConfig, saveSsoConfig, spMetadata, ssoOverview, SSO_REQUEST_TTL_MS, startSso } from "./saml";
 
 /** Ties a SAML response to the browser that started sign-in. Sent on the IdP's cross-site POST, so SameSite=None (which requires Secure). */
 export const SSO_COOKIE = "rm_sso";
@@ -48,8 +49,8 @@ export function registerSsoRoutes(route: RouteRegistrar) {
       return res;
     };
     try {
-      const samlResponse = await readSamlResponse(req);
-      const r = await completeSso(params.orgId!, samlResponse, req.cookies.get(SSO_COOKIE)?.value, clientInfo(req));
+      const { samlResponse, relayState } = await readSamlResponse(req);
+      const r = await completeSso(params.orgId!, samlResponse, req.cookies.get(SSO_COOKIE)?.value, clientInfo(req), relayState);
       const res = done(appUrl(r.mfaPending ? `/login?mfa=1&returnTo=${encodeURIComponent(r.returnTo)}` : r.returnTo));
       setSessionCookie(res, r.token);
       return res;
@@ -57,6 +58,23 @@ export function registerSsoRoutes(route: RouteRegistrar) {
       if (!(e instanceof AppError)) console.error("[sso] acs failed", e);
       return done(loginWithError(safeMessage(e)));
     }
+  }, { public: true, crossSite: true });
+
+  // Single logout: the identity provider's LogoutRequest (end sessions) or LogoutResponse (finish ours).
+  route("GET", "auth/saml/:orgId/slo", async ({ req, params }) => {
+    try {
+      const r = await handleSlo(params.orgId!, { query: req.nextUrl.search.replace(/^\?/, "") });
+      return NextResponse.redirect(r.redirect, 302);
+    } catch (e) { return NextResponse.redirect(loginWithError(safeMessage(e)), 302); }
+  }, { public: true, crossSite: true });
+  route("POST", "auth/saml/:orgId/slo", async ({ req, params }) => {
+    try {
+      if (!req.headers.get("content-type")?.includes("application/x-www-form-urlencoded")) throw new AppError("invalid_input", "Unexpected logout message");
+      const text = await req.text();
+      if (text.length > MAX_RESPONSE_BYTES) throw new AppError("invalid_input", "The logout message is too large");
+      const r = await handleSlo(params.orgId!, { form: Object.fromEntries(new URLSearchParams(text)) });
+      return NextResponse.redirect(r.redirect, 303);
+    } catch (e) { return NextResponse.redirect(loginWithError(safeMessage(e)), 303); }
   }, { public: true, crossSite: true });
 
   route("GET", "auth/saml/:orgId/metadata", async ({ params }) => {
@@ -70,12 +88,13 @@ export function registerSsoRoutes(route: RouteRegistrar) {
   route("POST", "admin/sso/metadata", async ({ body }) => parseIdpMetadata(z.object({ xml: z.string().min(1) }).parse(body).xml));
 }
 
-async function readSamlResponse(req: NextRequest): Promise<string> {
+async function readSamlResponse(req: NextRequest): Promise<{ samlResponse: string; relayState: string | null }> {
   if (Number(req.headers.get("content-length") ?? 0) > MAX_RESPONSE_BYTES) throw new AppError("invalid_input", "The sign-in response is too large");
   if (!req.headers.get("content-type")?.includes("application/x-www-form-urlencoded")) throw new AppError("invalid_input", "Unexpected sign-in response");
   const text = await req.text();
   if (text.length > MAX_RESPONSE_BYTES) throw new AppError("invalid_input", "The sign-in response is too large");
-  const v = new URLSearchParams(text).get("SAMLResponse");
+  const form = new URLSearchParams(text);
+  const v = form.get("SAMLResponse");
   if (!v) throw new AppError("invalid_input", "The identity provider didn't send a sign-in response");
-  return v;
+  return { samlResponse: v, relayState: form.get("RelayState") };
 }

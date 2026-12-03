@@ -10,7 +10,10 @@ const securityHeaders = [
 const config: NextConfig = {
   reactStrictMode: true,
   poweredByHeader: false,
-  serverExternalPackages: ["pg", "mailparser", "nodemailer", "imapflow", "smtp-server", "sanitize-html", "pst-extractor", "unpdf"],
+  serverExternalPackages: ["pg", "mailparser", "nodemailer", "imapflow", "smtp-server", "sanitize-html", "pst-extractor", "unpdf",
+    // @peculiar/x509 (used by SAML keys and @simplewebauthn/server) relies on tsyringe, which needs the
+    // reflect-metadata polyfill loaded first; bundling reorders that, so Node loads them directly.
+    "@simplewebauthn/server", "@peculiar/x509", "tsyringe", "reflect-metadata"],
   async headers() {
     return [{ source: "/:path*", headers: securityHeaders }];
   },

@@ -11,8 +11,14 @@
  * the table needs the super admin (fail closed). Custom-role holders can only
  * act on people without admin access, can't change anyone's role and can't
  * invite admins, so a role can never be used to gain more access.
+ *
+ * A custom role can also be:
+ * - read-only for some of its areas: those areas can be opened, but every change (non-GET route) is refused;
+ * - scoped to domains and/or groups: its holders see and manage only people whose own mailbox is on one
+ *   of those domains or in one of those groups (Users list, every admin/users/:id action, invitations).
+ *   CSV import and export work on the whole organization, so scoped roles can't use them.
  */
-import { and, asc, eq, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import { z } from "zod";
 import { getDb, schema } from "../db";
 import { AppError, notFound } from "../platform/errors";
@@ -40,15 +46,23 @@ export type Permission = (typeof PERMISSIONS)[number]["key"];
 export const PERMISSION_KEYS = PERMISSIONS.map((p) => p.key) as Permission[];
 const ADMIN_PERMISSIONS = PERMISSION_KEYS.filter((p) => p !== "ediscovery");
 
-export type Access = { full: boolean; permissions: Set<Permission>; customRoleId: string | null; customRoleName: string | null };
+export type RoleScope = { domainIds: string[]; groupIds: string[] };
+export type Access = { full: boolean; permissions: Set<Permission>; readOnly: Set<Permission>; scope: RoleScope | null; customRoleId: string | null; customRoleName: string | null };
 
 /** What a member may do in the admin console. */
 export async function accessFor(m: { orgId: string; role: string; customRoleId: string | null }): Promise<Access> {
-  if (m.role === "super_admin") return { full: true, permissions: new Set(PERMISSION_KEYS), customRoleId: null, customRoleName: null };
-  if (m.role === "admin") return { full: true, permissions: new Set(ADMIN_PERMISSIONS), customRoleId: null, customRoleName: null };
-  if (!m.customRoleId) return { full: false, permissions: new Set(), customRoleId: null, customRoleName: null };
+  const none = { readOnly: new Set<Permission>(), scope: null };
+  if (m.role === "super_admin") return { full: true, permissions: new Set(PERMISSION_KEYS), ...none, customRoleId: null, customRoleName: null };
+  if (m.role === "admin") return { full: true, permissions: new Set(ADMIN_PERMISSIONS), ...none, customRoleId: null, customRoleName: null };
+  if (!m.customRoleId) return { full: false, permissions: new Set(), ...none, customRoleId: null, customRoleName: null };
   const r = await getDb().query.adminRoles.findFirst({ where: and(eq(schema.adminRoles.id, m.customRoleId), eq(schema.adminRoles.orgId, m.orgId)) });
-  return { full: false, permissions: new Set((r?.permissions ?? []).filter((p): p is Permission => (PERMISSION_KEYS as string[]).includes(p))), customRoleId: r?.id ?? null, customRoleName: r?.name ?? null };
+  const valid = (list: string[] | undefined) => (list ?? []).filter((p): p is Permission => (PERMISSION_KEYS as string[]).includes(p));
+  const scoped = Boolean(r && (r.scopeDomainIds.length || r.scopeGroupIds.length));
+  return {
+    full: false, permissions: new Set(valid(r?.permissions)), readOnly: new Set(valid(r?.readOnly)),
+    scope: scoped ? { domainIds: r!.scopeDomainIds, groupIds: r!.scopeGroupIds } : null,
+    customRoleId: r?.id ?? null, customRoleName: r?.name ?? null,
+  };
 }
 
 // ---------------------------------------------------------------- route guard
@@ -84,18 +98,46 @@ export function ruleFor(method: string, pattern: string): Need {
   return RULES.find((r) => (!r.method || r.method === method) && r.re.test(pattern))?.need ?? "super";
 }
 
-export function assertAllowed(ctx: AdminCtx, need: Need) {
+/** method: a change (anything but GET) also needs a permission the role doesn't hold read-only. */
+export function assertAllowed(ctx: AdminCtx, need: Need, method = "GET") {
   const ok = need === "console" ? ctx.permissions.size > 0
     : need === "full" ? ctx.full
       : need === "super" ? ctx.role === "super_admin"
         : need.some((p) => ctx.permissions.has(p));
   if (!ok) throw new AppError("forbidden", need === "full" || need === "super" ? "Only administrators can do this" : "Your admin role doesn't include this");
+  if (method !== "GET" && Array.isArray(need) && !need.some((p) => ctx.permissions.has(p) && !ctx.readOnly.has(p))) {
+    throw new AppError("forbidden", "Your admin role can only view this area");
+  }
+}
+
+/** Whether the role may change things in this area (has the permission, and not read-only). */
+export const canChange = (ctx: AdminCtx, p: Permission) => ctx.full || (ctx.permissions.has(p) && !ctx.readOnly.has(p));
+
+/** People a scoped role covers (user ids); null when the role isn't scoped. */
+export async function scopedUserIds(ctx: AdminCtx): Promise<Set<string> | null> {
+  if (!ctx.scope) return null;
+  const { domainIds, groupIds } = ctx.scope;
+  const list = (ids: string[]) => (ids.length ? sql.join(ids.map((i) => sql`${i}::uuid`), sql`, `) : sql`null`);
+  const { rows } = await getDb().execute(sql`
+    select distinct a.user_id from mailbox_access a join mailboxes mb on mb.id = a.mailbox_id
+    where a.permission = 'owner' and mb.org_id = ${ctx.orgId} and (
+      mb.domain_id in (${list(domainIds)})
+      or exists (select 1 from mail_group_members gm where gm.mailbox_id = mb.id and gm.group_id in (${list(groupIds)}))
+    )`);
+  return new Set((rows as { user_id: string }[]).map((r) => r.user_id));
 }
 
 /** Extra rules for custom-role holders acting on people. */
 export async function assertCustomRoleTarget(ctx: AdminCtx, method: string, pattern: string, params: Record<string, string>, body: unknown) {
-  if (ctx.full || method === "GET") return;
+  if (ctx.full) return;
   const b = (body ?? {}) as Record<string, unknown>;
+  if (ctx.scope) {
+    // Scoped roles: only people in scope, and no organization-wide tools.
+    if (/^admin\/users\/(import|export)/.test(pattern)) throw new AppError("forbidden", "Your admin role covers only some people, so it can't import or export the whole organization");
+    if (/^admin\/users\/:id/.test(pattern) && params.id && !(await scopedUserIds(ctx))!.has(params.id)) throw new AppError("forbidden", "This person is outside your admin role's scope");
+    if (pattern === "admin/invitations" && method === "POST" && !ctx.scope.domainIds.includes(String(b.domainId ?? ""))) throw new AppError("forbidden", "Your admin role can only invite people on its own domains");
+  }
+  if (method === "GET") return;
   if (pattern === "admin/invitations" && b.role === "admin") throw new AppError("forbidden", "Only administrators can invite administrators");
   if (!/^admin\/users\/:id/.test(pattern) || !params.id) return;
   if (pattern === "admin/users/:id" && b.role !== undefined) throw new AppError("forbidden", "Only administrators can change roles");
@@ -104,12 +146,32 @@ export async function assertCustomRoleTarget(ctx: AdminCtx, method: string, patt
 }
 
 // ---------------------------------------------------------------- roles CRUD + assignment
+const permList = z.array(z.enum(PERMISSION_KEYS as [Permission, ...Permission[]])).max(PERMISSION_KEYS.length);
+const idList = z.array(z.string().uuid()).max(200);
 const roleInput = z.object({
   name: z.string().trim().min(1).max(60),
   description: z.string().trim().max(300).default(""),
-  permissions: z.array(z.enum(PERMISSION_KEYS as [Permission, ...Permission[]])).min(1, "Choose at least one permission").max(PERMISSION_KEYS.length),
+  permissions: permList.min(1, "Choose at least one permission"),
+  readOnly: permList.default([]),
+  scopeDomainIds: idList.default([]),
+  scopeGroupIds: idList.default([]),
 });
-const rolePatch = z.object({ name: z.string().trim().min(1).max(60), description: z.string().trim().max(300), permissions: roleInput.shape.permissions }).partial();
+const rolePatch = z.object({ name: z.string().trim().min(1).max(60), description: z.string().trim().max(300), permissions: roleInput.shape.permissions, readOnly: permList, scopeDomainIds: idList, scopeGroupIds: idList }).partial();
+
+/** Read-only entries must be among the role's permissions; scope ids must be this organization's. */
+async function checkRoleShape(ctx: AdminCtx, v: { permissions?: string[]; readOnly?: string[]; scopeDomainIds?: string[]; scopeGroupIds?: string[] }, current?: { permissions: string[] }) {
+  const perms = v.permissions ?? current?.permissions ?? [];
+  if (v.readOnly?.some((p) => !perms.includes(p))) throw new AppError("invalid_input", "Read-only areas must be among the role's areas");
+  const db = getDb();
+  if (v.scopeDomainIds?.length) {
+    const n = (await db.select({ id: schema.domains.id }).from(schema.domains).where(and(eq(schema.domains.orgId, ctx.orgId), inArray(schema.domains.id, v.scopeDomainIds)))).length;
+    if (n !== new Set(v.scopeDomainIds).size) throw new AppError("invalid_input", "Scope domains must be this organization's");
+  }
+  if (v.scopeGroupIds?.length) {
+    const n = (await db.select({ id: schema.mailGroups.id }).from(schema.mailGroups).where(and(eq(schema.mailGroups.orgId, ctx.orgId), inArray(schema.mailGroups.id, v.scopeGroupIds)))).length;
+    if (n !== new Set(v.scopeGroupIds).size) throw new AppError("invalid_input", "Scope groups must be this organization's");
+  }
+}
 const uuid = z.string().uuid();
 const R = schema.adminRoles;
 
@@ -134,9 +196,13 @@ export async function listRoles(ctx: AdminCtx) {
 export async function createRole(ctx: AdminCtx, raw: unknown) {
   const v = roleInput.parse(raw);
   superOnly(ctx, v.permissions);
+  await checkRoleShape(ctx, v);
   try {
-    const [r] = await getDb().insert(R).values({ orgId: ctx.orgId, name: v.name, description: v.description, permissions: [...new Set(v.permissions)] }).returning();
-    await audit({ orgId: ctx.orgId, actorUserId: ctx.userId, action: "admin.role.create", targetType: "admin_role", targetId: r!.id, meta: { name: v.name, permissions: v.permissions } });
+    const [r] = await getDb().insert(R).values({
+      orgId: ctx.orgId, name: v.name, description: v.description, permissions: [...new Set(v.permissions)],
+      readOnly: [...new Set(v.readOnly)], scopeDomainIds: [...new Set(v.scopeDomainIds)], scopeGroupIds: [...new Set(v.scopeGroupIds)],
+    }).returning();
+    await audit({ orgId: ctx.orgId, actorUserId: ctx.userId, action: "admin.role.create", targetType: "admin_role", targetId: r!.id, meta: { name: v.name, permissions: v.permissions, readOnly: v.readOnly, scopeDomains: v.scopeDomainIds.length, scopeGroups: v.scopeGroupIds.length } });
     return r!;
   } catch (e) {
     if (String((e as { cause?: { code?: string } }).cause?.code ?? (e as { code?: string }).code) === "23505") throw new AppError("conflict", "A role with this name already exists");
@@ -149,7 +215,9 @@ export async function updateRole(ctx: AdminCtx, id: string, raw: unknown) {
   const v = rolePatch.parse(raw);
   superOnly(ctx, r.permissions);
   if (v.permissions) superOnly(ctx, v.permissions);
-  await getDb().update(R).set({ ...v, ...(v.permissions ? { permissions: [...new Set(v.permissions)] } : {}), updatedAt: new Date() }).where(eq(R.id, r.id));
+  await checkRoleShape(ctx, { ...v, readOnly: v.readOnly ?? (v.permissions ? r.readOnly.filter((p) => v.permissions!.includes(p as Permission)) : undefined) }, r);
+  const readOnly = v.readOnly ?? (v.permissions ? r.readOnly.filter((p) => v.permissions!.includes(p as Permission)) : undefined);
+  await getDb().update(R).set({ ...v, ...(v.permissions ? { permissions: [...new Set(v.permissions)] } : {}), ...(readOnly ? { readOnly: [...new Set(readOnly)] } : {}), updatedAt: new Date() }).where(eq(R.id, r.id));
   await audit({ orgId: ctx.orgId, actorUserId: ctx.userId, action: "admin.role.update", targetType: "admin_role", targetId: r.id, meta: { name: v.name ?? r.name, permissions: v.permissions } });
 }
 

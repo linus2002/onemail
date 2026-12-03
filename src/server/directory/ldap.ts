@@ -17,11 +17,15 @@ import { AppError } from "../platform/errors";
 import { vetHost } from "../migration/source";
 
 export type DirectoryEntry = { dn: string; id: string; email: string; name: string; disabled: boolean };
+/** A directory group: its members as DNs (member / uniqueMember). */
+export type DirectoryGroup = { dn: string; id: string; name: string; email: string; memberDns: string[] };
 export type DirectoryAttributes = { id: string; email: string; name: string; firstName: string; lastName: string };
 export type DirectoryConnection = { url: string; startTls: boolean; bindDn: string; bindPassword: string; baseDn: string; userFilter: string; attributes: DirectoryAttributes; groupDn: string | null };
 
 export interface DirectoryClient {
   users(limit: number): Promise<DirectoryEntry[]>;
+  /** Groups matching the filter (group sync). */
+  groups?(filter: string, limit: number): Promise<DirectoryGroup[]>;
   close(): Promise<void>;
 }
 export type DirectoryFactory = {
@@ -30,9 +34,9 @@ export type DirectoryFactory = {
   verifyPassword(cfg: DirectoryConnection, dn: string, password: string): Promise<boolean>;
 };
 
-export const PRESETS: Record<"ad" | "openldap", { userFilter: string; attributes: DirectoryAttributes }> = {
-  ad: { userFilter: "(&(objectCategory=person)(objectClass=user)(mail=*))", attributes: { id: "objectGUID", email: "mail", name: "displayName", firstName: "givenName", lastName: "sn" } },
-  openldap: { userFilter: "(&(objectClass=inetOrgPerson)(mail=*))", attributes: { id: "entryUUID", email: "mail", name: "cn", firstName: "givenName", lastName: "sn" } },
+export const PRESETS: Record<"ad" | "openldap", { userFilter: string; groupFilter: string; attributes: DirectoryAttributes }> = {
+  ad: { userFilter: "(&(objectCategory=person)(objectClass=user)(mail=*))", groupFilter: "(objectClass=group)", attributes: { id: "objectGUID", email: "mail", name: "displayName", firstName: "givenName", lastName: "sn" } },
+  openldap: { userFilter: "(&(objectClass=inetOrgPerson)(mail=*))", groupFilter: "(|(objectClass=groupOfNames)(objectClass=groupOfUniqueNames))", attributes: { id: "entryUUID", email: "mail", name: "cn", firstName: "givenName", lastName: "sn" } },
 };
 
 /** RFC 4515 escaping for values placed inside a filter. */
@@ -101,6 +105,21 @@ export const ldaptsFactory: DirectoryFactory = {
           const uac = Number(first(rec.userAccountControl) || 0);
           const name = first(rec[a.name]) || `${first(rec[a.firstName])} ${first(rec[a.lastName])}`.trim() || first(rec.cn);
           return { dn: String(e.dn), id: (a.id === "objectGUID" ? guid(rec[a.id]) : first(rec[a.id])) || String(e.dn), email: first(rec[a.email]).trim().toLowerCase(), name, disabled: Boolean(uac & 2) };
+        });
+      },
+      async groups(groupFilter, limit) {
+        let res;
+        try {
+          res = await client.search(cfg.baseDn, {
+            scope: "sub", filter: groupFilter, paged: { pageSize: 500 }, sizeLimit: limit,
+            attributes: ["objectGUID", "entryUUID", "cn", "displayName", "mail", "member", "uniqueMember"], explicitBufferAttributes: ["objectGUID"],
+          });
+        } catch (e) { throw friendly(e); }
+        const list = (v: unknown): string[] => (Array.isArray(v) ? v : v === undefined || v === null ? [] : [v]).map((x) => String(x)).filter(Boolean);
+        return res.searchEntries.map((e) => {
+          const rec = e as Record<string, unknown>;
+          const id = rec.objectGUID ? guid(rec.objectGUID) : first(rec.entryUUID) || String(e.dn);
+          return { dn: String(e.dn), id, name: first(rec.displayName) || first(rec.cn) || String(e.dn), email: first(rec.mail).trim().toLowerCase(), memberDns: [...list(rec.member), ...list(rec.uniqueMember)] };
         });
       },
       async close() { await client.unbind().catch(() => undefined); },
