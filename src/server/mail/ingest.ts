@@ -286,7 +286,7 @@ export async function ingestRaw(raw: Buffer, envelope: Envelope, opts: IngestOpt
       sizeBytes: a.size ?? a.content.length, blobKey: key, contentId: a.cid ?? null,
       isInline: a.contentDisposition === "inline" && Boolean(a.cid),
       scanStatus: (verdicts[i]?.status ?? "unscanned") as ScanStatus,
-      textContent: verdicts[i]?.status === "infected" ? null : attachmentText(a.content, a.contentType || "", a.filename ?? ""),
+      textContent: verdicts[i]?.status === "infected" ? null : await attachmentText(a.content, a.contentType || "", a.filename ?? ""),
     };
   }));
 

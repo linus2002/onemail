@@ -11,15 +11,16 @@ import { SendAs } from "./SendAs";
 import { LanguageRegion } from "./Region";
 import { StorageView } from "./Storage";
 import { ImportMail } from "./ImportMail";
+import { LargeFiles } from "./LargeFiles";
 import { MailApps } from "./MailApps";
 import { fmt as fmtDate, fromInput, toInput } from "../time";
 import { mailMoveTargets, templateFolderIds } from "./folders";
 import { PasswordStrength } from "../PasswordStrength";
 
-type Section = "appearance" | "region" | "reading" | "compose" | "signatures" | "filters" | "autoarchive" | "moderation" | "vacation" | "antispam" | "sendas" | "forwarding" | "external" | "mailapps" | "storage" | "import" | "security";
+type Section = "appearance" | "region" | "reading" | "compose" | "signatures" | "filters" | "autoarchive" | "moderation" | "vacation" | "antispam" | "sendas" | "forwarding" | "external" | "mailapps" | "storage" | "import" | "largefiles" | "security";
 const SECTIONS: [Section, string][] = [
   ["appearance", "Appearance & layout"], ["region", "Language & region"], ["reading", "Mail view options"], ["compose", "Compose"], ["signatures", "Signatures"],
-  ["filters", "Filters"], ["autoarchive", "Auto-archive"], ["moderation", "Group moderation"], ["vacation", "Vacation reply"], ["antispam", "Anti-spam lists"], ["sendas", "Send mail as"], ["forwarding", "Forwarding"], ["external", "External accounts"], ["mailapps", "Mail apps (IMAP, POP)"], ["storage", "Storage"], ["import", "Import mail"], ["security", "Security & sessions"],
+  ["filters", "Filters"], ["autoarchive", "Auto-archive"], ["moderation", "Group moderation"], ["vacation", "Vacation reply"], ["antispam", "Anti-spam lists"], ["sendas", "Send mail as"], ["forwarding", "Forwarding"], ["external", "External accounts"], ["mailapps", "Mail apps (IMAP, POP)"], ["storage", "Storage"], ["import", "Import mail"], ["largefiles", "Large files"], ["security", "Security & sessions"],
 ];
 
 interface Props {
@@ -119,6 +120,7 @@ export function Settings(p: Props) {
         {section === "forwarding" && <Forwarding mailboxId={p.mailboxId} canChange={!p.sharedMailbox || p.sharedMailbox.canChange} />}
         {section === "external" && !p.sharedMailbox && <ExternalAccounts mailboxId={p.mailboxId} />}
         {section === "mailapps" && <MailApps />}
+        {section === "largefiles" && <LargeFiles mailboxId={p.mailboxId} />}
         {section === "import" && <ImportMail mailboxId={p.mailboxId} folders={p.folders} canChange={!p.sharedMailbox || p.sharedMailbox.canChange} />}
         {section === "storage" && <StorageView mailboxId={p.mailboxId} canChange={!p.sharedMailbox || p.sharedMailbox.canChange} onShowFolder={p.onShowFolder} />}
         {section === "security" && <Security />}

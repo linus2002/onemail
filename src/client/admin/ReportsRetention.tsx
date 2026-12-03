@@ -291,7 +291,7 @@ export function TrafficChart({ daily }: { daily: (Counts & { day: string })[] })
 // ================================================================ retention
 const FOLDERS: Record<string, string> = { inbox: "Inbox", sent: "Sent", archive: "Archive", custom: "Folders people created", spam: "Spam", trash: "Trash" };
 const MIN_OPTIONS: [string, number | null][] = [["Off", null], ["30 days", 30], ["90 days", 90], ["180 days", 180], ["1 year", 365], ["2 years", 730], ["7 years", 2555]];
-interface Rule { id: string; name: string; enabled: boolean; folderKinds: string[]; days: number; appliesToAll: boolean; mailboxIds: string[]; lastRunAt: string | null; lastDeleted: number; matching: number }
+interface Rule { id: string; name: string; enabled: boolean; folderKinds: string[]; days: number; appliesToAll: boolean; mailboxIds: string[]; tagNames: string[]; senders: string[]; lastRunAt: string | null; lastDeleted: number; matching: number }
 interface Hold { mailboxId: string; address: string; displayName: string; legalHoldAt: string; note: string | null }
 const daysText = (d: number) => (d % 365 === 0 ? `${d / 365} year${d === 365 ? "" : "s"}` : `${d} day${d === 1 ? "" : "s"}`);
 
@@ -349,7 +349,8 @@ export function RetentionSection() {
               <tr key={r.id} style={r.enabled ? undefined : { opacity: 0.6 }}>
                 <td><div>{r.name}</div>{!r.enabled && <div className="muted" style={{ fontSize: 11.5 }}>Turned off</div>}</td>
                 <td>Older than {daysText(r.days)} in {r.folderKinds.map((k) => FOLDERS[k] ?? k).join(", ")}</td>
-                <td className="muted">{r.appliesToAll ? "Everyone" : r.mailboxIds.length === 1 ? nameOf(r.mailboxIds[0]!) : `${r.mailboxIds.length} people`}</td>
+                <td className="muted">{r.appliesToAll ? "Everyone" : r.mailboxIds.length === 1 ? nameOf(r.mailboxIds[0]!) : `${r.mailboxIds.length} people`}
+                  {(r.tagNames.length > 0 || r.senders.length > 0) && <div style={{ fontSize: 11.5 }}>{[r.tagNames.length ? `tagged ${r.tagNames.join(", ")}` : "", r.senders.length ? `from ${r.senders.slice(0, 3).join(", ")}${r.senders.length > 3 ? ` +${r.senders.length - 3}` : ""}` : ""].filter(Boolean).join(" · ")}</div>}</td>
                 <td className="num">{fmt(r.matching)}</td>
                 <td className="muted" style={{ fontSize: 11.5 }}>{r.lastRunAt ? `${fmtDate(r.lastRunAt)} · ${fmt(r.lastDeleted)} deleted` : "Not yet"}</td>
                 <td style={{ width: 1 }}><button className="btn" onClick={(e) => menu.openAt(e.currentTarget, [
@@ -390,7 +391,8 @@ export function RetentionSection() {
 const DAY_PRESETS: [string, number][] = [["30 days", 30], ["90 days", 90], ["180 days", 180], ["1 year", 365], ["2 years", 730], ["7 years", 2555]];
 
 function RuleModal({ rule, people, minimumDays, onClose, onSaved }: { rule: Rule | null; people: ReturnType<typeof usePeople>; minimumDays: number | null; onClose: () => void; onSaved: () => void }) {
-  const [f, setF] = useState({ name: rule?.name ?? "", days: rule?.days ?? 365, folderKinds: new Set(rule?.folderKinds ?? ["inbox", "sent", "archive", "custom"]), appliesToAll: rule?.appliesToAll ?? true, enabled: rule?.enabled ?? true });
+  const [f, setF] = useState({ name: rule?.name ?? "", days: rule?.days ?? 365, folderKinds: new Set(rule?.folderKinds ?? ["inbox", "sent", "archive", "custom"]), appliesToAll: rule?.appliesToAll ?? true, enabled: rule?.enabled ?? true,
+    tags: (rule?.tagNames ?? []).join(", "), senders: (rule?.senders ?? []).join("\n") });
   const [members, setMembers] = useState<Set<string>>(new Set(rule?.mailboxIds ?? []));
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -398,7 +400,8 @@ function RuleModal({ rule, people, minimumDays, onClose, onSaved }: { rule: Rule
     <Modal title={rule ? "Edit retention rule" : "Create retention rule"} onClose={onClose}>
       <form style={{ display: "grid", gap: 10 }} onSubmit={async (e) => {
         e.preventDefault(); setError(null); setBusy(true);
-        const body = { name: f.name, days: f.days, folderKinds: [...f.folderKinds], appliesToAll: f.appliesToAll, enabled: f.enabled, mailboxIds: f.appliesToAll ? [] : [...members] };
+        const split = (v: string) => v.split(/[,\n;]+/).map((x) => x.trim()).filter(Boolean);
+        const body = { name: f.name, days: f.days, folderKinds: [...f.folderKinds], appliesToAll: f.appliesToAll, enabled: f.enabled, mailboxIds: f.appliesToAll ? [] : [...members], tagNames: split(f.tags), senders: split(f.senders) };
         try { await (rule ? api(`admin/retention/rules/${rule.id}`, { method: "PATCH", body }) : api("admin/retention/rules", { body })); onSaved(); }
         catch (err) { setError(errText(err)); } finally { setBusy(false); }
       }}>
@@ -416,6 +419,15 @@ function RuleModal({ rule, people, minimumDays, onClose, onSaved }: { rule: Rule
         </div>
         <label className="muted">Applies to<select className="input" value={f.appliesToAll ? "all" : "some"} onChange={(e) => setF({ ...f, appliesToAll: e.target.value === "all" })}><option value="all">Everyone in the organization</option><option value="some">Selected people</option></select></label>
         {!f.appliesToAll && <PeoplePicker people={people} selected={members} onToggle={(id) => setMembers((s) => toggleIn(s, id))} />}
+        <div className="muted" style={{ marginTop: 4 }}>Only mail that matches (optional — leave both empty for all mail)</div>
+        <label className="muted">Tagged with any of
+          <input className="input" value={f.tags} onChange={(e) => setF({ ...f, tags: e.target.value })} placeholder="Newsletters, Receipts" />
+          <span style={{ fontSize: 11.5 }}>Tag names, separated by commas. Matches that tag in everyone&apos;s mailbox.</span>
+        </label>
+        <label className="muted">From any of these senders
+          <textarea className="input" rows={3} value={f.senders} onChange={(e) => setF({ ...f, senders: e.target.value })} placeholder={"alerts@monitoring.example.com\nnewsletter.example.com"} />
+          <span style={{ fontSize: 11.5 }}>One per line: an email address, or a domain for everyone there (subdomains included). With tags too, mail must match both.</span>
+        </label>
         <label className="row" style={{ display: "flex" }}><input type="checkbox" className="check" checked={f.enabled} onChange={(e) => setF({ ...f, enabled: e.target.checked })} />Turn this rule on</label>
         <div className="muted" style={{ fontSize: 11.5 }}>Deleted mail cannot be recovered. Drafts, templates and scheduled mail are never touched.{minimumDays ? ` Rules cannot be shorter than the minimum retention period (${minimumDays} days).` : ""}</div>
         {error && <div className="error">{error}</div>}

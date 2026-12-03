@@ -79,7 +79,7 @@ export async function submitRaw(user: ClientUser, mailFrom: string, rcptTo: stri
   const { raw, messageId } = prepareRaw(input, { messageIdDomain: mb.address.split("@")[1]!, sender: viaUs ? mb.address : await onBehalfSender(mb.id, user.userId) });
   const parsed = await simpleParser(raw, { skipImageLinks: true, skipTextToHtml: true });
   const content = [parsed.subject ?? "", parsed.text ?? (parsed.html ? htmlToText(parsed.html) : ""),
-    ...parsed.attachments.map((a) => `${a.filename ?? ""}\n${attachmentText(a.content, a.contentType || "", a.filename ?? "") ?? ""}`)].join("\n");
+    ...(await Promise.all(parsed.attachments.map(async (a) => `${a.filename ?? ""}\n${(await attachmentText(a.content, a.contentType || "", a.filename ?? "")) ?? ""}`)))].join("\n");
   await checkOutbound(mb.id, to, parsed.attachments.map((a) => ({ filename: a.filename ?? "attachment", sizeBytes: a.size ?? a.content.length })), content);
   // Mail apps send straight out, so their attachments are scanned here (invalid_input → 554, scanner down → 451).
   for (const a of parsed.attachments) await scanUpload(a.content, a.filename ?? "attachment", { orgId: mb.orgId, mailboxId: mb.id, source: "mail_app" });

@@ -1,0 +1,45 @@
+"use client";
+/** Settings → Large files: download links sent from this mailbox (files over 25 MB), with downloads and revoke. */
+import { useCallback, useEffect, useState } from "react";
+import { api } from "../api";
+import { useToast } from "./ui";
+import { formatSize } from "./types";
+import { fmt as fmtDate } from "../time";
+
+type Row = { id: string; filename: string; sizeBytes: number; receivedBytes: number; status: "uploading" | "ready" | "revoked" | "expired" | "used_up"; expiresAt: string; maxDownloads: number | null; downloadCount: number; lastDownloadAt: string | null; scanStatus: string; createdAt: string };
+const STATUS: Record<Row["status"], string> = { uploading: "Uploading", ready: "Active", revoked: "Revoked", expired: "Expired", used_up: "Download limit reached" };
+
+export function LargeFiles({ mailboxId }: { mailboxId: string }) {
+  const toast = useToast();
+  const [rows, setRows] = useState<Row[] | null>(null);
+  const load = useCallback(() => api<Row[]>(`mailboxes/${mailboxId}/large-files`).then(setRows, (e: Error) => { toast({ text: e.message }); setRows([]); }), [mailboxId, toast]);
+  useEffect(() => { void load(); }, [load]);
+  const revoke = async (r: Row) => {
+    if (!confirm(`Revoke the link to “${r.filename}”? People who haven't downloaded it yet won't be able to.`)) return;
+    try { await api(`mailboxes/${mailboxId}/large-files/${r.id}`, { method: "DELETE" }); toast({ text: "Link revoked and file deleted" }); void load(); } catch (e) { toast({ text: (e as Error).message }); }
+  };
+  return (
+    <div style={{ display: "grid", gap: 12 }}>
+      <p className="muted" style={{ margin: 0 }}>
+        Files over 25 MB that you attach are sent as a download link (up to 2 GB each, 20 GB of active links). Links work for 14 days; anyone with the link can download.
+        Files are deleted when the link expires or you revoke it.
+      </p>
+      {rows === null ? <div className="muted">Loading…</div> : rows.length === 0 ? <div className="muted">No large files sent yet.</div> : (
+        <table className="table">
+          <thead><tr><th>File</th><th>Status</th><th className="num">Downloads</th><th>Available until</th><th /></tr></thead>
+          <tbody>
+            {rows.map((r) => (
+              <tr key={r.id} style={r.status === "ready" ? undefined : { opacity: 0.6 }}>
+                <td><div>{r.filename}</div><div className="muted" style={{ fontSize: 11.5 }}>{formatSize(r.sizeBytes)} · sent {fmtDate(r.createdAt)}{r.scanStatus === "too_large" ? " · too large to scan for viruses" : ""}</div></td>
+                <td>{STATUS[r.status]}{r.status === "uploading" && r.sizeBytes ? ` (${Math.round((r.receivedBytes / r.sizeBytes) * 100)}%)` : ""}</td>
+                <td className="num">{r.downloadCount}{r.maxDownloads !== null ? ` of ${r.maxDownloads}` : ""}{r.lastDownloadAt && <div className="muted" style={{ fontSize: 11 }}>last {fmtDate(r.lastDownloadAt)}</div>}</td>
+                <td className="muted">{fmtDate(r.expiresAt)}</td>
+                <td>{(r.status === "ready" || r.status === "uploading") && <button className="btn" onClick={() => void revoke(r)}>Revoke</button>}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+    </div>
+  );
+}

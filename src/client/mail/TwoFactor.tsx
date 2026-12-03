@@ -132,7 +132,7 @@ export function TwoFactorSettings() {
           {webauthn ? <button className="btn" disabled={busy} onClick={() => void onAddPasskey()}>{busy ? "Waiting for your device…" : "Add a passkey"}</button>
             : <span className="muted" style={{ fontSize: 12 }}>This browser can&apos;t use passkeys</span>}
         </div>
-        <div className="muted" style={{ fontSize: 12 }}>Use your fingerprint, face, screen lock or a USB/NFC security key. Nothing to type, and it can&apos;t be phished.</div>
+        <div className="muted" style={{ fontSize: 12 }}>Use your fingerprint, face, screen lock or a USB/NFC security key. Nothing to type, and it can&apos;t be phished. A passkey also signs you in on its own: choose “Sign in with a passkey” on the sign-in page, no password needed.</div>
         {st.passkeys.length === 0 ? <div className="muted" style={{ fontSize: 12 }}>None added.</div> : (
           <table className="table"><tbody>
             {st.passkeys.map((p) => (

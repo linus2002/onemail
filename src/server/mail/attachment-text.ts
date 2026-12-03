@@ -1,17 +1,34 @@
 /**
- * Searchable text of text-based attachments (the `attachment:` search operator).
- * Covers plain text, CSV/TSV, Markdown, JSON, XML, HTML, calendar and log files.
- * PDF and Office documents aren't extracted (that needs a document parser).
+ * Searchable text of attachments (the `attachment:` search operator, and content rules in mail policies).
+ *  - Text files: plain text, CSV/TSV, Markdown, JSON, XML, HTML, calendar, log files.
+ *  - PDF (unpdf / PDF.js): the text layer of up to MAX_PDF_PAGES pages. Scanned PDFs (images only) have none.
+ *  - Office Open XML (.docx, .xlsx, .pptx and their macro/template variants) and OpenDocument
+ *    (.odt, .ods, .odp): these are zip files of XML, unzipped here with size limits.
+ * Old binary Office files (.doc, .xls, .ppt) and password-protected documents aren't read.
+ * Never throws: an unreadable file simply has no searchable text.
  */
+import { inflateRawSync } from "node:zlib";
 import { htmlToText } from "./sanitize";
 
-const MAX_INPUT = 2 * 1024 * 1024;
+const MAX_INPUT = 2 * 1024 * 1024; // text files
+const MAX_DOC_INPUT = 25 * 1024 * 1024; // PDF and Office files
 const MAX_OUTPUT = 200_000;
+const MAX_PDF_PAGES = 200;
+const PDF_BUDGET_MS = 15_000;
+const MAX_ZIP_ENTRY = 20 * 1024 * 1024; // uncompressed, per XML part (guards against zip bombs)
+const MAX_ZIP_TOTAL = 40 * 1024 * 1024;
 const TEXT_TYPES = /^(text\/|application\/(json|xml|csv|x-yaml|yaml|ld\+json|javascript|x-sh|rtf))/i;
 const TEXT_EXT = /\.(txt|text|csv|tsv|md|markdown|json|xml|html?|ics|vcf|log|ya?ml|ini|cfg|conf|sql|rtf)$/i;
+const PDF_EXT = /\.pdf$/i;
+const OFFICE_EXT = /\.(docx|docm|dotx|xlsx|xlsm|xltx|pptx|pptm|potx|ppsx|odt|ods|odp)$/i;
 
-export function attachmentText(content: Buffer, contentType: string, filename: string): string | null {
-  if (!TEXT_TYPES.test(contentType) && !TEXT_EXT.test(filename)) return null;
+const tidy = (text: string) => {
+  // Postgres text can't hold NUL; collapse whitespace so the stored text stays compact.
+  const t = text.replace(/\0/g, "").replace(/[ \t]+/g, " ").replace(/ *\n */g, "\n").replace(/\n{3,}/g, "\n\n").trim();
+  return t ? t.slice(0, MAX_OUTPUT) : null;
+};
+
+function plainText(content: Buffer, contentType: string, filename: string): string | null {
   if (!content.length || content.length > MAX_INPUT) return null;
   // Bytes that are mostly control characters aren't text, whatever the label says.
   const sample = content.subarray(0, 4096);
@@ -21,7 +38,132 @@ export function attachmentText(content: Buffer, contentType: string, filename: s
   let text = content.toString("utf8");
   if (text.includes("�")) text = content.toString("latin1"); // not valid UTF-8: most likely Windows-1252 / Latin-1
   if (/html?$/i.test(filename) || /^text\/html/i.test(contentType)) text = htmlToText(text);
-  // Postgres text can't hold NUL; collapse whitespace so the stored text stays compact.
-  text = text.replace(/\0/g, "").replace(/[ \t]+/g, " ").replace(/\n{3,}/g, "\n\n").trim();
-  return text ? text.slice(0, MAX_OUTPUT) : null;
+  return tidy(text);
+}
+
+// ---------------------------------------------------------------- zip (Office / OpenDocument)
+
+/** Reads named parts of a zip archive (stored or deflated), within the size limits. */
+export function readZip(buf: Buffer, want: (name: string) => boolean): Map<string, Buffer> {
+  const out = new Map<string, Buffer>();
+  let eocd = -1;
+  for (let i = buf.length - 22; i >= Math.max(0, buf.length - 22 - 65535); i--) if (buf.readUInt32LE(i) === 0x06054b50) { eocd = i; break; }
+  if (eocd < 0) return out;
+  const count = buf.readUInt16LE(eocd + 10);
+  let p = buf.readUInt32LE(eocd + 16);
+  let total = 0;
+  for (let n = 0; n < count && p + 46 <= buf.length && buf.readUInt32LE(p) === 0x02014b50; n++) {
+    const flags = buf.readUInt16LE(p + 8), method = buf.readUInt16LE(p + 10);
+    const csize = buf.readUInt32LE(p + 20), usize = buf.readUInt32LE(p + 24);
+    const nameLen = buf.readUInt16LE(p + 28), extraLen = buf.readUInt16LE(p + 30), commentLen = buf.readUInt16LE(p + 32);
+    const local = buf.readUInt32LE(p + 42);
+    const name = buf.subarray(p + 46, p + 46 + nameLen).toString("utf8");
+    p += 46 + nameLen + extraLen + commentLen;
+    if (!want(name) || flags & 1 /* encrypted */ || usize > MAX_ZIP_ENTRY || total + usize > MAX_ZIP_TOTAL) continue;
+    if (local + 30 > buf.length || buf.readUInt32LE(local) !== 0x04034b50) continue;
+    const start = local + 30 + buf.readUInt16LE(local + 26) + buf.readUInt16LE(local + 28);
+    const data = buf.subarray(start, start + csize);
+    try {
+      const body = method === 0 ? data : method === 8 ? inflateRawSync(data, { maxOutputLength: MAX_ZIP_ENTRY }) : null;
+      if (body) { out.set(name, body); total += body.length; }
+    } catch { /* a damaged part is skipped */ }
+  }
+  return out;
+}
+
+const ENTITIES: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: "\"", apos: "'" };
+/** Text of an XML part: paragraph, row, cell and slide-text ends become line breaks, tags are dropped. */
+export function xmlText(xml: string): string {
+  return xml
+    .replace(/<(w:tab|text:tab)\b[^>]*\/>/g, " ")
+    .replace(/<\/(w:p|a:p|text:p|text:h|si|row|table:table-row)>|<(w:br|text:line-break)\b[^>]*\/>/g, "\n")
+    .replace(/<\/(c|table:table-cell)>/g, "\t")
+    .replace(/<[^>]+>/g, "")
+    .replace(/&(#x?[0-9a-f]+|[a-z]+);/gi, (m, e: string) => {
+      if (e[0] === "#") { const n = e[1] === "x" || e[1] === "X" ? parseInt(e.slice(2), 16) : parseInt(e.slice(1), 10); return Number.isFinite(n) && n > 0 && n < 0x110000 ? String.fromCodePoint(n) : ""; }
+      return ENTITIES[e.toLowerCase()] ?? m;
+    });
+}
+
+const naturalOrder = (a: string, b: string) => a.localeCompare(b, "en", { numeric: true });
+
+function officeText(content: Buffer): string | null {
+  if (content.length > MAX_DOC_INPUT || content.readUInt32LE(0) !== 0x04034b50) return null;
+  const parts = readZip(content, (n) =>
+    /^word\/(document|footnotes|endnotes|header\d*|footer\d*)\.xml$/.test(n)
+    || /^xl\/(sharedStrings|workbook)\.xml$/.test(n) || /^xl\/worksheets\/sheet\d+\.xml$/.test(n)
+    || /^ppt\/(slides\/slide|notesSlides\/notesSlide)\d+\.xml$/.test(n)
+    || n === "content.xml");
+  if (!parts.size) return null;
+  const names = [...parts.keys()].sort(naturalOrder);
+  const pieces: string[] = [];
+  for (const n of names) {
+    let xml = parts.get(n)!.toString("utf8");
+    // Worksheets: only inline strings (<is>); shared strings come from sharedStrings.xml, numbers aren't useful to search.
+    if (/^xl\/worksheets\//.test(n)) xml = (xml.match(/<is>[\s\S]*?<\/is>/g) ?? []).join("\n");
+    // Workbook: just the sheet names.
+    if (n === "xl/workbook.xml") xml = (xml.match(/<sheet\b[^>]*\bname="([^"]*)"/g) ?? []).map((s) => s.replace(/^.*name="([^"]*)".*$/, "$1")).join("\n");
+    pieces.push(xmlText(xml));
+  }
+  return tidy(pieces.join("\n"));
+}
+
+// ---------------------------------------------------------------- PDF
+
+async function pdfText(content: Buffer): Promise<string | null> {
+  if (content.length > MAX_DOC_INPUT || content.subarray(0, 1024).indexOf("%PDF-") < 0) return null;
+  const { getDocumentProxy } = await import("unpdf");
+  const started = Date.now();
+  const doc = await getDocumentProxy(new Uint8Array(content), { isEvalSupported: false, stopAtErrors: false } as never);
+  try {
+    const out: string[] = [];
+    let size = 0;
+    for (let i = 1; i <= Math.min(doc.numPages, MAX_PDF_PAGES); i++) {
+      if (Date.now() - started > PDF_BUDGET_MS || size > MAX_OUTPUT) break;
+      const page = await doc.getPage(i);
+      const tc = await page.getTextContent();
+      const text = tc.items.map((it) => ("str" in it ? `${it.str}${it.hasEOL ? "\n" : " "}` : "")).join("");
+      out.push(text);
+      size += text.length;
+      page.cleanup();
+    }
+    return tidy(out.join("\n"));
+  } finally {
+    await (doc as unknown as { destroy?: () => Promise<void> }).destroy?.().catch(() => undefined);
+  }
+}
+
+// ----------------------------------------------------------------
+
+/** Searchable text of an attachment, or null when it has none we can read. */
+export async function attachmentText(content: Buffer, contentType: string, filename: string): Promise<string | null> {
+  if (!content.length) return null;
+  try {
+    if (/^application\/pdf$/i.test(contentType) || PDF_EXT.test(filename)) return await pdfText(content);
+    if (OFFICE_EXT.test(filename) || /officedocument|opendocument|ms-(excel|word|powerpoint)\.[a-z.]*macro/i.test(contentType)) return officeText(content);
+    if (TEXT_TYPES.test(contentType) || TEXT_EXT.test(filename)) return plainText(content, contentType, filename);
+  } catch { /* unreadable: no searchable text */ }
+  return null;
+}
+
+/**
+ * Maintenance: give older PDF and Office attachments (stored before documents were read) their searchable text.
+ * A batch per run; an attachment with no readable text gets "" so it isn't tried again.
+ */
+export async function backfillDocumentText(limit = 200): Promise<number> {
+  const { getDb } = await import("../db");
+  const { blobStore } = await import("../platform/storage");
+  const { sql } = await import("drizzle-orm");
+  const rows = (await getDb().execute(sql`select id, blob_key, content_type, filename from attachments
+    where text_content is null and is_inline = false and scan_status <> 'infected' and size_bytes <= ${MAX_DOC_INPUT}
+      and (filename ~* '\.(pdf|docx|docm|dotx|xlsx|xlsm|xltx|pptx|pptm|potx|ppsx|odt|ods|odp)$' or content_type ilike 'application/pdf')
+    order by created_at desc limit ${limit}`)).rows as { id: string; blob_key: string; content_type: string; filename: string }[];
+  let done = 0;
+  for (const r of rows) {
+    const data = await blobStore().get(r.blob_key).catch(() => null);
+    const text = data ? await attachmentText(data, r.content_type, r.filename) : null;
+    await getDb().execute(sql`update attachments set text_content = ${text ?? ""} where id = ${r.id} and text_content is null`);
+    done++;
+  }
+  return done;
 }

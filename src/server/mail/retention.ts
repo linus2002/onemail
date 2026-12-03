@@ -66,6 +66,34 @@ export const notProtectedSql = (alias: string) => sql.raw(`
 // ================================================================ rules
 type PolicyRow = typeof schema.retentionPolicies.$inferSelect;
 
+/**
+ * A rule's optional filters. Within each filter any entry matches (any of the tags, any of the senders);
+ * when both are set, mail must match both. Senders: "name@example.com" exactly, or "example.com" /
+ * "@example.com" for everyone at that domain and its subdomains.
+ */
+export function filterSql(p: Pick<PolicyRow, "tagNames" | "senders">) {
+  const parts = [];
+  const tags = (p.tagNames ?? []).map((t) => t.trim().toLowerCase()).filter(Boolean);
+  // Each value is its own query parameter (never spliced into SQL text).
+  const list = (values: string[]) => sql`array[${sql.join(values.map((v) => sql`${v}`), sql`, `)}]::text[]`;
+  if (tags.length) parts.push(sql`and exists (select 1 from message_tags mt join tags t on t.id = mt.tag_id where mt.message_id = msg.id and lower(t.name) = any(${list(tags)}))`);
+  const exact: string[] = [], domains: string[] = [];
+  for (const raw of p.senders ?? []) {
+    const v = raw.trim().toLowerCase().replace(/^@/, "");
+    if (!v) continue;
+    (v.includes("@") ? exact : domains).push(v);
+  }
+  if (exact.length || domains.length) {
+    const conds = [
+      ...(exact.length ? [sql`lower(msg.from_address::text) = any(${list(exact)})`] : []),
+      // The domain itself, or any subdomain (compared as a suffix, no LIKE wildcards involved).
+      ...domains.map((d) => sql`(split_part(lower(msg.from_address::text), '@', 2) = ${d} or right(split_part(lower(msg.from_address::text), '@', 2), ${d.length + 1}) = ${`.${d}`})`),
+    ];
+    parts.push(sql`and (${sql.join(conds, sql` or `)})`);
+  }
+  return sql.join(parts, sql` `);
+}
+
 /** Messages matched by a rule (ids, oldest first), honouring holds and minimum retention. */
 function matchSql(p: PolicyRow, minimumDays: number | null, limit?: number) {
   const days = Math.max(p.days, minimumDays ?? 0);
@@ -77,6 +105,7 @@ function matchSql(p: PolicyRow, minimumDays: number | null, limit?: number) {
       and f.kind::text = any(${`{${p.folderKinds.join(",")}}`}::text[])
       and msg.received_at < now() - make_interval(days => ${days})
       and (${p.appliesToAll} or msg.mailbox_id in (select mailbox_id from retention_policy_members where policy_id = ${p.id}))
+      ${filterSql(p)}
     order by msg.received_at
     ${limit ? sql`limit ${limit}` : sql``}`;
 }

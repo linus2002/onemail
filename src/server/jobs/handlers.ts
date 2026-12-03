@@ -20,6 +20,8 @@ import { mailboxAddressSet } from "../mail/domain-alias";
 import { sendQuarantineDigests } from "../mail/quarantine-digest";
 import { sendScheduledReports } from "../admin/report-schedule";
 import { failStuckImports, pstImportJob, PST_QUEUE } from "../mail/pst-import";
+import { backfillDocumentText } from "../mail/attachment-text";
+import { cleanupLargeFiles } from "../mail/large-files";
 import { runAutoArchive } from "../mail/auto-archive";
 import { queueNextOccurrence } from "../mail/send-repeat";
 import { mailToAppJob } from "../apps/mail-to-app";
@@ -247,6 +249,8 @@ const maintenance: JobHandler = async () => {
   await sendQuarantineDigests().catch((e: unknown) => console.error("[maintenance] quarantine digests failed", e));
   await sendScheduledReports().catch((e: unknown) => console.error("[maintenance] scheduled reports failed", e));
   await failStuckImports().catch((e: unknown) => console.error("[maintenance] import cleanup failed", e));
+  await backfillDocumentText().catch((e: unknown) => console.error("[maintenance] document text backfill failed", e));
+  await cleanupLargeFiles().catch((e: unknown) => console.error("[maintenance] large file cleanup failed", e));
   return { requeueAt: new Date(Date.now() + 3600_000) };
 };
 

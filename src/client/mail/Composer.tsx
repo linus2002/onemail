@@ -33,7 +33,10 @@ interface Props {
   canPopOut?: boolean;
 }
 
-type Upload = { id?: string; filename: string; sizeBytes: number; progress: number; error?: string };
+type Upload = { id?: string; filename: string; sizeBytes: number; progress: number; error?: string; /** Sent as a download link (large file id), not attached. */ linkId?: string };
+const ATTACH_LIMIT = 25 * 1024 * 1024;
+const LINK_CHUNK = 8 * 1024 * 1024;
+const LINK_DAYS = 14;
 
 function RecipientField({ label, value, onChange, autoFocus }: { label: string; value: string; onChange: (v: string) => void; autoFocus?: boolean }) {
   const [sugs, setSugs] = useState<{ address: string; name: string | null }[]>([]);
@@ -170,7 +173,7 @@ export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTit
   }, [plain, plainBody]);
   const payload = useCallback((extra: Record<string, unknown> = {}) => ({
     draftId, from, to, cc, bcc, subject, html: body(), plainText: plain, priority, requestReadReceipt: receipt,
-    attachmentIds: uploads.filter((u) => u.id).map((u) => u.id!),
+    attachmentIds: uploads.filter((u) => u.id && !u.linkId).map((u) => u.id!),
     inReplyToMessageId: init.inReplyToMessageId, forwardOfMessageId: init.forwardOfMessageId, replyMode: init.replyMode, ...extra,
   }), [draftId, from, to, cc, bcc, subject, body, plain, priority, receipt, uploads, init]);
 
@@ -222,7 +225,45 @@ export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTit
     }
   }
 
+  /** Over the attachment limit: upload in chunks and put a download link in the message instead. */
+  async function uploadLarge(file: File): Promise<Upload | undefined> {
+    if (!confirm(`“${file.name}” (${formatSize(file.size)}) is larger than 25 MB, so it can't be attached.
+
+Send it as a download link instead? Anyone with the link can download it for ${LINK_DAYS} days.`)) return undefined;
+    const entry: Upload = { filename: file.name, sizeBytes: file.size, progress: 0, linkId: "pending" };
+    setUploads((u) => [...u, entry]);
+    try {
+      const lf = await api<{ id: string; url: string; expiresAt: string }>(`mailboxes/${mailboxId}/large-files`, { body: { filename: file.name, contentType: file.type || "application/octet-stream", sizeBytes: file.size, expiresInDays: LINK_DAYS } });
+      entry.linkId = lf.id;
+      let offset = 0, tries = 0;
+      while (offset < file.size) {
+        const res = await fetch(`/api/mailboxes/${mailboxId}/large-files/${lf.id}/chunk?offset=${offset}`, { method: "PUT", body: file.slice(offset, offset + LINK_CHUNK), headers: { "Content-Type": "application/octet-stream" }, credentials: "same-origin" }).catch(() => null);
+        const data = res ? await res.json().catch(() => null) as { receivedBytes?: number; error?: { message: string } } | null : null;
+        if (res?.ok && typeof data?.receivedBytes === "number") { offset = data.receivedBytes; tries = 0; entry.progress = offset / file.size; setUploads((u) => [...u]); continue; }
+        if ((!res || res.status >= 500) && ++tries <= 5) { await new Promise((r) => setTimeout(r, 2000 * tries)); continue; }
+        throw new Error(data?.error?.message ?? "Upload failed");
+      }
+      await api(`mailboxes/${mailboxId}/large-files/${lf.id}/finish`, { method: "POST" });
+      entry.progress = 1;
+      setUploads((u) => [...u]);
+      const until = fmtDate(lf.expiresAt, "dayMonth");
+      if (plain) setPlainBody((cur) => `${cur.replace(/\s+$/, "")}
+
+${file.name} (${formatSize(file.size)}): ${lf.url}
+Download link, available until ${until}.
+`);
+      else editor.current?.insertAdjacentHTML("beforeend", `<div data-large-file="${lf.id}" style="border:1px solid #dfe3e8;border-radius:8px;padding:10px 12px;margin:10px 0;max-width:440px;font-family:Arial,sans-serif"><div style="font-weight:600">&#128206; <a href="${escapeHtml(lf.url)}">${escapeHtml(file.name)}</a></div><div style="color:#6b7280;font-size:12px">${formatSize(file.size)} · download link, available until ${escapeHtml(until)}</div></div><div><br></div>`);
+      dirty.current = true;
+      return entry;
+    } catch (e) {
+      entry.error = e instanceof Error ? e.message : "Upload failed";
+      setUploads((u) => [...u]);
+      return undefined;
+    }
+  }
+
   function uploadFile(file: File, inline = false): Promise<Upload | undefined> {
+    if (!inline && file.size > ATTACH_LIMIT) return uploadLarge(file);
     return new Promise((resolve) => {
       const entry: Upload = { filename: file.name, sizeBytes: file.size, progress: 0 };
       if (!inline) setUploads((u) => [...u, entry]);
@@ -476,9 +517,13 @@ export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTit
         <div className="atts" style={{ padding: "0 24px 10px" }}>
           {uploads.map((u, i) => (
             <span className="att" key={i}>
-              <Paperclip size={16} strokeWidth={1.6} /> {u.filename} <span className="muted">{formatSize(u.sizeBytes)}</span>
+              {u.linkId ? <Link2 size={16} strokeWidth={1.6} /> : <Paperclip size={16} strokeWidth={1.6} />} {u.filename} <span className="muted">{formatSize(u.sizeBytes)}{u.linkId ? " · link" : ""}</span>
               {u.error ? <span className="error">{u.error}</span> : u.progress < 1 ? <span className="muted">{Math.round(u.progress * 100)}%</span> : null}
-              <button className="btn btn-ghost" style={{ padding: 0 }} onClick={() => { setUploads((list) => list.filter((x) => x !== u)); dirty.current = true; }} aria-label={`Remove ${u.filename}`}><X size={15} /></button>
+              <button className="btn btn-ghost" style={{ padding: 0 }} onClick={() => {
+                setUploads((list) => list.filter((x) => x !== u)); dirty.current = true;
+                // A link: revoke it and take its card out of the message.
+                if (u.linkId && u.linkId !== "pending") { void api(`mailboxes/${mailboxId}/large-files/${u.linkId}`, { method: "DELETE" }).catch(() => undefined); editor.current?.querySelector(`[data-large-file="${u.linkId}"]`)?.remove(); }
+              }} aria-label={`Remove ${u.filename}`}><X size={15} /></button>
             </span>
           ))}
         </div>

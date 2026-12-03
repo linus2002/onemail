@@ -39,7 +39,7 @@ const C = schema.webauthnCredentials;
 const CH = schema.webauthnChallenges;
 type Db = ReturnType<typeof getDb> | Tx;
 
-const relyingParty = () => { const u = new URL(env().APP_ORIGIN); return { origin: u.origin, id: u.hostname, name: "Relaymail" }; };
+export const relyingParty = () => { const u = new URL(env().APP_ORIGIN); return { origin: u.origin, id: u.hostname, name: "Relaymail" }; };
 const tooMany = () => new AppError("unauthenticated", "Too many incorrect attempts. Sign in again.");
 const expired = () => new AppError("unauthenticated", "Your sign-in expired. Sign in again.");
 

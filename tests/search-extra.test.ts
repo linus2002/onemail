@@ -50,10 +50,10 @@ describe("search", () => {
     expect(await search("bcc:boss")).toEqual([]);
   });
 
-  it("only extracts text from text-like files", () => {
-    expect(attachmentText(Buffer.from("hello"), "application/pdf", "a.pdf")).toBeNull();
-    expect(attachmentText(Buffer.from([0, 0, 0, 1, 2]), "text/plain", "a.txt")).toBeNull();
-    expect(attachmentText(Buffer.from("caf\xe9", "latin1"), "text/plain", "a.txt")).toBe("café");
-    expect(attachmentText(Buffer.from("a\0b"), "text/plain", "x.txt")).toBeNull(); // NUL-heavy: not text
+  it("only extracts text from text-like files", async () => {
+    expect(await attachmentText(Buffer.from("hello"), "application/pdf", "a.pdf")).toBeNull();
+    expect(await attachmentText(Buffer.from([0, 0, 0, 1, 2]), "text/plain", "a.txt")).toBeNull();
+    expect(await attachmentText(Buffer.from("caf\xe9", "latin1"), "text/plain", "a.txt")).toBe("café");
+    expect(await attachmentText(Buffer.from("a\0b"), "text/plain", "x.txt")).toBeNull(); // NUL-heavy: not text
   });
 });

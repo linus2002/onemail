@@ -13,6 +13,10 @@ import type { RouteRegistrar } from "../api/router";
 
 const uuid = z.string().uuid();
 const MAX_RULES = 50;
+/** Tag names (as people see them), and senders: an address, or a domain ("example.com" or "@example.com"). */
+const tagList = z.array(z.string().trim().min(1).max(25)).max(50).transform((l) => [...new Set(l.map((t) => t.toLowerCase()))]);
+const senderList = z.array(z.string().trim().toLowerCase().max(320).refine((v) => /^@?[a-z0-9.-]+\.[a-z]{2,}$/.test(v) || /^[^\s@]+@[a-z0-9.-]+\.[a-z]{2,}$/.test(v), "Senders must be an email address or a domain such as example.com"))
+  .max(200).transform((l) => [...new Set(l.map((v) => v.replace(/^@/, "")))]);
 const ruleSchema = z.object({
   name: z.string().trim().min(1).max(80),
   enabled: z.boolean().default(true),
@@ -20,6 +24,8 @@ const ruleSchema = z.object({
   days: z.number().int().min(1).max(3650),
   appliesToAll: z.boolean().default(true),
   mailboxIds: z.array(uuid).max(5000).default([]),
+  tagNames: tagList.default([]),
+  senders: senderList.default([]),
 });
 // No defaults: a partial update (e.g. "Turn off") must not reset who the rule applies to.
 const rulePatch = z.object({
@@ -29,6 +35,8 @@ const rulePatch = z.object({
   days: z.number().int().min(1).max(3650),
   appliesToAll: z.boolean(),
   mailboxIds: z.array(uuid).max(5000),
+  tagNames: tagList,
+  senders: senderList,
 }).partial();
 
 async function orgMailboxes(ctx: AdminCtx, ids: string[]) {
@@ -60,7 +68,7 @@ export async function retentionOverview(ctx: AdminCtx) {
   return {
     settings,
     rules: await Promise.all(rules.map(async (r) => ({
-      id: r.id, name: r.name, enabled: r.enabled, folderKinds: r.folderKinds, days: r.days, appliesToAll: r.appliesToAll,
+      id: r.id, name: r.name, enabled: r.enabled, folderKinds: r.folderKinds, days: r.days, appliesToAll: r.appliesToAll, tagNames: r.tagNames, senders: r.senders,
       mailboxIds: members.filter((m) => m.policyId === r.id).map((m) => m.mailboxId),
       lastRunAt: r.lastRunAt, lastDeleted: r.lastDeleted, matching: await previewPolicy(r),
     }))),
@@ -92,9 +100,9 @@ export async function createRule(ctx: AdminCtx, raw: unknown) {
   if (existing.length >= MAX_RULES) throw new AppError("invalid_input", `An organization can have at most ${MAX_RULES} retention rules`);
   if (!v.appliesToAll && !v.mailboxIds.length) throw new AppError("invalid_input", "Choose the people this rule applies to");
   const ids = await orgMailboxes(ctx, v.appliesToAll ? [] : v.mailboxIds);
-  const [r] = await db.insert(schema.retentionPolicies).values({ orgId: ctx.orgId, name: v.name, enabled: v.enabled, folderKinds: v.folderKinds, days: v.days, appliesToAll: v.appliesToAll }).returning();
+  const [r] = await db.insert(schema.retentionPolicies).values({ orgId: ctx.orgId, name: v.name, enabled: v.enabled, folderKinds: v.folderKinds, days: v.days, appliesToAll: v.appliesToAll, tagNames: v.tagNames, senders: v.senders }).returning();
   if (ids.length) await db.insert(schema.retentionPolicyMembers).values(ids.map((mailboxId) => ({ policyId: r!.id, mailboxId })));
-  await audit({ orgId: ctx.orgId, actorUserId: ctx.userId, action: "admin.retention.rule_create", targetType: "retention_policy", targetId: r!.id, meta: { name: v.name, days: v.days, folders: v.folderKinds, people: v.appliesToAll ? "all" : ids.length } });
+  await audit({ orgId: ctx.orgId, actorUserId: ctx.userId, action: "admin.retention.rule_create", targetType: "retention_policy", targetId: r!.id, meta: { name: v.name, days: v.days, folders: v.folderKinds, people: v.appliesToAll ? "all" : ids.length, tags: v.tagNames, senders: v.senders } });
   return r!;
 }
 

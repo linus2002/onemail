@@ -129,6 +129,13 @@ export const webauthnChallenges = pgTable("webauthn_challenges", {
   expiresAt: ts("expires_at").notNull(),
 }, (t) => [primaryKey({ columns: [t.sessionId, t.purpose] })]);
 
+/** Passwordless sign-in: a challenge issued before anyone is signed in (its id is kept in an httpOnly cookie). Single use, 5 minutes. */
+export const webauthnLoginChallenges = pgTable("webauthn_login_challenges", {
+  id: id(),
+  challenge: text("challenge").notNull(),
+  expiresAt: ts("expires_at").notNull(),
+});
+
 export const loginEvents = pgTable("login_events", {
   id: id(),
   userId: uuid("user_id").references(() => users.id, { onDelete: "cascade" }),
@@ -575,6 +582,30 @@ export const mailImports = pgTable("mail_imports", {
   updatedAt: ts("updated_at").notNull().defaultNow(),
   finishedAt: ts("finished_at"),
 }, (t) => [index("mail_imports_mailbox_idx").on(t.mailboxId, t.createdAt)]);
+
+/**
+ * Large attachments: files over the attachment limit, sent as a download link (mail/large-files.ts).
+ * The file lives at STORAGE_LOCAL_DIR/large/<id>; the link's token is stored only as a hash.
+ * status: uploading → ready → (revoked | expired, file deleted)
+ */
+export const largeFiles = pgTable("large_files", {
+  id: id(),
+  mailboxId: uuid("mailbox_id").notNull().references(() => mailboxes.id, { onDelete: "cascade" }),
+  userId: uuid("user_id").references(() => users.id, { onDelete: "set null" }),
+  filename: text("filename").notNull(),
+  contentType: text("content_type").notNull(),
+  sizeBytes: bigint("size_bytes", { mode: "number" }).notNull(),
+  receivedBytes: bigint("received_bytes", { mode: "number" }).notNull().default(0),
+  status: text("status").notNull().default("uploading"),
+  tokenHash: text("token_hash").notNull(),
+  expiresAt: ts("expires_at").notNull(),
+  maxDownloads: integer("max_downloads"),
+  downloadCount: integer("download_count").notNull().default(0),
+  lastDownloadAt: ts("last_download_at"),
+  scanStatus: text("scan_status").notNull().default("unscanned"),
+  createdAt: createdAt(),
+  updatedAt: ts("updated_at").notNull().defaultNow(),
+}, (t) => [uniqueIndex("large_files_token").on(t.tokenHash), index("large_files_mailbox_idx").on(t.mailboxId, t.createdAt)]);
 
 export const tags = pgTable("tags", {
   id: id(),
@@ -1142,6 +1173,10 @@ export const retentionPolicies = pgTable("retention_policies", {
   folderKinds: jsonb("folder_kinds").$type<string[]>().notNull(),
   days: integer("days").notNull(),
   appliesToAll: boolean("applies_to_all").notNull().default(true),
+  /** Optional filters: only mail with any of these tags (by name, any mailbox) … */
+  tagNames: jsonb("tag_names").$type<string[]>().notNull().default([]),
+  /** … and/or only mail from any of these senders (an address, or a domain for everyone there). */
+  senders: jsonb("senders").$type<string[]>().notNull().default([]),
   lastRunAt: ts("last_run_at"),
   lastDeleted: integer("last_deleted").notNull().default(0),
   createdAt: createdAt(),

@@ -972,7 +972,7 @@ function AdvancedSearch({ folders, tags, onClose, onSearch }: { folders: Folder[
           <label className="muted" style={{ flex: 1 }}>Status<select className="input" value={f.status} onChange={set("status")}><option value="">Any</option><option value="unread">Unread</option><option value="read">Read</option><option value="flagged">Flagged</option><option value="answered">Replied</option><option value="archived">Archived</option></select></label>
           <label className="muted" style={{ flex: 1 }}>Attachment name<input className="input" value={f.filename} onChange={set("filename")} /></label>
         </div>
-        <label className="muted" title="Text files, CSV, JSON, XML and HTML attachments">Words inside attachments<input className="input" value={f.content} onChange={set("content")} /></label>
+        <label className="muted" title="PDF, Word, Excel, PowerPoint and OpenDocument files, and text, CSV, JSON, XML and HTML attachments (not scanned images)">Words inside attachments<input className="input" value={f.content} onChange={set("content")} /></label>
         <label className="row"><input type="checkbox" checked={f.attachment} onChange={set("attachment")} /> Has attachment</label>
         <div className="muted" style={{ fontSize: 10 }}>Query: <code>{build() || "—"}</code></div>
         <div className="row" style={{ justifyContent: "flex-end" }}><button type="button" className="btn" onClick={onClose}>Cancel</button><button className="btn btn-primary" disabled={!build()}>Search</button></div>

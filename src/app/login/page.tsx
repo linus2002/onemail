@@ -25,6 +25,9 @@ export default function LoginPage() {
   const [signedIn, setSignedIn] = useState<{ userId: string; email: string; displayName: string; active: boolean }[]>([]);
   useEffect(() => { void api<typeof signedIn>("auth/accounts").then(setSignedIn, () => undefined); }, []);
   const back = signedIn.find((a) => !a.active);
+  // Known only in the browser (checked after the page loads, so server and browser render the same first).
+  const [canPasskey, setCanPasskey] = useState(false);
+  useEffect(() => setCanPasskey(browserSupportsWebAuthn()), []);
   const passkeys = methods?.passkey && typeof window !== "undefined" && browserSupportsWebAuthn();
 
   const toMfa = (m: Methods) => { setMethods(m); setUseRecovery(false); setCode(""); setStep("mfa"); };
@@ -69,6 +72,22 @@ export default function LoginPage() {
       if (err instanceof ApiError && (err.details as { sso?: boolean } | undefined)?.sso) { setStep("sso"); setPassword(""); }
       handle(err);
     } finally {
+      setBusy(false);
+    }
+  }
+
+  /** Passwordless: any passkey saved for this site; no email or password. */
+  async function signInWithPasskey() {
+    setBusy(true);
+    setError(null);
+    try {
+      const optionsJSON = await api<Parameters<typeof startAuthentication>[0]["optionsJSON"]>("auth/passkey/options", { method: "POST" });
+      const response = await startAuthentication({ optionsJSON });
+      await api("auth/passkey", { body: { response } });
+      window.location.href = returnTo;
+    } catch (err) {
+      if (err instanceof ApiError && (err.details as { sso?: boolean } | undefined)?.sso) setStep("sso");
+      handle(err);
       setBusy(false);
     }
   }
@@ -138,6 +157,9 @@ export default function LoginPage() {
           </button>
         )}
         {step === "mfa" && <button type="button" className="btn btn-ghost" onClick={() => { void api("auth/logout", { method: "POST" }).catch(() => undefined); restart(""); setError(null); }}>Cancel and start over</button>}
+        {step === "password" && canPasskey && (
+          <button type="button" className="btn" disabled={busy} onClick={() => void signInWithPasskey()}><Fingerprint size={15} strokeWidth={1.6} />Sign in with a passkey</button>
+        )}
         {step === "password" && <button type="button" className="btn" onClick={() => switchTo("sso")}><KeyRound size={15} strokeWidth={1.6} />Sign in with single sign-on</button>}
         {step === "sso" && <button type="button" className="btn" onClick={() => switchTo("password")}>Sign in with a password instead</button>}
         {back && step !== "mfa" && (
