@@ -48,7 +48,7 @@ export const messageDirection = pgEnum("message_direction", ["inbound", "outboun
 export const deliveryState = pgEnum("delivery_state", ["queued", "sending", "sent", "deferred", "bounced", "failed", "cancelled"]);
 export const jobStatus = pgEnum("job_status", ["pending", "running", "done", "failed"]);
 export const filterDirection = pgEnum("filter_direction", ["incoming", "outgoing"]);
-export const filterMatch = pgEnum("filter_match", ["all", "any", "always"]);
+export const filterMatch = pgEnum("filter_match", ["all", "any", "always", "pattern"]);
 export const senderListType = pgEnum("sender_list_type", ["allow", "block", "trusted", "reject"]);
 export const tokenKind = pgEnum("token_kind", ["email_verify", "password_reset", "org_invite", "forward_verify"]);
 
@@ -98,7 +98,36 @@ export const sessions = pgTable("sessions", {
   lastSeenAt: ts("last_seen_at").notNull().defaultNow(),
   expiresAt: ts("expires_at").notNull(),
   revokedAt: ts("revoked_at"),
+  /** Wrong second-factor attempts on a sign-in waiting for two-factor; the sign-in is cancelled after 5. */
+  mfaFailures: integer("mfa_failures").notNull().default(0),
 }, (t) => [index("sessions_user_idx").on(t.userId)]);
+
+/**
+ * Passkeys and security keys (WebAuthn), used as a second factor. The credential id and COSE public key
+ * are stored base64url; counter is the authenticator's signature counter (0 for most passkeys).
+ */
+export const webauthnCredentials = pgTable("webauthn_credentials", {
+  id: id(),
+  userId: uuid("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+  credentialId: text("credential_id").notNull(),
+  publicKey: text("public_key").notNull(),
+  counter: bigint("counter", { mode: "number" }).notNull().default(0),
+  transports: jsonb("transports").$type<string[]>().notNull().default([]),
+  name: text("name").notNull(),
+  /** singleDevice (a hardware key) or multiDevice (a synced passkey). */
+  deviceType: text("device_type").notNull(),
+  backedUp: boolean("backed_up").notNull().default(false),
+  createdAt: createdAt(),
+  lastUsedAt: ts("last_used_at"),
+}, (t) => [uniqueIndex("webauthn_credentials_credential_id").on(t.credentialId), index("webauthn_credentials_user_idx").on(t.userId)]);
+
+/** One outstanding WebAuthn challenge per session and purpose; consumed (deleted) when a response is checked. */
+export const webauthnChallenges = pgTable("webauthn_challenges", {
+  sessionId: uuid("session_id").notNull().references(() => sessions.id, { onDelete: "cascade" }),
+  purpose: text("purpose").notNull(), // register | authenticate
+  challenge: text("challenge").notNull(),
+  expiresAt: ts("expires_at").notNull(),
+}, (t) => [primaryKey({ columns: [t.sessionId, t.purpose] })]);
 
 export const loginEvents = pgTable("login_events", {
   id: id(),
@@ -241,7 +270,24 @@ export const domains = pgTable("domains", {
   dkimSelector: text("dkim_selector").notNull().default("rm1"),
   dkimPrivateKeyEnc: text("dkim_private_key_enc"),
   dkimPublicKey: text("dkim_public_key"),
-  catchAllMailboxId: uuid("catch_all_mailbox_id"),
+  /** The active key's record was found in DNS: outgoing mail is signed only from then on. */
+  dkimVerifiedAt: ts("dkim_verified_at"),
+  /** Key rotation: the next key waits here (mail stays signed with the active key) until its record is found in DNS. */
+  dkimNextSelector: text("dkim_next_selector"),
+  dkimNextPublicKey: text("dkim_next_public_key"),
+  dkimNextPrivateKeyEnc: text("dkim_next_private_key_enc"),
+  /** The key replaced by the last rotation: its DNS record can be removed a few days after this. */
+  dkimRetiredSelector: text("dkim_retired_selector"),
+  dkimRetiredAt: ts("dkim_retired_at"),
+  /** Mail to any address on this domain that matches nothing else goes to this mailbox. */
+  catchAllMailboxId: uuid("catch_all_mailbox_id").references((): AnyPgColumn => mailboxes.id, { onDelete: "set null" }),
+  /**
+   * Domain alias: name@this-domain is delivered as name@target (its people, aliases,
+   * groups and catch-all). An alias domain has no addresses of its own.
+   */
+  aliasOfDomainId: uuid("alias_of_domain_id").references((): AnyPgColumn => domains.id, { onDelete: "restrict" }),
+  /** Footer added to mail sent from this domain (always, or only when someone outside the organization receives it). */
+  disclaimer: jsonb("disclaimer").$type<{ text: string; externalOnly: boolean }>(),
   lastDnsCheck: jsonb("last_dns_check").$type<Record<string, unknown>>(),
   createdAt: createdAt(),
 });
@@ -260,6 +306,8 @@ export const mailboxes = pgTable("mailboxes", {
   policyId: uuid("policy_id").references((): AnyPgColumn => mailPolicies.id, { onDelete: "set null" }),
   /** Legal hold: nothing in this mailbox can be permanently deleted while set. */
   legalHoldAt: ts("legal_hold_at"),
+  /** Shared mailboxes: members send "as" the mailbox, or "on_behalf" (a Sender: header names the person). */
+  sendMode: text("send_mode").notNull().default("as"),
   legalHoldNote: text("legal_hold_note"),
   /** Account forwarding: send every incoming message to the confirmed addresses in forwarding_addresses. */
   forwardEnabled: boolean("forward_enabled").notNull().default(false),
@@ -352,8 +400,55 @@ export const quarantinedMessages = pgTable("quarantined_messages", {
   score: real("score"),
   remoteIp: text("remote_ip"),
   sizeBytes: integer("size_bytes").notNull().default(0),
+  /** Listed in the recipient's quarantine digest at this time (null = not yet). */
+  digestedAt: ts("digested_at"),
   createdAt: createdAt(),
-}, (t) => [index("quarantined_org_idx").on(t.orgId, t.createdAt)]);
+}, (t) => [index("quarantined_org_idx").on(t.orgId, t.createdAt), index("quarantined_mailbox_idx").on(t.mailboxId, t.createdAt)]);
+
+/**
+ * Copies of permanently deleted mail, kept for a while when the organization turns it on
+ * (Admin → Retention). Filled by a database trigger on messages, so every deletion path counts.
+ * No foreign key to the mailbox: the copy outlives it.
+ */
+export const preservedMessages = pgTable("preserved_messages", {
+  id: id(),
+  orgId: uuid("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+  mailboxId: uuid("mailbox_id").notNull(),
+  mailboxAddress: text("mailbox_address").notNull(),
+  messageIdHeader: text("message_id_header"),
+  subject: text("subject").notNull().default(""),
+  fromAddress: text("from_address"),
+  toList: jsonb("to_list").$type<AddressJson[]>().notNull().default([]),
+  receivedAt: ts("received_at").notNull(),
+  rawBlobKey: text("raw_blob_key").notNull(),
+  sizeBytes: integer("size_bytes").notNull().default(0),
+  deletedAt: ts("deleted_at").notNull().defaultNow(),
+  expiresAt: ts("expires_at").notNull(),
+}, (t) => [index("preserved_messages_org_idx").on(t.orgId, t.deletedAt)]);
+
+/** eDiscovery review: a reviewer's tag on a message within a case. */
+export const ediscoveryReview = pgTable("ediscovery_review", {
+  caseId: uuid("case_id").notNull(),
+  messageId: uuid("message_id").notNull(),
+  /** relevant | not_relevant | privileged | follow_up */
+  tag: text("tag").notNull(),
+  taggedBy: uuid("tagged_by").references((): AnyPgColumn => users.id, { onDelete: "set null" }),
+  updatedAt: updatedAt(),
+}, (t) => [primaryKey({ columns: [t.caseId, t.messageId] })]);
+
+/** Viruses the scanner found: refused inbound mail, blocked uploads and sends, infected imports (Admin → Security). */
+export const virusDetections = pgTable("virus_detections", {
+  id: id(),
+  orgId: uuid("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+  mailboxId: uuid("mailbox_id").references(() => mailboxes.id, { onDelete: "set null" }),
+  /** inbound | import | upload | mail_app */
+  source: text("source").notNull(),
+  signature: text("signature").notNull(),
+  filename: text("filename"),
+  sender: text("sender"),
+  subject: text("subject"),
+  createdAt: createdAt(),
+}, (t) => [index("virus_detections_org_idx").on(t.orgId, t.createdAt)]);
 
 export const mailboxAliases = pgTable("mailbox_aliases", {
   address: citext("address").primaryKey(),
@@ -377,8 +472,39 @@ export const mailGroups = pgTable("mail_groups", {
   name: text("name").notNull(),
   description: text("description").notNull().default(""),
   access: groupAccess("access").notNull().default("org"),
+  /** Mail from anyone but a moderator waits for a moderator's approval. */
+  moderated: boolean("moderated").notNull().default(false),
   createdAt: createdAt(),
 }, (t) => [index("mail_groups_org_idx").on(t.orgId)]);
+
+/** Group members outside the organization: group mail is relayed to them. */
+export const mailGroupExternalMembers = pgTable("mail_group_external_members", {
+  groupId: uuid("group_id").notNull().references(() => mailGroups.id, { onDelete: "cascade" }),
+  email: citext("email").notNull(),
+  createdAt: createdAt(),
+}, (t) => [primaryKey({ columns: [t.groupId, t.email] })]);
+
+/** Groups inside groups: mail to the parent also reaches the child's members. */
+export const mailGroupNested = pgTable("mail_group_nested", {
+  groupId: uuid("group_id").notNull().references(() => mailGroups.id, { onDelete: "cascade" }),
+  memberGroupId: uuid("member_group_id").notNull().references(() => mailGroups.id, { onDelete: "cascade" }),
+  createdAt: createdAt(),
+}, (t) => [primaryKey({ columns: [t.groupId, t.memberGroupId] })]);
+
+/** Mail held for a moderated group. */
+export const mailGroupHeld = pgTable("mail_group_held", {
+  id: id(),
+  groupId: uuid("group_id").notNull().references(() => mailGroups.id, { onDelete: "cascade" }),
+  rawBlobKey: text("raw_blob_key").notNull(),
+  mailFrom: text("mail_from"),
+  fromAddress: text("from_address"),
+  subject: text("subject").notNull().default(""),
+  snippet: text("snippet").notNull().default(""),
+  decision: text("decision"), // approved | rejected
+  decidedBy: uuid("decided_by").references((): AnyPgColumn => users.id, { onDelete: "set null" }),
+  decidedAt: ts("decided_at"),
+  createdAt: createdAt(),
+}, (t) => [index("mail_group_held_group_idx").on(t.groupId, t.createdAt)]);
 
 export const mailGroupMembers = pgTable("mail_group_members", {
   groupId: uuid("group_id").notNull().references(() => mailGroups.id, { onDelete: "cascade" }),
@@ -414,6 +540,42 @@ export const folders = pgTable("folders", {
   uniqueIndex("folders_unique_system").on(t.mailboxId, t.kind).where(sql`${t.kind} <> 'custom'`),
 ]);
 
+/**
+ * Folder sharing: one folder of a mailbox shown to a colleague in the same organization.
+ * read = open and download; write = also mark read/unread and flag; delete = also move to the owner's Trash.
+ * Only that folder (no subfolders, tags, search across the mailbox or sending) is reachable through a share.
+ */
+export const folderShares = pgTable("folder_shares", {
+  id: id(),
+  folderId: uuid("folder_id").notNull().references(() => folders.id, { onDelete: "cascade" }),
+  userId: uuid("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+  permission: text("permission").notNull().default("read"),
+  sharedBy: uuid("shared_by").references(() => users.id, { onDelete: "set null" }),
+  createdAt: createdAt(),
+}, (t) => [uniqueIndex("folder_shares_unique").on(t.folderId, t.userId), index("folder_shares_user_idx").on(t.userId)]);
+
+/**
+ * Outlook .pst imports (Settings → Import mail). The file is uploaded in chunks to a temporary file,
+ * then the worker imports it in time slices; progress.cursor says where to continue.
+ * status: uploading → queued → running ⇄ queued → done | failed | stopped
+ */
+export const mailImports = pgTable("mail_imports", {
+  id: id(),
+  mailboxId: uuid("mailbox_id").notNull().references(() => mailboxes.id, { onDelete: "cascade" }),
+  userId: uuid("user_id").references(() => users.id, { onDelete: "set null" }),
+  folderId: uuid("folder_id").notNull().references(() => folders.id, { onDelete: "cascade" }),
+  fileName: text("file_name").notNull(),
+  sizeBytes: bigint("size_bytes", { mode: "number" }).notNull(),
+  receivedBytes: bigint("received_bytes", { mode: "number" }).notNull().default(0),
+  status: text("status").notNull().default("uploading"),
+  progress: jsonb("progress").$type<{ imported: number; duplicates: number; skipped: number; folders: number; errors: string[]; cursor?: { folder: number; child: number } }>()
+    .notNull().default({ imported: 0, duplicates: 0, skipped: 0, folders: 0, errors: [] }),
+  error: text("error"),
+  createdAt: createdAt(),
+  updatedAt: ts("updated_at").notNull().defaultNow(),
+  finishedAt: ts("finished_at"),
+}, (t) => [index("mail_imports_mailbox_idx").on(t.mailboxId, t.createdAt)]);
+
 export const tags = pgTable("tags", {
   id: id(),
   mailboxId: uuid("mailbox_id").notNull().references(() => mailboxes.id, { onDelete: "cascade" }),
@@ -432,6 +594,17 @@ export const conversations = pgTable("conversations", {
 }, (t) => [index("conversations_mailbox_idx").on(t.mailboxId, t.lastMessageAt)]);
 
 export type AddressJson = { name?: string; address: string };
+/** Outcome of recalling a sent message, by recipient mailbox address. */
+export type RecallResult = {
+  /** Unread copies that were removed. */
+  recalled: string[];
+  /** Copies already read: left in place. */
+  alreadyRead: string[];
+  /** Copies kept because the mailbox is on legal hold or under minimum retention. */
+  kept: string[];
+  /** Recipients outside the sender's organization: can't be recalled. */
+  outside: string[];
+};
 
 export const messages = pgTable("messages", {
   id: id(),
@@ -469,9 +642,20 @@ export const messages = pgTable("messages", {
   trashedFromFolderId: uuid("trashed_from_folder_id"),
   trashedAt: ts("trashed_at"),
   scheduledSendAt: ts("scheduled_send_at"),
+  /** Recurring scheduled send: when this occurrence goes out, the next one is queued (see send-repeat.ts). */
+  sendRepeat: jsonb("send_repeat").$type<{ freq: "daily" | "weekdays" | "weekly" | "monthly"; timeZone: string; endsOn?: string; remaining?: number; dayOfMonth?: number }>(),
   spamScore: real("spam_score"),
   authResults: jsonb("auth_results").$type<Record<string, string>>(),
   headers: jsonb("headers").$type<Array<[string, string]>>(),
+  /** Sent messages: when the sender recalled it, and what happened per recipient (mail/recall.ts). */
+  recalledAt: ts("recalled_at"),
+  recallResult: jsonb("recall_result").$type<RecallResult>(),
+  /** Shared mailboxes: who is looking after this message, and who marked it handled (and when). */
+  assignedUserId: uuid("assigned_user_id").references((): AnyPgColumn => users.id, { onDelete: "set null" }),
+  handledByUserId: uuid("handled_by_user_id").references((): AnyPgColumn => users.id, { onDelete: "set null" }),
+  handledAt: ts("handled_at"),
+  /** Who sent it from the web app (shared mailboxes: for "on behalf of"). */
+  sentByUserId: uuid("sent_by_user_id").references((): AnyPgColumn => users.id, { onDelete: "set null" }),
   /** IMAP UID within its folder (assigned by trigger on insert and on every folder change). */
   imapUid: integer("imap_uid"),
   /** IMAP \Deleted flag (removed by EXPUNGE). */
@@ -519,6 +703,8 @@ export const attachments = pgTable("attachments", {
   contentId: text("content_id"),
   isInline: boolean("is_inline").notNull().default(false),
   scanStatus: text("scan_status").notNull().default("unscanned"),
+  /** Text of text-based files, for the attachment: search operator (see attachment-text.ts). */
+  textContent: text("text_content"),
   createdAt: createdAt(),
 }, (t) => [index("attachments_message_idx").on(t.messageId), index("attachments_mailbox_idx").on(t.mailboxId, t.createdAt)]);
 
@@ -543,12 +729,26 @@ export const filters = pgTable("filters", {
   enabled: boolean("enabled").notNull().default(true),
   position: integer("position").notNull().default(0),
   match: filterMatch("match").notNull().default("all"),
+  /** match = "pattern": e.g. "(1 or 2) and not 3", numbers referring to conditions in order. */
+  pattern: text("pattern"),
   conditions: jsonb("conditions").$type<unknown[]>().notNull().default([]),
   actions: jsonb("actions").$type<unknown[]>().notNull().default([]),
   stopProcessing: boolean("stop_processing").notNull().default(false),
   matchCount: integer("match_count").notNull().default(0),
   createdAt: createdAt(),
 }, (t) => [index("filters_mailbox_idx").on(t.mailboxId, t.direction, t.position)]);
+
+/** Auto-archive: mail in a folder older than N days is archived (hidden from the folder, kept in Archived) by the hourly maintenance job. */
+export const autoArchiveRules = pgTable("auto_archive_rules", {
+  id: id(),
+  mailboxId: uuid("mailbox_id").notNull().references(() => mailboxes.id, { onDelete: "cascade" }),
+  folderId: uuid("folder_id").notNull().references(() => folders.id, { onDelete: "cascade" }),
+  olderThanDays: integer("older_than_days").notNull(),
+  skipUnread: boolean("skip_unread").notNull().default(true),
+  skipFlagged: boolean("skip_flagged").notNull().default(true),
+  lastRunAt: ts("last_run_at"),
+  createdAt: createdAt(),
+}, (t) => [uniqueIndex("auto_archive_rules_folder_idx").on(t.mailboxId, t.folderId)]);
 
 export const filterRuns = pgTable("filter_runs", {
   id: id(),
@@ -579,6 +779,8 @@ export const vacationResponders = pgTable("vacation_responders", {
   externalScope: text("external_scope").notNull().default("all"), // all | contacts | non_contacts
   intervalDays: integer("interval_days").notNull().default(0), // 0 = once for the whole period
   directOnly: boolean("direct_only").notNull().default(false),
+  /** Days of the week (0 = Sunday … 6, in the owner's time zone) on which it replies; null = every day. */
+  activeDays: integer("active_days").array(),
   updatedAt: updatedAt(),
 });
 
@@ -598,13 +800,14 @@ export const signatures = pgTable("signatures", {
   createdAt: createdAt(),
 });
 
+/** Saved searches: named search queries shown in the folder pane. Shared by everyone who can open the mailbox. */
 export const savedSearches = pgTable("saved_searches", {
   id: id(),
   mailboxId: uuid("mailbox_id").notNull().references(() => mailboxes.id, { onDelete: "cascade" }),
   name: text("name").notNull(),
   query: text("query").notNull(),
   createdAt: createdAt(),
-});
+}, (t) => [uniqueIndex("saved_searches_unique_name").on(t.mailboxId, sql`lower(${t.name})`)]);
 
 /**
  * External accounts a person connects (Gmail, Outlook…). New mail is fetched
@@ -656,6 +859,11 @@ export const contacts = pgTable("contacts", {
   groups: jsonb("groups").$type<string[]>().notNull().default([]),
   favorite: boolean("favorite").notNull().default(false),
   notes: text("notes"),
+  /** Photo (PNG/JPEG/WebP) in the blob store. */
+  photoKey: text("photo_key"),
+  photoType: text("photo_type"),
+  /** In Trash since; permanently deleted 30 days later. */
+  deletedAt: ts("deleted_at"),
   createdAt: createdAt(),
   updatedAt: updatedAt(),
 }, (t) => [index("contacts_owner_idx").on(t.orgId, t.ownerUserId)]);
@@ -700,6 +908,24 @@ export const auditLogs = pgTable("audit_logs", {
   createdAt: createdAt(),
 }, (t) => [index("audit_logs_org_idx").on(t.orgId, t.createdAt)]);
 
+/** Permalink to one message (Reader → Share link): who can open it, until when; revocable. Only the token's hash is stored. */
+export const messageShares = pgTable("message_shares", {
+  id: id(),
+  messageId: uuid("message_id").notNull().references(() => messages.id, { onDelete: "cascade" }),
+  mailboxId: uuid("mailbox_id").notNull().references(() => mailboxes.id, { onDelete: "cascade" }),
+  orgId: uuid("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+  createdBy: uuid("created_by").references(() => users.id, { onDelete: "set null" }),
+  tokenHash: text("token_hash").notNull().unique(),
+  /** "org": signed-in people of the organization; "anyone": anyone with the link. */
+  access: text("access").notNull().default("org"),
+  includeAttachments: boolean("include_attachments").notNull().default(false),
+  expiresAt: ts("expires_at"),
+  revokedAt: ts("revoked_at"),
+  viewCount: integer("view_count").notNull().default(0),
+  lastViewedAt: ts("last_viewed_at"),
+  createdAt: createdAt(),
+}, (t) => [index("message_shares_message_idx").on(t.messageId)]);
+
 export const notifications = pgTable("notifications", {
   id: id(),
   userId: uuid("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
@@ -725,6 +951,17 @@ export const calendars = pgTable("calendars", {
   createdAt: createdAt(),
 }, (t) => [index("calendars_user_idx").on(t.userId)]);
 
+/** A calendar shared with someone in the same organization. */
+export const calendarShares = pgTable("calendar_shares", {
+  calendarId: uuid("calendar_id").notNull().references(() => calendars.id, { onDelete: "cascade" }),
+  userId: uuid("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+  /** free_busy: only busy times; view: all details; edit: add, change and delete events (no guest invitations). */
+  permission: text("permission").notNull().default("view"),
+  /** Shown in the recipient's calendar list and views. */
+  visible: boolean("visible").notNull().default(true),
+  createdAt: createdAt(),
+}, (t) => [primaryKey({ columns: [t.calendarId, t.userId] }), index("calendar_shares_user_idx").on(t.userId)]);
+
 export type Attendee = { email: string; name?: string; status: "needs_action" | "accepted" | "declined" | "tentative" };
 
 export const events = pgTable("events", {
@@ -744,6 +981,8 @@ export const events = pgTable("events", {
   attendees: jsonb("attendees").$type<Attendee[]>().notNull().default([]),
   organizer: citext("organizer"), // null = owned by this user; otherwise an invitation copy from this organizer
   sequence: integer("sequence").notNull().default(0), // iTIP SEQUENCE, bumped on every organizer update
+  /** Guests' "propose new time" (iTIP COUNTER), waiting for the organizer. */
+  proposals: jsonb("proposals").$type<{ email: string; name?: string; startsAt: string; endsAt: string; comment?: string; receivedAt: string }[]>().notNull().default([]),
   createdAt: createdAt(),
   updatedAt: updatedAt(),
 }, (t) => [index("events_calendar_time_idx").on(t.calendarId, t.startsAt), uniqueIndex("events_uid_idx").on(t.calendarId, t.uid)]);
@@ -763,9 +1002,13 @@ export const tasks = pgTable("tasks", {
   reminderVia: text("reminder_via").notNull().default("both"), // both | notification | email
   sourceMessageId: uuid("source_message_id"),
   position: integer("position").notNull().default(0),
+  /** Someone in the organization doing the task (sees it in their list and can update its status). */
+  assigneeUserId: uuid("assignee_user_id").references((): AnyPgColumn => users.id, { onDelete: "set null" }),
+  /** Repeating task: completing it creates the next one (daily | weekdays | weekly | monthly | yearly). */
+  repeat: text("repeat"),
   createdAt: createdAt(),
   updatedAt: updatedAt(),
-}, (t) => [index("tasks_user_idx").on(t.userId, t.status), index("tasks_parent_idx").on(t.parentId)]);
+}, (t) => [index("tasks_user_idx").on(t.userId, t.status), index("tasks_parent_idx").on(t.parentId), index("tasks_assignee_idx").on(t.assigneeUserId)]);
 
 export const notes = pgTable("notes", {
   id: id(),
@@ -775,10 +1018,36 @@ export const notes = pgTable("notes", {
   text: text("text").notNull().default(""),
   color: text("color").notNull().default("default"),
   pinned: boolean("pinned").notNull().default(false),
+  /** Notebook the note belongs to. */
+  notebook: text("notebook").notNull().default("Notes"),
+  /** Remind me about this note (notification and email). */
+  remindAt: ts("remind_at"),
   sourceMessageId: uuid("source_message_id"),
   createdAt: createdAt(),
   updatedAt: updatedAt(),
 }, (t) => [index("notes_user_idx").on(t.userId, t.updatedAt)]);
+
+/** A note shared with a colleague, to view or to edit (see apps/note-sharing.ts). */
+export const noteShares = pgTable("note_shares", {
+  noteId: uuid("note_id").notNull().references(() => notes.id, { onDelete: "cascade" }),
+  userId: uuid("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+  canEdit: boolean("can_edit").notNull().default(false),
+  createdAt: createdAt(),
+}, (t) => [primaryKey({ columns: [t.noteId, t.userId] }), index("note_shares_user_idx").on(t.userId)]);
+
+/** Files attached to notes and tasks (see apps/app-files.ts). owner_kind: note | task. */
+export const appFiles = pgTable("app_files", {
+  id: id(),
+  ownerKind: text("owner_kind").notNull(),
+  ownerId: uuid("owner_id").notNull(),
+  uploadedBy: uuid("uploaded_by").references((): AnyPgColumn => users.id, { onDelete: "set null" }),
+  filename: text("filename").notNull(),
+  contentType: text("content_type").notNull(),
+  sizeBytes: integer("size_bytes").notNull(),
+  blobKey: text("blob_key").notNull(),
+  scanStatus: text("scan_status").notNull().default("unscanned"),
+  createdAt: createdAt(),
+}, (t) => [index("app_files_owner_idx").on(t.ownerKind, t.ownerId)]);
 
 export const bookmarks = pgTable("bookmarks", {
   id: id(),

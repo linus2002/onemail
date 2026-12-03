@@ -46,3 +46,26 @@ export const taskReminderJob: JobHandler = async (p) => {
     }
   }
 };
+
+// ---------------------------------------------------------------- note reminders
+export async function scheduleNoteReminder(n: { id: string; remindAt: Date | null }): Promise<void> {
+  if (!n.remindAt || n.remindAt.getTime() < Date.now() - 60_000) return;
+  const at = n.remindAt.toISOString();
+  await enqueue("note.reminder", { noteId: n.id, remindAt: at }, { runAt: new Date(Math.max(Date.now(), n.remindAt.getTime())), dedupeKey: `note:${n.id}:${at}`, maxAttempts: 5 });
+}
+
+/** A note's reminder: notification and email (skipped if the note was deleted or the time changed). */
+export const noteReminderJob: JobHandler = async (p) => {
+  const db = getDb();
+  const n = await db.query.notes.findFirst({ where: eq(schema.notes.id, String(p.noteId)) });
+  if (!n || n.remindAt?.toISOString() !== p.remindAt) return;
+  const title = `Note reminder: ${n.title || "(untitled note)"}`;
+  await db.insert(schema.notifications).values({ userId: n.userId, kind: "note.reminder", title, body: n.text.slice(0, 200), link: null });
+  await publish({ type: "notification", userId: n.userId, title });
+  const mb = await primaryMailbox(n.userId);
+  if (mb) {
+    const host = env().SMTP_HOSTNAME;
+    const raw = await composeMime({ from: `"Notes" <notes@${host}>`, to: mb.address, subject: title, text: n.text.slice(0, 20000), headers: { "Auto-Submitted": "auto-generated" } });
+    await ingestRaw(raw, { mailFrom: `notes@${host}`, rcptTo: [mb.address] }, { trustedLocal: true });
+  }
+};

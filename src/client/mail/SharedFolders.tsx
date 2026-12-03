@@ -1,0 +1,228 @@
+"use client";
+/**
+ * Folder sharing.
+ *  - ShareFolderDialog: the mailbox owner shares one folder with colleagues (read / read and organize / and delete).
+ *  - SharedFolderView: a folder someone shared with you. Everything goes through /api/shared-folders/:shareId,
+ *    which only reaches that one folder; actions are offered according to the permission.
+ */
+import { useCallback, useEffect, useRef, useState } from "react";
+import { CornerUpRight, Flag, Mail, MailOpen, RefreshCw, Trash2, X } from "lucide-react";
+import { api, ApiError } from "../api";
+import { Modal, useMenu, useToast, EmptyState, type MenuItem } from "./ui";
+import { MessageList } from "./MessageList";
+import { MessageBody } from "./Reader";
+import { displayFrom, type Folder, type ListItem, type MessageDetail, type Preferences } from "./types";
+import { fmt as fmtDate } from "../time";
+
+export type FolderSharePermission = "read" | "write" | "delete";
+export interface SharedFolder { id: string; permission: FolderSharePermission; folderName: string; ownerName: string; ownerAddress: string; unread: number }
+type ShareRow = { id: string; userId: string; permission: FolderSharePermission; name: string; email: string };
+
+export const PERMISSION_LABEL: Record<FolderSharePermission, string> = {
+  read: "Can read",
+  write: "Can read and organize",
+  delete: "Can read, organize and delete",
+};
+const PERMISSION_HELP: Record<FolderSharePermission, string> = {
+  read: "Open messages and download attachments.",
+  write: "Also mark read or unread and flag.",
+  delete: "Also move messages to your Trash.",
+};
+const errText = (e: unknown) => (e instanceof ApiError || e instanceof Error ? e.message : String(e));
+
+export function ShareFolderDialog({ mailboxId, folder, onClose, onChanged }: { mailboxId: string; folder: Folder; onClose: () => void; onChanged: () => void }) {
+  const toast = useToast();
+  const [rows, setRows] = useState<ShareRow[] | null>(null);
+  const [email, setEmail] = useState("");
+  const [permission, setPermission] = useState<FolderSharePermission>("read");
+  const [busy, setBusy] = useState(false);
+  const load = useCallback(() => api<ShareRow[]>(`mailboxes/${mailboxId}/folders/${folder.id}/shares`).then(setRows, (e) => { toast({ text: errText(e) }); setRows([]); }), [mailboxId, folder.id, toast]);
+  useEffect(() => { void load(); }, [load]);
+
+  const add = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!email.trim()) return;
+    setBusy(true);
+    try {
+      await api(`mailboxes/${mailboxId}/folders/${folder.id}/shares`, { body: { email: email.trim(), permission } });
+      setEmail("");
+      toast({ text: "Shared; they've been notified" });
+      await load(); onChanged();
+    } catch (err) { toast({ text: errText(err) }); } finally { setBusy(false); }
+  };
+  const change = async (r: ShareRow, p: FolderSharePermission) => {
+    try { await api(`mailboxes/${mailboxId}/folder-shares/${r.id}`, { method: "PATCH", body: { permission: p } }); await load(); } catch (err) { toast({ text: errText(err) }); }
+  };
+  const remove = async (r: ShareRow) => {
+    try { await api(`mailboxes/${mailboxId}/folder-shares/${r.id}`, { method: "DELETE" }); await load(); onChanged(); } catch (err) { toast({ text: errText(err) }); }
+  };
+
+  return (
+    <Modal title={`Share “${folder.name}”`} onClose={onClose}>
+      <div style={{ display: "grid", gap: 12, minWidth: "min(480px, 80vw)" }}>
+        <p className="muted" style={{ margin: 0 }}>People in your organization see this folder under “Shared with me”. Subfolders, tags and the rest of your mailbox stay private.</p>
+        <form onSubmit={add} style={{ display: "grid", gap: 8 }}>
+          <label className="muted">Colleague's email address
+            <input className="input" type="email" value={email} onChange={(e) => setEmail(e.target.value)} placeholder="name@yourcompany.com" autoFocus />
+          </label>
+          <label className="muted">Permission
+            <select className="input" value={permission} onChange={(e) => setPermission(e.target.value as FolderSharePermission)}>
+              {(Object.keys(PERMISSION_LABEL) as FolderSharePermission[]).map((p) => <option key={p} value={p}>{PERMISSION_LABEL[p]}</option>)}
+            </select>
+          </label>
+          <div className="muted" style={{ fontSize: 11.5 }}>{PERMISSION_HELP[permission]}</div>
+          <div><button className="btn btn-primary" disabled={busy || !email.trim()}>Share</button></div>
+        </form>
+        <div>
+          <div style={{ fontWeight: 500, marginBottom: 6 }}>Shared with</div>
+          {rows === null ? <div className="muted">Loading…</div> : rows.length === 0 ? <div className="muted">Nobody yet.</div> : (
+            <div style={{ display: "grid", gap: 6 }}>
+              {rows.map((r) => (
+                <div key={r.id} className="row" style={{ justifyContent: "space-between" }}>
+                  <div style={{ minWidth: 0 }}>
+                    <div style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{r.name}</div>
+                    <div className="muted" style={{ fontSize: 11.5 }}>{r.email}</div>
+                  </div>
+                  <div className="row">
+                    <select className="input" style={{ width: "auto" }} value={r.permission} aria-label={`Permission for ${r.name}`} onChange={(e) => void change(r, e.target.value as FolderSharePermission)}>
+                      {(Object.keys(PERMISSION_LABEL) as FolderSharePermission[]).map((p) => <option key={p} value={p}>{PERMISSION_LABEL[p]}</option>)}
+                    </select>
+                    <button className="icon-btn sm" title={`Stop sharing with ${r.name}`} aria-label={`Stop sharing with ${r.name}`} onClick={() => void remove(r)}><X size={15} /></button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
+    </Modal>
+  );
+}
+
+const I = { size: 18, strokeWidth: 1.6 } as const;
+const RANK: Record<FolderSharePermission, number> = { read: 0, write: 1, delete: 2 };
+
+export function SharedFolderView({ share, prefs, onLeave, onChanged }: { share: SharedFolder; prefs: Preferences; onLeave: () => void; onChanged: () => void }) {
+  const toast = useToast();
+  const menu = useMenu();
+  const base = `shared-folders/${share.id}`;
+  const canWrite = RANK[share.permission] >= RANK.write;
+  const canDelete = share.permission === "delete";
+  const [items, setItems] = useState<ListItem[]>([]);
+  const [cursor, setCursor] = useState<string | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [openId, setOpenId] = useState<string | null>(null);
+  const [detail, setDetail] = useState<MessageDetail | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const version = useRef(0);
+
+  const load = useCallback(async (more = false) => {
+    const v = ++version.current;
+    setLoading(true);
+    try {
+      const qs = new URLSearchParams({ limit: "50", ...(more && cursor ? { cursor } : {}) });
+      const r = await api<{ items: ListItem[]; nextCursor: string | null }>(`${base}/messages?${qs}`);
+      if (v !== version.current) return;
+      setItems((list) => (more ? [...list, ...r.items] : r.items));
+      setCursor(r.nextCursor);
+      setError(null);
+    } catch (e) { if (v === version.current) setError(errText(e)); } finally { if (v === version.current) setLoading(false); }
+  }, [base, cursor]);
+
+  useEffect(() => { setItems([]); setCursor(null); setSelected(new Set()); setOpenId(null); setDetail(null); void load(); }, [share.id]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    if (!openId) { setDetail(null); return; }
+    let cancelled = false;
+    api<MessageDetail>(`${base}/messages/${openId}`).then((m) => !cancelled && setDetail(m), (e) => { if (!cancelled) { toast({ text: errText(e) }); setOpenId(null); } });
+    return () => { cancelled = true; };
+  }, [base, openId, toast]);
+
+  type SharedAction = { op: "mark_read" } | { op: "mark_unread" } | { op: "flag"; flag: ListItem["flag"] } | { op: "trash" };
+  const act = async (ids: string[], action: SharedAction, label: string) => {
+    try {
+      await api(`${base}/actions`, { body: { ids, action } });
+      if (label) toast({ text: label });
+      if (action.op === "trash") { setSelected(new Set()); if (openId && ids.includes(openId)) setOpenId(null); }
+      await load(); onChanged();
+      if (openId && action.op !== "trash") setDetail((d) => d && ids.includes(d.id) ? { ...d, isRead: action.op === "mark_read" ? true : action.op === "mark_unread" ? false : d.isRead, flag: action.op === "flag" ? action.flag : d.flag } : d);
+    } catch (e) { toast({ text: errText(e) }); }
+  };
+  const flagItems = (ids: string[]): MenuItem[] => [
+    { label: "Flag: Important", onClick: () => void act(ids, { op: "flag", flag: "important" }, "Flagged") },
+    { label: "Flag: Info", onClick: () => void act(ids, { op: "flag", flag: "info" }, "Flagged") },
+    { label: "Flag: Follow-up", onClick: () => void act(ids, { op: "flag", flag: "followup" }, "Flagged") },
+    { label: "Clear flag", onClick: () => void act(ids, { op: "flag", flag: "none" }, "Flag cleared") },
+  ];
+  const rowMenu = (e: React.MouseEvent, item: ListItem) => {
+    const ids = selected.has(item.id) ? [...selected] : [item.id];
+    menu.open(e, [
+      { label: "Open", onClick: () => setOpenId(item.id) },
+      ...(canWrite ? [
+        { label: "Mark as read", onClick: () => void act(ids, { op: "mark_read" }, "Marked as read") },
+        { label: "Mark as unread", onClick: () => void act(ids, { op: "mark_unread" }, "Marked as unread") },
+        ...flagItems(ids),
+      ] : []),
+      ...(canDelete ? [{ label: "Delete", danger: true, onClick: () => void act(ids, { op: "trash" }, `Moved to ${share.ownerName}'s Trash`) }] : []),
+    ]);
+  };
+  const sel = [...selected];
+
+  return (
+    <div className={`mailview ${prefs.appearance.readingPane === "horizontal" ? "horizontal" : "vertical"}${openId ? " has-open" : ""}`}>
+      <div className="listpane">
+        <div className="list-head">
+          <div className="title" title={share.ownerAddress}>{share.folderName} <span className="muted" style={{ fontSize: 12, fontWeight: 400 }}>· {share.ownerName}</span></div>
+          <div className="tools">
+            <button className="icon-btn" title="Refresh" onClick={() => void load()}><RefreshCw {...I} /></button>
+            <button className="icon-btn" title="Remove from my list" onClick={() => { if (confirm(`Remove “${share.folderName}” from your list? ${share.ownerName} can share it with you again.`)) void api(base, { method: "DELETE" }).then(onLeave, (e) => toast({ text: errText(e) })); }}><X {...I} /></button>
+          </div>
+        </div>
+        <div className="listtools">
+          <span className="muted" style={{ fontSize: 12 }}>{PERMISSION_LABEL[share.permission]}</span>
+          {selected.size > 0 && (
+            <>
+              {canWrite && <button className="tool" onClick={() => void act(sel, { op: "mark_read" }, "Marked as read")}><MailOpen size={16} strokeWidth={1.6} />Read</button>}
+              {canWrite && <button className="tool" onClick={() => void act(sel, { op: "mark_unread" }, "Marked as unread")}><Mail size={16} strokeWidth={1.6} />Unread</button>}
+              {canWrite && <button className="tool" onClick={(e) => menu.openAt(e.currentTarget, flagItems(sel))}><Flag size={16} strokeWidth={1.6} />Flag</button>}
+              {canDelete && <button className="tool" onClick={() => void act(sel, { op: "trash" }, `Moved to ${share.ownerName}'s Trash`)}><Trash2 size={16} strokeWidth={1.6} />Delete</button>}
+            </>
+          )}
+        </div>
+        {error && <div className="banner error" style={{ margin: "8px 24px" }}>{error}</div>}
+        <MessageList items={items} loading={loading} hasMore={Boolean(cursor)} loadMore={() => void load(true)} selected={selected} openId={openId} tags={[]} prefs={prefs}
+          emptyText={`No messages in ${share.folderName}.`}
+          onSelect={(s) => setSelected(s)} onOpen={(item) => setOpenId(item.id)} onContextMenu={rowMenu}
+          onToggleFlag={(item, e) => { if (!canWrite) { toast({ text: "You can read this folder but not flag messages in it" }); return; } if (item.flag === "none") menu.open(e, flagItems([item.id])); else void act([item.id], { op: "flag", flag: "none" }, ""); }}
+          onQuickAction={(item, op) => { if (op === "trash" && canDelete) void act([item.id], { op: "trash" }, `Moved to ${share.ownerName}'s Trash`); else toast({ text: op === "trash" ? "You can't delete messages in this folder" : "Archiving isn't available in a shared folder" }); }} />
+      </div>
+      {openId && detail ? (
+        <div className="reader">
+          <div className="reader-toolbar">
+            <button className="icon-btn" onClick={() => setOpenId(null)} title="Close"><X size={16} strokeWidth={1.6} /></button>
+            {canWrite && <button className="btn" onClick={() => void act([detail.id], detail.isRead ? { op: "mark_unread" } : { op: "mark_read" }, detail.isRead ? "Marked as unread" : "Marked as read")}>{detail.isRead ? <><Mail {...I} />Mark unread</> : <><MailOpen {...I} />Mark read</>}</button>}
+            {canWrite && <button className="btn" onClick={(e) => menu.openAt(e.currentTarget, flagItems([detail.id]))}><Flag {...I} />Flag</button>}
+            {canDelete && <button className="btn" onClick={() => void act([detail.id], { op: "trash" }, `Moved to ${share.ownerName}'s Trash`)}><Trash2 {...I} />Delete</button>}
+            <span className="muted" style={{ marginLeft: "auto", fontSize: 11.5, display: "flex", alignItems: "center", gap: 4 }}><CornerUpRight size={14} />Shared by {share.ownerName}</span>
+          </div>
+          <div className="msg" style={{ borderBottom: 0, paddingBottom: 0 }}><h2>{detail.subject || "(no subject)"}</h2></div>
+          <article className="msg">
+            <div className="hdr">
+              <div className="avatar" aria-hidden style={{ width: 40, height: 40 }}>{displayFrom(detail).slice(0, 1).toUpperCase()}</div>
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <div><strong>{displayFrom(detail)}</strong> {detail.fromName && <span className="muted">&lt;{detail.fromAddress}&gt;</span>}</div>
+                <div className="muted" style={{ fontSize: 10 }}>
+                  To: {detail.toList.map((a) => a.name || a.address).join(", ") || "—"}
+                  {detail.ccList.length > 0 && <> · Cc: {detail.ccList.map((a) => a.name || a.address).join(", ")}</>}
+                </div>
+              </div>
+              <div className="muted" style={{ fontSize: 10, whiteSpace: "nowrap" }}>{fmtDate(detail.sentAt ?? detail.receivedAt)}</div>
+            </div>
+            <MessageBody mailboxId="" m={detail} prefs={prefs} attachmentBase={`/api/${base}/attachments`} />
+          </article>
+        </div>
+      ) : <div className="reader"><EmptyState kind="reader" text={openId ? "Loading…" : "Select a message to read it."} /></div>}
+    </div>
+  );
+}

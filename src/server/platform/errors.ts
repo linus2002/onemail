@@ -1,10 +1,10 @@
 export type ErrorCode =
   | "unauthenticated" | "forbidden" | "not_found" | "invalid_input" | "conflict"
-  | "rate_limited" | "quota_exceeded" | "mfa_required" | "action_required" | "internal";
+  | "rate_limited" | "quota_exceeded" | "mfa_required" | "action_required" | "unavailable" | "internal";
 
 const STATUS: Record<ErrorCode, number> = {
   unauthenticated: 401, forbidden: 403, not_found: 404, invalid_input: 400, conflict: 409,
-  rate_limited: 429, quota_exceeded: 413, mfa_required: 401, action_required: 403, internal: 500,
+  rate_limited: 429, quota_exceeded: 413, mfa_required: 401, action_required: 403, unavailable: 503, internal: 500,
 };
 
 /** Domain error with a safe, user-facing message. Anything else is reported as "internal". */

@@ -7,7 +7,7 @@ import { z } from "zod";
 import { getDb, schema } from "../db";
 import { AppError, notFound } from "../platform/errors";
 import { audit } from "../platform/audit";
-import { applyPolicy, previewPolicy, RETENTION_FOLDERS, retentionForOrg, retentionSettingsSchema, runRetention } from "../mail/retention";
+import { applyPolicy, previewPolicy, RETENTION_FOLDERS, retentionForOrg, retentionSettingsSchema, runRetention, parseRetention } from "../mail/retention";
 import { adminContext, type AdminCtx } from "./admin";
 import type { RouteRegistrar } from "../api/router";
 
@@ -69,8 +69,10 @@ export async function retentionOverview(ctx: AdminCtx) {
 }
 
 export async function updateRetentionSettings(ctx: AdminCtx, raw: unknown) {
-  const next = retentionSettingsSchema.parse(raw);
   const db = getDb();
+  // Partial update: settings not sent stay as they are.
+  const current = parseRetention(((await db.query.organizations.findFirst({ where: eq(schema.organizations.id, ctx.orgId) }))?.policies as { retention?: unknown } | undefined)?.retention);
+  const next = retentionSettingsSchema.parse({ ...current, ...(raw as object) });
   if (next.minimumDays) {
     const short = await db.query.retentionPolicies.findFirst({ where: and(eq(schema.retentionPolicies.orgId, ctx.orgId), eq(schema.retentionPolicies.enabled, true)) , orderBy: asc(schema.retentionPolicies.days) });
     if (short && short.days < next.minimumDays) throw new AppError("invalid_input", `The rule "${short.name}" deletes mail after ${short.days} days. Lengthen or turn it off first.`);

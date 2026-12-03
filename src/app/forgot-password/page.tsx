@@ -1,7 +1,7 @@
 "use client";
 import { useState } from "react";
-import { Mail } from "lucide-react";
 import { api, ApiError } from "@/client/api";
+import { Logo } from "@/client/Logo";
 
 export default function ForgotPasswordPage() {
   const [email, setEmail] = useState("");
@@ -20,7 +20,7 @@ export default function ForgotPasswordPage() {
   return (
     <main className="auth-wrap">
       <form className="auth-card" onSubmit={submit}>
-        <div className="brand"><Mail size={25} strokeWidth={1.5} />Mail</div>
+        <div className="brand"><Logo size={24} />Mail</div>
         {sent ? (
           <>
             <h1>Check your recovery email</h1>

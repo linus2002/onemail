@@ -59,9 +59,39 @@ export async function orgReport(ctx: AdminCtx, days: number) {
     select count(*) filter (where le.success)::int as ok, count(*) filter (where not le.success)::int as failed, count(distinct le.user_id) filter (where le.success)::int as people
     from login_events le join org_members om on om.user_id = le.user_id where om.org_id = ${org} and le.created_at >= ${sinceTs}`)).rows as { ok: number; failed: number; people: number }[];
 
+  // Per domain: every mailbox (people and shared) counted under its domain.
+  const allBoxes = (await db.execute(sql`select mb.id, d.name as domain from mailboxes mb left join domains d on d.id = mb.domain_id where mb.org_id = ${org}`)).rows as { id: string; domain: string | null }[];
+  const domainOf = new Map(allBoxes.map((b) => [b.id, b.domain ?? "(no domain)"]));
+  const byDomainMap = new Map<string, Counts & { mailboxes: number }>();
+  for (const b of allBoxes) {
+    const k = domainOf.get(b.id)!;
+    const c = byDomainMap.get(k) ?? { ...zero(), mailboxes: 0 };
+    c.mailboxes++;
+    const m = perMailbox.get(b.id);
+    if (m) for (const metric of METRICS) c[metric] += m[metric];
+    byDomainMap.set(k, c);
+  }
+  const byDomain = [...byDomainMap.entries()].map(([domain, c]) => ({ domain, ...c })).sort((a, b) => b.received + b.sent - (a.received + a.sent) || a.domain.localeCompare(b.domain));
+
+  // Per group: the mail of the group's direct members, added up (a person in two groups counts in both).
+  const memberRows = (await db.execute(sql`select g.id, g.name, g.address, gm.mailbox_id from mail_groups g left join mail_group_members gm on gm.group_id = g.id
+    where g.org_id = ${org} order by g.name`)).rows as { id: string; name: string; address: string; mailbox_id: string | null }[];
+  const groups = new Map<string, { groupId: string; name: string; address: string; members: number } & Counts>();
+  for (const r of memberRows) {
+    const g = groups.get(r.id) ?? { groupId: r.id, name: r.name, address: r.address, members: 0, ...zero() };
+    if (r.mailbox_id && domainOf.has(r.mailbox_id)) {
+      g.members++;
+      const m = perMailbox.get(r.mailbox_id);
+      if (m) for (const metric of METRICS) g[metric] += m[metric];
+    }
+    groups.set(r.id, g);
+  }
+  const byGroup = [...groups.values()];
+
   return {
     days, since,
     totals,
+    byDomain, byGroup,
     daily: [...daily.entries()].map(([day, c]) => ({ day, ...c })),
     users,
     topSenders, topRecipients,
@@ -74,5 +104,12 @@ export function registerReportRoutes(route: RouteRegistrar) {
   route("GET", "admin/reports", async ({ user, query }) => {
     const days = z.coerce.number().int().refine((d) => [7, 30, 90].includes(d)).catch(30).parse(query.get("days") ?? 30);
     return orgReport(await adminContext(user.userId), days);
+  });
+  // Scheduled email reports (see report-schedule.ts).
+  route("GET", "admin/reports/schedule", async ({ user }) => (await import("./report-schedule")).getReportSchedule(await adminContext(user.userId)));
+  route("PUT", "admin/reports/schedule", async ({ user, body }) => (await import("./report-schedule")).saveReportSchedule(await adminContext(user.userId), body));
+  route("POST", "admin/reports/schedule/send-now", async ({ user, body }) => {
+    const { days } = z.object({ days: z.union([z.literal(7), z.literal(30), z.literal(90)]).default(7) }).parse(body ?? {});
+    return (await import("./report-schedule")).sendReportNow(await adminContext(user.userId), days);
   });
 }

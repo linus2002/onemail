@@ -3,6 +3,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Archive, Clock, Flag, Mail, MailOpen, Paperclip, Trash2 } from "lucide-react";
 import { EmptyState } from "./ui";
 import { displayFrom, formatSize, type ListItem, type Preferences, type Tag } from "./types";
+import { highlight, type Matchers } from "./highlight";
 import { dayDiff, dayKey, fmt as fmtDate } from "../time";
 
 const ROW_H = { classic: 74, compact: 58, super_compact: 40 } as const;
@@ -25,6 +26,8 @@ export interface ListProps {
   onContextMenu: (e: React.MouseEvent, item: ListItem) => void;
   onToggleFlag: (item: ListItem, e: React.MouseEvent) => void;
   onQuickAction: (item: ListItem, op: "trash" | "archive") => void;
+  /** Search matches to mark in sender, subject and snippet. */
+  highlight?: Matchers | null;
 }
 
 /** Date buckets shown as section headers: Today, Yesterday, Last 7 days, This month, then month names. */
@@ -151,7 +154,7 @@ export function MessageList(p: ListProps) {
               <input className="check c-check" type="checkbox" checked={sel} onClick={(ev) => { ev.stopPropagation(); toggle(item); }} onChange={() => {}} aria-label="Select message" />
               <span className="c-env" title={item.isRead ? "Read" : "Unread"}>{item.isRead ? <MailOpen size={17} strokeWidth={1.6} /> : <Mail size={17} strokeWidth={1.6} />}</span>
               <div className="c-from">
-                <span className="name">{displayFrom(item)}</span>
+                <span className="name">{highlight(displayFrom(item), p.highlight?.from)}</span>
                 {item.threadCount > 1 && <span className="count-badge">{item.threadCount}</span>}
                 {item.hasAttachments && <Paperclip size={15} strokeWidth={1.6} className="muted" aria-label="Has attachments" />}
                 {item.snoozedUntil && <span title={`Snoozed until ${fmtDate(item.snoozedUntil)}`}><Clock size={15} strokeWidth={1.6} className="muted" /></span>}
@@ -166,8 +169,8 @@ export function MessageList(p: ListProps) {
               <div className="c-subj">
                 {item.priority === "high" && <span title="High priority" className="error">! </span>}
                 {item.tagIds.map((t) => tagById.get(t)).filter(Boolean).map((t) => <span key={t!.id} className="chip" style={{ background: t!.color }}>{t!.name}</span>)}
-                {item.subject || "(no subject)"}
-                {p.prefs.appearance.showSnippet && item.snippet && <span className="snip"> — {item.snippet}</span>}
+                {item.subject ? highlight(item.subject, p.highlight?.subject) : "(no subject)"}
+                {p.prefs.appearance.showSnippet && item.snippet && <span className="snip"> — {highlight(item.snippet, p.highlight?.body)}</span>}
               </div>
               <span className="c-size">{formatSize(item.sizeBytes)}</span>
               <span className="c-date" title={fmtDate(item.receivedAt)}>{rowDate(item.receivedAt, e.bucket, p.prefs.reading.time24h)}</span>

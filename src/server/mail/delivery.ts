@@ -102,8 +102,27 @@ export function setTransport(t: Transport) {
 
 async function dkimFor(fromAddress: string) {
   const domain = await getDb().query.domains.findFirst({ where: eq(schema.domains.name, domainOf(fromAddress)) });
-  if (!domain?.dkimPrivateKeyEnc || !domain.verifiedAt) return undefined;
+  // Only once the key's DNS record has been found (domain-dns.ts), so receivers can verify the signature.
+  if (!domain?.dkimPrivateKeyEnc || !domain.verifiedAt || !domain.dkimVerifiedAt) return undefined;
   return { domainName: domain.name, keySelector: domain.dkimSelector, privateKey: decryptSecret(domain.dkimPrivateKeyEnc) };
+}
+
+/**
+ * Group mail for members outside the organization (job group.relay): the original message,
+ * envelope sender = the group (like a mailing list), signed with the group domain's DKIM key.
+ * Temporary failures retry; permanent ones are logged (the sender isn't bounced for them).
+ */
+export async function deliverGroupRelay(payload: { from: string; rawKey: string; to: string[]; tries?: number }): Promise<void> {
+  if (!payload.to.length) return;
+  const raw = await blobStore().get(payload.rawKey);
+  const result = await transport.send(raw, { from: payload.from, to: payload.to }, await dkimFor(payload.from));
+  const retry = result.rejected.filter((r) => !r.permanent).map((r) => r.address);
+  for (const r of result.rejected.filter((x) => x.permanent)) console.warn("[group.relay]", payload.from, "->", r.address, r.response);
+  const tries = Number(payload.tries ?? 0) + 1;
+  if (retry.length && tries < 10) {
+    const { enqueue, backoffMs } = await import("../platform/jobs");
+    await enqueue("group.relay", { ...payload, to: retry, tries }, { runAt: new Date(Date.now() + backoffMs(tries)), maxAttempts: 10 });
+  }
 }
 
 /** Job handler: deliver one outbound message to the listed remote recipients. */
@@ -218,7 +237,7 @@ export async function deliverRedirect(payload: { mailboxId: string; messageId: s
   if (!allowed.length) return;
   const raw = redirectedRaw(await blobStore().get(msg.rawBlobKey), mailbox.address, allowed);
   const local: string[] = [], remote: string[] = [];
-  for (const to of allowed) ((await resolveRecipient(to)) ? local : remote).push(to);
+  for (const to of allowed) ((await resolveRecipient(to, { senderOrgId: mailbox.orgId })) ? local : remote).push(to);
   if (local.length) {
     const verdict = msg.authResults ?? {};
     await ingestRaw(raw, { mailFrom: mailbox.address, rcptTo: local }, { authenticator: async () => verdict });
@@ -247,9 +266,10 @@ export async function deliverRedirect(payload: { mailboxId: string; messageId: s
   }
 }
 
-export async function deliverAccountEmail(payload: { from: string; to: string; rawEnc: string }, attempt: number): Promise<void> {
+/** `orgId`: the organization the email is about (null or missing in older jobs: delivered locally only to verified domains). */
+export async function deliverAccountEmail(payload: { from: string; to: string; orgId?: string | null; rawEnc: string }, attempt: number): Promise<void> {
   const raw = Buffer.from(decryptSecret(payload.rawEnc), "base64");
-  if (await resolveRecipient(payload.to)) {
+  if (await resolveRecipient(payload.to, { senderOrgId: payload.orgId ?? null })) {
     await ingestRaw(raw, { mailFrom: payload.from, rcptTo: [payload.to] }, { trustedLocal: true });
     return;
   }

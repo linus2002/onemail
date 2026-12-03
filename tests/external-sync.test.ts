@@ -131,6 +131,27 @@ describe("external accounts", () => {
     await updatePolicy(admin, policyId, { rules: { externalAccounts: true } });
   });
 
+  it("runs spam scoring, sender lists and incoming filters on fetched mail, but not on sent mail", async () => {
+    await getDb().insert(schema.senderLists).values({ mailboxId: ctx.mailboxId, listType: "block", value: "@spammer.example" });
+    await getDb().insert(schema.filters).values({
+      mailboxId: ctx.mailboxId, name: "Invoices", direction: "incoming", match: "all", position: 0,
+      conditions: [{ field: "subject", op: "contains", value: "Invoice" }],
+      actions: [{ type: "flag", flag: "followup" }, { type: "mark_read" }, { type: "forward", to: "boss@far.example" }],
+    });
+    const spam: FakeMsg = { uid: ++n, raw: `From: bad@spammer.example\r\nTo: me@gmail.com\r\nSubject: Cheap pills\r\nMessage-ID: <pills${n}@far>\r\n\r\nbuy\r\n`, flags: [], date: new Date() };
+    server.folders = [folder("INBOX", undefined, [msg("Invoice 42"), spam]), folder("Sent", "\\Sent", [msg("Invoice we sent")])];
+    await addAccount(ctx, userId, input({ email: "me@outlook.com", username: "me@outlook.com", folderScope: "all" }));
+    await runSync();
+    const rows = await getDb().select({ s: schema.messages.subject, kind: schema.folders.kind, flag: schema.messages.flag, isRead: schema.messages.isRead }).from(schema.messages)
+      .innerJoin(schema.folders, eq(schema.folders.id, schema.messages.folderId)).where(eq(schema.messages.mailboxId, ctx.mailboxId));
+    const get = (s: string) => rows.find((r) => r.s === s);
+    expect(get("Invoice 42")).toMatchObject({ kind: "custom", flag: "followup", isRead: true });
+    expect(get("Cheap pills")?.kind).toBe("spam");
+    expect(get("Invoice we sent")?.flag).toBe("none"); // sent mail isn't filtered
+    // Filter actions that send mail don't run for fetched mail.
+    expect((await getPool().query(`select 1 from jobs where queue = 'mail.forward'`)).rows).toHaveLength(0);
+  });
+
   it("maintenance re-creates missing schedules", async () => {
     const [a] = (await listAccounts(ctx.mailboxId)).accounts;
     await updateAccount(ctx, userId, a!.id, { paused: false });

@@ -10,7 +10,7 @@ import { formatDate, isValidLocale, isValidTimeZone, type DateStyle, type Region
 
 export const preferencesSchema = z.object({
   appearance: z.object({
-    theme: z.enum(["system", "light", "dark"]).default("system"),
+    theme: z.enum(["system", "light", "white", "vintage", "dark"]).default("system"),
     accent: z.enum(["blue", "green", "yellow", "red", "grey"]).default("blue"),
     density: z.enum(["classic", "compact", "super_compact"]).default("classic"),
     readingPane: z.enum(["vertical", "horizontal", "off"]).default("vertical"),
@@ -18,7 +18,7 @@ export const preferencesSchema = z.object({
     fontSize: z.enum(["small", "medium", "large"]).default("medium"),
   }).default({ theme: "system", accent: "blue", density: "classic", readingPane: "vertical", showSnippet: true, fontSize: "medium" }),
   reading: z.object({
-    markRead: z.enum(["on_open", "after_delay", "never"]).default("on_open"),
+    markRead: z.enum(["on_open", "after_delay", "on_change", "never"]).default("on_open"),
     markReadDelaySeconds: z.number().int().min(1).max(10).default(3),
     remoteImages: z.enum(["always", "ask"]).default("ask"),
     time24h: z.boolean().default(false),
@@ -35,7 +35,9 @@ export const preferencesSchema = z.object({
     fontSize: z.string().max(10).default("10pt"),
     showCcBcc: z.boolean().default(false),
     autoAddContacts: z.boolean().default(true),
-  }).default({ editor: "rich", undoSendSeconds: 10, fontFamily: "Arial", fontSize: "10pt", showCcBcc: false, autoAddContacts: true }),
+    /** In replies and forwards: signature above the quoted message, or at the very end. */
+    signaturePlacement: z.enum(["above_quote", "below_quote"]).default("above_quote"),
+  }).default({ editor: "rich", undoSendSeconds: 10, fontFamily: "Arial", fontSize: "10pt", showCcBcc: false, autoAddContacts: true, signaturePlacement: "above_quote" }),
   general: z.object({
     timezone: z.string().max(64).default("UTC"),
     language: z.string().max(10).default("en"),
@@ -58,7 +60,7 @@ export const preferencesSchema = z.object({
     /** The device's zone at the last sign-in, so the server has a sensible zone when timeZone is "auto". */
     deviceTimeZone: z.string().max(64).refine((v) => isValidTimeZone(v)).catch("UTC").default("UTC"),
   }).default({ timeZone: "auto", locale: "auto", dateOrder: "auto", weekStart: "auto", deviceTimeZone: "UTC" }),
-  snoozePresets: z.array(z.object({ label: z.string().max(40), minutes: z.number().int().min(1).max(525600) })).max(7)
+  snoozePresets: z.array(z.object({ label: z.string().trim().min(1, "Give each snooze option a name").max(40), minutes: z.number().int().min(1).max(525600) })).max(7)
     .default([
       { label: "Later today (3 hours)", minutes: 180 },
       { label: "Tomorrow", minutes: 1440 },

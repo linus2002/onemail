@@ -1,15 +1,16 @@
 "use client";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
-  AlignCenter, AlignLeft, AlignRight, Baseline, Bold, CalendarClock, Highlighter, Image as ImageIcon, IndentDecrease, IndentIncrease, Italic, Link2,
+  AlignCenter, AlignLeft, AlignRight, Baseline, Bold, CalendarClock, FileText, Highlighter, Paintbrush, PilcrowLeft, PilcrowRight, Subscript, Superscript, Image as ImageIcon, IndentDecrease, IndentIncrease, Italic, Link2,
   List, ListOrdered, Minus, Paperclip, Quote, Redo2, RemoveFormatting, Strikethrough, Table, Underline, Undo2, X,
 } from "lucide-react";
 
 const I = { size: 18, strokeWidth: 1.6 } as const;
 import { api, ApiError } from "../api";
-import { formatSize, type Preferences } from "./types";
+import { formatSize, type Folder, type Preferences } from "./types";
 import { useToast } from "./ui";
 import { fmt as fmtDate, fromInput, toInput, zone } from "../time";
+import { templateFolderIds } from "./folders";
 
 export interface ComposeInit {
   key: string;
@@ -28,6 +29,8 @@ interface Props {
   prefs: Preferences;
   onClose: () => void;
   onTitle: (t: string) => void;
+  /** Off in the pop-out window itself. */
+  canPopOut?: boolean;
 }
 
 type Upload = { id?: string; filename: string; sizeBytes: number; progress: number; error?: string };
@@ -82,7 +85,7 @@ function RecipientField({ label, value, onChange, autoFocus }: { label: string; 
   );
 }
 
-export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTitle }: Props) {
+export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTitle, canPopOut = true }: Props) {
   const toast = useToast();
   const [from, setFrom] = useState(init.from);
   const [to, setTo] = useState(init.to ?? "");
@@ -101,12 +104,15 @@ export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTit
   const [dragging, setDragging] = useState(false);
   const [scheduleOpen, setScheduleOpen] = useState(false);
   const [scheduleAt, setScheduleAt] = useState("");
+  const [repeat, setRepeat] = useState<{ freq: "" | "daily" | "weekdays" | "weekly" | "monthly"; end: "never" | "on" | "after"; endsOn: string; count: number }>({ freq: "", end: "never", endsOn: "", count: 5 });
   const [signatures, setSignatures] = useState<{ id: string; name: string; html: string; defaultForNew: string[]; defaultForReply: string[] }[]>([]);
   const editor = useRef<HTMLDivElement>(null);
   const dirty = useRef(false);
   const saving = useRef<Promise<unknown> | null>(null);
   const fileInput = useRef<HTMLInputElement>(null);
   const imageInput = useRef<HTMLInputElement>(null);
+  const [templates, setTemplates] = useState<{ id: string; subject: string; snippet: string; category: string }[] | null>(null);
+  const savedRange = useRef<Range | null>(null);
 
   useEffect(() => { onTitle(subject || "New message"); }, [subject, onTitle]);
 
@@ -122,13 +128,34 @@ export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTit
       const def = list.find((s) => (init.replyMode ? s.defaultForReply : s.defaultForNew).includes(init.from));
       if (def && !init.draftId && editor.current && !plain) {
         // Signature goes above quoted text for replies, at the end for new messages.
-        const sig = `<div data-signature="1"><br>-- <br>${def.html}</div>`;
-        if (init.replyMode && editor.current.innerHTML) editor.current.innerHTML = `<br>${sig}${editor.current.innerHTML}`;
+        const sig = `<div data-signature="1" data-auto="1"><br>-- <br>${def.html}</div>`;
+        if (init.replyMode && editor.current.innerHTML && prefs.compose.signaturePlacement !== "below_quote") editor.current.innerHTML = `<br>${sig}${editor.current.innerHTML}`;
         else editor.current.innerHTML += sig;
+        const auto = editor.current.querySelector<HTMLElement>('[data-auto="1"]');
+        if (auto) auto.dataset.html = auto.innerHTML; // to tell later whether it was edited
       }
     }, () => undefined);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  /** Changing From swaps the automatic signature for that address's default (unless it was edited). */
+  function changeFrom(next: string) {
+    setFrom(next);
+    const root = editor.current;
+    if (!root || plain) return;
+    const current = root.querySelector<HTMLElement>('[data-signature][data-auto="1"]');
+    if (current && current.dataset.html !== undefined && current.innerHTML !== current.dataset.html) return; // edited by hand: leave it
+    const def = signatures.find((s) => (init.replyMode ? s.defaultForReply : s.defaultForNew).map((a) => a.toLowerCase()).includes(next.toLowerCase()));
+    if (current) current.remove();
+    if (!def) return;
+    const el = document.createElement("div");
+    el.dataset.signature = "1"; el.dataset.auto = "1";
+    el.innerHTML = `<br>-- <br>${def.html}`;
+    el.dataset.html = el.innerHTML;
+    const quote = root.querySelector("blockquote");
+    if (init.replyMode && quote && prefs.compose.signaturePlacement !== "below_quote") root.insertBefore(el, quote.closest("div,blockquote") ?? quote); else root.appendChild(el);
+    dirty.current = true;
+  }
 
   const body = useCallback(() => {
     if (plain) return plainBody;
@@ -177,7 +204,10 @@ export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTit
     setBusy(true);
     try {
       const r = await api<{ messageId: string; sendAt: string }>(`mailboxes/${mailboxId}/send`, {
-        body: { message: payload(), scheduledAt: scheduledAt ? fromInput(scheduledAt)?.toISOString() : undefined },
+        body: {
+          message: payload(), scheduledAt: scheduledAt ? fromInput(scheduledAt)?.toISOString() : undefined,
+          repeat: scheduledAt && repeat.freq ? { freq: repeat.freq, ...(repeat.end === "on" && repeat.endsOn ? { endsOn: repeat.endsOn } : {}), ...(repeat.end === "after" ? { count: repeat.count } : {}) } : undefined,
+        },
       });
       onClose();
       const seconds = Math.round((new Date(r.sendAt).getTime() - Date.now()) / 1000);
@@ -223,6 +253,108 @@ export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTit
     dirty.current = true;
   }
 
+  /** Lists the Templates folder; remembers where the cursor was so the template lands there. */
+  async function openTemplates() {
+    if (templates) { setTemplates(null); return; }
+    const sel = window.getSelection();
+    savedRange.current = sel?.rangeCount && editor.current?.contains(sel.anchorNode) ? sel.getRangeAt(0).cloneRange() : null;
+    try {
+      const { folders } = await api<{ folders: { id: string; kind: Folder["kind"]; name: string; parentId: string | null; position: number }[] }>(`mailboxes/${mailboxId}/folders`);
+      // Templates first, then its subfolders (categories) by name.
+      const ids = templateFolderIds(folders);
+      const list = folders.filter((f) => ids.has(f.id)).sort((a, b) => Number(a.kind !== "templates") - Number(b.kind !== "templates") || a.name.localeCompare(b.name));
+      const out: { id: string; subject: string; snippet: string; category: string }[] = [];
+      for (const f of list) {
+        const r = await api<{ items: { id: string; subject: string; snippet: string }[] }>(`mailboxes/${mailboxId}/messages?folderId=${f.id}&conversation=false&limit=100`);
+        out.push(...r.items.map((i) => ({ ...i, category: f.kind === "templates" ? "" : f.name })));
+      }
+      setTemplates(out);
+    } catch (e) { toast({ text: e instanceof ApiError ? e.message : "Could not load templates" }); }
+  }
+
+  async function insertTemplate(id: string) {
+    setTemplates(null);
+    let t: { subject: string; html: string | null; text: string | null; to: { name?: string; address: string }[]; cc: { name?: string; address: string }[]; bcc: { name?: string; address: string }[];
+      attachments: { id: string; filename: string; sizeBytes: number; contentId: string | null; isInline: boolean }[] };
+    try { t = await api(`mailboxes/${mailboxId}/templates/${id}/use`, { method: "POST" }); }
+    catch (e) { toast({ text: e instanceof ApiError ? e.message : "Could not insert the template" }); return; }
+    const fmtList = (l: { name?: string; address: string }[]) => l.map((a) => (a.name ? `"${a.name.replace(/"/g, "")}" <${a.address}>` : a.address)).join(", ");
+    if (!subject.trim() && t.subject) setSubject(t.subject);
+    if (!to.trim() && t.to.length) setTo(fmtList(t.to));
+    if (!cc.trim() && t.cc.length) { setCc(fmtList(t.cc)); setShowCc(true); }
+    if (!bcc.trim() && t.bcc.length) { setBcc(fmtList(t.bcc)); setShowCc(true); }
+    const html = t.html ?? (t.text ?? "").split("\n").map((l) => `<div>${escapeHtml(l) || "<br>"}</div>`).join("");
+    if (plain) {
+      const text = t.html ? htmlToPlain(t.html) : (t.text ?? "");
+      setPlainBody((cur) => (cur ? `${cur.replace(/\s+$/, "")}\n\n${text}` : text));
+    } else if (editor.current) {
+      const byCid = new Map(t.attachments.filter((a) => a.contentId).map((a) => [a.contentId!, a.id]));
+      const shown = html.replace(/src="cid:([^"]+)"/gi, (m, cid: string) => (byCid.has(cid) ? `src="/api/mailboxes/${mailboxId}/attachments/${byCid.get(cid)}" data-cid="${cid}"` : m));
+      editor.current.focus();
+      const sel = window.getSelection();
+      if (savedRange.current && sel) { sel.removeAllRanges(); sel.addRange(savedRange.current); }
+      else if (sel) { const r = document.createRange(); r.selectNodeContents(editor.current); r.collapse(false); sel.removeAllRanges(); sel.addRange(r); }
+      document.execCommand("insertHTML", false, shown);
+    }
+    // Inline images only make sense in rich text.
+    const keep = t.attachments.filter((a) => !(plain && a.isInline));
+    setUploads((u) => [...u, ...keep.map((a) => ({ id: a.id, filename: a.isInline ? `${a.filename} (inline)` : a.filename, sizeBytes: a.sizeBytes, progress: 1 }))]);
+    dirty.current = true;
+    toast({ text: "Template inserted" });
+  }
+
+  /** Applies a change to the block element(s) (paragraph, div, list item…) the selection is in. */
+  function setBlockStyle(apply: (el: HTMLElement) => void) {
+    const root = editor.current, sel = window.getSelection();
+    if (!root) return;
+    root.focus();
+    if (!sel?.rangeCount || !root.contains(sel.anchorNode)) return;
+    const range = sel.getRangeAt(0);
+    const blockOf = (n: Node | null): HTMLElement | null => {
+      let el = n instanceof HTMLElement ? n : n?.parentElement ?? null;
+      while (el && el !== root && !/^(P|DIV|LI|BLOCKQUOTE|H[1-6]|TD|PRE)$/.test(el.tagName)) el = el.parentElement;
+      return el && el !== root ? el : null;
+    };
+    let blocks = [...root.querySelectorAll<HTMLElement>("p,div,li,blockquote,h1,h2,h3,h4,h5,h6,td,pre")].filter((b) => range.intersectsNode(b) && !b.querySelector("p,div,li,blockquote,td,pre"));
+    if (!blocks.length) {
+      const b = blockOf(range.startContainer);
+      if (b) blocks = [b];
+      else { document.execCommand("formatBlock", false, "div"); const nb = blockOf(window.getSelection()?.anchorNode ?? null); if (nb) blocks = [nb]; }
+    }
+    blocks.forEach(apply);
+    dirty.current = true;
+  }
+
+  /** Format painter: remember the formatting at the cursor, then apply it to the next selection. */
+  const [painter, setPainter] = useState<null | { bold: boolean; italic: boolean; underline: boolean; strikeThrough: boolean; foreColor: string; backColor: string; fontName: string; fontSize: string }>(null);
+  function pickFormat() {
+    if (painter) { setPainter(null); return; }
+    editor.current?.focus();
+    const q = (c: string) => document.queryCommandState(c);
+    const v = (c: string) => String(document.queryCommandValue(c) ?? "");
+    setPainter({ bold: q("bold"), italic: q("italic"), underline: q("underline"), strikeThrough: q("strikeThrough"), foreColor: v("foreColor"), backColor: v("hiliteColor") || v("backColor"), fontName: v("fontName"), fontSize: v("fontSize") });
+  }
+  useEffect(() => {
+    if (!painter) return;
+    const root = editor.current;
+    const apply = () => {
+      const sel = window.getSelection();
+      if (!sel || sel.isCollapsed || !root?.contains(sel.anchorNode)) return;
+      for (const c of ["bold", "italic", "underline", "strikeThrough"] as const) if (document.queryCommandState(c) !== painter[c]) document.execCommand(c);
+      if (painter.foreColor) document.execCommand("foreColor", false, painter.foreColor);
+      if (painter.backColor && !/rgba\(0, 0, 0, 0\)|transparent/.test(painter.backColor)) document.execCommand("hiliteColor", false, painter.backColor);
+      if (painter.fontName) document.execCommand("fontName", false, painter.fontName.replace(/"/g, ""));
+      if (painter.fontSize) document.execCommand("fontSize", false, painter.fontSize);
+      dirty.current = true;
+      setPainter(null);
+    };
+    const esc = (e: KeyboardEvent) => { if (e.key === "Escape") setPainter(null); };
+    root?.addEventListener("mouseup", apply);
+    root?.addEventListener("keyup", apply);
+    window.addEventListener("keydown", esc);
+    return () => { root?.removeEventListener("mouseup", apply); root?.removeEventListener("keyup", apply); window.removeEventListener("keydown", esc); };
+  }, [painter]);
+
   const exec = (cmd: string, arg?: string) => { editor.current?.focus(); document.execCommand(cmd, false, arg); dirty.current = true; };
 
   function togglePlain() {
@@ -238,6 +370,17 @@ export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTit
 
   async function close() {
     if (dirty.current && (to || subject || body().replace(/<[^>]+>/g, "").trim())) await saveDraft();
+    onClose();
+  }
+
+  /** Continue writing in a separate browser window: the draft is saved and opened there. */
+  async function popOut() {
+    // Opened right away (inside the click) so pop-up blockers allow it; pointed at the draft once saved.
+    const win = window.open("", "_blank", "popup,width=920,height=780");
+    const id = await saveDraft();
+    if (!id) { win?.close(); toast({ text: "Couldn't save the draft, so it stays here" }); return; }
+    const url = `/mail/compose?mb=${encodeURIComponent(mailboxId)}&draft=${encodeURIComponent(id)}`;
+    if (win) win.location.href = url; else window.open(url, "_blank");
     onClose();
   }
 
@@ -259,7 +402,7 @@ export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTit
       <div className="fields">
         <div className="field">
           <label>From</label>
-          <select value={from} onChange={(e) => setFrom(e.target.value)} style={{ border: 0, background: "transparent", padding: "7px 0" }}>
+          <select value={from} onChange={(e) => changeFrom(e.target.value)} style={{ border: 0, background: "transparent", padding: "7px 0" }}>
             {fromAddresses.map((a) => <option key={a}>{a}</option>)}
           </select>
           <span />
@@ -275,6 +418,9 @@ export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTit
           <button title="Italic (Ctrl+I)" onClick={() => exec("italic")}><Italic {...I} /></button>
           <button title="Underline (Ctrl+U)" onClick={() => exec("underline")}><Underline {...I} /></button>
           <button title="Strikethrough" onClick={() => exec("strikeThrough")}><Strikethrough {...I} /></button>
+          <button title="Subscript" onClick={() => exec("subscript")}><Subscript {...I} /></button>
+          <button title="Superscript" onClick={() => exec("superscript")}><Superscript {...I} /></button>
+          <button title={painter ? "Format painter: select the text to format (Esc to cancel)" : "Format painter: copy this formatting to other text"} aria-pressed={Boolean(painter)} className={painter ? "active" : undefined} onClick={pickFormat}><Paintbrush {...I} /></button>
           <span className="sep" />
           <select title="Font" onChange={(e) => exec("fontName", e.target.value)} defaultValue={prefs.compose.fontFamily}>
             {["Arial", "Verdana", "Georgia", "Times New Roman", "Courier New", "Tahoma", "Trebuchet MS"].map((f) => <option key={f}>{f}</option>)}
@@ -293,6 +439,11 @@ export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTit
           <button title="Increase indent" onClick={() => exec("indent")}><IndentIncrease {...I} /></button>
           <button title="Decrease indent" onClick={() => exec("outdent")}><IndentDecrease {...I} /></button>
           <button title="Quote" onClick={() => exec("formatBlock", "blockquote")}><Quote {...I} /></button>
+          <select title="Line spacing" value="" onChange={(e) => { if (e.target.value) setBlockStyle((b) => { b.style.lineHeight = e.target.value; }); }}>
+            <option value="">Spacing</option>{["1", "1.15", "1.5", "2"].map((v) => <option key={v} value={v}>{v}</option>)}
+          </select>
+          <button title="Left-to-right text" onClick={() => setBlockStyle((b) => { b.dir = "ltr"; })}><PilcrowRight {...I} /></button>
+          <button title="Right-to-left text" onClick={() => setBlockStyle((b) => { b.dir = "rtl"; })}><PilcrowLeft {...I} /></button>
           <span className="sep" />
           <button title="Insert link" onClick={() => { const url = window.prompt("Link URL (https://…)"); if (url && /^(https?:|mailto:)/i.test(url)) exec("createLink", url); }}><Link2 {...I} /></button>
           <button title="Insert image" onClick={() => imageInput.current?.click()}><ImageIcon {...I} /></button>
@@ -339,10 +490,50 @@ export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTit
           <span className="row">
             <input type="datetime-local" className="input" style={{ width: "auto" }} value={scheduleAt} min={toInput(new Date(Date.now() + 60_000))} onChange={(e) => setScheduleAt(e.target.value)} />
             <button className="btn" disabled={!scheduleAt || busy} onClick={() => void send(scheduleAt)}>Schedule</button>
+            {sendLaterPresets().map(([label, at]) => (
+              <button key={label} className="btn btn-ghost" disabled={busy} title={fmtDate(at)} onClick={() => void send(toInput(at))}>{label}</button>
+            ))}
             <span className="muted" style={{ fontSize: 11 }}>{zone()}</span>
+            <select className="input" style={{ width: "auto" }} aria-label="Repeat" value={repeat.freq} onChange={(e) => setRepeat({ ...repeat, freq: e.target.value as typeof repeat.freq })}>
+              <option value="">Doesn&apos;t repeat</option><option value="daily">Every day</option><option value="weekdays">Every weekday</option><option value="weekly">Every week</option><option value="monthly">Every month</option>
+            </select>
+            {repeat.freq && (
+              <>
+                <select className="input" style={{ width: "auto" }} aria-label="Ends" value={repeat.end} onChange={(e) => setRepeat({ ...repeat, end: e.target.value as typeof repeat.end })}>
+                  <option value="never">No end</option><option value="on">Until</option><option value="after">Number of times</option>
+                </select>
+                {repeat.end === "on" && <input type="date" className="input" style={{ width: "auto" }} aria-label="Last day" value={repeat.endsOn} onChange={(e) => setRepeat({ ...repeat, endsOn: e.target.value })} />}
+                {repeat.end === "after" && <input type="number" className="input" style={{ width: 70 }} min={2} max={500} aria-label="Number of sends" value={repeat.count} onChange={(e) => setRepeat({ ...repeat, count: Number(e.target.value) })} />}
+              </>
+            )}
           </span>
         )}
         <button className="btn" onClick={() => fileInput.current?.click()} title="Attach files (or drag & drop)"><Paperclip {...I} />Attach</button>
+        <button className="btn btn-ghost" title="Attach your contact card (.vcf) for the address you're sending from" onClick={async () => {
+          try {
+            const r = await api<{ id: string; filename: string; sizeBytes: number }>(`mailboxes/${mailboxId}/attachments/vcard`, { body: { from } });
+            setUploads((u) => [...u, { id: r.id, filename: r.filename, sizeBytes: r.sizeBytes, progress: 1 }]);
+            dirty.current = true;
+          } catch (e) { toast({ text: e instanceof ApiError ? e.message : "Couldn't attach the vCard" }); }
+        }}>vCard</button>
+        <span style={{ position: "relative" }}>
+          <button className="btn" onMouseDown={(e) => e.preventDefault()} onClick={() => void openTemplates()} aria-expanded={Boolean(templates)} title="Insert a template at the cursor"><FileText {...I} />Template</button>
+          {templates && (
+            <div className="menu" role="menu" style={{ position: "absolute", bottom: "100%", left: 0, zIndex: 20, minWidth: 260, maxHeight: 320, overflowY: "auto" }}>
+              {templates.length === 0
+                ? <div className="muted" style={{ padding: "8px 12px", fontSize: 12.5 }}>No templates yet. Use Save as template to make one.</div>
+                : templates.map((t, i) => (
+                  <div key={t.id}>
+                  {t.category && t.category !== templates[i - 1]?.category && <div className="muted" style={{ padding: "6px 14px 2px", fontSize: 11, textTransform: "uppercase", letterSpacing: ".04em" }}>{t.category}</div>}
+                  <button role="menuitem" style={{ display: "block" }} onMouseDown={(e) => e.preventDefault()} onClick={() => void insertTemplate(t.id)}>
+                    <div>{t.subject || "(no subject)"}</div>
+                    {t.snippet && <div className="muted" style={{ fontSize: 11.5, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", maxWidth: 320 }}>{t.snippet}</div>}
+                  </button>
+                  </div>
+                ))}
+            </div>
+          )}
+        </span>
         <select className="btn" value={priority} onChange={(e) => setPriority(e.target.value as typeof priority)} title="Priority">
           <option value="high">High priority</option><option value="normal">Normal priority</option><option value="low">Low priority</option>
         </select>
@@ -351,6 +542,7 @@ export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTit
         <button className="btn" onClick={() => void saveDraft(true)} title="Save draft (Ctrl+S)">Save</button>
         <button className="btn" onClick={async () => { await api(`mailboxes/${mailboxId}/drafts`, { body: { ...payload(), draftId: undefined, saveAsTemplate: true } }); toast({ text: "Saved to Templates" }); }}>Save as template</button>
         <span className="muted" style={{ marginLeft: "auto" }}>{status}</span>
+        {canPopOut && <button className="btn btn-ghost" onClick={() => void popOut()} title="Continue in a separate window">Pop out</button>}
         <button className="btn btn-ghost" onClick={() => void close()} title="Close (saves draft)">Close</button>
         <button className="btn btn-ghost btn-danger" onClick={() => void discard()}>Discard</button>
       </div>
@@ -367,4 +559,13 @@ function htmlToPlain(html: string): string {
   const div = document.createElement("div");
   div.innerHTML = html.replace(/<(br|\/p|\/div|\/li|\/tr)[^>]*>/gi, "\n");
   return (div.textContent ?? "").replace(/\n{3,}/g, "\n\n");
+}
+
+/** Quick "Send later" times, on the calendar of the chosen time zone. */
+function sendLaterPresets(now = new Date()): [string, Date][] {
+  const [y, mo, d] = toInput(now).slice(0, 10).split("-").map(Number) as [number, number, number];
+  const at = (days: number, hh: string) => fromInput(`${new Date(Date.UTC(y, mo - 1, d + days)).toISOString().slice(0, 10)}T${hh}:00`);
+  const toMonday = (8 - new Date(Date.UTC(y, mo - 1, d)).getUTCDay()) % 7 || 7;
+  const list: [string, Date | null][] = [["Tomorrow morning", at(1, "08")], ["Tomorrow afternoon", at(1, "13")], ["Monday morning", toMonday === 1 ? null : at(toMonday, "08")]];
+  return list.filter((x): x is [string, Date] => x[1] !== null && x[1].getTime() > now.getTime());
 }

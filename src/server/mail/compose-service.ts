@@ -4,7 +4,7 @@
  * delayed job), MIME generation, and dispatch to local or remote delivery.
  */
 import { sendAsFor, verifiedSendAs } from "./send-as";
-import { and, eq, inArray, sql } from "drizzle-orm";
+import { and, eq, inArray, ne, sql } from "drizzle-orm";
 import MailComposer from "nodemailer/lib/mail-composer";
 import { z } from "zod";
 import { getDb, schema, type Tx } from "../db";
@@ -13,7 +13,7 @@ import { AppError, notFound } from "../platform/errors";
 import { blobStore } from "../platform/storage";
 import { enqueue } from "../platform/jobs";
 import { publish } from "../platform/realtime";
-import { folderByKind } from "../org/provisioning";
+import { folderByKind, templateFolderIds } from "../org/provisioning";
 import type { MailboxContext } from "../auth/authz";
 import { assertHeaderSafe, domainOf, formatAddress, isValidEmail, parseAddressList } from "./address";
 import { htmlToText, makeSnippet, sanitizeEmailHtml, textToHtml } from "./sanitize";
@@ -21,6 +21,9 @@ import { normalizeSubject } from "./threading";
 import { evaluateFilters, type Action, type Condition, type RuleFilter } from "./rules";
 import { addressInScope, checkOutbound, orgDomainNames } from "./policy";
 import { formatForUser } from "../settings/preferences";
+import { assertDownloadable } from "../security/virus-scan";
+import { withDomainAliases } from "./domain-alias";
+import type { SendRepeat } from "./send-repeat";
 
 const m = schema.messages;
 
@@ -50,11 +53,16 @@ function recipients(input: ComposeInput) {
   return { to, cc, bcc };
 }
 
-/** Addresses this mailbox may send as: its own, its aliases, and verified Send-mail-as addresses. */
+/**
+ * Addresses this mailbox may send as: its own, its aliases, their spellings on the
+ * organization's verified domain aliases, and verified Send-mail-as addresses.
+ */
 export async function allowedFromAddresses(tx: Tx | ReturnType<typeof getDb>, mailboxId: string, primary: string) {
   const aliases = await tx.select({ address: schema.mailboxAliases.address }).from(schema.mailboxAliases).where(eq(schema.mailboxAliases.mailboxId, mailboxId));
+  const mb = await tx.query.mailboxes.findFirst({ where: eq(schema.mailboxes.id, mailboxId), columns: { orgId: true } });
+  const own = [primary, ...aliases.map((a) => a.address)];
   const sendAs = await verifiedSendAs(mailboxId); // verified outside addresses (Send mail as), when the policy allows them
-  return [primary.toLowerCase(), ...aliases.map((a) => a.address.toLowerCase()), ...sendAs.map((s) => s.address.toLowerCase())];
+  return [...(mb ? await withDomainAliases(mb.orgId, own) : own.map((a) => a.toLowerCase())), ...sendAs.map((s) => s.address.toLowerCase())];
 }
 
 /** Autosave / explicit save. Creates or updates the draft row (and links uploaded attachments). */
@@ -121,6 +129,10 @@ export interface SendOptions {
   /** Undo-send window in seconds (0 = immediate). */
   undoSeconds: number;
   scheduledAt?: Date;
+  /** Recurring send (needs scheduledAt): the rule, already resolved with the sender's time zone. */
+  repeat?: SendRepeat;
+  /** The person sending (shared mailboxes set to "on behalf of" name them in a Sender: header). */
+  actorUserId?: string;
 }
 
 /**
@@ -137,16 +149,23 @@ export async function sendMessage(ctx: MailboxContext, raw: ComposeInput, opts: 
   const bad = all.filter((a) => !isValidEmail(a.address));
   if (bad.length) throw new AppError("invalid_input", `Invalid address: ${bad.map((b) => b.address).join(", ")}`);
   if (opts.scheduledAt && opts.scheduledAt.getTime() < Date.now() - 60_000) throw new AppError("invalid_input", "Scheduled time is in the past");
+  if (opts.repeat && !opts.scheduledAt) throw new AppError("invalid_input", "Pick a date and time for a repeating message");
 
   const db = getDb();
   const allowed = await allowedFromAddresses(db, ctx.mailboxId, ctx.address);
   if (!allowed.includes(input.from.toLowerCase())) throw new AppError("forbidden", "You are not allowed to send as this address");
+  if (input.attachmentIds.length) {
+    const [bad] = await db.select({ filename: schema.attachments.filename, scanStatus: schema.attachments.scanStatus }).from(schema.attachments)
+      .where(and(eq(schema.attachments.mailboxId, ctx.mailboxId), inArray(schema.attachments.id, input.attachmentIds), eq(schema.attachments.scanStatus, "infected"))).limit(1);
+    if (bad) assertDownloadable(bad);
+  }
 
   const atts = input.attachmentIds.length
-    ? await db.select({ filename: schema.attachments.filename, sizeBytes: schema.attachments.sizeBytes }).from(schema.attachments)
+    ? await db.select({ filename: schema.attachments.filename, sizeBytes: schema.attachments.sizeBytes, textContent: schema.attachments.textContent }).from(schema.attachments)
       .where(and(eq(schema.attachments.mailboxId, ctx.mailboxId), inArray(schema.attachments.id, input.attachmentIds)))
     : [];
-  const rules = await checkOutbound(ctx.mailboxId, all.map((a) => a.address), atts);
+  const content = [input.subject, input.plainText ? input.html : htmlToText(input.html), ...atts.map((a) => `${a.filename}\n${a.textContent ?? ""}`)].join("\n");
+  const rules = await checkOutbound(ctx.mailboxId, all.map((a) => a.address), atts, content);
 
   const { id } = await saveDraft(ctx, input);
   const runAt = opts.scheduledAt ?? new Date(Date.now() + Math.max(0, Math.min(opts.undoSeconds, 120)) * 1000);
@@ -154,7 +173,7 @@ export async function sendMessage(ctx: MailboxContext, raw: ComposeInput, opts: 
     const filterRows = await tx.select().from(schema.filters)
       .where(and(eq(schema.filters.mailboxId, ctx.mailboxId), eq(schema.filters.direction, "outgoing"), eq(schema.filters.enabled, true)));
     const plan = evaluateFilters(filterRows.map((f): RuleFilter => ({
-      id: f.id, enabled: f.enabled, position: f.position, match: f.match, stopProcessing: f.stopProcessing,
+      id: f.id, enabled: f.enabled, position: f.position, match: f.match, pattern: f.pattern, stopProcessing: f.stopProcessing,
       conditions: f.conditions as Condition[], actions: f.actions as Action[],
     })), {
       from: input.from.toLowerCase(), to: to.map((a) => a.address), cc: cc.map((a) => a.address), bcc: bcc.map((a) => a.address),
@@ -168,9 +187,20 @@ export async function sendMessage(ctx: MailboxContext, raw: ComposeInput, opts: 
       const outside = [...extraCc, ...extraBcc].filter((a) => !addressInScope(rules.sending, a.address, internal));
       if (outside.length) throw new AppError("forbidden", `An outgoing filter adds ${outside[0]!.address}, which your organization's mail policy does not allow sending to`);
     }
+    const appended = [
+      ...await filterAppendix(tx, ctx.mailboxId, plan.appendTemplateIds, plan.appendSignatureIds),
+      ...await disclaimerFor(tx, ctx.orgId, input.from, [...all, ...extraCc, ...extraBcc].map((a) => a.address)),
+    ];
+    if (appended.length) {
+      const cur = (await tx.query.messages.findFirst({ where: eq(m.id, id), columns: { htmlBody: true, textBody: true } }))!;
+      const html = appended.map((a) => `<div data-filter-insert="1">${a}</div>`).join("");
+      await tx.update(m).set(input.plainText || cur.htmlBody === null
+        ? { textBody: `${cur.textBody ?? ""}\n\n${appended.map((a) => htmlToText(a)).join("\n\n")}` }
+        : { htmlBody: `${cur.htmlBody}${html}`, textBody: `${cur.textBody ?? ""}\n\n${htmlToText(html)}` }).where(eq(m.id, id));
+    }
     const outbox = await folderByKind(tx, ctx.mailboxId, "outbox");
     await tx.update(m).set({
-      folderId: outbox.id, direction: "outbound", scheduledSendAt: runAt,
+      folderId: outbox.id, direction: "outbound", scheduledSendAt: runAt, sendRepeat: opts.repeat ?? null, sentByUserId: opts.actorUserId ?? null,
       ccList: [...cc, ...extraCc], bccList: [...bcc, ...extraBcc],
       priority: plan.priority ?? input.priority, readReceiptRequested: input.requestReadReceipt || Boolean(plan.askReceipt),
       flag: plan.flag ?? "none",
@@ -185,6 +215,44 @@ export async function sendMessage(ctx: MailboxContext, raw: ComposeInput, opts: 
   return { messageId: id, sendAt: runAt.toISOString() };
 }
 
+/**
+ * Outgoing filter "add template / add signature": the HTML to append, sanitized. Templates must
+ * be in this mailbox's Templates (or a category); signatures must belong to someone who has
+ * access to this mailbox. Anything else (deleted since the filter was made) is skipped.
+ */
+async function filterAppendix(tx: Tx, mailboxId: string, templateIds: string[], signatureIds: string[]): Promise<string[]> {
+  const out: string[] = [];
+  if (templateIds.length) {
+    const folders = await tx.select({ id: schema.folders.id, parentId: schema.folders.parentId, kind: schema.folders.kind }).from(schema.folders).where(eq(schema.folders.mailboxId, mailboxId));
+    const tpl = templateFolderIds(folders);
+    const rows = await tx.select({ id: m.id, folderId: m.folderId, htmlBody: m.htmlBody, textBody: m.textBody }).from(m).where(and(eq(m.mailboxId, mailboxId), inArray(m.id, templateIds)));
+    for (const tid of templateIds) {
+      const r = rows.find((x) => x.id === tid && tpl.has(x.folderId));
+      if (r) out.push(r.htmlBody ?? (r.textBody ?? "").split("\n").map((l) => `<div>${l.replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" })[c]!) || "<br>"}</div>`).join(""));
+    }
+  }
+  if (signatureIds.length) {
+    const sigs = await tx.select({ id: schema.signatures.id, html: schema.signatures.html }).from(schema.signatures)
+      .innerJoin(schema.mailboxAccess, and(eq(schema.mailboxAccess.userId, schema.signatures.userId), eq(schema.mailboxAccess.mailboxId, mailboxId)))
+      .where(inArray(schema.signatures.id, signatureIds));
+    for (const sid of signatureIds) { const s = sigs.find((x) => x.id === sid); if (s) out.push(`-- <br>${s.html}`); }
+  }
+  return out.map((h) => sanitizeEmailHtml(h, { allowRemoteImages: true, resolveCid: (cid) => `cid:${cid}` }).html).filter((h) => h.trim());
+}
+
+/** The From domain's disclaimer, when it applies to these recipients (Admin → Domains). Always last. */
+async function disclaimerFor(tx: Tx, orgId: string, from: string, recipients: string[]): Promise<string[]> {
+  const d = await tx.query.domains.findFirst({ where: and(eq(schema.domains.name, domainOf(from)), eq(schema.domains.orgId, orgId)) });
+  const disc = d?.disclaimer;
+  if (!disc?.text.trim()) return [];
+  if (disc.externalOnly) {
+    const internal = await orgDomainNames(orgId);
+    if (recipients.every((r) => internal.has(domainOf(r)))) return [];
+  }
+  const esc = (s: string) => s.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]!);
+  return [`<div style="color:#666;font-size:11px;border-top:1px solid #ddd;margin-top:16px;padding-top:8px">${disc.text.trim().split(/\r?\n/).map(esc).join("<br>")}</div>`];
+}
+
 /** Undo send / stop schedule: pulls a not-yet-dispatched message back into Drafts. */
 export async function cancelSend(ctx: MailboxContext, messageId: string) {
   const db = getDb();
@@ -196,12 +264,27 @@ export async function cancelSend(ctx: MailboxContext, messageId: string) {
       .where(and(eq(schema.jobs.queue, "mail.send"), eq(schema.jobs.dedupeKey, messageId), eq(schema.jobs.status, "pending"))).returning({ id: schema.jobs.id });
     if (!cancelled.length) throw new AppError("conflict", "This message is already being sent");
     const drafts = await folderByKind(tx, ctx.mailboxId, "drafts");
-    await tx.update(m).set({ folderId: drafts.id, direction: "local", scheduledSendAt: null }).where(eq(m.id, messageId));
+    await tx.update(m).set({ folderId: drafts.id, direction: "local", scheduledSendAt: null, sendRepeat: null }).where(eq(m.id, messageId));
   });
   await publish({ type: "mail.changed", mailboxId: ctx.mailboxId, messageIds: [messageId] });
 }
 
 /** Builds RFC 5322 bytes for an outbox message. */
+/**
+ * Shared mailbox set to "on behalf of": the Sender: header names the person who sent it
+ * (their own mailbox address), so recipients see "Ann on behalf of Support". The envelope
+ * sender stays the shared address, so SPF and DKIM still align with the From domain.
+ */
+export async function onBehalfSender(mailboxId: string, userId: string | null | undefined): Promise<string | null> {
+  if (!userId) return null;
+  const mb = await getDb().query.mailboxes.findFirst({ where: eq(schema.mailboxes.id, mailboxId) });
+  if (mb?.kind !== "shared" || mb.sendMode !== "on_behalf") return null;
+  const own = await getDb().select({ address: schema.mailboxes.address, name: schema.users.displayName }).from(schema.mailboxAccess)
+    .innerJoin(schema.mailboxes, eq(schema.mailboxes.id, schema.mailboxAccess.mailboxId)).innerJoin(schema.users, eq(schema.users.id, schema.mailboxAccess.userId))
+    .where(and(eq(schema.mailboxAccess.userId, userId), eq(schema.mailboxAccess.permission, "owner"), eq(schema.mailboxes.kind, "user"))).limit(1);
+  return own[0] ? formatAddress({ name: own[0].name, address: own[0].address }) : null;
+}
+
 export async function buildMime(messageId: string): Promise<{ raw: Buffer; messageIdHeader: string; envelope: { from: string; to: string[] } }> {
   const db = getDb();
   const msg = await db.query.messages.findFirst({ where: eq(m.id, messageId) });
@@ -212,6 +295,7 @@ export async function buildMime(messageId: string): Promise<{ raw: Buffer; messa
   // Send mail as an outside address without its own SMTP: say who actually sent it (Sender:) and use the mailbox as envelope sender.
   const sendAs = await sendAsFor(msg.mailboxId, from);
   const viaUs = sendAs && !sendAs.smtpHost ? (await db.query.mailboxes.findFirst({ where: eq(schema.mailboxes.id, msg.mailboxId) }))?.address ?? null : null;
+  const onBehalf = viaUs ? null : await onBehalfSender(msg.mailboxId, msg.sentByUserId);
   const html = msg.htmlBody;
   const text = msg.textBody ?? (html ? htmlToText(html) : "");
   const composer = new MailComposer({
@@ -219,7 +303,7 @@ export async function buildMime(messageId: string): Promise<{ raw: Buffer; messa
     to: msg.toList.map(formatAddress),
     cc: msg.ccList.map(formatAddress),
     replyTo: msg.replyTo.length ? msg.replyTo.map(formatAddress) : undefined,
-    sender: viaUs ?? undefined,
+    sender: viaUs ?? onBehalf ?? undefined,
     // Bcc is deliberately not written into headers; it only appears in the envelope.
     subject: msg.subject,
     messageId: messageIdHeader,
@@ -233,6 +317,8 @@ export async function buildMime(messageId: string): Promise<{ raw: Buffer; messa
     attachments: await Promise.all(atts.map(async (a) => ({
       filename: a.filename, contentType: a.contentType, content: await blobStore().get(a.blobKey),
       cid: a.isInline && a.contentId ? a.contentId : undefined,
+      // nodemailer marks message/rfc822 parts inline; a forwarded message is an attachment.
+      ...(a.contentType.toLowerCase() === "message/rfc822" ? { contentDisposition: "attachment" as const } : {}),
     }))),
   });
   const raw = await new Promise<Buffer>((resolve, reject) => composer.compile().build((err, buf) => (err ? reject(err) : resolve(buf))));
@@ -267,6 +353,7 @@ export async function prepareReply(ctx: MailboxContext, messageId: string, mode:
     : `<p>On ${esc(when)}, ${esc(who)} wrote:</p>`;
   const quoted = `<br><br>${header}<blockquote style="margin:0 0 0 .8ex;border-left:1px solid #ccc;padding-left:1ex">${original}</blockquote>`;
   const dedupe = (list: AddressJson[]) => [...new Map(list.map((a) => [a.address, a])).values()];
+  const forwarded = mode === "forward" ? await copyAttachmentsForForward(ctx.mailboxId, msg.id) : [];
   return {
     from: deliveredTo,
     to: dedupe(to).map(formatAddress).join(", "),
@@ -274,16 +361,119 @@ export async function prepareReply(ctx: MailboxContext, messageId: string, mode:
     subject, html: quoted,
     inReplyToMessageId: mode === "forward" ? undefined : msg.id,
     forwardOfMessageId: mode === "forward" ? msg.id : undefined,
-    forwardAttachmentIds: mode === "forward" ? await copyAttachmentsForForward(ctx.mailboxId, msg.id) : [],
+    forwardAttachmentIds: forwarded.map((a) => a.id),
+    forwardAttachments: forwarded,
   };
 }
 
-async function copyAttachmentsForForward(mailboxId: string, messageId: string): Promise<string[]> {
+/**
+ * Content of a template, to start a new message from it or insert it into one being
+ * written. Its attachments (inline images included, same content ids) are copied as
+ * new unlinked attachments: the template keeps its own, and the new draft links the copies.
+ */
+export async function useTemplate(ctx: MailboxContext, templateId: string) {
   const db = getDb();
-  const atts = await db.select().from(schema.attachments).where(and(eq(schema.attachments.messageId, messageId), eq(schema.attachments.isInline, false)));
+  const t = await db.query.messages.findFirst({ where: and(eq(m.id, templateId), eq(m.mailboxId, ctx.mailboxId)) });
+  const folders = await db.select({ id: schema.folders.id, parentId: schema.folders.parentId, kind: schema.folders.kind }).from(schema.folders).where(eq(schema.folders.mailboxId, ctx.mailboxId));
+  // Templates or one of its subfolders (template categories).
+  if (!t || !templateFolderIds(folders).has(t.folderId)) throw notFound("Template");
+  const atts = await db.select().from(schema.attachments)
+    .where(and(eq(schema.attachments.messageId, t.id), ne(schema.attachments.scanStatus, "infected")));
+  const copies = atts.length
+    ? await db.insert(schema.attachments).values(atts.map(({ id: _i, createdAt: _c, messageId: _m, ...a }) => ({ ...a, messageId: null, mailboxId: ctx.mailboxId })))
+      .returning({ id: schema.attachments.id, filename: schema.attachments.filename, sizeBytes: schema.attachments.sizeBytes, contentId: schema.attachments.contentId, isInline: schema.attachments.isInline })
+    : [];
+  return {
+    subject: t.subject, html: t.htmlBody ?? null, text: t.textBody ?? null, plainText: !t.htmlBody && Boolean(t.textBody),
+    from: t.fromAddress, to: t.toList, cc: t.ccList, bcc: t.bccList, attachments: copies,
+  };
+}
+
+async function copyAttachmentsForForward(mailboxId: string, messageId: string) {
+  const db = getDb();
+  // Infected attachments are left behind.
+  const atts = await db.select().from(schema.attachments)
+    .where(and(eq(schema.attachments.messageId, messageId), eq(schema.attachments.isInline, false), ne(schema.attachments.scanStatus, "infected")));
   if (!atts.length) return [];
-  const rows = await db.insert(schema.attachments).values(atts.map(({ id: _i, createdAt: _c, messageId: _m, ...a }) => ({ ...a, messageId: null, mailboxId }))).returning({ id: schema.attachments.id });
-  return rows.map((r) => r.id);
+  return db.insert(schema.attachments).values(atts.map(({ id: _i, createdAt: _c, messageId: _m, ...a }) => ({ ...a, messageId: null, mailboxId })))
+    .returning({ id: schema.attachments.id, filename: schema.attachments.filename, sizeBytes: schema.attachments.sizeBytes, contentType: schema.attachments.contentType });
+}
+
+export const MAX_FORWARD_AS_ATTACHMENT = 20;
+const MAX_FORWARD_ATTACHMENT_BYTES = 25 * 1024 * 1024;
+
+/**
+ * Removes Bcc header lines (and their folded continuations) from RFC 5322 bytes.
+ * Mail sent through SMTP submission is stored as the client wrote it, which can include Bcc;
+ * forwarding that as an attachment must not reveal who was blind-copied. Bytes are otherwise untouched.
+ */
+export function stripBccHeader(raw: Buffer): Buffer {
+  const s = raw.toString("latin1"); // byte-preserving
+  const blank = /\r?\n\r?\n/.exec(s);
+  // The header block ends after the last header line's own line break; the blank line stays with the body.
+  const end = blank ? blank.index + (s[blank.index] === "\r" ? 2 : 1) : s.length;
+  const head = s.slice(0, end);
+  if (!/^bcc[ \t]*:/im.test(head)) return raw;
+  let skipping = false;
+  const kept: string[] = [];
+  for (const line of head.split(/(?<=\n)/)) {
+    if (/^bcc[ \t]*:/i.test(line)) { skipping = true; continue; }
+    if (skipping && /^[ \t]/.test(line)) continue;
+    skipping = false;
+    kept.push(line);
+  }
+  return Buffer.concat([Buffer.from(kept.join(""), "latin1"), raw.subarray(end)]);
+}
+
+/** "Quarterly report: Q3/Q4" → "Quarterly report- Q3-Q4.eml" (safe for Content-Disposition and every file system). */
+function emlFilename(subject: string) {
+  const base = subject.replace(/[\x00-\x1f\x7f"\\/:*?<>|]+/g, "-").replace(/\s+/g, " ").trim().slice(0, 100).replace(/[ .]+$/, "");
+  return `${base || "message"}.eml`;
+}
+
+/**
+ * Prefill for "Forward as attachment": each message becomes a message/rfc822 attachment carrying its
+ * original source (headers, body and attachments), with Bcc removed. Messages written in the web app that
+ * have no stored source (drafts, templates) are built the way they would be sent.
+ */
+export async function prepareForwardAsAttachment(ctx: MailboxContext, messageIds: string[]) {
+  const ids = [...new Set(messageIds)];
+  if (!ids.length) throw new AppError("invalid_input", "Choose at least one message");
+  if (ids.length > MAX_FORWARD_AS_ATTACHMENT) throw new AppError("invalid_input", `You can forward up to ${MAX_FORWARD_AS_ATTACHMENT} messages as attachments at once`);
+  const db = getDb();
+  const rows = await db.select({ id: m.id, subject: m.subject, rawBlobKey: m.rawBlobKey, sizeBytes: m.sizeBytes, receivedAt: m.receivedAt })
+    .from(m).where(and(eq(m.mailboxId, ctx.mailboxId), inArray(m.id, ids)));
+  if (rows.length !== ids.length) throw notFound("Message");
+  // A message's source includes its attachments, so one with an infected attachment can't be forwarded whole.
+  const [bad] = await db.select({ filename: schema.attachments.filename, scanStatus: schema.attachments.scanStatus }).from(schema.attachments)
+    .where(and(inArray(schema.attachments.messageId, ids), eq(schema.attachments.scanStatus, "infected"))).limit(1);
+  if (bad) assertDownloadable(bad);
+  // Keep the order the person chose.
+  const ordered = ids.map((id) => rows.find((r) => r.id === id)!);
+  if (ordered.reduce((n, r) => n + r.sizeBytes, 0) > MAX_FORWARD_ATTACHMENT_BYTES) {
+    throw new AppError("quota_exceeded", `Messages forwarded as attachments can total at most ${MAX_FORWARD_ATTACHMENT_BYTES / 1024 / 1024} MB`);
+  }
+  const attachments: { id: string; filename: string; sizeBytes: number; contentType: string }[] = [];
+  for (const r of ordered) {
+    const source = r.rawBlobKey ? await blobStore().get(r.rawBlobKey) : (await buildMime(r.id)).raw;
+    const raw = stripBccHeader(source);
+    const key = raw === source && r.rawBlobKey ? r.rawBlobKey : (await blobStore().put(raw)).key;
+    const [row] = await db.insert(schema.attachments).values({
+      mailboxId: ctx.mailboxId, filename: emlFilename(r.subject), contentType: "message/rfc822", sizeBytes: raw.length, blobKey: key, isInline: false,
+    }).returning({ id: schema.attachments.id, filename: schema.attachments.filename, sizeBytes: schema.attachments.sizeBytes, contentType: schema.attachments.contentType });
+    attachments.push(row!);
+  }
+  const first = ordered[0]!;
+  const base = first.subject.replace(/^\s*((re|fwd?)\s*:\s*)+/i, "");
+  return {
+    from: ctx.address,
+    to: "", cc: "",
+    subject: ordered.length === 1 ? `Fwd: ${base}` : `Fwd: ${ordered.length} messages`,
+    html: "",
+    // Marks the original as forwarded once sent; only meaningful for a single message.
+    forwardOfMessageId: ordered.length === 1 ? first.id : undefined,
+    forwardAttachments: attachments,
+  };
 }
 
 /** Records recipients for autocomplete "frequently contacted" ranking. */

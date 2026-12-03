@@ -1,6 +1,6 @@
 "use client";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Download, Gavel, Pencil, Play, Plus, RefreshCw, Table2, UserPlus } from "lucide-react";
+import { Download, Gavel, Mail, Pencil, Play, Plus, RefreshCw, Table2, UserPlus } from "lucide-react";
 import { api, ApiError } from "../api";
 import { Modal, useMenu, useToast } from "../mail/ui";
 import { formatSize } from "../mail/types";
@@ -22,19 +22,23 @@ function downloadCsv(name: string, header: string[], rows: (string | number)[][]
 }
 
 // ================================================================ reports
-type Counts = { received: number; spam: number; quarantined: number; rejected: number; sent: number; external_recipients: number; bounced: number };
+export type Counts = { received: number; spam: number; quarantined: number; rejected: number; sent: number; external_recipients: number; bounced: number };
 interface Report {
   days: number; since: string; totals: Counts; daily: (Counts & { day: string })[];
   users: { mailboxId: string; address: string; displayName: string; disabled: boolean; usedBytes: number; quotaBytes: number; received: number; spam: number; sent: number; bounced: number }[];
   topSenders: { address: string; n: number }[]; topRecipients: { address: string; n: number }[];
   signIns: { ok: number; failed: number; people: number }; storage: { used: number; quota: number; mailboxes: number };
+  byDomain: (Counts & { domain: string; mailboxes: number })[];
+  byGroup: (Counts & { groupId: string; name: string; address: string; members: number })[];
 }
+type Schedule = { frequency: "off" | "weekly" | "monthly"; recipients: string[]; lastSentAt: string | null; nextAt: string | null };
 
 export function ReportsSection() {
   const toast = useToast();
   const [days, setDays] = useState(30);
   const [r, setR] = useState<Report | null>(null);
   const [sort, setSort] = useState<"received" | "sent" | "usedBytes" | "name">("received");
+  const [scheduling, setScheduling] = useState(false);
   const load = useCallback(() => { setR(null); void api<Report>(`admin/reports?days=${days}`).then(setR, (e) => toast({ text: errText(e) })); }, [days, toast]);
   useEffect(load, [load]);
 
@@ -53,8 +57,10 @@ export function ReportsSection() {
         <div className="row">
           <div className="seg">{[7, 30, 90].map((d) => <button key={d} className={days === d ? "on" : ""} onClick={() => setDays(d)}>Last {d} days</button>)}</div>
           <button className="btn" onClick={load}><RefreshCw {...I} />Refresh</button>
+          <button className="btn" onClick={() => setScheduling(true)}><Mail {...I} />Email this report</button>
         </div>
       </div>
+      {scheduling && <ScheduleModal days={days} onClose={() => setScheduling(false)} />}
       {!r ? <div className="empty">Loading…</div> : (
         <>
           <div className="tiles">
@@ -93,6 +99,40 @@ export function ReportsSection() {
             </tbody>
           </table>
 
+          {r.byDomain.length > 0 && (
+            <>
+              <div className="row" style={{ justifyContent: "space-between", flexWrap: "wrap" }}>
+                <h3>By domain</h3>
+                <button className="btn" onClick={() => downloadCsv(`domains-${r.days}-days.csv`, ["Domain", "Mailboxes", "Received", "Sent", "Sent outside (recipients)", "Spam", "Quarantined", "Refused", "Bounced"],
+                  r.byDomain.map((d) => [d.domain, d.mailboxes, d.received, d.sent, d.external_recipients, d.spam, d.quarantined, d.rejected, d.bounced]))}><Download {...I} />Export CSV</button>
+              </div>
+              <table className="table">
+                <thead><tr><th>Domain</th><th className="num">Mailboxes</th><th className="num">Received</th><th className="num">Sent</th><th className="num">Spam</th><th className="num">Quarantined</th><th className="num">Bounced</th></tr></thead>
+                <tbody>{r.byDomain.map((d) => (
+                  <tr key={d.domain}><td>{d.domain}</td><td className="num">{fmt(d.mailboxes)}</td><td className="num">{fmt(d.received)}</td><td className="num">{fmt(d.sent)}</td><td className="num">{fmt(d.spam)}</td><td className="num">{fmt(d.quarantined)}</td><td className="num">{fmt(d.bounced)}</td></tr>
+                ))}</tbody>
+              </table>
+              <div className="muted" style={{ fontSize: 11.5 }}>Mail refused before it reached anyone isn&apos;t tied to a mailbox, so it appears in the totals above but not under a domain.</div>
+            </>
+          )}
+
+          {r.byGroup.length > 0 && (
+            <>
+              <div className="row" style={{ justifyContent: "space-between", flexWrap: "wrap" }}>
+                <h3>By group</h3>
+                <button className="btn" onClick={() => downloadCsv(`groups-${r.days}-days.csv`, ["Group", "Address", "Members", "Received", "Sent", "Spam", "Bounced"],
+                  r.byGroup.map((g) => [g.name, g.address, g.members, g.received, g.sent, g.spam, g.bounced]))}><Download {...I} />Export CSV</button>
+              </div>
+              <table className="table">
+                <thead><tr><th>Group</th><th className="num">Members</th><th className="num">Received</th><th className="num">Sent</th><th className="num">Spam</th><th className="num">Bounced</th></tr></thead>
+                <tbody>{r.byGroup.map((g) => (
+                  <tr key={g.groupId}><td><div>{g.name}</div><div className="muted" style={{ fontSize: 11.5 }}>{g.address}</div></td><td className="num">{fmt(g.members)}</td><td className="num">{fmt(g.received)}</td><td className="num">{fmt(g.sent)}</td><td className="num">{fmt(g.spam)}</td><td className="num">{fmt(g.bounced)}</td></tr>
+                ))}</tbody>
+              </table>
+              <div className="muted" style={{ fontSize: 11.5 }}>A group&apos;s numbers add up its direct members&apos; mail (a person in two groups counts in both). Members of groups inside a group aren&apos;t included.</div>
+            </>
+          )}
+
           <div style={{ display: "grid", gap: 14, gridTemplateColumns: "repeat(auto-fit, minmax(280px, 1fr))" }}>
             <TopList title="Top outside senders" rows={r.topSenders} empty="No mail from outside senders in this period." unit="messages" />
             <TopList title="Top outside recipients" rows={r.topRecipients} empty="No mail sent outside the organization in this period." unit="deliveries" />
@@ -100,6 +140,58 @@ export function ReportsSection() {
         </>
       )}
     </div>
+  );
+}
+
+function ScheduleModal({ days, onClose }: { days: number; onClose: () => void }) {
+  const toast = useToast();
+  const people = usePeople();
+  const [s, setS] = useState<Schedule | null>(null);
+  const [picked, setPicked] = useState<Set<string>>(new Set());
+  const [busy, setBusy] = useState(false);
+  useEffect(() => { void api<Schedule>("admin/reports/schedule").then(setS, (e) => toast({ text: errText(e) })); }, [toast]);
+  // The picker works with mailbox ids; the schedule stores email addresses.
+  useEffect(() => { if (s && people.length) setPicked(new Set(people.filter((p) => s.recipients.includes(p.email.toLowerCase())).map((p) => p.mailboxId!))); }, [s, people]);
+  const emails = () => people.filter((p) => picked.has(p.mailboxId!)).map((p) => p.email);
+  const save = async () => {
+    if (!s) return;
+    setBusy(true);
+    try { setS(await api<Schedule>("admin/reports/schedule", { method: "PUT", body: { frequency: s.frequency, recipients: emails() } })); toast({ text: s.frequency === "off" ? "Scheduled report turned off" : "Saved" }); onClose(); }
+    catch (e) { toast({ text: errText(e) }); } finally { setBusy(false); }
+  };
+  const sendNow = async () => {
+    setBusy(true);
+    try {
+      await api("admin/reports/schedule", { method: "PUT", body: { frequency: s?.frequency ?? "off", recipients: emails() } });
+      const r = await api<{ sent: number }>("admin/reports/schedule/send-now", { body: { days } });
+      toast({ text: r.sent ? `Report for the last ${days} days sent to ${r.sent} ${r.sent === 1 ? "person" : "people"}` : "Nobody to send it to" });
+    } catch (e) { toast({ text: errText(e) }); } finally { setBusy(false); }
+  };
+  return (
+    <Modal title="Email this report" onClose={onClose}>
+      {!s ? <div className="muted">Loading…</div> : (
+        <div style={{ display: "grid", gap: 12, minWidth: "min(480px, 80vw)" }}>
+          <label className="muted">Send automatically
+            <select className="input" value={s.frequency} onChange={(e) => setS({ ...s, frequency: e.target.value as Schedule["frequency"] })}>
+              <option value="off">Off</option>
+              <option value="weekly">Every week (last 7 days)</option>
+              <option value="monthly">Every month (last 30 days)</option>
+            </select>
+          </label>
+          {s.frequency !== "off" && <div className="muted" style={{ fontSize: 11.5 }}>
+            {s.lastSentAt ? `Last sent ${fmtDate(s.lastSentAt)}. ` : ""}{s.nextAt ? `Next one ${new Date(s.nextAt).getTime() <= Date.now() + 3600_000 ? "within the hour" : fmtDate(s.nextAt)}.` : "The first one goes out within the hour after you save."}
+          </div>}
+          <div>
+            <div className="muted" style={{ marginBottom: 6 }}>Send to ({picked.size}) — people in your organization only, because the report names senders and colleagues</div>
+            <PeoplePicker people={people} selected={picked} onToggle={(id) => setPicked((x) => toggleIn(x, id))} />
+          </div>
+          <div className="row" style={{ justifyContent: "space-between" }}>
+            <button className="btn" disabled={busy || !picked.size} onClick={() => void sendNow()}><Play {...I} />Send the last {days} days now</button>
+            <div className="row"><button className="btn" onClick={onClose}>Cancel</button><button className="btn btn-primary" disabled={busy} onClick={() => void save()}>Save</button></div>
+          </div>
+        </div>
+      )}
+    </Modal>
   );
 }
 
@@ -125,7 +217,7 @@ function niceMax(v: number) {
   return step * 4;
 }
 
-function TrafficChart({ daily }: { daily: (Counts & { day: string })[] }) {
+export function TrafficChart({ daily }: { daily: (Counts & { day: string })[] }) {
   const wrap = useRef<HTMLDivElement>(null);
   const [w, setW] = useState(640);
   const [hover, setHover] = useState<number | null>(null);
@@ -207,7 +299,7 @@ export function RetentionSection() {
   const toast = useToast();
   const menu = useMenu();
   const people = usePeople();
-  const [data, setData] = useState<{ settings: { minimumDays: number | null }; rules: Rule[]; holds: Hold[] } | null>(null);
+  const [data, setData] = useState<{ settings: { minimumDays: number | null; preserveDeletedDays?: number | null }; rules: Rule[]; holds: Hold[] } | null>(null);
   const [minDays, setMinDays] = useState<number | null>(null);
   const [editing, setEditing] = useState<Rule | "new" | null>(null);
   const [holding, setHolding] = useState(false);
@@ -232,6 +324,13 @@ export function RetentionSection() {
           </select>
           <button className="btn btn-primary" disabled={minDays === data.settings.minimumDays} onClick={() => void run(() => api("admin/retention/settings", { method: "PUT", body: { minimumDays: minDays } }), "Minimum retention saved")}>Save</button>
         </div>
+      </div>
+      <div className="admin-card">
+        <h3 style={{ margin: 0 }}>Keep copies of deleted mail</h3>
+        <div className="muted" style={{ fontSize: 11.5 }}>When mail is permanently deleted (Trash emptied, deleted for good, retention rules, recalls), a hidden copy is kept for this long. Super admins find it in eDiscovery → Preserved mail. People don&apos;t see these copies, and they don&apos;t count toward anyone&apos;s storage.</div>
+        <select className="input" style={{ maxWidth: 220 }} value={data.settings.preserveDeletedDays ?? ""} onChange={(e) => void run(() => api("admin/retention/settings", { method: "PUT", body: { preserveDeletedDays: e.target.value ? Number(e.target.value) : null } }), e.target.value ? "Deleted mail will be kept" : "No longer keeping deleted mail")}>
+          <option value="">Off</option><option value="30">30 days</option><option value="90">90 days</option><option value="365">1 year</option><option value="1095">3 years</option><option value="2555">7 years</option>
+        </select>
       </div>
 
       <div className="row" style={{ justifyContent: "space-between", flexWrap: "wrap" }}>

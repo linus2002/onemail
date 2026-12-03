@@ -1,0 +1,2 @@
+ALTER TABLE "quarantined_messages" ADD COLUMN "digested_at" timestamp with time zone;--> statement-breakpoint
+CREATE INDEX "quarantined_mailbox_idx" ON "quarantined_messages" USING btree ("mailbox_id","created_at");

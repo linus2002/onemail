@@ -56,6 +56,14 @@ export function encryptSecret(plaintext: string): string {
   return `v1.${iv.toString("base64url")}.${cipher.getAuthTag().toString("base64url")}.${enc.toString("base64url")}`;
 }
 
+/**
+ * Keyed hash for short secrets (two-factor recovery codes): unlike a plain SHA-256, a copy of the
+ * database alone is not enough to guess them offline. `purpose` keeps hashes for different uses apart.
+ */
+export function keyedHash(purpose: string, value: string): string {
+  return createHmac("sha256", masterKey()).update(`${purpose}\0${value}`).digest("hex");
+}
+
 export function decryptSecret(payload: string): string {
   const [v, iv, tag, data] = payload.split(".");
   if (v !== "v1" || !iv || !tag || !data) throw new Error("Unsupported secret format");

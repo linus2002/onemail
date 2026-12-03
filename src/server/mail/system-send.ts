@@ -24,7 +24,7 @@ export async function sendSystemMessage(mailboxId: string, raw: Buffer, from: st
   if (!to.length) return;
   const local: string[] = [];
   const remote: string[] = [];
-  for (const r of to) ((await resolveRecipient(r)) ? local : remote).push(r);
+  for (const r of to) ((await resolveRecipient(r, { senderOrgId: orgId })) ? local : remote).push(r);
   if (local.length) await ingestRaw(raw, { mailFrom: from, rcptTo: local }, { trustedLocal: true });
   if (remote.length) {
     await getDb().transaction(async (tx) => {

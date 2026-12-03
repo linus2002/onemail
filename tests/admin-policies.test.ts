@@ -100,6 +100,26 @@ describe("spam control", () => {
     expect((await inbound("x@spf.example", "ben@acme.test", "SPF", { auth: { spf: "fail" } }))[0]!.status).toBe("rejected");
   });
 
+  it("follows the sender domain's DMARC policy by default", async () => {
+    const other = await register({ orgName: "Dmarc Co", domain: "dmarc.test", localPart: "dee", displayName: "Dee", password: PW }, client);
+    const send = (subject: string, dmarcPolicy: string) => ingestRaw(raw("ceo@bank.example", "dee@dmarc.test", subject), { mailFrom: "ceo@bank.example", rcptTo: ["dee@dmarc.test"] },
+      { authenticator: async () => ({ dmarc: "fail", dmarcPolicy, dmarcDomain: "bank.example" }) });
+    const dee = (await listAccessibleMailboxes(other.user.id))[0]!.id;
+
+    const [rejected] = await send("Forged reject", "reject");
+    expect(rejected).toMatchObject({ status: "rejected", reason: "550 5.7.1 Unauthenticated email from bank.example is not accepted due to the domain's DMARC policy" });
+    expect((await send("Forged quarantine", "quarantine"))[0]!.status).toBe("spam");
+    expect(await folderSubjects(dee, "spam")).toContain("Forged quarantine");
+    expect((await send("Monitoring only", "none"))[0]!.status).toBe("delivered");
+    expect(await folderSubjects(dee)).toContain("Monitoring only");
+    const stored = await getDb().query.messages.findFirst({ where: eq(schema.messages.subject, "Monitoring only") });
+    expect(stored!.authResults).toMatchObject({ dmarc: "fail", dmarcPolicy: "none" });
+
+    // An explicitly saved organization choice wins over the sender's policy.
+    await updateSpamSettings(await adminContext(other.user.id), { dmarcFail: "score" });
+    expect((await send("Scored only", "reject"))[0]!.status).toBe("delivered");
+  });
+
   it("uses the organization's sensitivity and high-score action", async () => {
     await updateSpamSettings(ctx, { spfFail: "score", dmarcFail: "score", threshold: 2, highScore: 6, highScoreAction: "reject" });
     expect((await inbound("a@soft.example", "ann@acme.test", "Soft", { auth: { spf: "fail" } }))[0]!.status).toBe("spam"); // 3 ≥ 2

@@ -21,7 +21,7 @@ import type { RouteRegistrar } from "../api/router";
 import type { AdminCtx } from "./admin";
 
 export const PERMISSIONS = [
-  { key: "users", label: "Users", help: "Invite, suspend and delete people; quotas, sign-out, password reset links." },
+  { key: "users", label: "Users", help: "Invite, suspend and delete people; quotas, sign-out, password reset links, two-factor resets." },
   { key: "groups", label: "Groups & email aliases", help: "Create groups, change members and who can post; manage aliases." },
   { key: "shared", label: "Shared mailboxes", help: "Create shared mailboxes and decide who can open them (which gives access to their mail).", sensitive: true },
   { key: "domains", label: "Domains", help: "Add and verify domains, DKIM keys." },
@@ -67,12 +67,12 @@ const RULES: { method?: string; re: RegExp; need: Need }[] = [
   { re: /^admin\/mail-policies(\/|$)/, need: ["policies"] },
   { re: /^admin\/(spam|quarantine)(\/|$)/, need: ["spam"] },
   { re: /^admin\/security(\/|$)/, need: ["security"] },
-  { re: /^admin\/reports$/, need: ["reports"] },
-  { re: /^admin\/audit$/, need: ["audit"] },
+  { re: /^admin\/reports(\/|$)/, need: ["reports"] },
+  { re: /^admin\/audit(\/|$)/, need: ["audit"] },
   { re: /^admin\/retention(\/|$)/, need: ["retention"] },
   { re: /^admin\/ediscovery(\/|$)/, need: ["ediscovery"] },
   { re: /^admin\/migrations(\/|$)/, need: ["migration"] },
-  { re: /^admin\/org$/, need: ["org"] },
+  { re: /^admin\/org(\/|$)/, need: ["org"] },
   { re: /^admin\/directory(\/|$)/, need: ["directory"] },
   // Whoever controls the identity provider can sign in as anyone, so only the super admin changes SSO.
   { method: "GET", re: /^admin\/sso$/, need: "full" },

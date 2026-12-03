@@ -10,7 +10,7 @@ const securityHeaders = [
 const config: NextConfig = {
   reactStrictMode: true,
   poweredByHeader: false,
-  serverExternalPackages: ["pg", "mailparser", "nodemailer", "imapflow", "smtp-server", "sanitize-html"],
+  serverExternalPackages: ["pg", "mailparser", "nodemailer", "imapflow", "smtp-server", "sanitize-html", "pst-extractor"],
   async headers() {
     return [{ source: "/:path*", headers: securityHeaders }];
   },

@@ -21,14 +21,16 @@ import { enqueue } from "../platform/jobs";
 import { publish } from "../platform/realtime";
 import { folderByKind } from "../org/provisioning";
 import { listAccessibleMailboxes } from "../auth/authz";
-import { allowedFromAddresses, bumpRecipientStats } from "../mail/compose-service";
+import { allowedFromAddresses, bumpRecipientStats, onBehalfSender } from "../mail/compose-service";
 import { ingestRaw, resolveRecipient } from "../mail/ingest";
 import { checkOutbound } from "../mail/policy";
+import { attachmentText } from "../mail/attachment-text";
 import { bounce } from "../mail/delivery";
 import { sendAsFor } from "../mail/send-as";
 import { normalizeSubject } from "../mail/threading";
 import { makeSnippet, htmlToText, sanitizeEmailHtml } from "../mail/sanitize";
 import { recordStat } from "../reports/stats";
+import { scanUpload } from "../security/virus-scan";
 import { authenticateClient, ClientAuthError, type ClientUser } from "./auth";
 
 const MAX_RCPT = 100;
@@ -74,13 +76,17 @@ export async function submitRaw(user: ClientUser, mailFrom: string, rcptTo: stri
 
   const sendAs = await sendAsFor(mb.id, fromAddrs[0]!);
   const viaUs = sendAs && !sendAs.smtpHost; // Send mail as without its own SMTP: name the mailbox in Sender:
-  const { raw, messageId } = prepareRaw(input, { messageIdDomain: mb.address.split("@")[1]!, sender: viaUs ? mb.address : null });
+  const { raw, messageId } = prepareRaw(input, { messageIdDomain: mb.address.split("@")[1]!, sender: viaUs ? mb.address : await onBehalfSender(mb.id, user.userId) });
   const parsed = await simpleParser(raw, { skipImageLinks: true, skipTextToHtml: true });
-  await checkOutbound(mb.id, to, parsed.attachments.map((a) => ({ filename: a.filename ?? "attachment", sizeBytes: a.size ?? a.content.length })));
+  const content = [parsed.subject ?? "", parsed.text ?? (parsed.html ? htmlToText(parsed.html) : ""),
+    ...parsed.attachments.map((a) => `${a.filename ?? ""}\n${attachmentText(a.content, a.contentType || "", a.filename ?? "") ?? ""}`)].join("\n");
+  await checkOutbound(mb.id, to, parsed.attachments.map((a) => ({ filename: a.filename ?? "attachment", sizeBytes: a.size ?? a.content.length })), content);
+  // Mail apps send straight out, so their attachments are scanned here (invalid_input → 554, scanner down → 451).
+  for (const a of parsed.attachments) await scanUpload(a.content, a.filename ?? "attachment", { orgId: mb.orgId, mailboxId: mb.id, source: "mail_app" });
 
   const db = getDb();
   const local: string[] = [], remote: string[] = [];
-  for (const r of to) ((await resolveRecipient(r)) ? local : remote).push(r);
+  for (const r of to) ((await resolveRecipient(r, { senderOrgId: mb.orgId })) ? local : remote).push(r);
   const { key } = await blobStore().put(raw);
   const text = parsed.text ?? (parsed.html ? htmlToText(parsed.html) : "");
   const addrs = (o: typeof parsed.to) => (o ? (Array.isArray(o) ? o : [o]).flatMap((x) => x.value).filter((v) => v.address).map((v) => ({ name: v.name || undefined, address: v.address!.toLowerCase() })) : []);

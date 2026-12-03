@@ -16,6 +16,9 @@ const pg = new EmbeddedPostgres({
   password: "relaymail",
   port,
   persistent: true,
+  // UTF-8 regardless of the OS locale (on Windows initdb would otherwise pick WIN1252,
+  // which can't store most non-English text found in real mail).
+  initdbFlags: ["--encoding=UTF8", "--locale=C"],
 });
 
 async function main() {

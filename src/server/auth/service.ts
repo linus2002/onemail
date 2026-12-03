@@ -1,6 +1,6 @@
 /**
  * Authentication engine: registration, login with brute-force throttling,
- * TOTP two-factor, session issuance/rotation/revocation, password changes.
+ * two-factor (see mfa.ts), session issuance/rotation/revocation, password changes.
  * Framework-agnostic (no Next.js imports) so it is unit/integration testable.
  */
 import { and, count, desc, eq, gt, isNull, ne, sql } from "drizzle-orm";
@@ -8,14 +8,13 @@ import { z } from "zod";
 import { getDb, schema } from "../db";
 import { AppError } from "../platform/errors";
 import { audit } from "../platform/audit";
-import {
-  decryptSecret, encryptSecret, generateTotpSecret, hashPassword, hashToken, randomToken, totpUri, verifyPassword, verifyTotp,
-} from "../security/crypto";
+import { encryptSecret, generateTotpSecret, hashPassword, hashToken, randomToken, totpUri, verifyPassword } from "../security/crypto";
+import { completeWithCode, confirmTotp, hasSecondFactor, methodsFor, removeTotp, secondFactorSql, type MfaMethods } from "./mfa";
 import { createOrganizationWithOwner } from "../org/provisioning";
 import { checkDirectoryPassword } from "../directory/sync";
 import { passwordSignInBlocked } from "../sso/saml";
 import {
-  assertPasswordAllowed, DEFAULT_SECURITY, ipAllowed, ipBlockedError, membershipOf, mfaRequired, parseSecurity, requiredActions,
+  assertPasswordAllowed, DEFAULT_SECURITY, enforceSessionCap, ipAllowed, ipBlockedError, membershipOf, parseSecurity, requiredActions,
   securityForOrg, type RequiredAction, type SecuritySettings,
 } from "./security-policy";
 
@@ -54,10 +53,12 @@ export async function createSession(userId: string, client: ClientInfo, mfaPendi
     userId, tokenHash: hashToken(token), mfaPending, ip: client.ip, userAgent: client.userAgent?.slice(0, 500) ?? null,
     expiresAt: new Date(Date.now() + SESSION_TTL_MS),
   }).returning();
+  // A complete sign-in counts against the organization's device limit; one waiting for two-factor counts once it finishes.
+  if (!mfaPending) await enforceSessionCap(userId, row!.id);
   return { token, session: row! };
 }
 
-export type LoginResult = { status: "ok"; token: string } | { status: "mfa_required"; token: string };
+export type LoginResult = { status: "ok"; token: string } | { status: "mfa_required"; token: string; methods: MfaMethods };
 
 export async function login(email: string, password: string, client: ClientInfo): Promise<LoginResult> {
   const db = getDb();
@@ -99,23 +100,15 @@ export async function login(email: string, password: string, client: ClientInfo)
     await record(false, "ip_blocked");
     throw ipBlockedError(client.ip);
   }
-  const mfa = Boolean(user.totpEnabledAt);
+  const mfa = await hasSecondFactor(user);
   await record(true, mfa ? "password_ok_mfa_pending" : undefined);
   const { token } = await createSession(user.id, client, mfa);
-  return { status: mfa ? "mfa_required" : "ok", token };
+  return mfa ? { status: "mfa_required", token, methods: await methodsFor(user.id) } : { status: "ok", token };
 }
 
+/** Second step with an authenticator-app code. Passkeys and recovery codes: see mfa.ts. */
 export async function completeMfa(token: string, code: string): Promise<void> {
-  const db = getDb();
-  const s = await db.query.sessions.findFirst({ where: and(eq(schema.sessions.tokenHash, hashToken(token)), isNull(schema.sessions.revokedAt)) });
-  if (!s || !s.mfaPending || s.expiresAt < new Date()) throw new AppError("unauthenticated", "Session expired, sign in again");
-  const user = await db.query.users.findFirst({ where: eq(schema.users.id, s.userId) });
-  if (!user?.totpSecretEnc) throw new AppError("unauthenticated", "Two-factor is not configured");
-  if (!verifyTotp(decryptSecret(user.totpSecretEnc), code.trim())) {
-    await db.insert(schema.loginEvents).values({ userId: user.id, email: user.email, success: false, reason: "bad_totp", ip: s.ip });
-    throw new AppError("unauthenticated", "Invalid verification code");
-  }
-  await db.update(schema.sessions).set({ mfaPending: false }).where(eq(schema.sessions.id, s.id));
+  await completeWithCode(token, code);
 }
 
 export interface SessionUser {
@@ -129,7 +122,8 @@ export interface SessionUser {
   security?: SecuritySettings;
 }
 
-export async function resolveSession(token: string | undefined): Promise<SessionUser | null> {
+/** touch = false: check a session without counting it as activity (account switching lists parked sessions). */
+export async function resolveSession(token: string | undefined, opts: { touch?: boolean } = {}): Promise<SessionUser | null> {
   if (!token) return null;
   const db = getDb();
   const rows = await db.select({
@@ -137,7 +131,7 @@ export async function resolveSession(token: string | undefined): Promise<Session
     expiresAt: schema.sessions.expiresAt, mfaPending: schema.sessions.mfaPending, lastSeenAt: schema.sessions.lastSeenAt, status: schema.users.status,
     sessionCreatedAt: schema.sessions.createdAt, totpEnabledAt: schema.users.totpEnabledAt, passwordChangedAt: schema.users.passwordChangedAt,
     userCreatedAt: schema.users.createdAt, mustChangePassword: schema.users.mustChangePassword, directoryManaged: schema.users.directoryManaged,
-    orgId: schema.orgMembers.orgId, role: schema.orgMembers.role, policies: schema.organizations.policies,
+    orgId: schema.orgMembers.orgId, role: schema.orgMembers.role, policies: schema.organizations.policies, mfaEnabled: secondFactorSql,
   }).from(schema.sessions).innerJoin(schema.users, eq(schema.users.id, schema.sessions.userId))
     .leftJoin(schema.orgMembers, eq(schema.orgMembers.userId, schema.users.id))
     .leftJoin(schema.organizations, eq(schema.organizations.id, schema.orgMembers.orgId))
@@ -154,14 +148,14 @@ export async function resolveSession(token: string | undefined): Promise<Session
     await db.update(schema.sessions).set({ revokedAt: new Date() }).where(eq(schema.sessions.id, r.sessionId));
     return null;
   }
-  if (now - r.lastSeenAt.getTime() > 5 * 60_000) {
+  if (opts.touch !== false && now - r.lastSeenAt.getTime() > 5 * 60_000) {
     await db.update(schema.sessions).set({ lastSeenAt: new Date() }).where(eq(schema.sessions.id, r.sessionId));
   }
   return {
     sessionId: r.sessionId, userId: r.userId, email: r.email, displayName: r.displayName, orgId: r.orgId, security,
     requiredActions: requiredActions(security, {
       // The directory owns the password of directory-managed accounts: no Relaymail expiry or forced change.
-      role: r.role, totpEnabled: Boolean(r.totpEnabledAt), mustChangePassword: r.directoryManaged ? false : r.mustChangePassword, passwordChangedAt: r.directoryManaged ? new Date() : r.passwordChangedAt ?? r.userCreatedAt,
+      role: r.role, mfaEnabled: Boolean(r.mfaEnabled), mustChangePassword: r.directoryManaged ? false : r.mustChangePassword, passwordChangedAt: r.directoryManaged ? new Date() : r.passwordChangedAt ?? r.userCreatedAt,
     }),
   };
 }
@@ -181,6 +175,14 @@ export async function listSessions(userId: string) {
 
 export async function revokeSession(userId: string, sessionId: string): Promise<void> {
   await getDb().update(schema.sessions).set({ revokedAt: new Date() }).where(and(eq(schema.sessions.id, sessionId), eq(schema.sessions.userId, userId)));
+}
+
+/** "Sign out everywhere else": every session but the current one. Returns how many were signed out. */
+export async function revokeOtherSessions(userId: string, keepSessionId: string): Promise<number> {
+  const rows = await getDb().update(schema.sessions).set({ revokedAt: new Date() })
+    .where(and(eq(schema.sessions.userId, userId), ne(schema.sessions.id, keepSessionId), isNull(schema.sessions.revokedAt))).returning({ id: schema.sessions.id });
+  if (rows.length) await audit({ actorUserId: userId, action: "user.sessions_sign_out_others", targetType: "user", targetId: userId, meta: { count: rows.length } });
+  return rows.length;
 }
 
 export async function loginHistory(userId: string, limit = 50) {
@@ -218,21 +220,12 @@ export async function beginTotpSetup(userId: string) {
   return { secret, uri: totpUri(secret, user.email) };
 }
 
-export async function confirmTotpSetup(userId: string, code: string): Promise<void> {
-  const db = getDb();
-  const user = await db.query.users.findFirst({ where: eq(schema.users.id, userId) });
-  if (!user?.totpSecretEnc) throw new AppError("invalid_input", "Start two-factor setup first");
-  if (!verifyTotp(decryptSecret(user.totpSecretEnc), code.trim())) throw new AppError("invalid_input", "Invalid verification code");
-  await db.update(schema.users).set({ totpEnabledAt: new Date() }).where(eq(schema.users.id, userId));
-  await audit({ actorUserId: userId, action: "user.mfa_enable", targetType: "user", targetId: userId });
+/** Turns the authenticator app on. The first two-factor method also returns recovery codes (shown once). */
+export async function confirmTotpSetup(userId: string, code: string): Promise<{ recoveryCodes?: string[] }> {
+  return confirmTotp(userId, code);
 }
 
+/** Removes the authenticator app (needs the password). Refused if it is the last method and the organization requires two-factor. */
 export async function disableTotp(userId: string, password: string): Promise<void> {
-  const db = getDb();
-  const user = await db.query.users.findFirst({ where: eq(schema.users.id, userId) });
-  if (!user || !(await verifyPassword(password, user.passwordHash))) throw new AppError("invalid_input", "Password is incorrect");
-  const member = await membershipOf(userId);
-  if (mfaRequired(await securityForOrg(member?.orgId), member?.role)) throw new AppError("forbidden", "Your organization requires two-factor authentication, so it cannot be turned off");
-  await db.update(schema.users).set({ totpEnabledAt: null, totpSecretEnc: null }).where(eq(schema.users.id, userId));
-  await audit({ actorUserId: userId, action: "user.mfa_disable", targetType: "user", targetId: userId });
+  await removeTotp(userId, password);
 }

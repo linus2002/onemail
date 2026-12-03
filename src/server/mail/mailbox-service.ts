@@ -4,15 +4,15 @@
  * undo data, folders and tags management, and search on persisted data.
  * Callers must have authorized the mailbox via requireMailbox() first.
  */
-import { and, asc, eq, inArray, isNotNull, ne, sql, type SQL } from "drizzle-orm";
+import { and, asc, eq, inArray, isNotNull, ne, sql, type SQL, isNull } from "drizzle-orm";
 import { z } from "zod";
 import { getDb, schema, type Tx } from "../db";
 import { AppError, notFound } from "../platform/errors";
 import { publish } from "../platform/realtime";
 import { enqueue } from "../platform/jobs";
 import { audit } from "../platform/audit";
-import { folderByKind } from "../org/provisioning";
-import { parseSearchQuery, type SearchTerm } from "./search-query";
+import { folderByKind, templateFolderIds } from "../org/provisioning";
+import { highlightTerms, parseSearchQuery, type SearchHighlight, type SearchTerm } from "./search-query";
 import { assertDeletable, notProtectedSql, protectionFor } from "./retention";
 
 const m = schema.messages;
@@ -108,6 +108,9 @@ export const listQuerySchema = z.object({
   sort: z.enum(["date_desc", "date_asc", "size_desc", "size_asc"]).default("date_desc"),
   cursor: z.string().max(200).optional(),
   limit: z.coerce.number().int().min(1).max(200).default(50),
+  /** Shared mailboxes: only mail assigned to the viewer, or not assigned to anyone; open = not handled yet. */
+  assignee: z.enum(["me", "none"]).optional(),
+  open: z.coerce.boolean().optional(),
 });
 export type ListQuery = z.infer<typeof listQuerySchema>;
 
@@ -130,6 +133,9 @@ export interface ListItem {
   isArchived: boolean;
   snoozedUntil: string | null;
   tagIds: string[];
+  /** Shared mailboxes: who it's assigned to, and whether it's been handled. */
+  assignedUserId: string | null;
+  handled: boolean;
 }
 
 function encodeCursor(v: string | number, id: string) {
@@ -147,7 +153,9 @@ function decodeCursor(c: string): [string | number, string] | null {
 export async function searchConditions(mailboxId: string | null, terms: SearchTerm[]): Promise<SQL[]> {
   const db = getDb();
   const conds: SQL[] = [];
-  const ilike = (col: SQL | typeof m.subject, v: string) => sql`${col} ilike ${"%" + v.replace(/[\\%_]/g, (c) => "\\" + c) + "%"}`;
+  /** "%value%" with LIKE wildcards in the value escaped. */
+  const likeAny = (v: string) => "%" + v.replace(/[\\%_]/g, (c) => "\\" + c) + "%";
+  const ilike = (col: SQL | typeof m.subject, v: string) => sql`${col} ilike ${likeAny(v)}`;
   for (const t of terms) {
     let c: SQL | undefined;
     switch (t.kind) {
@@ -160,8 +168,11 @@ export async function searchConditions(mailboxId: string | null, terms: SearchTe
         if (t.field === "from") c = sql`(${ilike(sql`${m.fromAddress}::text`, t.value)} or ${ilike(sql`coalesce(${m.fromName}, '')`, t.value)})`;
         else if (t.field === "to") c = ilike(sql`${m.toList}::text`, t.value);
         else if (t.field === "cc") c = ilike(sql`${m.ccList}::text`, t.value);
+        // Bcc is only known for mail sent from this mailbox (received mail never carries it).
+        else if (t.field === "bcc") c = ilike(sql`${m.bccList}::text`, t.value);
         else if (t.field === "subject") c = ilike(m.subject, t.value);
-        else c = sql`exists (select 1 from attachments a where a.message_id = ${m.id} and a.filename ilike ${"%" + t.value + "%"})`;
+        else if (t.field === "attachment") c = sql`exists (select 1 from attachments a where a.message_id = ${m.id} and a.scan_status <> 'infected' and a.text_content ilike ${likeAny(t.value)})`;
+        else c = sql`exists (select 1 from attachments a where a.message_id = ${m.id} and a.filename ilike ${likeAny(t.value)})`;
         break;
       case "in": {
         if (!mailboxId) {
@@ -191,13 +202,18 @@ export async function searchConditions(mailboxId: string | null, terms: SearchTe
   return conds;
 }
 
-export async function listMessages(mailboxId: string, q: ListQuery): Promise<{ items: ListItem[]; nextCursor: string | null; errors?: string[] }> {
+export async function listMessages(mailboxId: string, q: ListQuery, viewerUserId?: string): Promise<{ items: ListItem[]; nextCursor: string | null; errors?: string[]; highlight?: SearchHighlight }> {
   const db = getDb();
   const where: SQL[] = [eq(m.mailboxId, mailboxId)];
+  if (q.assignee === "me") where.push(viewerUserId ? eq(m.assignedUserId, viewerUserId) : sql`false`);
+  if (q.assignee === "none") where.push(isNull(m.assignedUserId));
+  if (q.open) where.push(isNull(m.handledAt));
   let errors: string[] | undefined;
+  let highlight: SearchHighlight | undefined;
   const searching = Boolean(q.q?.trim());
-  const folderList = await db.select({ id: schema.folders.id, kind: schema.folders.kind }).from(schema.folders).where(eq(schema.folders.mailboxId, mailboxId));
-  const excluded = folderList.filter((f) => ["spam", "trash", "drafts", "templates", "outbox"].includes(f.kind)).map((f) => f.id);
+  const folderList = await db.select({ id: schema.folders.id, kind: schema.folders.kind, parentId: schema.folders.parentId }).from(schema.folders).where(eq(schema.folders.mailboxId, mailboxId));
+  const templateIds = templateFolderIds(folderList);
+  const excluded = folderList.filter((f) => ["spam", "trash", "drafts", "outbox"].includes(f.kind) || templateIds.has(f.id)).map((f) => f.id);
 
   if (q.view === "folder") {
     if (!q.folderId) throw new AppError("invalid_input", "folderId is required");
@@ -218,6 +234,7 @@ export async function listMessages(mailboxId: string, q: ListQuery): Promise<{ i
   if (searching) {
     const parsed = parseSearchQuery(q.q!);
     errors = parsed.errors.length ? parsed.errors : undefined;
+    highlight = highlightTerms(parsed.terms);
     where.push(...(await searchConditions(mailboxId, parsed.terms)));
   }
 
@@ -266,12 +283,14 @@ export async function listMessages(mailboxId: string, q: ListQuery): Promise<{ i
     isArchived: r.is_archived as boolean,
     snoozedUntil: r.snoozed_until ? new Date(r.snoozed_until as string).toISOString() : null,
     tagIds: tagRows.filter((t) => t.messageId === r.id).map((t) => t.tagId),
+    assignedUserId: (r.assigned_user_id as string | null) ?? null,
+    handled: Boolean(r.handled_at),
   }));
   const last = page[page.length - 1];
   const nextCursor = rows.rows.length > q.limit && last
     ? encodeCursor(bySize ? Number(last.size_bytes) : new Date(last.received_at as string).toISOString(), last.id as string)
     : null;
-  return { items, nextCursor, errors };
+  return { items, nextCursor, errors, highlight };
 }
 
 // ---------------------------------------------------------------- detail
@@ -280,7 +299,7 @@ export async function getMessage(mailboxId: string, messageId: string) {
   const msg = await db.query.messages.findFirst({ where: and(eq(m.id, messageId), eq(m.mailboxId, mailboxId)) });
   if (!msg) throw notFound("Message");
   const [atts, tagRows, deliveries] = await Promise.all([
-    db.select({ id: schema.attachments.id, filename: schema.attachments.filename, contentType: schema.attachments.contentType, sizeBytes: schema.attachments.sizeBytes, contentId: schema.attachments.contentId, isInline: schema.attachments.isInline })
+    db.select({ id: schema.attachments.id, filename: schema.attachments.filename, contentType: schema.attachments.contentType, sizeBytes: schema.attachments.sizeBytes, contentId: schema.attachments.contentId, isInline: schema.attachments.isInline, scanStatus: schema.attachments.scanStatus })
       .from(schema.attachments).where(eq(schema.attachments.messageId, messageId)),
     db.select({ tagId: schema.messageTags.tagId }).from(schema.messageTags).where(eq(schema.messageTags.messageId, messageId)),
     db.select({ recipient: schema.deliveries.recipient, state: schema.deliveries.state, lastError: schema.deliveries.lastError }).from(schema.deliveries).where(eq(schema.deliveries.messageId, messageId)),
@@ -315,8 +334,11 @@ export const actionSchema = z.discriminatedUnion("op", [
   z.object({ op: z.literal("tag_add"), tagId: z.string().uuid() }),
   z.object({ op: z.literal("tag_remove"), tagId: z.string().uuid() }),
   z.object({ op: z.literal("restore_folders"), folders: z.array(z.object({ id: z.string().uuid(), folderId: z.string().uuid() })).max(1000) }),
+  /** Undo of "flag": each message gets back the flag it had. */
+  z.object({ op: z.literal("restore_flags"), flags: z.array(z.object({ id: z.string().uuid(), flag: z.enum(["none", "info", "important", "followup"]) })).max(1000) }),
 ]);
 export type MessageAction = z.infer<typeof actionSchema>;
+type MessageFlag = "none" | "info" | "important" | "followup";
 
 export interface ActionResult {
   affected: number;
@@ -340,7 +362,18 @@ export async function applyAction(mailboxId: string, ids: string[], action: Mess
     switch (action.op) {
       case "mark_read": await tx.update(m).set({ isRead: true }).where(where); return { affected: n, undo: { op: "mark_unread", ids: owned.filter((o) => !o.isRead).map((o) => o.id) } };
       case "mark_unread": await tx.update(m).set({ isRead: false }).where(where); return { affected: n, undo: { op: "mark_read", ids: owned.filter((o) => o.isRead).map((o) => o.id) } };
-      case "flag": await tx.update(m).set({ flag: action.flag }).where(where); return { affected: n };
+      case "flag": {
+        await tx.update(m).set({ flag: action.flag }).where(where);
+        const changed = owned.filter((o) => o.flag !== action.flag);
+        return { affected: n, undo: changed.length ? { op: "restore_flags", flags: changed.map((o) => ({ id: o.id, flag: o.flag })), ids: changed.map((o) => o.id) } : undefined };
+      }
+      case "restore_flags": {
+        // Group by flag: one update per flag value, only for messages of this mailbox.
+        const byFlag = new Map<MessageFlag, string[]>();
+        for (const f of action.flags) if (ownedIds.includes(f.id)) byFlag.set(f.flag, [...(byFlag.get(f.flag) ?? []), f.id]);
+        for (const [flag, fids] of byFlag) await tx.update(m).set({ flag }).where(and(eq(m.mailboxId, mailboxId), inArray(m.id, fids)));
+        return { affected: n };
+      }
       case "move": {
         const target = await assertFolder(tx, mailboxId, action.folderId);
         if (target.kind === "trash") return applyTrash();

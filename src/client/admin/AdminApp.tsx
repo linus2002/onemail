@@ -4,13 +4,14 @@ import { FolderSync, LogIn, Download, Upload, Archive, ArrowLeft, Inbox, ArrowLe
 import { AliasesModal, AliasesSection, GroupsSection } from "./GroupsAliases";
 import { MailPoliciesSection, SpamControlSection } from "./PoliciesSpam";
 import { SecuritySection } from "./Security";
-import { ReportsSection, RetentionSection } from "./ReportsRetention";
+import { Logo } from "../Logo";
+import { ReportsSection, RetentionSection, TrafficChart, type Counts } from "./ReportsRetention";
 import { EdiscoverySection, MigrationSection } from "./MigrationDiscovery";
 import { SharedMailboxesSection } from "./SharedMailboxes";
 import { api, ApiError } from "../api";
 import { Modal, ToastProvider, useMenu, useToast } from "../mail/ui";
 import { formatSize } from "../mail/types";
-import { configureRegion, fmt as fmtDate } from "../time";
+import { configureRegion, fmt as fmtDate, fromInput } from "../time";
 import { AssignRoleModal, accessNow, can, RolesSection, setAccess } from "./Roles";
 import { ImportUsersModal } from "./UserImport";
 import { DirectorySection } from "./Directory";
@@ -19,15 +20,26 @@ import { SingleSignOnSection } from "./SingleSignOn";
 type Section = "directory" | "sso" | "roles" | "dashboard" | "users" | "groups" | "shared" | "aliases" | "policies" | "spam" | "security" | "reports" | "retention" | "ediscovery" | "migration" | "domains" | "audit" | "org";
 interface UserRow { id: string; email: string; displayName: string; role: "super_admin" | "admin" | "user"; customRoleId: string | null; customRoleName: string | null; status: "active" | "suspended" | "deleted"; mfa: boolean; lastLogin: string | null; usedBytes: number; quotaBytes: number; isSelf: boolean; mailboxId: string | null; aliases: string[]; recovery: boolean; forwarding: boolean; directory: boolean }
 interface Invite { id: string; address: string; displayName: string; role: string; notifyEmail: string | null; createdAt: string; expiresAt: string; expired: boolean }
-interface Domain { id: string; name: string; isPrimary: boolean; verifiedAt: string | null; hasDkim: boolean; dkimSelector: string; mailboxes: number; lastDnsCheck: Record<string, unknown> | null; records: { purpose: string; type: string; name: string; value: string }[] }
+type RecordKey = "ownership" | "mx" | "spf" | "dkim" | "dkimNext" | "dmarc";
+interface DnsCheck { checkedAt?: string; details?: Partial<Record<RecordKey, { status: RecordStatus; note?: string }>>; [k: string]: unknown }
+interface Domain {
+  id: string; name: string; isPrimary: boolean; verifiedAt: string | null; mailboxes: number; lastDnsCheck: DnsCheck | null;
+  dkim: { selector: string; status: "none" | "waiting" | "signing"; nextSelector: string | null; retired: { selector: string; name: string; removableAfter: string } | null };
+  records: { key: RecordKey; purpose: string; type: string; name: string; value: string }[];
+  aliasOf: { id: string; name: string } | null; aliases: string[];
+  catchAll: { mailboxId: string; address: string; disabled: boolean } | null;
+  disclaimer: { text: string; externalOnly: boolean } | null;
+}
+interface MailboxTarget { id: string; address: string; displayName: string; kind: string }
 interface AuditRow { id: string; action: string; targetType: string | null; targetId: string | null; meta: Record<string, unknown> | null; createdAt: string; actor: string | null; actorEmail: string | null }
 const I = { size: 18, strokeWidth: 1.6 } as const;
 const ROLE: Record<string, string> = { super_admin: "Super admin", admin: "Admin", user: "User" };
 const ACTION: Record<string, string> = {
   "org.create": "Created the organization", "admin.user.invite": "Invited a user", "user.invite_accept": "Accepted an invitation", "admin.user.update": "Updated a user",
   "admin.user.delete": "Deleted a user", "admin.user.sign_out": "Signed a user out", "admin.user.invite_resend": "Resent an invitation", "admin.user.invite_revoke": "Revoked an invitation",
-  "admin.domain.add": "Added a domain", "admin.domain.verify": "Checked domain DNS", "admin.domain.dkim_generate": "Generated a DKIM key", "admin.domain.primary": "Changed the primary domain",
-  "admin.domain.remove": "Removed a domain", "admin.org.update": "Updated the organization", "user.password_change": "Changed their password", "user.mfa_enable": "Turned on two-factor",
+  "admin.domain.add": "Added a domain", "admin.domain.verify": "Checked domain DNS", "admin.domain.dkim_generate": "Generated a DKIM key", "admin.domain.dkim_rotate": "Started a DKIM key rotation", "admin.domain.dkim_rotate_cancel": "Cancelled a DKIM key rotation", "admin.domain.dkim_active": "DKIM signing started", "admin.domain.verified": "Domain verified", "admin.domain.primary": "Changed the primary domain",
+  "admin.domain.remove": "Removed a domain", "admin.audit.retention": "Changed audit log retention", "admin.org.logo": "Changed the logo", "admin.org.logo_remove": "Removed the logo", "admin.org.announce": "Posted an announcement", "admin.org.announce_end": "Ended an announcement", "admin.audit.export": "Exported the audit log", "mail.share_link": "Created a message link", "mail.share_revoke": "Turned off a message link", "admin.domain.alias_set": "Made a domain an alias", "admin.domain.alias_remove": "Removed a domain alias",
+  "admin.domain.catch_all_set": "Set a catch-all address", "admin.domain.catch_all_remove": "Turned off a catch-all address", "admin.org.update": "Updated the organization", "user.password_change": "Changed their password", "user.mfa_enable": "Turned on two-factor",
   "user.mfa_disable": "Turned off two-factor", "admin.alias.add": "Added an email alias", "admin.alias.remove": "Removed an email alias",
   "admin.group.create": "Created a group", "admin.group.update": "Updated a group", "admin.group.delete": "Deleted a group", "admin.group.members_add": "Added group members",
   "admin.group.member_role": "Changed a group member role", "admin.group.member_remove": "Removed a group member", "mail.delete_forever": "Permanently deleted mail",
@@ -87,7 +99,7 @@ function Console() {
   return (
     <div className="admin-shell">
       <header className="admin-head">
-        <ShieldCheck size={21} strokeWidth={1.5} /><span style={{ fontSize: 17 }}>Admin console</span><span className="muted">{orgName}</span>{accessNow().roleName && <span className="tag-pill">{accessNow().roleName}</span>}
+        <Logo size={22} /><span style={{ fontSize: 17 }}>Admin console</span><span className="muted">{orgName}</span>{accessNow().roleName && <span className="tag-pill">{accessNow().roleName}</span>}
         <a className="btn" style={{ marginLeft: "auto" }} href="/mail"><ArrowLeft {...I} />Back to Mail</a>
       </header>
       <div className="app-layout" style={{ minHeight: 0 }}>
@@ -120,7 +132,7 @@ function Console() {
 }
 
 function Dashboard({ onName, go }: { onName: (n: string) => void; go: (s: Section) => void }) {
-  const [d, setD] = useState<{ org: { name: string }; users: { active: number; suspended: number; admins: number; invited: number }; storage: { used: number; quota: number; n: number }; domains: { id: string; name: string; verified: boolean; dkim: boolean; isPrimary: boolean }[]; recent: AuditRow[] } | null>(null);
+  const [d, setD] = useState<{ org: { name: string }; users: { active: number; suspended: number; admins: number; invited: number }; storage: { used: number; quota: number; n: number }; domains: { id: string; name: string; verified: boolean; dkim: "none" | "waiting" | "signing"; isPrimary: boolean }[]; recent: AuditRow[] } | null>(null);
   useEffect(() => { api<NonNullable<typeof d>>("admin/overview").then((r) => { setD(r); onName(r.org.name); }); }, [onName]);
   if (!d) return <div className="empty">Loading…</div>;
   const tiles: [string, string | number, Section][] = [["Active users", d.users.active, "users"], ["Pending invitations", d.users.invited, "users"], ["Administrators", d.users.admins, "users"], ["Suspended", d.users.suspended, "users"]];
@@ -131,13 +143,36 @@ function Dashboard({ onName, go }: { onName: (n: string) => void; go: (s: Sectio
         {tiles.map(([l, v, s]) => <button key={l} className="tile" onClick={() => go(s)}><span className="muted">{l}</span><span className="tile-num">{v}</span></button>)}
         <div className="tile"><span className="muted">Storage used</span><span className="tile-num" style={{ fontSize: 18 }}>{formatSize(d.storage.used)}</span><span className="muted" style={{ fontSize: 11 }}>of {formatSize(d.storage.quota)} across {d.storage.n} mailboxes</span></div>
       </div>
+      {can("reports") && <DashboardTraffic go={go} />}
       <h3>Domains</h3>
       <table className="table"><tbody>
-        {d.domains.map((x) => <tr key={x.id}><td>{x.name}{x.isPrimary && <span className="tag-pill" style={{ marginLeft: 8 }}>Primary</span>}</td><td className={x.verified ? "" : "error"}>{x.verified ? "Verified" : "Not verified"}</td><td className="muted">{x.dkim ? "DKIM key ready" : "No DKIM key"}</td><td>{can("domains") && <button className="btn" onClick={() => go("domains")}>Manage</button>}</td></tr>)}
+        {d.domains.map((x) => <tr key={x.id}><td>{x.name}{x.isPrimary && <span className="tag-pill" style={{ marginLeft: 8 }}>Primary</span>}</td><td className={x.verified ? "" : "error"}>{x.verified ? "Verified" : "Not verified"}</td><td className="muted">{x.dkim === "signing" ? "DKIM signing" : x.dkim === "waiting" ? "DKIM waiting for DNS" : "No DKIM key"}</td><td>{can("domains") && <button className="btn" onClick={() => go("domains")}>Manage</button>}</td></tr>)}
       </tbody></table>
       <h3>Recent activity</h3>
       <AuditTable rows={d.recent} />
     </div>
+  );
+}
+
+/** Dashboard: mail traffic and spam for the last 7 days (from the same counters as Reports). */
+function DashboardTraffic({ go }: { go: (s: Section) => void }) {
+  const [r, setR] = useState<{ totals: Counts; daily: (Counts & { day: string })[] } | null>(null);
+  useEffect(() => { void api<NonNullable<typeof r>>("admin/reports?days=7").then(setR, () => undefined); }, []);
+  if (!r) return null;
+  const t = r.totals;
+  const spamShare = t.received + t.spam ? Math.round((t.spam / (t.received + t.spam)) * 100) : 0;
+  const tiles: [string, number, string?][] = [
+    ["Mail received", t.received], ["Mail sent", t.sent],
+    ["Moved to spam", t.spam, `${spamShare}% of incoming mail`], ["Held in quarantine", t.quarantined], ["Refused", t.rejected], ["Bounced", t.bounced],
+  ];
+  return (
+    <>
+      <div className="row" style={{ justifyContent: "space-between" }}><h3>Mail in the last 7 days</h3><button className="btn" onClick={() => go("reports")}>Full report</button></div>
+      <div className="tiles">
+        {tiles.map(([l, v, sub]) => <button key={l} className="tile" onClick={() => go(l === "Moved to spam" || l === "Held in quarantine" ? "spam" : "reports")}><span className="muted">{l}</span><span className="tile-num">{v.toLocaleString()}</span>{sub && <span className="muted" style={{ fontSize: 11 }}>{sub}</span>}</button>)}
+      </div>
+      <TrafficChart daily={r.daily} />
+    </>
   );
 }
 
@@ -184,6 +219,7 @@ function UsersSection() {
                 { label: "Create password reset link…", onClick: () => void api<{ url: string; emailedTo: string | null }>(`admin/users/${u.id}/password-reset`, { method: "POST" }).then((r) => setResetLink({ address: u.email, ...r }), (e: Error) => toast({ text: e.message })) },
                 { label: "Require password change", onClick: () => void run(() => api(`admin/users/${u.id}/require-password-change`, { method: "POST" }), "They will choose a new password next time they open Mail") },
                 { label: "Sign out of all devices", onClick: () => void run(() => api(`admin/users/${u.id}/sign-out`, { method: "POST" }), "Signed out everywhere") },
+                { label: "Reset two-factor…", onClick: () => { if (confirm(`Reset two-factor for ${u.displayName}? Their authenticator app, passkeys and recovery codes are removed and they are signed out everywhere. Only do this after confirming who is asking (for example by phone): anyone with their password could then sign in with it alone.`)) void run(() => api(`admin/users/${u.id}/reset-mfa`, { method: "POST" }), "Two-factor reset. They were emailed and can set it up again."); } },
                 { label: "Change storage quota…", onClick: () => { const gb = prompt("Mailbox quota in GB", String(Math.round(u.quotaBytes / 1024 ** 3))); if (gb && Number(gb) > 0) void run(() => api(`admin/users/${u.id}`, { method: "PATCH", body: { quotaBytes: Math.round(Number(gb) * 1024 ** 3) } }), "Quota updated"); } },
                 { divider: true, label: "" },
                 { label: "Delete user", danger: true, onClick: () => { if (confirm(`Delete ${u.displayName}? They can no longer sign in and their mailbox stops receiving mail. Data is kept.`)) void run(() => api(`admin/users/${u.id}`, { method: "DELETE" }), "User deleted"); } },
@@ -274,16 +310,116 @@ function ResetLinkModal({ address, url, emailedTo, onClose }: { address: string;
   );
 }
 
+type RecordStatus = "ok" | "warning" | "missing" | "wrong" | "error";
+const RECORD_STATUS: Record<RecordStatus, [string, string]> = {
+  ok: ["Found", "accepted"], warning: ["Found, see note", "tentative"], missing: ["Missing", "declined"], wrong: ["Needs fixing", "declined"], error: ["Couldn't check", "tentative"],
+};
+
+function DkimSummary({ d, chk }: { d: Domain; chk: DnsCheck }) {
+  const k = d.dkim;
+  const line = (key: string, text: React.ReactNode) => <div key={key} className="muted" style={{ fontSize: 12 }}>{text}</div>;
+  return (
+    <div style={{ display: "grid", gap: 4, margin: "8px 0" }}>
+      {k.status === "none" && line("none", <>Outgoing mail isn&apos;t signed. Generate a DKIM key and publish it so receivers can tell your mail is genuine.</>)}
+      {k.status === "waiting" && line("waiting", <>Signing starts as soon as the <strong>{k.selector}._domainkey</strong> record is found{d.verifiedAt ? "" : " and the domain is verified"}. Publish it, then press Check DNS (Relaymail also checks every hour).</>)}
+      {k.status === "signing" && line("signing", <><ShieldCheck size={13} style={{ verticalAlign: -2 }} /> Outgoing mail is signed with DKIM key <strong>{k.selector}</strong>.</>)}
+      {k.nextSelector && line("next", <>Key rotation in progress: publish the new signing key record. Mail stays signed with <strong>{k.selector}</strong> until the record for <strong>{k.nextSelector}</strong> is found{chk.details?.dkimNext?.status === "missing" ? " (not found yet)" : ""}.</>)}
+      {k.retired && line("retired", new Date(k.retired.removableAfter) <= new Date()
+        ? <>You can now delete the old key&apos;s record <code>{k.retired.name}</code>.</>
+        : <>Keep the old key&apos;s record <code>{k.retired.name}</code> until {fmtDate(k.retired.removableAfter)}, then delete it.</>)}
+    </div>
+  );
+}
+
+/** Footer added to mail sent from the domain. */
+function Disclaimer({ d, busy, run }: { d: Domain; busy: boolean; run: (fn: () => Promise<unknown>, ok: string) => void }) {
+  const [open, setOpen] = useState(false);
+  const [text, setText] = useState(d.disclaimer?.text ?? "");
+  const [externalOnly, setExternalOnly] = useState(d.disclaimer?.externalOnly ?? true);
+  if (!open) return (
+    <div className="row muted" style={{ fontSize: 12.5, margin: "6px 0", flexWrap: "wrap" }}>
+      <span style={{ minWidth: 92 }}>Disclaimer</span>
+      <span>{d.disclaimer ? `${d.disclaimer.externalOnly ? "Added when someone outside the organization receives the mail" : "Added to all mail"}: "${d.disclaimer.text.slice(0, 60)}${d.disclaimer.text.length > 60 ? "…" : ""}"` : "None"}</span>
+      <button className="btn" onClick={() => setOpen(true)}>{d.disclaimer ? "Edit" : "Add"}</button>
+    </div>
+  );
+  return (
+    <div style={{ display: "grid", gap: 6, margin: "8px 0", fontSize: 12.5 }}>
+      <label className="muted">Disclaimer for mail sent from @{d.name} (plain text, up to 2,000 characters)
+        <textarea className="input" rows={3} maxLength={2000} value={text} onChange={(e) => setText(e.target.value)} placeholder="This email and any attachments are confidential…" />
+      </label>
+      <label className="row muted"><input type="checkbox" checked={externalOnly} onChange={(e) => setExternalOnly(e.target.checked)} /> Only when someone outside the organization receives the message</label>
+      <div className="row">
+        <button className="btn btn-primary" disabled={busy} onClick={() => { run(() => api(`admin/domains/${d.id}/disclaimer`, { method: "PUT", body: { disclaimer: { text, externalOnly } } }), text.trim() ? "Disclaimer saved" : "Disclaimer removed"); setOpen(false); }}>Save</button>
+        {d.disclaimer && <button className="btn" disabled={busy} onClick={() => { run(() => api(`admin/domains/${d.id}/disclaimer`, { method: "PUT", body: { disclaimer: null } }), "Disclaimer removed"); setText(""); setOpen(false); }}>Remove</button>}
+        <button className="btn btn-ghost" onClick={() => setOpen(false)}>Cancel</button>
+      </div>
+      <span className="muted" style={{ fontSize: 11.5 }}>Added below the message when it's sent from Relaymail on the web. Mail sent from desktop or phone apps isn't changed.</span>
+    </div>
+  );
+}
+
+/** Domain alias and catch-all settings for one domain. */
+function DomainRouting({ d, domains, targets, busy, run }: { d: Domain; domains: Domain[]; targets: MailboxTarget[]; busy: boolean; run: (fn: () => Promise<unknown>, ok: string) => void }) {
+  const [aliasTarget, setAliasTarget] = useState("");
+  const pending = d.verifiedAt ? "" : " It takes effect once the domain is verified.";
+  if (d.aliasOf) {
+    return (
+      <div className="muted row" style={{ fontSize: 12.5, margin: "10px 0", flexWrap: "wrap" }}>
+        <span>Mail to <strong>name@{d.name}</strong> is delivered to <strong>name@{d.aliasOf.name}</strong>, including its aliases, groups and catch-all.{pending}</span>
+        <button className="btn" disabled={busy} onClick={() => { if (confirm(`Stop delivering mail for ${d.name} to ${d.aliasOf!.name}? Mail to ${d.name} will be refused.`)) run(() => api(`admin/domains/${d.id}/alias`, { method: "PUT", body: { targetId: null } }), "Domain alias removed"); }}>Remove alias</button>
+      </div>
+    );
+  }
+  const aliasCandidates = domains.filter((x) => x.id !== d.id && !x.aliasOf);
+  const canBeAlias = !d.isPrimary && d.mailboxes === 0 && d.aliases.length === 0 && !d.catchAll && aliasCandidates.length > 0;
+  const current = d.catchAll;
+  return (
+    <div style={{ fontSize: 12.5, margin: "10px 0", display: "grid", gap: 8 }}>
+      <div className="row" style={{ flexWrap: "wrap" }}>
+        <span style={{ minWidth: 92 }}>Catch-all</span>
+        <select className="input" style={{ maxWidth: 320 }} disabled={busy} value={current?.mailboxId ?? ""}
+          onChange={(e) => { const v = e.target.value || null; run(() => api(`admin/domains/${d.id}/catch-all`, { method: "PUT", body: { mailboxId: v } }), v ? "Catch-all address set" : "Catch-all turned off"); }}>
+          <option value="">Off: mail to unknown addresses is refused</option>
+          {current && !targets.some((t) => t.id === current.mailboxId) && <option value={current.mailboxId}>{current.address || "Unknown mailbox"}{current.disabled ? " (turned off)" : ""}</option>}
+          {targets.map((t) => <option key={t.id} value={t.id}>{t.displayName} ({t.address}){t.kind === "shared" ? " · shared" : ""}</option>)}
+        </select>
+        <span className="muted">{current ? `Mail to any unknown address @${d.name} goes to ${current.address}.${current.disabled ? " That mailbox is turned off, so this mail is refused." : ""}${pending}` : ""}</span>
+      </div>
+      {d.aliases.length > 0 && <div className="muted">Domain aliases: {d.aliases.join(", ")} (mail to name@alias arrives as name@{d.name})</div>}
+      {canBeAlias && (
+        <form className="row" style={{ flexWrap: "wrap" }} onSubmit={(e) => {
+          e.preventDefault();
+          const t = domains.find((x) => x.id === aliasTarget);
+          if (t && confirm(`Make ${d.name} an alias of ${t.name}? Mail to name@${d.name} will be delivered to name@${t.name}.`)) run(() => api(`admin/domains/${d.id}/alias`, { method: "PUT", body: { targetId: t.id } }), `${d.name} is now an alias of ${t.name}`);
+        }}>
+          <span style={{ minWidth: 92 }}>Domain alias</span>
+          <select className="input" style={{ maxWidth: 240 }} value={aliasTarget} onChange={(e) => setAliasTarget(e.target.value)}>
+            <option value="">Make this an alias of…</option>
+            {aliasCandidates.map((x) => <option key={x.id} value={x.id}>{x.name}</option>)}
+          </select>
+          <button className="btn" disabled={busy || !aliasTarget}>Make alias</button>
+        </form>
+      )}
+    </div>
+  );
+}
+
 function DomainsSection() {
   const toast = useToast();
   const [domains, setDomains] = useState<Domain[]>([]);
   const [name, setName] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
+  const [targets, setTargets] = useState<MailboxTarget[]>([]);
   const load = useCallback(() => api<Domain[]>("admin/domains").then(setDomains), []);
-  useEffect(() => { void load(); }, [load]);
+  useEffect(() => { void load(); void api<MailboxTarget[]>("admin/domains/catch-all-targets").then(setTargets).catch(() => undefined); }, [load]);
   const run = async (id: string, fn: () => Promise<unknown>, ok?: (r: unknown) => string) => {
     setBusy(id);
     try { const r = await fn(); if (ok) toast({ text: ok(r) }); await load(); } catch (e) { toast({ text: (e as Error).message }); } finally { setBusy(null); }
+  };
+  const checked = (r: unknown) => {
+    const bad = Object.values((r as DnsCheck).details ?? {}).filter((x) => x.status !== "ok").length;
+    return bad ? `DNS checked: ${bad} record${bad === 1 ? " needs" : "s need"} attention` : "DNS checked: everything is set up";
   };
   return (
     <div className="admin-page">
@@ -293,30 +429,42 @@ function DomainsSection() {
         <button className="btn btn-primary" disabled={!name.trim()}>Add domain</button>
       </form>
       {domains.map((d) => {
-        const chk = (d.lastDnsCheck ?? {}) as Record<string, boolean | string>;
+        const chk: DnsCheck = d.lastDnsCheck ?? {};
+        const keyLabel = d.dkim.status === "none" ? "Generate DKIM key" : d.dkim.status === "waiting" ? "New DKIM key" : "Rotate DKIM key";
+        const keyConfirm = d.dkim.status === "signing"
+          ? (d.dkim.nextSelector ? "Replace the new key that is waiting to be published? You will need to publish the replacement's record instead." : "Start a key rotation? Mail stays signed with the current key until you publish the new key's record.")
+          : d.dkim.status === "waiting" ? "Replace the key? If you already published its record, you will have to publish the new value." : null;
         return (
           <div key={d.id} className="post-card" style={{ marginTop: 14 }}>
             <div className="row" style={{ justifyContent: "space-between", flexWrap: "wrap" }}>
-              <div className="row"><Globe {...I} /><strong style={{ fontSize: 14.5 }}>{d.name}</strong>{d.isPrimary && <span className="tag-pill">Primary</span>}
-                <span className={d.verifiedAt ? "att-status accepted" : "att-status declined"}>{d.verifiedAt ? "Verified" : "Not verified"}</span><span className="muted" style={{ fontSize: 11.5 }}>{d.mailboxes} mailboxes</span></div>
-              <div className="row">
-                <button className="btn" disabled={busy === d.id} onClick={() => void run(d.id, () => api(`admin/domains/${d.id}/verify`, { method: "POST" }), (r) => ((r as { ownership: boolean }).ownership ? "DNS checked — ownership verified" : "Verification record not found yet (DNS can take a while)"))}><RefreshCw {...I} />Check DNS</button>
-                <button className="btn" disabled={busy === d.id} onClick={() => { if (!d.hasDkim || confirm("Generate a new DKIM key? Publish the new record before old mail stops verifying.")) void run(d.id, () => api(`admin/domains/${d.id}/dkim`, { method: "POST" }), () => "DKIM key generated — publish the DKIM record"); }}><KeyRound {...I} />{d.hasDkim ? "Rotate DKIM key" : "Generate DKIM key"}</button>
-                {!d.isPrimary && d.verifiedAt && <button className="btn" onClick={() => void run(d.id, () => api(`admin/domains/${d.id}/primary`, { method: "POST" }), () => "Primary domain changed")}>Make primary</button>}
+              <div className="row" style={{ flexWrap: "wrap" }}><Globe {...I} /><strong style={{ fontSize: 14.5 }}>{d.name}</strong>{d.isPrimary && <span className="tag-pill">Primary</span>}{d.aliasOf && <span className="tag-pill">Alias of {d.aliasOf.name}</span>}
+                <span className={d.verifiedAt ? "att-status accepted" : "att-status declined"}>{d.verifiedAt ? "Verified" : "Not verified"}</span>
+                <span className={`att-status ${d.dkim.status === "signing" ? "accepted" : d.dkim.status === "waiting" ? "tentative" : ""}`}>{d.dkim.status === "signing" ? "DKIM signing" : d.dkim.status === "waiting" ? "DKIM waiting for DNS" : "No DKIM"}</span>
+                <span className="muted" style={{ fontSize: 11.5 }}>{d.mailboxes} mailboxes</span></div>
+              <div className="row" style={{ flexWrap: "wrap" }}>
+                <button className="btn" disabled={busy === d.id} onClick={() => void run(d.id, () => api(`admin/domains/${d.id}/verify`, { method: "POST" }), checked)}><RefreshCw {...I} />Check DNS</button>
+                <button className="btn" disabled={busy === d.id} onClick={() => { if (!keyConfirm || confirm(keyConfirm)) void run(d.id, () => api(`admin/domains/${d.id}/dkim`, { method: "POST" }), (r) => ((r as { rotation: boolean }).rotation ? "New key created — publish the new signing key record" : "DKIM key generated — publish the signing key record")); }}><KeyRound {...I} />{keyLabel}</button>
+                {d.dkim.nextSelector && <button className="btn" disabled={busy === d.id} onClick={() => { if (confirm("Cancel the key rotation? The current key keeps signing.")) void run(d.id, () => api(`admin/domains/${d.id}/dkim/next`, { method: "DELETE" }), () => "Key rotation cancelled"); }}><X {...I} />Cancel rotation</button>}
+                {!d.isPrimary && !d.aliasOf && d.verifiedAt && <button className="btn" onClick={() => void run(d.id, () => api(`admin/domains/${d.id}/primary`, { method: "POST" }), () => "Primary domain changed")}>Make primary</button>}
                 {!d.isPrimary && d.mailboxes === 0 && <button className="btn btn-danger" onClick={() => { if (confirm(`Remove ${d.name}?`)) void run(d.id, () => api(`admin/domains/${d.id}`, { method: "DELETE" }), () => "Domain removed"); }}><Trash2 {...I} /></button>}
               </div>
             </div>
+            <DomainRouting d={d} domains={domains} targets={targets} busy={busy === d.id} run={(fn, ok) => void run(d.id, fn, () => ok)} />
+            {!d.aliasOf && <Disclaimer d={d} busy={busy === d.id} run={(fn, ok) => void run(d.id, fn, () => ok)} />}
+            <DkimSummary d={d} chk={chk} />
             <table className="table" style={{ fontSize: 11.5 }}>
               <thead><tr><th>Purpose</th><th>Type</th><th>Name</th><th>Value</th><th>Status</th></tr></thead>
               <tbody>
                 {d.records.map((r) => {
-                  const key = r.purpose.startsWith("Ownership") ? "ownership" : r.type === "MX" ? "mx" : r.purpose.includes("SPF") ? "spf" : r.purpose.includes("DKIM") ? "dkim" : "dmarc";
-                  const s = chk[key];
+                  // Checks stored before the detailed format only have booleans.
+                  const old = chk[r.key];
+                  const s = chk.details?.[r.key] ?? (typeof old === "boolean" ? { status: old ? "ok" as const : "missing" as const } : undefined);
+                  const [label, cls] = s ? RECORD_STATUS[s.status] : ["Not checked", ""];
                   return (
-                    <tr key={r.purpose}>
+                    <tr key={r.key}>
                       <td>{r.purpose}</td><td>{r.type}</td><td style={{ wordBreak: "break-all" }}>{r.name}</td>
                       <td style={{ wordBreak: "break-all", maxWidth: 360 }}><code style={{ fontSize: 11 }}>{r.value}</code> <button className="icon-btn sm" title="Copy" onClick={() => void navigator.clipboard.writeText(r.value)}><Copy size={14} /></button></td>
-                      <td className={s === true ? "" : "muted"}>{s === undefined ? "Not checked" : s ? "Found" : "Missing"}</td>
+                      <td style={{ minWidth: 150 }}><span className={`att-status ${cls}`}>{label}</span>{s?.note && <div className="muted" style={{ fontSize: 11, marginTop: 3 }}>{s.note}</div>}</td>
                     </tr>
                   );
                 })}
@@ -348,13 +496,35 @@ function AuditTable({ rows }: { rows: AuditRow[] }) {
 function AuditSection() {
   const [rows, setRows] = useState<AuditRow[]>([]);
   const [filter, setFilter] = useState("");
+  const toast = useToast();
+  const [settings, setSettings] = useState<{ retentionDays: number | null; canChange: boolean } | null>(null);
   useEffect(() => { void api<AuditRow[]>(`admin/audit${filter ? `?action=${filter}` : ""}`).then(setRows); }, [filter]);
+  useEffect(() => { void api<{ retentionDays: number | null; canChange: boolean }>("admin/audit/settings").then(setSettings).catch(() => undefined); }, []);
+  const setRetention = async (v: string) => {
+    const retentionDays = v === "" ? null : Number(v);
+    if (retentionDays && !confirm(`Delete audit entries older than ${retentionDays} days? Older entries are removed within the hour and can't be recovered.`)) return;
+    try { await api("admin/audit/settings", { method: "PUT", body: { retentionDays } }); setSettings((s) => s && { ...s, retentionDays }); toast({ text: "Audit log retention saved" }); }
+    catch (e) { toast({ text: (e as Error).message }); }
+  };
   return (
     <div className="admin-page">
-      <div className="row" style={{ justifyContent: "space-between" }}><h2>Audit log</h2>
-        <select className="input" style={{ width: 220 }} value={filter} onChange={(e) => setFilter(e.target.value)}>
-          <option value="">All activity</option><option value="admin.user">User administration</option><option value="admin.domain">Domains</option><option value="user.">Account security</option><option value="mail.">Mail deletions</option><option value="admin.ediscovery">eDiscovery</option><option value="admin.migration">Migration</option>
-        </select></div>
+      <div className="row" style={{ justifyContent: "space-between", flexWrap: "wrap" }}><h2>Audit log</h2>
+        <div className="row" style={{ flexWrap: "wrap" }}>
+          <select className="input" style={{ width: 220 }} value={filter} onChange={(e) => setFilter(e.target.value)}>
+            <option value="">All activity</option><option value="admin.user">User administration</option><option value="admin.domain">Domains</option><option value="user.">Account security</option><option value="mail.">Mail deletions</option><option value="admin.ediscovery">eDiscovery</option><option value="admin.migration">Migration</option><option value="admin.audit">Audit log</option>
+          </select>
+          <a className="btn" href={`/api/admin/audit/export${filter ? `?action=${encodeURIComponent(filter)}` : ""}`}>Export CSV</a>
+        </div>
+      </div>
+      {settings && (
+        <div className="row muted" style={{ fontSize: 12.5, margin: "6px 0 12px", flexWrap: "wrap" }}>
+          <span>Keep entries</span>
+          <select className="input" style={{ width: "auto" }} value={settings.retentionDays ?? ""} disabled={!settings.canChange} onChange={(e) => void setRetention(e.target.value)}>
+            <option value="">Forever</option><option value="90">90 days</option><option value="180">180 days</option><option value="365">1 year</option><option value="730">2 years</option><option value="1825">5 years</option><option value="3650">10 years</option>
+          </select>
+          {!settings.canChange && <span>Only the super admin can change this.</span>}
+        </div>
+      )}
       <AuditTable rows={rows} />
       {rows.length === 100 && <button className="btn" onClick={() => void api<AuditRow[]>(`admin/audit?before=${encodeURIComponent(rows[rows.length - 1]!.createdAt)}${filter ? `&action=${filter}` : ""}`).then((more) => setRows([...rows, ...more]))}>Load older</button>}
     </div>
@@ -372,6 +542,48 @@ function OrgSection({ onName }: { onName: (n: string) => void }) {
         <input className="input" style={{ maxWidth: 360 }} value={name} onChange={(e) => setName(e.target.value)} />
         <button className="btn btn-primary">Save</button>
       </form>
+      <Branding />
     </div>
+  );
+}
+
+/** Logo and announcement banner. */
+function Branding() {
+  const toast = useToast();
+  const [b, setB] = useState<{ logoVersion: string | null; announcement: { text: string; level: "info" | "warning"; until: string | null } | null } | null>(null);
+  const [draft, setDraft] = useState({ text: "", level: "info" as "info" | "warning", until: "" });
+  const load = () => api<NonNullable<typeof b>>("admin/org/branding").then(setB);
+  useEffect(() => { void load(); }, []);
+  const run = async (fn: () => Promise<unknown>, ok: string) => { try { await fn(); toast({ text: ok }); await load(); } catch (e) { toast({ text: (e as Error).message }); } };
+  if (!b) return null;
+  return (
+    <>
+      <h3 style={{ marginTop: 24 }}>Logo</h3>
+      <div className="row" style={{ flexWrap: "wrap" }}>
+        {b.logoVersion ? <img src={`/api/org/logo?v=${b.logoVersion}`} alt="Current logo" style={{ height: 40, maxWidth: 200, objectFit: "contain", border: "1px solid var(--border)", borderRadius: 6, padding: 4 }} /> : <span className="muted">No logo</span>}
+        <label className="btn">Upload…<input type="file" accept="image/png,image/jpeg,image/webp" hidden onChange={(e) => {
+          const f = e.target.files?.[0]; e.target.value = "";
+          if (f) { const form = new FormData(); form.append("file", f); void run(() => api("admin/org/logo", { method: "PUT", form }), "Logo updated"); }
+        }} /></label>
+        {b.logoVersion && <button className="btn btn-danger" onClick={() => void run(() => api("admin/org/logo", { method: "DELETE" }), "Logo removed")}>Remove</button>}
+        <span className="muted" style={{ fontSize: 11.5 }}>PNG, JPEG or WebP, up to 256 KB. Shown to everyone in the organization.</span>
+      </div>
+      <h3 style={{ marginTop: 24 }}>Announcement</h3>
+      {b.announcement
+        ? <div className="banner" style={{ justifyContent: "space-between" }}><span><strong>{b.announcement.level === "warning" ? "Warning" : "Info"}:</strong> {b.announcement.text}{b.announcement.until ? <span className="muted"> · until {fmtDate(b.announcement.until)}</span> : null}</span>
+            <button className="btn" onClick={() => void run(() => api("admin/org/announcement", { method: "PUT", body: { announcement: null } }), "Announcement ended")}>End now</button></div>
+        : <div className="muted">No announcement. People see it at the bottom of Mail until they dismiss it.</div>}
+      <div style={{ display: "grid", gap: 8, maxWidth: 560, marginTop: 10 }}>
+        <textarea className="input" rows={2} maxLength={500} placeholder="e.g. Mail maintenance on Saturday 22:00–23:00" value={draft.text} onChange={(e) => setDraft({ ...draft, text: e.target.value })} />
+        <div className="row" style={{ flexWrap: "wrap" }}>
+          <select className="input" style={{ width: "auto" }} value={draft.level} onChange={(e) => setDraft({ ...draft, level: e.target.value as "info" | "warning" })}><option value="info">Info</option><option value="warning">Warning</option></select>
+          <label className="muted row">Until<input className="input" type="datetime-local" value={draft.until} onChange={(e) => setDraft({ ...draft, until: e.target.value })} /></label>
+          <button className="btn btn-primary" disabled={!draft.text.trim()} onClick={() => void run(async () => {
+            await api("admin/org/announcement", { method: "PUT", body: { announcement: { text: draft.text, level: draft.level, until: draft.until ? fromInput(draft.until)?.toISOString() ?? null : null } } });
+            setDraft({ text: "", level: "info", until: "" });
+          }, "Announcement posted")}>{b.announcement ? "Replace announcement" : "Post announcement"}</button>
+        </div>
+      </div>
+    </>
   );
 }

@@ -29,6 +29,8 @@ function parseLine(line: string): { name: string; params: Record<string, string>
 // ---------------------------------------------------------------- iCalendar
 export interface IcsEvent {
   uid: string; title: string; description: string; location: string; startsAt: Date; endsAt: Date; allDay: boolean; rrule: string | null;
+  /** iTIP for one occurrence of a repeating event (e.g. cancelling a single date). */
+  recurrenceId?: Date | null;
 }
 
 export function toIcs(events: IcsEvent[], calName = "Relaymail"): string {
@@ -56,7 +58,7 @@ export function parseIcs(text: string): IcsEvent[] {
     if (name === "END" && value.toUpperCase() === "VEVENT") {
       if (cur?.startsAt && cur.title !== undefined) {
         const end = cur.endsAt ?? new Date(cur.startsAt.getTime() + (cur.allDay ? 86400_000 : 3600_000));
-        out.push({ uid: cur.uid ?? crypto.randomUUID(), title: cur.title || "(no title)", description: cur.description ?? "", location: cur.location ?? "", startsAt: cur.startsAt, endsAt: end, allDay: Boolean(cur.allDay), rrule: cur.rrule ?? null });
+        out.push({ uid: cur.uid ?? crypto.randomUUID(), title: cur.title || "(no title)", description: cur.description ?? "", location: cur.location ?? "", startsAt: cur.startsAt, endsAt: end, allDay: Boolean(cur.allDay), rrule: cur.rrule ?? null, recurrenceId: cur.recurrenceId ?? null });
       }
       cur = null;
       continue;
@@ -70,6 +72,7 @@ export function parseIcs(text: string): IcsEvent[] {
       else if (name === "RRULE") cur.rrule = value.slice(0, 500);
       else if (name === "DTSTART") { cur.startsAt = parseIcsDate(value); cur.allDay = params.VALUE === "DATE" || /^\d{8}$/.test(value); }
       else if (name === "DTEND") cur.endsAt = parseIcsDate(value);
+      else if (name === "RECURRENCE-ID") cur.recurrenceId = parseIcsDate(value);
     } catch { /* skip malformed property */ }
   }
   return out;
@@ -178,13 +181,15 @@ export function parseCsv(text: string): CardContact[] {
 }
 
 // ---------------------------------------------------------------- iTIP (RFC 5546) scheduling messages
-export type ItipMethod = "REQUEST" | "REPLY" | "CANCEL";
+export type ItipMethod = "REQUEST" | "REPLY" | "CANCEL" | "COUNTER" | "DECLINECOUNTER";
 export type PartStat = "NEEDS-ACTION" | "ACCEPTED" | "DECLINED" | "TENTATIVE";
 
 export interface ItipEvent extends IcsEvent {
   sequence: number;
   organizer: { email: string; name?: string } | null;
   attendees: { email: string; name?: string; partstat: PartStat }[];
+  /** COUNTER / DECLINECOUNTER: a short note from the guest or the organizer. */
+  comment?: string;
 }
 
 export interface ItipMessage { method: ItipMethod | null; events: ItipEvent[] }
@@ -200,8 +205,10 @@ export function buildItip(method: ItipMethod, e: ItipEvent): string {
     `SUMMARY:${esc(e.title)}`];
   if (e.description) lines.push(`DESCRIPTION:${esc(e.description)}`);
   if (e.location) lines.push(`LOCATION:${esc(e.location)}`);
-  if (e.rrule) lines.push(`RRULE:${e.rrule}`);
+  if (e.recurrenceId) lines.push(e.allDay ? `RECURRENCE-ID;VALUE=DATE:${formatIcsDate(e.recurrenceId, true)}` : `RECURRENCE-ID:${formatIcsDate(e.recurrenceId)}`);
+  else if (e.rrule) lines.push(`RRULE:${e.rrule}`);
   if (method === "CANCEL") lines.push("STATUS:CANCELLED");
+  if (e.comment) lines.push(`COMMENT:${esc(e.comment)}`);
   if (e.organizer) lines.push(`ORGANIZER${cn(e.organizer.name)}:mailto:${e.organizer.email}`);
   for (const a of e.attendees) lines.push(`ATTENDEE${cn(a.name)};ROLE=REQ-PARTICIPANT;PARTSTAT=${a.partstat}${method === "REQUEST" ? ";RSVP=TRUE" : ""}:mailto:${a.email}`);
   lines.push("END:VEVENT", "END:VCALENDAR");
@@ -216,13 +223,14 @@ export function parseItip(text: string): ItipMessage {
   let inEvent = false;
   for (const raw of unfold(text)) {
     const { name, params, value } = parseLine(raw);
-    if (name === "METHOD") { const m = value.trim().toUpperCase(); if (m === "REQUEST" || m === "REPLY" || m === "CANCEL") method = m; continue; }
+    if (name === "METHOD") { const m = value.trim().toUpperCase(); if (m === "REQUEST" || m === "REPLY" || m === "CANCEL" || m === "COUNTER" || m === "DECLINECOUNTER") method = m; continue; }
     if (name === "BEGIN" && value.toUpperCase() === "VEVENT") { inEvent = true; i++; const b = base[i]; if (b) events.push({ ...b, sequence: 0, organizer: null, attendees: [] }); continue; }
     if (name === "END" && value.toUpperCase() === "VEVENT") { inEvent = false; continue; }
     const ev = events[i];
     if (!inEvent || !ev) continue;
     const cnName = params.CN?.replace(/^"|"$/g, "") || undefined;
     if (name === "SEQUENCE") ev.sequence = Number(value) || 0;
+    else if (name === "COMMENT") ev.comment = unesc(value).slice(0, 1000);
     else if (name === "ORGANIZER") ev.organizer = { email: mailto(value), name: cnName };
     else if (name === "ATTENDEE") {
       const ps = (params.PARTSTAT ?? "NEEDS-ACTION").toUpperCase();
@@ -230,4 +238,38 @@ export function parseItip(text: string): ItipMessage {
     }
   }
   return { method, events };
+}
+
+/**
+ * LDIF address books (Thunderbird, many directories): records separated by blank lines,
+ * "attr: value" or "attr:: base64", continuation lines start with a space.
+ */
+export function parseLdif(text: string): CardContact[] {
+  const out: CardContact[] = [];
+  const records = text.replace(/\r\n?/g, "\n").replace(/\n /g, "").split(/\n\s*\n/);
+  for (const rec of records) {
+    const attrs = new Map<string, string[]>();
+    for (const line of rec.split("\n")) {
+      if (!line || line.startsWith("#")) continue;
+      const m = /^([A-Za-z][\w;-]*)(::?)\s?(.*)$/.exec(line);
+      if (!m) continue;
+      const key = m[1]!.split(";")[0]!.toLowerCase();
+      let value = m[3]!;
+      if (m[2] === "::") { try { value = Buffer.from(value, "base64").toString("utf8"); } catch { continue; } }
+      attrs.set(key, [...(attrs.get(key) ?? []), value.trim()]);
+    }
+    const one = (...keys: string[]) => keys.map((k) => attrs.get(k)?.[0]).find((v) => v) ?? "";
+    const emails = [...(attrs.get("mail") ?? []), ...(attrs.get("mozillasecondemail") ?? [])].map((e) => e.toLowerCase()).filter(Boolean);
+    const phones = ["telephonenumber", "mobile", "homephone", "pager"].flatMap((k) => attrs.get(k) ?? []).filter(Boolean);
+    const firstName = one("givenname"), lastName = one("sn", "surname");
+    const displayName = one("cn", "displayname") || `${firstName} ${lastName}`.trim() || emails[0] || "";
+    if (!displayName && !emails.length) continue;
+    out.push({
+      firstName, lastName, displayName, emails: [...new Set(emails)].slice(0, 20), phones: phones.slice(0, 20),
+      company: one("o", "company") || null, jobTitle: one("title") || null,
+      address: [one("street", "postaladdress", "mozillaworkstreet2"), one("l", "locality"), one("st"), one("postalcode"), one("c")].filter(Boolean).join(", ") || null,
+      birthday: null, notes: one("description") || null, groups: [],
+    });
+  }
+  return out;
 }

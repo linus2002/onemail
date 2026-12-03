@@ -1,7 +1,12 @@
 "use client";
 import { useState } from "react";
-import { CheckCircle2, KeyRound, LogOut, Mail, ShieldCheck, Smartphone } from "lucide-react";
+import { clearAllHistory } from "./search-history";
+import { CheckCircle2, Fingerprint, KeyRound, LogOut, Mail, ShieldCheck, Smartphone } from "lucide-react";
+import { browserSupportsWebAuthn } from "@simplewebauthn/browser";
+import { addPasskey, deviceName, errText as mfaErrText, RecoveryCodes } from "./TwoFactor";
 import { api, ApiError } from "../api";
+import { PasswordStrength } from "../PasswordStrength";
+import { Logo } from "@/client/Logo";
 
 type Action = "password_change" | "mfa_setup";
 const I = { size: 16, strokeWidth: 1.6 } as const;
@@ -14,12 +19,12 @@ const errText = (e: unknown) => (e instanceof ApiError ? e.message : String(e));
 export default function SecureAccount({ actions, passwordRules }: { actions: Action[]; passwordRules: string[] }) {
   const [left, setLeft] = useState<Action[]>(actions);
   const done = (a: Action) => setLeft((l) => l.filter((x) => x !== a));
-  const signOut = async () => { await api("auth/logout", { method: "POST" }).catch(() => undefined); window.location.href = "/login"; };
+  const signOut = async () => { clearAllHistory(); await api("auth/logout", { method: "POST" }).catch(() => undefined); window.location.href = "/login"; };
 
   return (
     <main className="auth-wrap">
       <div className="auth-card" style={{ maxWidth: 480 }}>
-        <div className="brand"><Mail size={25} strokeWidth={1.5} />Mail</div>
+        <div className="brand"><Logo size={24} />Mail</div>
         <h1>Secure your account</h1>
         {left.length > 0 ? (
           <div className="muted">Your organization&apos;s security policy asks you to finish {left.length === 1 ? "this step" : "these steps"} before you continue.</div>
@@ -52,6 +57,7 @@ function PasswordStep({ rules, onDone }: { rules: string[]; onDone: () => void }
       <ul className="muted" style={{ margin: 0, paddingLeft: 18, fontSize: 11.5 }}>{rules.map((r) => <li key={r}>{r}</li>)}</ul>
       <label>Current password<input className="input" type="password" autoComplete="current-password" required value={f.current} onChange={(e) => setF({ ...f, current: e.target.value })} /></label>
       <label>New password<input className="input" type="password" autoComplete="new-password" required value={f.next} onChange={(e) => setF({ ...f, next: e.target.value })} /></label>
+      <PasswordStrength password={f.next} />
       <label>Confirm new password<input className="input" type="password" autoComplete="new-password" required value={f.confirm} onChange={(e) => setF({ ...f, confirm: e.target.value })} /></label>
       {error && <div className="error">{error}</div>}
       <button className="btn btn-primary" disabled={busy}>Change password</button>
@@ -63,18 +69,28 @@ function MfaStep({ onDone }: { onDone: () => void }) {
   const [setup, setSetup] = useState<{ secret: string; uri: string } | null>(null);
   const [code, setCode] = useState("");
   const [error, setError] = useState<string | null>(null);
+  const [codes, setCodes] = useState<string[] | null>(null);
+  const [busy, setBusy] = useState(false);
+  const finish = (r: { recoveryCodes?: string[] }) => { if (r.recoveryCodes?.length) setCodes(r.recoveryCodes); else onDone(); };
+  if (codes) return <div className="admin-card"><div className="row"><KeyRound {...I} />Save your recovery codes</div><RecoveryCodes codes={codes} onDone={onDone} /></div>;
   return (
     <div className="admin-card">
-      <div className="row"><Smartphone {...I} />Turn on two-factor authentication</div>
+      <div className="row"><ShieldCheck {...I} />Turn on two-factor authentication</div>
       {!setup ? (
         <>
-          <div className="muted" style={{ fontSize: 11.5 }}>You will need an authenticator app such as Google Authenticator, Microsoft Authenticator or 1Password. Each time you sign in, you enter a 6-digit code from the app.</div>
-          <button className="btn btn-primary" onClick={() => void api<{ secret: string; uri: string }>("me/mfa/setup", { method: "POST" }).then(setSetup, (e) => setError(errText(e)))}><ShieldCheck {...I} />Start set-up</button>
+          <div className="muted" style={{ fontSize: 11.5 }}>Choose how you&apos;ll confirm it&apos;s you after your password. A passkey uses your fingerprint, face, screen lock or a security key. An authenticator app (Google Authenticator, Microsoft Authenticator, 1Password…) shows a 6-digit code.</div>
+          {typeof window !== "undefined" && browserSupportsWebAuthn() && (
+            <button className="btn btn-primary" disabled={busy} onClick={async () => {
+              setError(null); setBusy(true);
+              try { finish(await addPasskey(deviceName(navigator.userAgent))); } catch (err) { setError(mfaErrText(err)); } finally { setBusy(false); }
+            }}><Fingerprint {...I} />{busy ? "Waiting for your device…" : "Use a passkey or security key"}</button>
+          )}
+          <button className="btn" onClick={() => void api<{ secret: string; uri: string }>("me/mfa/setup", { method: "POST" }).then(setSetup, (e) => setError(errText(e)))}><Smartphone {...I} />Use an authenticator app</button>
         </>
       ) : (
         <form style={{ display: "grid", gap: 8 }} onSubmit={async (e) => {
           e.preventDefault(); setError(null);
-          try { await api("me/mfa/confirm", { body: { code } }); onDone(); } catch (err) { setError(errText(err)); }
+          try { finish(await api<{ recoveryCodes?: string[] }>("me/mfa/confirm", { body: { code } })); } catch (err) { setError(errText(err)); }
         }}>
           <div className="muted" style={{ fontSize: 11.5 }}>Add this key to your authenticator app (or open the link on your phone), then enter the 6-digit code it shows.</div>
           <code style={{ wordBreak: "break-all" }}>{setup.secret}</code>

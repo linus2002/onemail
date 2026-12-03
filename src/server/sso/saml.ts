@@ -40,6 +40,7 @@ import { randomToken } from "../security/crypto";
 import { createMailbox } from "../org/provisioning";
 import { ipAllowed, ipBlockedError, securityForOrg } from "../auth/security-policy";
 import { createSession, type ClientInfo } from "../auth/service";
+import { hasSecondFactor } from "../auth/mfa";
 
 const S = schema.ssoConfigs;
 const C = schema.samlCache;
@@ -297,8 +298,13 @@ export async function completeSso(orgId: string, samlResponse: string, binding: 
   try { identity = identityOf(c, profile); } catch (e) { return fail("no_email", (e as Error).message); }
   email = identity.email;
 
-  // The address must be on this organization's own domains.
-  const domain = await db.query.domains.findFirst({ where: and(eq(schema.domains.name, email.split("@")[1]!), eq(schema.domains.orgId, orgId)) });
+  // The address must be on this organization's own domains. name@alias-domain is name@its target domain.
+  let domain = await db.query.domains.findFirst({ where: and(eq(schema.domains.name, email.split("@")[1]!), eq(schema.domains.orgId, orgId)) });
+  if (domain?.aliasOfDomainId) {
+    const target = await db.query.domains.findFirst({ where: and(eq(schema.domains.id, domain.aliasOfDomainId), eq(schema.domains.orgId, orgId)) });
+    domain = target;
+    if (target) email = `${email.split("@")[0]}@${target.name}`.toLowerCase();
+  }
   if (!domain) return fail("foreign_domain", "This email address isn't on one of your organization's domains.", `The identity provider asserted ${email}, which isn't on one of the organization's domains`);
 
   let user = await db.query.users.findFirst({ where: eq(schema.users.email, email) });
@@ -327,7 +333,7 @@ export async function completeSso(orgId: string, samlResponse: string, binding: 
   if (!ipAllowed(security.ipRestriction, client.ip)) { const err = ipBlockedError(client.ip); return fail("ip_blocked", err.message, `${email} signed in from a blocked IP address`, err); }
 
   // Relaymail two-factor still applies on top of the IdP when the person turned it on.
-  const mfaPending = Boolean(user.totpEnabledAt);
+  const mfaPending = await hasSecondFactor(user);
   const { token } = await createSession(user.id, client, mfaPending);
   await db.insert(schema.loginEvents).values({ userId: user.id, email, success: true, reason: mfaPending ? "sso_mfa_pending" : "sso", ip: client.ip, userAgent: client.userAgent?.slice(0, 500) ?? null });
   await db.update(S).set({ lastLoginAt: new Date() }).where(eq(S.id, c.id));

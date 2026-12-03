@@ -20,6 +20,7 @@ import { publish } from "../platform/realtime";
 import { createMailbox } from "../org/provisioning";
 import { adminContext, assertAddressFree, type AdminCtx } from "./admin";
 import type { RouteRegistrar } from "../api/router";
+import { isProtected, protectionFor } from "../mail/retention";
 
 const uuid = z.string().uuid();
 export const ACCESS = ["read", "write", "delegate"] as const;
@@ -35,7 +36,7 @@ const createSchema = z.object({
   quotaGb: z.number().min(0.1).max(1024).optional(),
   members: z.array(z.object({ userId: uuid, access })).max(MAX_MEMBERS).default([]),
 });
-const patchSchema = z.object({ displayName: z.string().trim().min(1).max(100), quotaGb: z.number().min(0.1).max(1024), disabled: z.boolean() }).partial();
+const patchSchema = z.object({ displayName: z.string().trim().min(1).max(100), quotaGb: z.number().min(0.1).max(1024), disabled: z.boolean(), sendMode: z.enum(["as", "on_behalf"]) }).partial();
 
 async function orgShared(ctx: AdminCtx, id: string) {
   const mb = await getDb().query.mailboxes.findFirst({ where: and(eq(MB_.id, id), eq(MB_.orgId, ctx.orgId), eq(MB_.kind, "shared")) });
@@ -70,7 +71,7 @@ export async function sharedDetail(ctx: AdminCtx, id: string) {
   const members = await getDb().select({ userId: MA.userId, access: MA.permission, displayName: schema.users.displayName, email: schema.users.email, status: schema.users.status })
     .from(MA).innerJoin(schema.users, eq(schema.users.id, MA.userId)).where(eq(MA.mailboxId, mb.id)).orderBy(asc(schema.users.displayName));
   return {
-    id: mb.id, address: mb.address, displayName: mb.displayName, disabled: Boolean(mb.disabledAt), usedBytes: mb.usedBytes, quotaBytes: mb.quotaBytes, createdAt: mb.createdAt,
+    id: mb.id, address: mb.address, displayName: mb.displayName, disabled: Boolean(mb.disabledAt), usedBytes: mb.usedBytes, quotaBytes: mb.quotaBytes, createdAt: mb.createdAt, sendMode: mb.sendMode,
     members: members.filter((m) => m.access !== "owner"),
   };
 }
@@ -106,6 +107,7 @@ export async function updateShared(ctx: AdminCtx, id: string, raw: unknown) {
     set.quotaBytes = bytes;
   }
   if (v.disabled !== undefined) set.disabledAt = v.disabled ? (mb.disabledAt ?? new Date()) : null;
+  if (v.sendMode) set.sendMode = v.sendMode;
   if (!Object.keys(set).length) return;
   await getDb().update(MB_).set(set).where(eq(MB_.id, mb.id));
   const action = v.disabled === true ? "admin.shared.disable" : v.disabled === false ? "admin.shared.enable" : "admin.shared.update";
@@ -151,5 +153,32 @@ export function registerSharedRoutes(route: RouteRegistrar) {
   route("PATCH", "admin/shared-mailboxes/:id", async ({ user, params, body }) => { await updateShared(await c(user.userId), uuid.parse(params.id), body); return { ok: true }; });
   route("POST", "admin/shared-mailboxes/:id/members", async ({ user, params, body }) => addMembers(await c(user.userId), uuid.parse(params.id), body));
   route("PATCH", "admin/shared-mailboxes/:id/members/:uid", async ({ user, params, body }) => { await setMemberAccess(await c(user.userId), uuid.parse(params.id), uuid.parse(params.uid), body); return { ok: true }; });
+  route("DELETE", "admin/shared-mailboxes/:id", async ({ user, params, body }) => deleteShared(await c(user.userId), uuid.parse(params.id), body));
   route("DELETE", "admin/shared-mailboxes/:id/members/:uid", async ({ user, params }) => { await removeMember(await c(user.userId), uuid.parse(params.id), uuid.parse(params.uid)); return { ok: true }; });
+}
+
+/**
+ * Deletes a shared mailbox and all its mail for good. Only once it's turned off, never under
+ * legal hold or while it holds mail inside the organization's minimum retention period, and
+ * the admin types its address to confirm.
+ */
+export async function deleteShared(ctx: AdminCtx, id: string, raw: unknown) {
+  const mb = await orgShared(ctx, id);
+  const { confirm } = z.object({ confirm: z.string().trim().toLowerCase() }).parse(raw ?? {});
+  if (confirm !== mb.address.toLowerCase()) throw new AppError("invalid_input", `Type ${mb.address} to confirm`);
+  if (!mb.disabledAt) throw new AppError("invalid_input", "Turn the mailbox off first");
+  const p = await protectionFor(mb.id);
+  if (p.hold) throw new AppError("forbidden", "This mailbox is under legal hold");
+  if (p.minimumDays !== null) {
+    const [{ newest }] = (await getDb().select({ newest: sql<Date | null>`max(${schema.messages.receivedAt})` }).from(schema.messages).where(eq(schema.messages.mailboxId, mb.id))) as [{ newest: Date | null }];
+    if (newest && isProtected(p, new Date(newest))) throw new AppError("forbidden", `Your organization keeps mail for at least ${p.minimumDays} days; this mailbox still has mail inside that period`);
+  }
+  await getDb().transaction(async (tx) => {
+    await tx.update(schema.domains).set({ catchAllMailboxId: null }).where(eq(schema.domains.catchAllMailboxId, mb.id));
+    // Messages first, so the preserve trigger still sees the mailbox (copies kept if the organization asks).
+    await tx.delete(schema.messages).where(eq(schema.messages.mailboxId, mb.id));
+    await tx.delete(schema.mailboxes).where(eq(schema.mailboxes.id, mb.id));
+  });
+  await audit({ orgId: ctx.orgId, actorUserId: ctx.userId, action: "admin.shared.delete", targetType: "mailbox", targetId: mb.id, meta: { address: mb.address, usedBytes: mb.usedBytes } });
+  return { ok: true };
 }

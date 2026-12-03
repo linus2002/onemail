@@ -3,29 +3,37 @@ export type FolderKind = "inbox" | "drafts" | "templates" | "snoozed" | "sent" |
 
 export interface Folder { id: string; name: string; kind: FolderKind; parentId: string | null; position: number; color: string | null; total: number; unread: number }
 export interface Tag { id: string; name: string; color: string; position: number }
-export interface Mailbox { id: string; address: string; displayName: string; kind: string; permission: string; quotaBytes: number; usedBytes: number; aliases?: string[]; sendAs?: string[]; unread?: number }
+export interface SavedSearch { id: string; name: string; query: string }
+export interface Mailbox { id: string; address: string; displayName: string; kind: string; permission: string; quotaBytes: number; usedBytes: number; aliases?: string[]; domainAliasAddresses?: string[]; sendAs?: string[]; unread?: number }
 export interface Address { name?: string; address: string }
 
 export interface ListItem {
   id: string; conversationId: string | null; threadCount: number; folderId: string; subject: string; fromAddress: string | null; fromName: string | null;
   toList: Address[]; snippet: string; receivedAt: string; isRead: boolean; flag: "none" | "info" | "important" | "followup"; priority: string;
   hasAttachments: boolean; sizeBytes: number; isArchived: boolean; snoozedUntil: string | null; tagIds: string[];
+  assignedUserId?: string | null; handled?: boolean;
 }
 
-export interface Attachment { id: string; filename: string; contentType: string; sizeBytes: number; contentId: string | null; isInline: boolean }
+export interface Attachment { id: string; filename: string; contentType: string; sizeBytes: number; contentId: string | null; isInline: boolean; scanStatus?: "unscanned" | "clean" | "infected" | "too_large" }
 
 export interface MessageDetail extends Omit<ListItem, "threadCount" | "tagIds"> {
   ccList: Address[]; bccList: Address[]; replyTo: Address[]; htmlBody: string | null; textBody: string | null; sentAt: string | null;
   messageIdHeader: string | null; direction: "inbound" | "outbound" | "local"; isAnswered: boolean; isForwarded: boolean;
   readReceiptRequested: boolean; spamScore: number | null; authResults: Record<string, string> | null; headers: [string, string][] | null;
   attachments: Attachment[]; tagIds: string[]; deliveries: { recipient: string; state: string; lastError: string | null }[]; scheduledSendAt: string | null;
+  sendRepeat?: { freq: "daily" | "weekdays" | "weekly" | "monthly"; endsOn?: string; remaining?: number } | null;
+  recalledAt?: string | null; recallResult?: RecallResult | null;
+  handledByUserId?: string | null; handledAt?: string | null;
 }
 
+/** Server: RecallResult in db/schema.ts. */
+export interface RecallResult { recalled: string[]; alreadyRead: string[]; kept: string[]; outside: string[] }
+
 export interface Preferences {
-  appearance: { theme: "system" | "light" | "dark"; accent: string; density: "classic" | "compact" | "super_compact"; readingPane: "vertical" | "horizontal" | "off"; showSnippet: boolean; fontSize: "small" | "medium" | "large" };
-  reading: { markRead: "on_open" | "after_delay" | "never"; markReadDelaySeconds: number; remoteImages: "always" | "ask"; time24h: boolean };
+  appearance: { theme: "system" | "light" | "white" | "vintage" | "dark"; accent: string; density: "classic" | "compact" | "super_compact"; readingPane: "vertical" | "horizontal" | "off"; showSnippet: boolean; fontSize: "small" | "medium" | "large" };
+  reading: { markRead: "on_open" | "after_delay" | "on_change" | "never"; markReadDelaySeconds: number; remoteImages: "always" | "ask"; time24h: boolean };
   conversation: { enabled: boolean; latestOnTop: boolean; subjectGrouping: boolean };
-  compose: { editor: "rich" | "plain"; undoSendSeconds: 0 | 5 | 10 | 20 | 30; fontFamily: string; fontSize: string; showCcBcc: boolean; autoAddContacts: boolean };
+  compose: { editor: "rich" | "plain"; undoSendSeconds: 0 | 5 | 10 | 20 | 30; fontFamily: string; fontSize: string; showCcBcc: boolean; autoAddContacts: boolean; signaturePlacement: "above_quote" | "below_quote" };
   general: { timezone: string; language: string; keyboardShortcuts: boolean; desktopNotifications: boolean; startup: "inbox" | "last" };
   region: { timeZone: string; locale: string; dateOrder: "auto" | "dmy" | "mdy" | "ymd"; weekStart: "auto" | "0" | "1" | "6"; deviceTimeZone: string };
   snoozePresets: { label: string; minutes: number }[];
@@ -34,13 +42,16 @@ export interface Preferences {
 export type View =
   | { kind: "folder"; folderId: string }
   | { kind: "unread" } | { kind: "flagged"; flag?: "info" | "important" | "followup" } | { kind: "archived" } | { kind: "attachments" } | { kind: "all" }
-  | { kind: "tag"; tagId: string };
+  | { kind: "tag"; tagId: string }
+  /** Shared mailboxes. */
+  | { kind: "assigned"; who: "me" | "none" | "open" };
 
 export type Action =
   | { op: "mark_read" } | { op: "mark_unread" } | { op: "flag"; flag: ListItem["flag"] } | { op: "move"; folderId: string } | { op: "copy"; folderId: string }
   | { op: "trash" } | { op: "restore" } | { op: "delete_forever" } | { op: "spam" } | { op: "not_spam" } | { op: "archive" } | { op: "unarchive" }
   | { op: "snooze"; until: string } | { op: "unsnooze" } | { op: "tag_add"; tagId: string } | { op: "tag_remove"; tagId: string }
-  | { op: "restore_folders"; folders: { id: string; folderId: string }[] };
+  | { op: "restore_folders"; folders: { id: string; folderId: string }[] }
+  | { op: "restore_flags"; flags: { id: string; flag: "none" | "info" | "important" | "followup" }[] };
 
 
 /** Compact date for lists, in the chosen time zone and formats (the 12/24-hour choice comes from Language & region). */

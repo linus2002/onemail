@@ -2,14 +2,19 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Bell, BellOff, CalendarDays, CheckCircle2, Circle, CircleDot, Flag, ListPlus, ListTodo, Plus, Trash2, X } from "lucide-react";
 import { api } from "../api";
+import { AppFiles } from "./AppFiles";
 import { useToast } from "../mail/ui";
 import { fmt as fmtDate, fromInput, fromWallDate, toInput, toWallDate } from "../time";
 
 interface Task {
   id: string; parentId: string | null; list: string; title: string; notes: string; priority: "high" | "medium" | "low" | "none";
   status: "open" | "in_progress" | "completed"; dueAt: string | null; completedAt: string | null; reminderAt: string | null; reminderVia: "both" | "notification" | "email"; sourceMessageId: string | null; createdAt: string;
+  repeat?: "daily" | "weekdays" | "weekly" | "monthly" | "yearly" | null;
+  /** Mine = I created it; otherwise it was assigned to me (I can change its status only). */
+  mine?: boolean; owner?: { name: string; email: string } | null; assignee?: { name: string; email: string } | null;
 }
-type Filter = { kind: "all" | "today" | "upcoming" | "overdue" | "completed" } | { kind: "list"; list: string };
+type Filter = { kind: "all" | "today" | "upcoming" | "overdue" | "completed" | "assigned" } | { kind: "list"; list: string };
+const REPEAT_LABEL = { daily: "Every day", weekdays: "Every weekday", weekly: "Every week", monthly: "Every month", yearly: "Every year" } as const;
 const PRIO_LABEL = { high: "High", medium: "Medium", low: "Low", none: "None" } as const;
 const I = { size: 19, strokeWidth: 1.6 } as const;
 
@@ -36,8 +41,10 @@ export function TodoApp() {
       case "overdue": return t.status !== "completed" && due !== null && due < today;
       case "completed": return t.status === "completed";
       case "list": return t.list === filter.list;
+      case "assigned": return t.status !== "completed" && (t.mine === false || Boolean(t.assignee));
     }
   });
+  const [board, setBoard] = useState(false);
   const count = (f: Filter) => top.filter((t) => t.status !== "completed" && (f.kind === "list" ? t.list === f.list : f.kind === "all" ? true : f.kind === "today" ? t.dueAt && new Date(t.dueAt) < tomorrow : f.kind === "overdue" ? t.dueAt && new Date(t.dueAt) < today : f.kind === "upcoming" ? t.dueAt && new Date(t.dueAt) >= tomorrow : false)).length;
 
   const patch = async (id: string, body: Partial<Task>) => {
@@ -53,7 +60,7 @@ export function TodoApp() {
   };
   const toggle = (t: Task) => void patch(t.id, { status: t.status === "completed" ? "open" : "completed" });
   const open = tasks.find((t) => t.id === openId) ?? null;
-  const filterTitle = filter.kind === "list" ? filter.list : { all: "All tasks", today: "Due today", upcoming: "Upcoming", overdue: "Overdue", completed: "Completed" }[filter.kind];
+  const filterTitle = filter.kind === "list" ? filter.list : { all: "All tasks", today: "Due today", upcoming: "Upcoming", overdue: "Overdue", completed: "Completed", assigned: "Assigned" }[filter.kind];
   const nav = (f: Filter, label: string) => (
     <button key={label} className={`navitem${JSON.stringify(f) === JSON.stringify(filter) ? " active" : ""}`} onClick={() => { setFilter(f); setOpenId(null); }}>
       <span>{label}</span>{f.kind !== "completed" && count(f) > 0 && <span className="count">{count(f)}</span>}
@@ -65,13 +72,33 @@ export function TodoApp() {
       <aside className="app-side">
         <button className="btn btn-primary primary" onClick={() => document.getElementById("todo-quick")?.focus()}><Plus {...I} />New Task</button>
         <div className="section-title">My tasks</div>
-        {nav({ kind: "all" }, "All tasks")}{nav({ kind: "today" }, "Due today")}{nav({ kind: "upcoming" }, "Upcoming")}{nav({ kind: "overdue" }, "Overdue")}{nav({ kind: "completed" }, "Completed")}
+        {nav({ kind: "all" }, "All tasks")}{nav({ kind: "today" }, "Due today")}{nav({ kind: "upcoming" }, "Upcoming")}{nav({ kind: "overdue" }, "Overdue")}{nav({ kind: "assigned" }, "Assigned")}{nav({ kind: "completed" }, "Completed")}
         <div className="section-title">Lists<button className="icon-btn sm" title="New list" onClick={() => { const n = prompt("List name")?.trim(); if (n) { setExtraLists((l) => [...l, n.slice(0, 60)]); setFilter({ kind: "list", list: n.slice(0, 60) }); } }}><ListPlus size={16} strokeWidth={1.6} /></button></div>
         {lists.map((l) => nav({ kind: "list", list: l }, l))}
       </aside>
       <div className="app-main">
-        <div className="app-toolbar"><h2>{filterTitle}</h2><span className="muted">{shown.length} {shown.length === 1 ? "task" : "tasks"}</span></div>
+        <div className="app-toolbar"><h2>{filterTitle}</h2><span className="muted">{shown.length} {shown.length === 1 ? "task" : "tasks"}</span>
+          <span className="seg" style={{ marginLeft: "auto" }}><button className={board ? "" : "on"} onClick={() => setBoard(false)}>List</button><button className={board ? "on" : ""} onClick={() => setBoard(true)}>Board</button></span>
+        </div>
         <div className={open ? "split-view" : ""} style={{ flex: 1, minHeight: 0 }}>
+          {board ? (
+            <div className="todo-board">
+              {(["open", "in_progress", "completed"] as const).map((st) => {
+                const col = (filter.kind === "completed" || st !== "completed" ? shown : top.filter((t) => t.status === "completed" && (filter.kind !== "list" || t.list === filter.list))).filter((t) => t.status === st);
+                return (
+                  <div key={st} className="todo-col" onDragOver={(e) => e.preventDefault()} onDrop={(e) => { const id = e.dataTransfer.getData("text/task"); if (id) void patch(id, { status: st }); }}>
+                    <div className="todo-col-title">{st === "open" ? "Open" : st === "in_progress" ? "In progress" : "Completed"} <span className="muted">{col.length}</span></div>
+                    {col.map((t) => (
+                      <div key={t.id} className="card" draggable onDragStart={(e) => e.dataTransfer.setData("text/task", t.id)} onClick={() => setOpenId(t.id)}>
+                        <div className={t.status === "completed" ? "done" : undefined}>{t.title}</div>
+                        <div className="muted" style={{ fontSize: 11 }}>{t.list}{t.dueAt ? ` · ${fmtDate(t.dueAt, "dayMonth")}` : ""}{t.assignee ? ` · ${t.assignee.name}` : t.mine === false && t.owner ? ` · from ${t.owner.name}` : ""}{t.repeat ? " · repeats" : ""}</div>
+                      </div>
+                    ))}
+                  </div>
+                );
+              })}
+            </div>
+          ) : (
           <div className="app-body">
             {filter.kind !== "completed" && (
               <form className="item-row" style={{ cursor: "default" }} onSubmit={(e) => { e.preventDefault(); void add(quick); setQuick(""); }}>
@@ -91,6 +118,7 @@ export function TodoApp() {
                     <div className={`ellipsis${t.status === "completed" ? " done" : ""}`}>{t.title}</div>
                     <div className="muted" style={{ fontSize: 11 }}>
                       {t.list}{subs.length > 0 && ` · ${subs.filter((s) => s.status === "completed").length}/${subs.length} subtasks`}{t.sourceMessageId && " · from email"}
+                      {t.assignee && ` · assigned to ${t.assignee.name}`}{t.mine === false && t.owner && ` · from ${t.owner.name}`}{t.repeat && ` · ${REPEAT_LABEL[t.repeat].toLowerCase()}`}
                     </div>
                   </div>
                   {t.reminderAt && t.status !== "completed" && new Date(t.reminderAt).getTime() > Date.now() && <span className="muted" title={`Reminder ${fmtDate(t.reminderAt)}`} style={{ display: "flex", gap: 4, alignItems: "center", fontSize: 10 }}><Bell size={14} strokeWidth={1.6} />{fmtDate(t.reminderAt, "dateTimeLong")}</span>}
@@ -101,6 +129,7 @@ export function TodoApp() {
             })}
             {shown.length === 0 && <div className="empty"><ListTodo size={34} strokeWidth={1.4} /><div>No tasks here.</div></div>}
           </div>
+          )}
           {open && <TaskDetail key={open.id} task={open} subs={tasks.filter((s) => s.parentId === open.id)} lists={lists} onPatch={patch} onAddSub={(title) => add(title, open.id)} onToggle={toggle}
             onDelete={async () => { await api(`tasks/${open.id}`, { method: "DELETE" }); setOpenId(null); await load(); toast({ text: "Task deleted" }); }} onClose={() => setOpenId(null)} />}
         </div>
@@ -116,13 +145,16 @@ function TaskDetail({ task, subs, lists, onPatch, onAddSub, onToggle, onDelete, 
   const [notes, setNotes] = useState(task.notes);
   const [sub, setSub] = useState("");
   const dueValue = task.dueAt ? toInput(task.dueAt, false) : "";
+  const ro = task.mine === false; // assigned to me by someone else: I can change the status only
+  const [assignee, setAssignee] = useState(task.assignee?.email ?? "");
   return (
     <div className="detail">
       <div className="row" style={{ justifyContent: "space-between" }}>
         <span className="muted">Task details</span>
         <button className="icon-btn" onClick={onClose} aria-label="Close"><X size={17} strokeWidth={1.6} /></button>
       </div>
-      <input className="input" style={{ fontSize: 14 }} value={title} onChange={(e) => setTitle(e.target.value)} onBlur={() => title.trim() && title !== task.title && void onPatch(task.id, { title })} />
+      {ro && task.owner && <div className="banner" style={{ margin: 0 }}>Assigned to you by {task.owner.name}. You can change its status.</div>}
+      <input className="input" style={{ fontSize: 14 }} disabled={ro} value={title} onChange={(e) => setTitle(e.target.value)} onBlur={() => title.trim() && title !== task.title && void onPatch(task.id, { title })} />
       <label>Status
         <select className="input" value={task.status} onChange={(e) => void onPatch(task.id, { status: e.target.value as Task["status"] })}>
           <option value="open">Open</option><option value="in_progress">In progress</option><option value="completed">Completed</option>
@@ -138,9 +170,23 @@ function TaskDetail({ task, subs, lists, onPatch, onAddSub, onToggle, onDelete, 
           <input className="input" type="date" value={dueValue} onChange={(e) => void onPatch(task.id, { dueAt: e.target.value ? fromInput(`${e.target.value}T17:00`)?.toISOString() ?? null : null })} />
         </label>
       </div>
-      <ReminderField task={task} onPatch={onPatch} />
-      <label>List<select className="input" value={task.list} onChange={(e) => void onPatch(task.id, { list: e.target.value })}>{lists.map((l) => <option key={l}>{l}</option>)}</select></label>
-      <label>Notes<textarea className="input" rows={6} value={notes} onChange={(e) => setNotes(e.target.value)} onBlur={() => notes !== task.notes && void onPatch(task.id, { notes })} /></label>
+      {!ro && <ReminderField task={task} onPatch={onPatch} />}
+      {!ro && !task.parentId && (
+        <div className="row">
+          <label style={{ flex: 1 }}>Repeat
+            <select className="input" value={task.repeat ?? ""} onChange={(e) => void onPatch(task.id, { repeat: (e.target.value || null) as Task["repeat"] })}>
+              <option value="">Doesn&apos;t repeat</option>{(Object.keys(REPEAT_LABEL) as (keyof typeof REPEAT_LABEL)[]).map((k) => <option key={k} value={k}>{REPEAT_LABEL[k]}</option>)}
+            </select>
+          </label>
+          <label style={{ flex: 1 }}>Assigned to
+            <input className="input" type="email" placeholder="Colleague's email" value={assignee} onChange={(e) => setAssignee(e.target.value)}
+              onBlur={() => { if (assignee.trim() !== (task.assignee?.email ?? "")) void onPatch(task.id, { assignee: assignee.trim() || null } as unknown as Partial<Task>); }} />
+          </label>
+        </div>
+      )}
+      <label>List<select className="input" disabled={ro} value={task.list} onChange={(e) => void onPatch(task.id, { list: e.target.value })}>{lists.map((l) => <option key={l}>{l}</option>)}</select></label>
+      <label>Notes<textarea className="input" rows={6} disabled={ro} value={notes} onChange={(e) => setNotes(e.target.value)} onBlur={() => notes !== task.notes && void onPatch(task.id, { notes })} /></label>
+      <AppFiles kind="tasks" id={task.id} />
       <div>
         <div className="muted" style={{ fontSize: 11.5, marginBottom: 4 }}>Subtasks</div>
         {subs.map((s) => (
@@ -154,7 +200,7 @@ function TaskDetail({ task, subs, lists, onPatch, onAddSub, onToggle, onDelete, 
         </form>
       </div>
       <div className="muted" style={{ fontSize: 11 }}>Created {fmtDate(task.createdAt)}{task.completedAt && ` · completed ${fmtDate(task.completedAt)}`}</div>
-      <button className="btn btn-danger" style={{ justifySelf: "start" }} onClick={() => { if (confirm("Delete this task and its subtasks?")) onDelete(); }}><Trash2 size={17} strokeWidth={1.6} />Delete task</button>
+      {!ro && <button className="btn btn-danger" style={{ justifySelf: "start" }} onClick={() => { if (confirm("Delete this task and its subtasks?")) onDelete(); }}><Trash2 size={17} strokeWidth={1.6} />Delete task</button>}
     </div>
   );
 }

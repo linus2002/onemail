@@ -22,6 +22,12 @@ import { HeuristicClassifier, type Classifier } from "./spam";
 import { recordStat } from "../reports/stats";
 import { addressInScope, blockedFile, listMatch, orgDomainNames, orgSpam, policyForMailbox, type OrgSpam } from "./policy";
 import { forwardPlan, REDIRECT_QUEUE } from "./forwarding";
+import { recordDetection, scanFile, type ScanStatus, type ScanVerdict } from "../security/virus-scan";
+import { arcFromMailauth, type ArcInfo } from "./arc";
+import { mailboxAddressSet } from "./domain-alias";
+import { attachmentText } from "./attachment-text";
+import { expandGroup, holdForGroup, queueRelay } from "./group-delivery";
+import { regionFor } from "../settings/preferences";
 
 export interface Envelope {
   mailFrom: string;
@@ -34,6 +40,12 @@ export interface AuthResults {
   spf?: string;
   dkim?: string;
   dmarc?: string;
+  /** Effective DMARC policy of the From domain (reject / quarantine / none), when its record was found. */
+  dmarcPolicy?: string;
+  /** Domain whose DMARC record supplied that policy. */
+  dmarcDomain?: string;
+  /** ARC chain validation and its hops, for trusted-forwarder overrides. */
+  arc?: ArcInfo;
   header?: string;
 }
 
@@ -52,6 +64,14 @@ export interface IngestOptions {
   importMailboxId?: string;
   /** Migration: keep the source's date and state instead of treating the message as new mail. */
   importMeta?: ImportMeta;
+  /**
+   * External accounts: an imported message also gets spam scoring, sender lists and incoming
+   * filters. It stays in importToFolderId unless it is spam or a filter moves it. Refusals and
+   * quarantine become Spam (the mail is the person's own), and filter actions that send mail don't run.
+   */
+  importRules?: boolean;
+  /** A moderator approved this message for that group: deliver without moderation or posting checks. */
+  approvedGroupId?: string;
 }
 
 export interface ImportMeta {
@@ -66,30 +86,68 @@ export interface ImportMeta {
 
 export type RecipientResult = { address: string; mailboxId?: string; status: "delivered" | "duplicate" | "spam" | "quarantined" | "rejected" | "unknown" | "over_quota"; messageId?: string; reason?: string };
 
-export type GroupTarget = { id: string; orgId: string; access: "public" | "org" | "members" | "moderators" };
-export type ResolvedRecipient = { mailboxIds: string[]; group?: GroupTarget };
+export type GroupTarget = { id: string; orgId: string; access: "public" | "org" | "members" | "moderators"; address: string; moderated: boolean };
+export type ResolvedRecipient = { mailboxIds: string[]; group?: GroupTarget; /** Group members outside the organization. */ external?: string[] };
 
-/** Resolve an envelope recipient: exact address, alias, group (fan-out to members), then domain catch-all. */
-export async function resolveRecipient(address: string): Promise<ResolvedRecipient | null> {
-  const db = getDb();
+/**
+ * Resolve an envelope recipient: exact address, alias, group (fan-out to members),
+ * then the domain: a domain alias re-resolves name@target, otherwise the catch-all.
+ * An address that exists but is turned off resolves to nothing (never to the catch-all).
+ * Domain aliases and catch-alls only apply once the domain's ownership is verified.
+ */
+export async function resolveRecipient(address: string, opts: RecipientScope = {}): Promise<ResolvedRecipient | null> {
   const addr = normalizeEmail(address);
+  if (opts.senderOrgId !== undefined && !(await locallyDeliverable(addr, opts.senderOrgId))) return null;
+  return resolveAddress(addr, false);
+}
+
+/**
+ * Who is sending, for local-vs-remote decisions. When set (null = not on behalf of any
+ * organization, e.g. account email), an unverified domain only receives locally from its
+ * own organization: anyone can add a domain they don't own, so without this another
+ * tenant could add gmail.com and catch mail this server's people send to Gmail.
+ * Inbound SMTP leaves it unset (the internet's MX routing already chose this server).
+ */
+export type RecipientScope = { senderOrgId?: string | null };
+
+async function locallyDeliverable(addr: string, senderOrgId: string | null): Promise<boolean> {
+  const domain = await getDb().query.domains.findFirst({ where: eq(schema.domains.name, domainOf(addr)) });
+  return !domain || Boolean(domain.verifiedAt) || domain.orgId === senderOrgId;
+}
+
+async function resolveAddress(addr: string, viaDomainAlias: boolean): Promise<ResolvedRecipient | null> {
+  const db = getDb();
   const mb = await db.query.mailboxes.findFirst({ where: eq(schema.mailboxes.address, addr) });
-  if (mb && !mb.disabledAt) return { mailboxIds: [mb.id] };
+  if (mb) return mb.disabledAt ? null : { mailboxIds: [mb.id] };
   const alias = await db.query.mailboxAliases.findFirst({ where: eq(schema.mailboxAliases.address, addr) });
   if (alias) {
     const owner = await db.query.mailboxes.findFirst({ where: eq(schema.mailboxes.id, alias.mailboxId) });
-    if (owner && !owner.disabledAt) return { mailboxIds: [owner.id] };
+    return owner && !owner.disabledAt ? { mailboxIds: [owner.id] } : null;
   }
   const group = await db.query.mailGroups.findFirst({ where: eq(schema.mailGroups.address, addr) });
   if (group) {
-    const members = await db.select({ id: schema.mailboxes.id }).from(schema.mailGroupMembers)
-      .innerJoin(schema.mailboxes, eq(schema.mailboxes.id, schema.mailGroupMembers.mailboxId))
-      .where(and(eq(schema.mailGroupMembers.groupId, group.id), isNull(schema.mailboxes.disabledAt)));
-    return { mailboxIds: members.map((m) => m.id), group: { id: group.id, orgId: group.orgId, access: group.access } };
+    // Members, members of groups inside it, and outside members.
+    const { mailboxIds, external } = await expandGroup(group.id);
+    return { mailboxIds, external, group: { id: group.id, orgId: group.orgId, access: group.access, address: group.address, moderated: group.moderated } };
   }
   const domain = await db.query.domains.findFirst({ where: eq(schema.domains.name, domainOf(addr)) });
-  if (domain?.catchAllMailboxId) return { mailboxIds: [domain.catchAllMailboxId] };
+  if (!domain?.verifiedAt) return null;
+  if (domain.aliasOfDomainId) {
+    if (viaDomainAlias) return null; // aliases never chain
+    const target = await db.query.domains.findFirst({ where: and(eq(schema.domains.id, domain.aliasOfDomainId), eq(schema.domains.orgId, domain.orgId)) });
+    return target ? resolveAddress(`${addr.slice(0, addr.lastIndexOf("@"))}@${target.name}`, true) : null;
+  }
+  if (domain.catchAllMailboxId) {
+    const target = await db.query.mailboxes.findFirst({ where: and(eq(schema.mailboxes.id, domain.catchAllMailboxId), eq(schema.mailboxes.orgId, domain.orgId), isNull(schema.mailboxes.disabledAt)) });
+    if (target) return { mailboxIds: [target.id] };
+  }
   return null;
+}
+
+/** The mailbox owner's time zone (for filters on when mail arrives). */
+async function ownerTimeZone(tx: Tx, mailboxId: string): Promise<string> {
+  const owner = await tx.query.mailboxAccess.findFirst({ where: and(eq(schema.mailboxAccess.mailboxId, mailboxId), eq(schema.mailboxAccess.permission, "owner")) });
+  return (await regionFor(owner?.userId)).timeZone;
 }
 
 /** Find the mailbox that owns an address (primary address or alias). */
@@ -99,7 +157,17 @@ async function mailboxForAddress(address: string) {
   const mb = await db.query.mailboxes.findFirst({ where: eq(schema.mailboxes.address, addr) });
   if (mb) return mb;
   const alias = await db.query.mailboxAliases.findFirst({ where: eq(schema.mailboxAliases.address, addr) });
-  return alias ? db.query.mailboxes.findFirst({ where: eq(schema.mailboxes.id, alias.mailboxId) }) : undefined;
+  if (alias) return db.query.mailboxes.findFirst({ where: eq(schema.mailboxes.id, alias.mailboxId) });
+  // name@alias-domain is name@target (verified alias domains only, no chains).
+  const domain = await db.query.domains.findFirst({ where: eq(schema.domains.name, domainOf(addr)) });
+  if (!domain?.verifiedAt || !domain.aliasOfDomainId) return undefined;
+  const target = await db.query.domains.findFirst({ where: and(eq(schema.domains.id, domain.aliasOfDomainId), eq(schema.domains.orgId, domain.orgId)) });
+  if (!target || target.aliasOfDomainId) return undefined;
+  const real = `${addr.slice(0, addr.lastIndexOf("@"))}@${target.name}`;
+  const realBox = await db.query.mailboxes.findFirst({ where: eq(schema.mailboxes.address, real) });
+  if (realBox) return realBox;
+  const realAlias = await db.query.mailboxAliases.findFirst({ where: eq(schema.mailboxAliases.address, real) });
+  return realAlias ? db.query.mailboxes.findFirst({ where: eq(schema.mailboxes.id, realAlias.mailboxId) }) : undefined;
 }
 
 /**
@@ -107,7 +175,7 @@ async function mailboxForAddress(address: string) {
  * authenticated internal sender: mail from the internet that merely claims
  * an internal From address is refused.
  */
-export async function groupAllowsSender(group: GroupTarget, sender: string, trustedLocal: boolean): Promise<boolean> {
+export async function groupAllowsSender(group: Pick<GroupTarget, "id" | "orgId" | "access">, sender: string, trustedLocal: boolean): Promise<boolean> {
   if (group.access === "public") return true;
   if (!trustedLocal) return false;
   const mb = await mailboxForAddress(sender);
@@ -120,14 +188,16 @@ export async function groupAllowsSender(group: GroupTarget, sender: string, trus
   return group.access === "members" || member.role === "moderator";
 }
 
-export const mailauthAuthenticator: Authenticator = async (raw, env) => {
+/** SPF / DKIM / DMARC / ARC through mailauth. `resolver` replaces DNS (tests). */
+export const createMailauthAuthenticator = (opts: { resolver?: (name: string, rr: string) => Promise<unknown> } = {}): Authenticator => async (raw, env) => {
   const { authenticate } = await import("mailauth");
   const res = (await authenticate(raw, {
     ip: env.remoteIp, helo: env.heloHost, sender: env.mailFrom, mta: process.env.SMTP_HOSTNAME ?? "mx.localhost",
-  })) as unknown as {
+    ...(opts.resolver ? { resolver: opts.resolver } : {}),
+  } as Parameters<typeof authenticate>[1])) as unknown as {
     spf?: { status?: { result?: string } } | false;
     dkim?: { results?: { status?: { result?: string } }[] };
-    dmarc?: { status?: { result?: string } } | false;
+    dmarc?: { status?: { result?: string }; policy?: string; policyDomain?: string; domain?: string } | false;
     headers?: string;
   };
   const dkimResults = res.dkim?.results ?? [];
@@ -135,9 +205,14 @@ export const mailauthAuthenticator: Authenticator = async (raw, env) => {
     spf: res.spf ? res.spf.status?.result : undefined,
     dkim: dkimResults.some((r) => r.status?.result === "pass") ? "pass" : dkimResults.length ? dkimResults[0]?.status?.result : "none",
     dmarc: res.dmarc ? res.dmarc.status?.result : undefined,
+    dmarcPolicy: res.dmarc ? res.dmarc.policy : undefined,
+    dmarcDomain: res.dmarc ? res.dmarc.policyDomain ?? res.dmarc.domain : undefined,
+    arc: arcFromMailauth((res as { arc?: unknown }).arc),
     header: res.headers,
   };
 };
+
+export const mailauthAuthenticator: Authenticator = createMailauthAuthenticator();
 
 function addrs(obj: AddressObject | AddressObject[] | undefined): AddressJson[] {
   if (!obj) return [];
@@ -197,13 +272,21 @@ export async function ingestRaw(raw: Buffer, envelope: Envelope, opts: IngestOpt
     : await (opts.authenticator ?? mailauthAuthenticator)(raw, envelope).catch(() => ({}));
   const rawBlob = await blobStore().put(raw);
 
+  // Malware scan, once per message. Throws ScannerUnavailableError when the scanner is configured but down:
+  // the SMTP service answers 451 (sender retries) and jobs retry, so nothing is delivered unscanned.
+  const verdicts: (ScanVerdict | null)[] = [];
+  for (const a of parsed.attachments) verdicts.push(await scanFile(a.content));
+  const infected = verdicts.find((v): v is Extract<ScanVerdict, { status: "infected" }> => v?.status === "infected");
+
   // Attachments are stored once (content-addressed) and referenced per mailbox.
-  const storedAttachments = await Promise.all(parsed.attachments.map(async (a) => {
+  const storedAttachments = await Promise.all(parsed.attachments.map(async (a, i) => {
     const { key } = await blobStore().put(a.content);
     return {
       filename: (a.filename ?? "attachment").slice(0, 255), contentType: a.contentType || "application/octet-stream",
       sizeBytes: a.size ?? a.content.length, blobKey: key, contentId: a.cid ?? null,
       isInline: a.contentDisposition === "inline" && Boolean(a.cid),
+      scanStatus: (verdicts[i]?.status ?? "unscanned") as ScanStatus,
+      textContent: verdicts[i]?.status === "infected" ? null : attachmentText(a.content, a.contentType || "", a.filename ?? ""),
     };
   }));
 
@@ -233,10 +316,22 @@ export async function ingestRaw(raw: Buffer, envelope: Envelope, opts: IngestOpt
   for (const rcpt of envelope.rcptTo) {
     const target = await resolveRecipient(rcpt);
     if (!target) { results.push({ address: rcpt, status: "unknown" }); continue; }
-    if (target.group && !(await groupAllowsSender(target.group, from.address, Boolean(opts.trustedLocal)))) {
+    const approved = Boolean(target.group && opts.approvedGroupId === target.group.id);
+    if (target.group && !approved && !(await groupAllowsSender(target.group, from.address, Boolean(opts.trustedLocal)))) {
       results.push({ address: rcpt, status: "rejected", reason: "550 5.7.1 You are not allowed to send messages to this group" });
       if (!opts.importToFolderId) await recordStat(target.group.orgId, null, "rejected");
       continue;
+    }
+    // Moderated group: anyone but a moderator waits for approval (accepted, then held).
+    if (target.group?.moderated && !approved && !opts.importToFolderId
+      && !(await groupAllowsSender({ ...target.group, access: "moderators" }, from.address, Boolean(opts.trustedLocal)))) {
+      await holdForGroup(target.group, rawBlob.key, { mailFrom: envelope.mailFrom || null, from: from.address, subject: parsed.subject ?? "", snippet: makeSnippet(parsed.text ?? "") });
+      results.push({ address: rcpt, status: "quarantined", reason: "held for the group's moderators" });
+      continue;
+    }
+    // Outside members get it relayed (never back to the sender).
+    if (target.group && target.external?.length && !opts.importToFolderId) {
+      await queueRelay(target.group.address, rawBlob.key, target.external.filter((e) => e !== from.address.toLowerCase()));
     }
     for (const mailboxId of target.mailboxIds) {
       if (seen.has(mailboxId)) continue; // alias + primary address, or a group plus a member, in one envelope → one copy
@@ -275,6 +370,17 @@ export async function ingestRaw(raw: Buffer, envelope: Envelope, opts: IngestOpt
       }
       if (mailbox.usedBytes + raw.length > mailbox.quotaBytes) return { status: "over_quota" as const };
 
+      // Infected mail is refused for every recipient, even released quarantine. Imports (external accounts,
+      // migration, IMAP APPEND) keep the message; the infected attachment is marked and can't be downloaded.
+      if (infected) {
+        const i = verdicts.indexOf(infected);
+        await recordDetection({ orgId: mailbox.orgId, mailboxId, source: opts.importToFolderId ? "import" : "inbound", signature: infected.signature,
+          filename: parsed.attachments[i]?.filename ?? null, sender: envelope.mailFrom || addrs(parsed.from)[0]?.address || null, subject: parsed.subject ?? null });
+      }
+      if (infected && !opts.importToFolderId) {
+        return { status: "rejected" as const, reason: `550 5.7.1 Message rejected: it contains a virus (${infected.signature})` };
+      }
+
       // Organization mail policy: who this mailbox may receive from, and blocked file types.
       if (!opts.importToFolderId) {
         const { rules } = await policyForMailbox(mailboxId);
@@ -289,18 +395,20 @@ export async function ingestRaw(raw: Buffer, envelope: Envelope, opts: IngestOpt
       let folderId: string;
       let spamScore: number | null = null;
       let isSpam = false;
+      let arcOverride: string | undefined;
       let plan: RulePlan = emptyPlan();
 
-      const aliases = await tx.select({ address: schema.mailboxAliases.address }).from(schema.mailboxAliases).where(eq(schema.mailboxAliases.mailboxId, mailboxId));
-      const mailboxAddresses = [mailbox.address, ...aliases.map((a) => a.address)];
+      const mailboxAddresses = await mailboxAddressSet(mailbox);
 
-      if (opts.importToFolderId) {
+      const importRules = Boolean(opts.importToFolderId && opts.importRules);
+      if (opts.importToFolderId && !importRules) {
         folderId = opts.importToFolderId;
       } else {
         if (!opts.bypassSpam) {
           const org = await spamFor(mailbox.orgId);
           const sender = from.address;
-          if (listMatch(org.block, sender, envelope.remoteIp) || (envelope.mailFrom && listMatch(org.block, envelope.mailFrom))) {
+          const orgBlocked = listMatch(org.block, sender, envelope.remoteIp) || (envelope.mailFrom && listMatch(org.block, envelope.mailFrom));
+          if (orgBlocked && !importRules) {
             return { status: "rejected" as const, reason: "550 5.7.1 Sender blocked by the recipient's organization" };
           }
           const lists = await loadSenderLists(tx, mailboxId);
@@ -309,8 +417,11 @@ export async function ingestRaw(raw: Buffer, envelope: Envelope, opts: IngestOpt
             recipientCount: to.length + cc.length, lists, policy: org.settings,
             orgAllowed: Boolean(listMatch(org.allow, sender, envelope.remoteIp)),
           });
-          if (verdict.action === "reject") return { status: "rejected" as const, reason: "550 5.7.1 Message rejected as spam" };
-          if (verdict.action === "quarantine") {
+          if (importRules) {
+            isSpam = Boolean(orgBlocked) || verdict.action !== "deliver";
+            spamScore = verdict.score;
+          } else if (verdict.action === "reject") return { status: "rejected" as const, reason: verdict.smtpReason ?? "550 5.7.1 Message rejected as spam" };
+          else if (verdict.action === "quarantine") {
             await tx.insert(schema.quarantinedMessages).values({
               orgId: mailbox.orgId, mailboxId, rawBlobKey: rawBlob.key, mailFrom: envelope.mailFrom || null, fromAddress: sender, fromName: from.name ?? null,
               subject, snippet: makeSnippet(text), reason: verdict.reasons.join("; ").slice(0, 1000), score: verdict.score,
@@ -318,19 +429,23 @@ export async function ingestRaw(raw: Buffer, envelope: Envelope, opts: IngestOpt
             });
             return { status: "quarantined" as const };
           }
-          spamScore = verdict.score;
-          isSpam = verdict.action === "spam";
+          if (!importRules) {
+            spamScore = verdict.score;
+            isSpam = verdict.action === "spam";
+            arcOverride = verdict.arcOverride;
+          }
         }
 
         const filterRows = await tx.select().from(schema.filters)
           .where(and(eq(schema.filters.mailboxId, mailboxId), eq(schema.filters.direction, "incoming"), eq(schema.filters.enabled, true)));
         plan = evaluateFilters(filterRows.map((f): RuleFilter => ({
-          id: f.id, enabled: f.enabled, position: f.position, match: f.match, stopProcessing: f.stopProcessing,
+          id: f.id, enabled: f.enabled, position: f.position, match: f.match, pattern: f.pattern, stopProcessing: f.stopProcessing,
           conditions: f.conditions as Condition[], actions: f.actions as Action[],
         })), {
           from: from.address, to: to.map((a) => a.address), cc: cc.map((a) => a.address), bcc: [], deliveredTo: normalizeEmail(rcpt),
           subject, content: text.slice(0, 100_000), priority: priorityOf(parsed),
           attachments: storedAttachments.map((a) => ({ filename: a.filename, contentType: a.contentType })), mailboxAddresses,
+          receivedAt: opts.importMeta?.receivedAt ?? new Date(), timeZone: await ownerTimeZone(tx, mailboxId),
         });
         if (plan.spam) isSpam = true;
 
@@ -338,8 +453,8 @@ export async function ingestRaw(raw: Buffer, envelope: Envelope, opts: IngestOpt
         else if (plan.delete) folderId = (await folderByKind(tx, mailboxId, "trash")).id;
         else if (plan.moveToFolderId) {
           const f = await tx.query.folders.findFirst({ where: and(eq(schema.folders.id, plan.moveToFolderId), eq(schema.folders.mailboxId, mailboxId)) });
-          folderId = f?.id ?? (await folderByKind(tx, mailboxId, "inbox")).id;
-        } else folderId = (await folderByKind(tx, mailboxId, "inbox")).id;
+          folderId = f?.id ?? opts.importToFolderId ?? (await folderByKind(tx, mailboxId, "inbox")).id;
+        } else folderId = opts.importToFolderId ?? (await folderByKind(tx, mailboxId, "inbox")).id;
       }
 
       // Account forwarding (never for spam or imports). "trash" moves this copy to Trash; it is never deleted outright.
@@ -370,12 +485,15 @@ export async function ingestRaw(raw: Buffer, envelope: Envelope, opts: IngestOpt
       if (auth.spf) authResults.spf = auth.spf;
       if (auth.dkim) authResults.dkim = auth.dkim;
       if (auth.dmarc) authResults.dmarc = auth.dmarc;
+      if (auth.dmarcPolicy) authResults.dmarcPolicy = auth.dmarcPolicy;
+      if (auth.arc && auth.arc.result !== "none") authResults.arc = auth.arc.result;
+      if (arcOverride) authResults.dmarcOverride = `arc:${arcOverride}`;
       const [msg] = await tx.insert(schema.messages).values({
         mailboxId, folderId: snoozedFolder?.id ?? folderId, conversationId, direction: meta?.direction ?? "inbound",
         messageIdHeader, inReplyTo, references, subject, fromAddress: from.address, fromName: from.name ?? null,
         toList: to, ccList: cc, replyTo, snippet: makeSnippet(text), textBody: text.slice(0, 2_000_000), htmlBody: html,
         sizeBytes: raw.length, rawBlobKey: rawBlob.key, sentAt: parsed.date ?? null, receivedAt,
-        isRead: meta?.isRead ?? (forward && forward.mode !== "keep" ? true : plan.read ?? false), flag: meta?.flagged ? "important" : plan.flag ?? "none", isAnswered: meta?.answered ?? false, priority: priorityOf(parsed), hasAttachments: storedAttachments.some((a) => !a.isInline),
+        isRead: importRules ? Boolean(meta?.isRead || plan.read) : meta?.isRead ?? (forward && forward.mode !== "keep" ? true : plan.read ?? false), flag: meta?.flagged ? "important" : plan.flag ?? "none", isAnswered: meta?.answered ?? false, priority: priorityOf(parsed), hasAttachments: storedAttachments.some((a) => !a.isInline),
         isArchived: plan.archive ?? false, spamScore, authResults, headers: headerPairs,
         readReceiptRequested: headerMap.has("disposition-notification-to"),
         snoozedUntil: isSnoozed ? new Date(Date.now() + plan.snoozeMinutes! * 60_000) : null,
@@ -399,6 +517,12 @@ export async function ingestRaw(raw: Buffer, envelope: Envelope, opts: IngestOpt
       if (!isSpam && !opts.importToFolderId) {
         for (const to of plan.forwardTo) await enqueue("mail.forward", { mailboxId, messageId, to }, { tx });
         for (const r of plan.autoReplies) await enqueue("mail.auto_reply", { mailboxId, messageId, subject: r.subject, body: r.body }, { tx });
+        // Never for automatic mail (RFC 3834 Auto-Submitted), e.g. our own task reminders: a filter matching
+        // its own reminder would otherwise create a new task with a new reminder, forever.
+        const autoSubmitted = (headerMap.get("auto-submitted") ?? "").replace(/^auto-submitted:\s*/i, "").trim().toLowerCase();
+        if ((plan.tasks.length || plan.note) && (!autoSubmitted || autoSubmitted.startsWith("no"))) {
+          await enqueue("mail.to_app", { mailboxId, messageId, tasks: plan.tasks, note: Boolean(plan.note) }, { tx });
+        }
         await enqueue("mail.vacation", { mailboxId, messageId }, { tx });
       }
       // Calendar invitations / replies / cancellations (iTIP) are applied by a follow-up job.

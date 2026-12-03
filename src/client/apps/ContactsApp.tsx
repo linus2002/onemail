@@ -7,8 +7,16 @@ import { Modal, useMenu, useToast } from "../mail/ui";
 interface Contact {
   id: string; firstName: string; lastName: string; displayName: string; emails: string[]; phones: string[]; company: string | null; jobTitle: string | null;
   address: string | null; birthday: string | null; notes: string | null; groups: string[]; favorite: boolean;
+  photoKey?: string | null; deletedAt?: string | null;
 }
-type Filter = { kind: "all" } | { kind: "favorite" } | { kind: "group"; group: string };
+type Filter = { kind: "all" } | { kind: "favorite" } | { kind: "group"; group: string } | { kind: "trash" } | { kind: "directory" };
+type DirEntry = { id: string; name: string; email: string };
+/** Photo if there is one, otherwise initials. */
+function Avatar({ c }: { c: { id?: string; displayName: string; photoKey?: string | null } }) {
+  return c.id && c.photoKey
+    ? <img className="initials" src={`/api/contacts/${c.id}/photo?v=${c.photoKey.slice(0, 12)}`} alt="" style={{ objectFit: "cover", padding: 0 }} />
+    : <div className="initials">{initials(c)}</div>;
+}
 const I = { size: 18, strokeWidth: 1.6 } as const;
 const blank = (): Omit<Contact, "id"> => ({ firstName: "", lastName: "", displayName: "", emails: [""], phones: [""], company: "", jobTitle: "", address: "", birthday: "", notes: "", groups: [], favorite: false });
 const initials = (c: { displayName: string }) => c.displayName.split(/\s+/).map((w) => w[0]).join("").slice(0, 2).toUpperCase() || "?";
@@ -23,11 +31,16 @@ export function ContactsApp({ onCompose }: { onCompose: (to: string) => void }) 
   const [edit, setEdit] = useState<(Omit<Contact, "id"> & { id?: string }) | null>(null);
   const [dupes, setDupes] = useState<Contact[][] | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
-  const load = useCallback(() => api<Contact[]>(`contacts${q ? `?q=${encodeURIComponent(q)}` : ""}`).then(setAll, (e: Error) => toast({ text: e.message })), [q, toast]);
+  const [trash, setTrash] = useState<Contact[]>([]);
+  const load = useCallback(() => Promise.all([
+    api<Contact[]>(`contacts${q ? `?q=${encodeURIComponent(q)}` : ""}`).then(setAll),
+    api<Contact[]>(`contacts?trash=1${q ? `&q=${encodeURIComponent(q)}` : ""}`).then(setTrash),
+  ]).catch((e: Error) => toast({ text: e.message })), [q, toast]);
+  const inTrash = filter.kind === "trash";
   useEffect(() => { const t = setTimeout(() => void load(), 200); return () => clearTimeout(t); }, [load]);
 
   const groups = [...new Set(all.flatMap((c) => c.groups))].sort();
-  const shown = all.filter((c) => filter.kind === "all" || (filter.kind === "favorite" ? c.favorite : c.groups.includes(filter.group)));
+  const shown = inTrash ? trash : all.filter((c) => filter.kind === "all" || (filter.kind === "favorite" ? c.favorite : filter.kind === "group" && c.groups.includes(filter.group)));
   const current = edit?.id ? all.find((c) => c.id === edit.id) : null;
 
   async function save() {
@@ -43,7 +56,7 @@ export function ContactsApp({ onCompose }: { onCompose: (to: string) => void }) 
   }
   async function importFile(file: File) {
     try {
-      const format = /\.csv$/i.test(file.name) ? "csv" : "vcf";
+      const format = /\.csv$/i.test(file.name) ? "csv" : /\.ldif?$/i.test(file.name) ? "ldif" : "vcf";
       const r = await api<{ imported: number; skipped: number }>("contacts/import", { body: { text: await file.text(), format } });
       toast({ text: `Imported ${r.imported} contacts${r.skipped ? ` (${r.skipped} skipped)` : ""}` });
       await load();
@@ -63,46 +76,72 @@ export function ContactsApp({ onCompose }: { onCompose: (to: string) => void }) 
         <div className="section-title">Groups</div>
         {groups.map((g) => nav({ kind: "group", group: g }, g, all.filter((c) => c.groups.includes(g)).length))}
         {groups.length === 0 && <div className="muted" style={{ padding: "2px 22px", fontSize: 11.5 }}>Add a group on any contact</div>}
+        {nav({ kind: "trash" }, "Trash", trash.length)}
+        <div className="section-title">Organization</div>
+        {nav({ kind: "directory" }, "Directory", 0)}
         <div className="section-title">Tools</div>
-        <button className="navitem" onClick={() => fileRef.current?.click()}><Upload {...I} />Import (vCard or CSV)</button>
+        <button className="navitem" onClick={() => fileRef.current?.click()}><Upload {...I} />Import (vCard, CSV or LDIF)</button>
         <button className="navitem" onClick={(e) => menu.openAt(e.currentTarget, [
           { label: "Export as vCard (.vcf)", onClick: () => { window.location.href = "/api/contacts/export?format=vcf"; } },
           { label: "Export as CSV", onClick: () => { window.location.href = "/api/contacts/export?format=csv"; } },
         ])}><Download {...I} />Export</button>
         <button className="navitem" onClick={() => void api<Contact[][]>("contacts/duplicates").then(setDupes)}><Merge {...I} />Find duplicates</button>
-        <input ref={fileRef} type="file" accept=".vcf,.vcard,.csv,text/vcard,text/csv" hidden onChange={(e) => { const f = e.target.files?.[0]; if (f) void importFile(f); e.target.value = ""; }} />
+        <input ref={fileRef} type="file" accept=".vcf,.vcard,.csv,.ldif,.ldi,text/vcard,text/csv" hidden onChange={(e) => { const f = e.target.files?.[0]; if (f) void importFile(f); e.target.value = ""; }} />
       </aside>
       <div className="app-main">
         <div className="app-toolbar">
           <input className="check" type="checkbox" aria-label="Select all" checked={shown.length > 0 && selected.size === shown.length} onChange={(e) => setSelected(e.target.checked ? new Set(shown.map((c) => c.id)) : new Set())} />
-          <h2>{filter.kind === "all" ? "All contacts" : filter.kind === "favorite" ? "Favourites" : filter.group}</h2>
-          {selected.size > 0 && (
+          <h2>{filter.kind === "all" ? "All contacts" : filter.kind === "favorite" ? "Favourites" : filter.kind === "trash" ? "Trash" : filter.kind === "directory" ? "Organization directory" : filter.group}</h2>
+          {inTrash && selected.size > 0 && (
+            <>
+              <button className="btn" onClick={async () => { await api("contacts/restore", { body: { ids: [...selected] } }); setSelected(new Set()); toast({ text: "Restored" }); await load(); }}>Restore {selected.size}</button>
+              <button className="btn btn-danger" onClick={async () => { if (confirm(`Delete ${selected.size} contact(s) for good?`)) { await api("contacts/purge", { body: { ids: [...selected] } }); setSelected(new Set()); await load(); } }}><Trash2 {...I} />Delete forever</button>
+            </>
+          )}
+          {inTrash && trash.length > 0 && selected.size === 0 && <button className="btn btn-danger" onClick={async () => { if (confirm("Empty the contacts Trash? This can't be undone.")) { await api("contacts/purge", { body: {} }); await load(); } }}>Empty Trash</button>}
+          {!inTrash && selected.size > 0 && (
             <>
               <button className="btn" onClick={() => onCompose(all.filter((c) => selected.has(c.id) && c.emails[0]).map((c) => `"${c.displayName.replace(/"/g, "")}" <${c.emails[0]}>`).join(", "))}><Mail {...I} />Email {selected.size}</button>
-              <button className="btn btn-danger" onClick={async () => { if (confirm(`Delete ${selected.size} contact(s)?`)) { await api("contacts/delete", { body: { ids: [...selected] } }); setSelected(new Set()); setEdit(null); await load(); } }}><Trash2 {...I} />Delete</button>
+              <button className="btn btn-danger" onClick={async () => { if (confirm(`Move ${selected.size} contact(s) to Trash? You can restore them for 30 days.`)) { await api("contacts/delete", { body: { ids: [...selected] } }); setSelected(new Set()); setEdit(null); await load(); } }}><Trash2 {...I} />Delete</button>
             </>
           )}
           <div className="search" style={{ marginLeft: "auto", width: 320 }}><Search size={16} strokeWidth={1.6} /><input placeholder="Search contacts" value={q} onChange={(e) => setQ(e.target.value)} /></div>
         </div>
+        {filter.kind === "directory" ? <Directory q={q} onCompose={onCompose} onAdd={async (e) => {
+          try { await api("contacts", { body: { displayName: e.name, emails: [e.email] } }); toast({ text: `${e.name} added to your contacts` }); await load(); }
+          catch (err) { toast({ text: (err as Error).message }); }
+        }} /> : (
         <div className={edit ? "split-view" : ""} style={{ flex: 1, minHeight: 0 }}>
           <div className="app-body">
             {shown.map((c) => (
-              <div key={c.id} className={`item-row${edit?.id === c.id ? " on" : ""}`} onClick={() => setEdit({ ...c, emails: c.emails.length ? c.emails : [""], phones: c.phones.length ? c.phones : [""] })}>
+              <div key={c.id} className={`item-row${edit?.id === c.id ? " on" : ""}`} onClick={() => { if (!inTrash) setEdit({ ...c, emails: c.emails.length ? c.emails : [""], phones: c.phones.length ? c.phones : [""] }); }}>
                 <input className="check" type="checkbox" checked={selected.has(c.id)} onClick={(e) => e.stopPropagation()} onChange={() => setSelected((s) => { const n = new Set(s); if (n.has(c.id)) n.delete(c.id); else n.add(c.id); return n; })} aria-label={`Select ${c.displayName}`} />
-                <div className="initials">{initials(c)}</div>
+                <Avatar c={c} />
                 <div className="grow"><div className="ellipsis">{c.displayName}</div><div className="muted ellipsis" style={{ fontSize: 11.5 }}>{c.emails[0] ?? c.phones[0] ?? ""}</div></div>
                 <span className="muted ellipsis" style={{ width: 180, fontSize: 11.5 }}>{c.company ?? ""}</span>
-                <button className="icon-btn sm" title={c.favorite ? "Remove from favourites" : "Add to favourites"} onClick={async (e) => { e.stopPropagation(); await api(`contacts/${c.id}/favorite`, { method: "PATCH", body: { favorite: !c.favorite } }); await load(); }}>
+                {inTrash
+                  ? <button className="btn" onClick={async (e) => { e.stopPropagation(); await api("contacts/restore", { body: { ids: [c.id] } }); toast({ text: "Restored" }); await load(); }}>Restore</button>
+                  : <button className="icon-btn sm" title={c.favorite ? "Remove from favourites" : "Add to favourites"} onClick={async (e) => { e.stopPropagation(); await api(`contacts/${c.id}/favorite`, { method: "PATCH", body: { favorite: !c.favorite } }); await load(); }}>
                   <Star size={17} strokeWidth={1.6} fill={c.favorite ? "#f5b400" : "none"} color={c.favorite ? "#f5b400" : "currentColor"} />
-                </button>
+                </button>}
               </div>
             ))}
-            {shown.length === 0 && <div className="empty"><Users size={34} strokeWidth={1.4} /><div>{q ? "No contacts match your search." : "No contacts yet. Create one or import a vCard/CSV file."}</div></div>}
+            {shown.length === 0 && <div className="empty"><Users size={34} strokeWidth={1.4} /><div>{inTrash ? "Trash is empty. Deleted contacts stay here for 30 days." : q ? "No contacts match your search." : "No contacts yet. Create one or import a vCard/CSV file."}</div></div>}
           </div>
           {edit && (
             <form className="detail" onSubmit={(e) => { e.preventDefault(); void save(); }}>
               <div className="row" style={{ justifyContent: "space-between" }}>
-                <div className="row"><div className="initials">{initials({ displayName: edit.displayName || `${edit.firstName} ${edit.lastName}` })}</div><span>{edit.id ? "Edit contact" : "New contact"}</span></div>
+                <div className="row">
+                  <Avatar c={{ id: edit.id, displayName: edit.displayName || `${edit.firstName} ${edit.lastName}`, photoKey: current?.photoKey }} />
+                  <span>{edit.id ? "Edit contact" : "New contact"}</span>
+                  {current && <label className="btn btn-ghost" style={{ fontSize: 11.5 }}>{current.photoKey ? "Change photo" : "Add photo"}<input type="file" accept="image/png,image/jpeg,image/webp" hidden onChange={async (e) => {
+                    const f = e.target.files?.[0]; e.target.value = "";
+                    if (!f) return;
+                    const form = new FormData(); form.append("file", f);
+                    try { await api(`contacts/${current.id}/photo`, { method: "PUT", form }); await load(); } catch (err) { toast({ text: (err as Error).message }); }
+                  }} /></label>}
+                  {current?.photoKey && <button type="button" className="btn btn-ghost" style={{ fontSize: 11.5 }} onClick={async () => { await api(`contacts/${current.id}/photo`, { method: "DELETE" }); await load(); }}>Remove photo</button>}
+                </div>
                 <button type="button" className="icon-btn" onClick={() => setEdit(null)} aria-label="Close"><X size={17} strokeWidth={1.6} /></button>
               </div>
               <div className="row">
@@ -129,11 +168,12 @@ export function ContactsApp({ onCompose }: { onCompose: (to: string) => void }) 
               <label>Notes<textarea className="input" rows={3} value={edit.notes ?? ""} onChange={(e) => setEdit({ ...edit, notes: e.target.value })} /></label>
               <div className="row">
                 <button className="btn btn-primary">Save</button>
-                {current && <button type="button" className="btn btn-danger" onClick={async () => { if (confirm(`Delete ${current.displayName}?`)) { await api("contacts/delete", { body: { ids: [current.id] } }); setEdit(null); await load(); } }}><Trash2 {...I} />Delete</button>}
+                {current && <button type="button" className="btn btn-danger" onClick={async () => { if (confirm(`Move ${current.displayName} to Trash? You can restore it for 30 days.`)) { await api("contacts/delete", { body: { ids: [current.id] } }); setEdit(null); await load(); } }}><Trash2 {...I} />Delete</button>}
               </div>
             </form>
           )}
         </div>
+        )}
       </div>
       {dupes && (
         <Modal title="Duplicate contacts" onClose={() => setDupes(null)}>
@@ -151,6 +191,35 @@ export function ContactsApp({ onCompose }: { onCompose: (to: string) => void }) 
         </Modal>
       )}
       {menu.node}
+    </div>
+  );
+}
+
+/** Everyone in the organization: people, groups and shared mailboxes (read-only). */
+function Directory({ q, onCompose, onAdd }: { q: string; onCompose: (to: string) => void; onAdd: (e: DirEntry) => Promise<void> }) {
+  const [d, setD] = useState<{ people: DirEntry[]; groups: DirEntry[]; shared: DirEntry[] } | null>(null);
+  useEffect(() => { void api<NonNullable<typeof d>>("contacts/directory").then(setD).catch(() => setD({ people: [], groups: [], shared: [] })); }, []);
+  if (!d) return <div className="app-body"><div className="muted" style={{ padding: 16 }}>Loading…</div></div>;
+  const match = (e: DirEntry) => !q || `${e.name} ${e.email}`.toLowerCase().includes(q.toLowerCase());
+  const section = (title: string, list: DirEntry[], canAdd: boolean) => list.filter(match).length > 0 && (
+    <>
+      <div className="section-title" style={{ padding: "10px 16px 4px" }}>{title}</div>
+      {list.filter(match).map((e) => (
+        <div key={e.id} className="item-row" style={{ cursor: "default" }}>
+          <div className="initials">{initials({ displayName: e.name })}</div>
+          <div className="grow"><div className="ellipsis">{e.name}</div><div className="muted ellipsis" style={{ fontSize: 11.5 }}>{e.email}</div></div>
+          <button className="btn btn-ghost" onClick={() => onCompose(`"${e.name.replace(/"/g, "")}" <${e.email}>`)}><Mail {...I} />Email</button>
+          {canAdd && <button className="btn btn-ghost" onClick={() => void onAdd(e)}><UserPlus {...I} />Add to my contacts</button>}
+        </div>
+      ))}
+    </>
+  );
+  return (
+    <div className="app-body">
+      {section("People", d.people, true)}
+      {section("Groups", d.groups, false)}
+      {section("Shared mailboxes", d.shared, false)}
+      {![...d.people, ...d.groups, ...d.shared].some(match) && <div className="empty"><Users size={34} strokeWidth={1.4} /><div>Nobody matches your search.</div></div>}
     </div>
   );
 }

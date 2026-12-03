@@ -15,13 +15,15 @@ const when = (iso: string) => fmtDate(iso, "dateTimeLong");
 type Scope = { scope: "anyone" | "org" | "domains"; domains: string[] };
 interface Rules {
   sending: Scope; receiving: Scope; maxRecipients: number; hourlyLimit: number | null; dailyLimit: number | null;
-  maxAttachmentMb: number | null; blockedExtensions: string[]; externalForwarding: boolean; externalAccounts: boolean; sendMailAs: boolean; imapAccess: boolean; popAccess: boolean;
+  maxAttachmentMb: number | null; blockedExtensions: string[]; externalForwarding: boolean; externalAccounts: boolean; sendMailAs: boolean; imapAccess: boolean; popAccess: boolean; publicLinks: boolean;
+  contentRules?: ContentRule[];
 }
 interface Policy { id: string; name: string; description: string; isDefault: boolean; rules: Rules; users: number; updatedAt: string }
 interface PolicyFull extends Omit<Policy, "users"> { users: { mailboxId: string; address: string; displayName: string }[] }
 
 type AuthAction = "score" | "spam" | "quarantine" | "reject";
-interface SpamSettings { threshold: number; highScore: number; highScoreAction: "spam" | "quarantine" | "reject"; spfFail: AuthAction; dkimFail: AuthAction; dmarcFail: AuthAction }
+type DmarcAction = AuthAction | "policy";
+interface SpamSettings { threshold: number; highScore: number; highScoreAction: "spam" | "quarantine" | "reject"; spfFail: AuthAction; dkimFail: AuthAction; dmarcFail: DmarcAction; trustedArcSealers: string[]; quarantineDigest: boolean }
 interface ListEntry { id: string; list: "allow" | "block"; kind: "email" | "domain" | "ip"; value: string; note: string; createdAt: string }
 interface Quarantined { id: string; fromAddress: string | null; fromName: string | null; subject: string; snippet: string; reason: string; score: number | null; remoteIp: string | null; sizeBytes: number; createdAt: string; recipient: string; recipientName: string }
 
@@ -38,6 +40,8 @@ function summary(r: Rules): string[] {
   if (r.maxAttachmentMb) out.push(`Attachments ≤ ${r.maxAttachmentMb} MB`);
   if (r.blockedExtensions.length) out.push(`${r.blockedExtensions.length} blocked file type${r.blockedExtensions.length === 1 ? "" : "s"}`);
   if (!r.externalForwarding) out.push("No external forwarding");
+  if (r.publicLinks === false) out.push("No public message links");
+  if (r.contentRules?.length) out.push(`${r.contentRules.length} content rule${r.contentRules.length === 1 ? "" : "s"}`);
   if (r.externalAccounts === false) out.push("No external accounts");
   if (r.sendMailAs === false) out.push("No sending as outside addresses");
   if (r.imapAccess === false) out.push("No IMAP");
@@ -119,6 +123,46 @@ function ScopeEditor({ label, value, onChange }: { label: string; value: Scope; 
   );
 }
 
+type ContentRule = { name: string; detectors: ("credit_card" | "iban" | "us_ssn")[]; keywords: string[]; scope: "external" | "all" };
+const DETECTORS: [ContentRule["detectors"][number], string][] = [["credit_card", "Payment card numbers"], ["iban", "Bank account numbers (IBAN)"], ["us_ssn", "US Social Security numbers"]];
+
+/** Mail policy → Content rules: outgoing mail that matches is refused, with the reason shown to the sender. */
+function ContentRules({ value, onChange }: { value: ContentRule[]; onChange: (v: ContentRule[]) => void }) {
+  const set = (i: number, patch: Partial<ContentRule>) => onChange(value.map((x, j) => (j === i ? { ...x, ...patch } : x)));
+  return (
+    <div className="admin-card">
+      <h3 style={{ margin: 0 }}>Content rules</h3>
+      <div className="muted" style={{ fontSize: 11.5 }}>Outgoing mail whose subject, text or text attachments match a rule isn't sent; the sender is told which rule stopped it. Card and bank numbers must pass their checksums, so ordinary numbers don't trigger them.</div>
+      {value.map((c, i) => (
+        <div key={i} style={{ display: "grid", gap: 8, borderTop: "1px solid var(--border)", paddingTop: 10 }}>
+          <div className="row" style={{ flexWrap: "wrap", alignItems: "flex-end" }}>
+            <label className="muted" style={{ flex: 1, minWidth: 180 }}>Rule name<input className="input" required maxLength={80} value={c.name} onChange={(e) => set(i, { name: e.target.value })} /></label>
+            <label className="muted">Applies to
+              <select className="input" value={c.scope} onChange={(e) => set(i, { scope: e.target.value as ContentRule["scope"] })}>
+                <option value="external">Mail to people outside the organization</option>
+                <option value="all">All outgoing mail</option>
+              </select>
+            </label>
+            <button type="button" className="btn btn-ghost" onClick={() => onChange(value.filter((_, j) => j !== i))}><Trash2 {...I} />Remove</button>
+          </div>
+          <div className="row" style={{ flexWrap: "wrap" }}>
+            {DETECTORS.map(([k, label]) => (
+              <label key={k} className="row" style={{ display: "flex" }}><input type="checkbox" className="check" checked={c.detectors.includes(k)}
+                onChange={(e) => set(i, { detectors: e.target.checked ? [...c.detectors, k] : c.detectors.filter((d) => d !== k) })} />{label}</label>
+            ))}
+          </div>
+          <label className="muted">Words or phrases (separate with commas; whole words, any case)
+            <input className="input" value={c.keywords.join(", ")} placeholder="confidential, project falcon"
+              onChange={(e) => set(i, { keywords: e.target.value.split(",").map((s) => s.trimStart()).filter((s, j, a) => s || j === a.length - 1) })}
+              onBlur={(e) => set(i, { keywords: e.target.value.split(",").map((s) => s.trim()).filter(Boolean) })} />
+          </label>
+        </div>
+      ))}
+      {value.length < 50 && <div className="row"><button type="button" className="btn" onClick={() => onChange([...value, { name: "Sensitive data", detectors: ["credit_card"], keywords: [], scope: "external" }])}><Ban {...I} />Add content rule</button></div>}
+    </div>
+  );
+}
+
 function PolicyDetail({ id, defaultId, onBack }: { id: string; defaultId: string; onBack: () => void }) {
   const toast = useToast();
   const people = usePeople();
@@ -138,7 +182,7 @@ function PolicyDetail({ id, defaultId, onBack }: { id: string; defaultId: string
 
   async function save(e: React.FormEvent) {
     e.preventDefault(); setBusy(true);
-    const rules = { ...r, blockedExtensions: splitList(extText) };
+    const rules = { ...r, blockedExtensions: splitList(extText), contentRules: (r.contentRules ?? []).map((c) => ({ ...c, keywords: c.keywords.map((k) => k.trim()).filter((k) => k.length >= 2) })) };
     await run(() => api(`admin/mail-policies/${p!.id}`, { method: "PATCH", body: { name: edit!.name, description: edit!.description, rules } }), "Policy saved");
     setBusy(false);
   }
@@ -187,9 +231,12 @@ function PolicyDetail({ id, defaultId, onBack }: { id: string; defaultId: string
           <div className="row"><button type="button" className="btn" onClick={() => setExtText([...new Set([...splitList(extText).map((x) => x.replace(/^\./, "").toLowerCase()), ...RISKY])].join(", "))}><Ban {...I} />Add common risky file types</button></div>
         </div>
 
+        <ContentRules value={r.contentRules ?? []} onChange={(contentRules) => setRules({ contentRules })} />
+
         <div className="admin-card">
           <h3 style={{ margin: 0 }}>Forwarding</h3>
           <label className="row" style={{ display: "flex" }}><input type="checkbox" className="check" checked={r.externalForwarding} onChange={(e) => setRules({ externalForwarding: e.target.checked })} />Allow automatic forwarding to addresses outside the organization</label>
+          <label className="row" style={{ display: "flex" }}><input type="checkbox" className="check" checked={r.publicLinks !== false} onChange={(e) => setRules({ publicLinks: e.target.checked })} />Allow message links that anyone can open without signing in</label>
           <label className="row" style={{ display: "flex" }}><input type="checkbox" className="check" checked={r.externalAccounts !== false} onChange={(e) => setRules({ externalAccounts: e.target.checked })} />Allow people to connect outside mail accounts (such as Gmail) and fetch their mail</label>
           <label className="row" style={{ display: "flex" }}><input type="checkbox" className="check" checked={r.sendMailAs !== false} onChange={(e) => setRules({ sendMailAs: e.target.checked })} />Allow people to send as outside addresses they own (Send mail as)</label>
           <label className="row" style={{ display: "flex" }}><input type="checkbox" className="check" checked={r.imapAccess !== false} onChange={(e) => setRules({ imapAccess: e.target.checked })} />Allow mail apps over IMAP (Outlook, Apple Mail, phones), including sending through SMTP</label>
@@ -234,6 +281,7 @@ function AssignModal({ people, exclude, policyName, onClose, onAssign }: { peopl
 
 // ================================================================ spam control
 const AUTH: Record<AuthAction, string> = { score: "Add to the spam score (default)", spam: "Move to Spam", quarantine: "Hold in quarantine", reject: "Reject the message" };
+const DMARC: Record<DmarcAction, string> = { policy: "Follow the sender's DMARC policy (default)", score: "Add to the spam score", spam: "Move to Spam", quarantine: "Hold in quarantine", reject: "Reject the message" };
 const HIGH: Record<SpamSettings["highScoreAction"], string> = { spam: "Move to Spam", quarantine: "Hold in quarantine", reject: "Reject the message" };
 const LEVELS: [string, number][] = [["Relaxed", 8], ["Standard", 5], ["Strict", 3]];
 const KIND: Record<ListEntry["kind"], string> = { email: "Address", domain: "Domain", ip: "IP address" };
@@ -257,6 +305,44 @@ export function SpamControlSection() {
       {tab === "settings" && <SpamSettingsForm settings={data.settings} onSaved={load} />}
       {tab === "lists" && <SenderLists entries={data.lists} onChanged={load} />}
       {tab === "quarantine" && <QuarantineList onChanged={load} />}
+    </div>
+  );
+}
+
+const SUGGESTED_FORWARDERS: [string, string][] = [["google.com", "Gmail and Google Groups"], ["microsoft.com", "Outlook.com and Microsoft 365"]];
+
+/** ARC-Seal domains the organization trusts to vouch for mail they forwarded or changed. */
+function TrustedForwarders({ list, onChange }: { list: string[]; onChange: (l: string[]) => void }) {
+  const [draft, setDraft] = useState("");
+  const add = (raw: string) => {
+    const d = raw.trim().toLowerCase().replace(/^@/, "").replace(/\.$/, "");
+    if (d && !list.includes(d)) onChange([...list, d]);
+    setDraft("");
+  };
+  const suggestions = SUGGESTED_FORWARDERS.filter(([d]) => !list.includes(d));
+  return (
+    <div className="admin-card">
+      <h3 style={{ margin: 0 }}>Trusted forwarders (ARC)</h3>
+      <div className="muted" style={{ fontSize: 11.5 }}>
+        Forwarding services and mailing lists often change messages, which makes them fail SPF, DKIM and DMARC even when the original sender was genuine. If the message carries a valid ARC seal from a forwarder listed here, and that forwarder saw it pass DMARC, those failures are ignored. Only add services you trust: they can vouch for any sender.
+      </div>
+      {list.length > 0 && (
+        <table className="table"><tbody>
+          {list.map((d) => (
+            <tr key={d}><td>{d}</td><td style={{ width: 1 }}><button type="button" className="icon-btn sm" title="Remove" aria-label={`Remove ${d}`} onClick={() => onChange(list.filter((x) => x !== d))}><Trash2 {...I} /></button></td></tr>
+          ))}
+        </tbody></table>
+      )}
+      <div className="row" style={{ flexWrap: "wrap" }}>
+        <input className="input" placeholder="Forwarder domain, e.g. lists.example.org" value={draft} onChange={(e) => setDraft(e.target.value)}
+          onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); add(draft); } }} style={{ minWidth: 260 }} />
+        <button type="button" className="btn" disabled={!draft.trim()} onClick={() => add(draft)}><Plus {...I} />Add</button>
+      </div>
+      {suggestions.length > 0 && (
+        <div className="row muted" style={{ flexWrap: "wrap", fontSize: 11.5, gap: 6 }}>
+          Common:{suggestions.map(([d, label]) => <button key={d} type="button" className="btn" onClick={() => add(d)} title={label}><Plus {...I} />{d}</button>)}
+        </div>
+      )}
     </div>
   );
 }
@@ -287,16 +373,23 @@ function SpamSettingsForm({ settings, onSaved }: { settings: SpamSettings; onSav
           <label className="muted">Then<select className="input" value={s.highScoreAction} onChange={(e) => setS({ ...s, highScoreAction: e.target.value as SpamSettings["highScoreAction"] })}>
             {(Object.keys(HIGH) as SpamSettings["highScoreAction"][]).map((k) => <option key={k} value={k}>{HIGH[k]}</option>)}</select></label>
         </div>
+        <label className="row" style={{ fontSize: 12.5 }}><input type="checkbox" checked={Boolean(s.quarantineDigest)} onChange={(e) => setS({ ...s, quarantineDigest: e.target.checked })} />
+          Send people a daily digest of mail held in quarantine for them (sender, subject and time, at most once a day)</label>
       </div>
 
       <div className="admin-card">
         <h3 style={{ margin: 0 }}>Sender authentication checks</h3>
         <div className="muted" style={{ fontSize: 11.5 }}>SPF, DKIM and DMARC show whether a message really comes from the domain in its From address. A failed check often means the sender is forged. Stricter actions here also override people's personal allowed senders.</div>
-        {([["spfFail", "When SPF fails"], ["dkimFail", "When DKIM fails"], ["dmarcFail", "When DMARC fails"]] as const).map(([k, l]) => (
+        {([["spfFail", "When SPF fails"], ["dkimFail", "When DKIM fails"]] as const).map(([k, l]) => (
           <label key={k} className="muted">{l}<select className="input" value={s[k]} onChange={(e) => setS({ ...s, [k]: e.target.value as AuthAction })}>
             {(Object.keys(AUTH) as AuthAction[]).map((a) => <option key={a} value={a}>{AUTH[a]}</option>)}</select></label>
         ))}
+        <label className="muted">When DMARC fails<select className="input" value={s.dmarcFail} onChange={(e) => setS({ ...s, dmarcFail: e.target.value as DmarcAction })}>
+          {(Object.keys(DMARC) as DmarcAction[]).map((a) => <option key={a} value={a}>{DMARC[a]}</option>)}</select></label>
+        {s.dmarcFail === "policy" && <div className="muted" style={{ fontSize: 11.5 }}>Domains publish a DMARC policy saying what to do with mail that fails: p=reject is refused, p=quarantine goes to Spam, p=none only adds to the score. Mailing lists and forwarders that rewrite messages can fail DMARC; trust them below.</div>}
       </div>
+
+      <TrustedForwarders list={s.trustedArcSealers} onChange={(trustedArcSealers) => setS({ ...s, trustedArcSealers })} />
 
       <div className="row" style={{ justifyContent: "flex-end" }}>
         <button type="button" className="btn" disabled={!dirty} onClick={() => setS(settings)}>Discard changes</button>

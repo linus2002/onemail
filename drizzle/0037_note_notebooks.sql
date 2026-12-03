@@ -1,0 +1,1 @@
+ALTER TABLE "notes" ADD COLUMN "notebook" text DEFAULT 'Notes' NOT NULL;

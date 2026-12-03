@@ -12,7 +12,7 @@ const when = (iso: string) => fmtDate(iso, "dateTimeLong");
 interface Settings {
   password: { minLength: number; requireUpper: boolean; requireLower: boolean; requireNumber: boolean; requireSymbol: boolean; expiryDays: number | null; preventReuse: number };
   mfa: { enforce: "off" | "admins" | "everyone" };
-  sessions: { idleTimeoutMinutes: number | null; maxLifetimeHours: number | null };
+  sessions: { idleTimeoutMinutes: number | null; maxLifetimeHours: number | null; maxPerUser: number | null };
   ipRestriction: { enabled: boolean; allowed: string[] };
 }
 interface Person { userId: string; displayName: string; email: string; role: string; mfa: boolean; mfaRequired: boolean; passwordChangedAt: string; passwordExpired: boolean; mustChangePassword: boolean }
@@ -21,11 +21,14 @@ interface SignIn { id: string; email: string; displayName: string; success: bool
 const EXPIRY: [string, number | null][] = [["Never", null], ["Every 30 days", 30], ["Every 60 days", 60], ["Every 90 days", 90], ["Every 180 days", 180], ["Every year", 365]];
 const REUSE: [string, number][] = [["Allowed", 0], ["Not the last 3 passwords", 3], ["Not the last 5 passwords", 5], ["Not the last 10 passwords", 10]];
 const IDLE: [string, number | null][] = [["Never", null], ["After 15 minutes", 15], ["After 30 minutes", 30], ["After 1 hour", 60], ["After 4 hours", 240], ["After 8 hours", 480], ["After 1 day", 1440]];
+const DEVICES: [string, number | null][] = [["No limit", null], ["1 device", 1], ["2 devices", 2], ["3 devices", 3], ["5 devices", 5], ["10 devices", 10]];
 const LIFE: [string, number | null][] = [["No limit (30 days)", null], ["8 hours", 8], ["12 hours", 12], ["1 day", 24], ["7 days", 168]];
 const MFA: Record<Settings["mfa"]["enforce"], string> = { off: "Not required (people can turn it on themselves)", admins: "Required for administrators", everyone: "Required for everyone" };
 const ROLE: Record<string, string> = { super_admin: "Super admin", admin: "Admin", user: "User" };
 const REASON: Record<string, string> = {
   bad_credentials: "Wrong password", bad_totp: "Wrong verification code", ip_blocked: "Blocked network",
+  bad_passkey: "Passkey not accepted", bad_recovery_code: "Wrong or used recovery code", mfa_totp: "Two-factor: authenticator app", mfa_passkey: "Two-factor: passkey",
+  mfa_recovery_code: "Two-factor: recovery code", app_password_required: "Mail app refused: app password needed", password_reset: "Password reset",
   status_suspended: "Account suspended", status_deleted: "Account deleted", password_ok_mfa_pending: "Password accepted, code requested",
   sso: "Single sign-on", sso_mfa_pending: "Single sign-on, code requested", sso_required: "Password refused: single sign-on required",
   sso_invalid_response: "Single sign-on: response rejected", sso_no_binding: "Single sign-on: expired or other browser", sso_foreign_domain: "Single sign-on: address not on our domains",
@@ -96,7 +99,7 @@ export function SecuritySection() {
           <label className="muted">Two-factor authentication is<select className="input" value={s.mfa.enforce} onChange={(e) => setS({ ...s, mfa: { enforce: e.target.value as Settings["mfa"]["enforce"] } })}>
             {(Object.keys(MFA) as Settings["mfa"]["enforce"][]).map((k) => <option key={k} value={k}>{MFA[k]}</option>)}</select></label>
           <div className="muted" style={{ fontSize: 11.5 }}>
-            When it is required, people without it are walked through setting up an authenticator app and cannot turn it off.
+            When it is required, people without it are walked through adding a passkey or an authenticator app, and cannot remove their last method. Someone who loses every method can be reset under Users → Manage → Reset two-factor.
             {needMfa > 0 && ` ${needMfa} ${needMfa === 1 ? "person still needs" : "people still need"} to set it up under the saved policy.`}
           </div>
         </div>
@@ -106,8 +109,9 @@ export function SecuritySection() {
           <div className="row" style={{ flexWrap: "wrap", alignItems: "flex-end" }}>
             <label className="muted">Sign out when inactive<Select value={s.sessions.idleTimeoutMinutes} options={IDLE} onChange={(v) => setS({ ...s, sessions: { ...s.sessions, idleTimeoutMinutes: v } })} /></label>
             <label className="muted">Longest time signed in<Select value={s.sessions.maxLifetimeHours} options={LIFE} onChange={(v) => setS({ ...s, sessions: { ...s.sessions, maxLifetimeHours: v } })} /></label>
+            <label className="muted">Devices per person at once<Select value={s.sessions.maxPerUser} options={DEVICES} onChange={(v) => setS({ ...s, sessions: { ...s.sessions, maxPerUser: v } })} /></label>
           </div>
-          <div className="muted" style={{ fontSize: 11.5 }}>Inactivity is measured to within about 5 minutes. Shortening these limits also ends existing sessions that are already past them.</div>
+          <div className="muted" style={{ fontSize: 11.5 }}>Inactivity is measured to within about 5 minutes. Shortening these limits also ends existing sessions that are already past them. With a device limit, signing in on one more device signs out the one used least recently (mail apps using app passwords don&apos;t count).</div>
         </div>
 
         <div className="admin-card">
@@ -144,7 +148,32 @@ export function SecuritySection() {
         </tbody>
       </table>
       <SignInActivity />
+      <VirusDetections />
     </div>
+  );
+}
+
+const SOURCE: Record<string, string> = { inbound: "Incoming mail (refused)", import: "Imported mail (blocked)", upload: "Upload in the web app (blocked)", mail_app: "Sent from a mail app (blocked)" };
+function VirusDetections() {
+  const [rows, setRows] = useState<{ id: string; source: string; signature: string; filename: string | null; sender: string | null; subject: string | null; createdAt: string; mailbox: string | null }[] | null>(null);
+  useEffect(() => { void api<NonNullable<typeof rows>>("admin/security/virus-detections").then(setRows, () => setRows([])); }, []);
+  return (
+    <>
+      <h3 style={{ marginTop: 24 }}>Virus detections</h3>
+      {!rows ? <div className="empty">Loading…</div> : rows.length === 0 ? <div className="muted">No viruses found. (Scanning runs when the ClamAV scanner is configured.)</div> : (
+        <table className="table" style={{ fontSize: 12 }}>
+          <thead><tr><th>When</th><th>Where</th><th>Virus</th><th>File</th><th>Mailbox</th><th>Sender / subject</th></tr></thead>
+          <tbody>
+            {rows.map((r) => (
+              <tr key={r.id}>
+                <td style={{ whiteSpace: "nowrap" }}>{fmtDate(r.createdAt)}</td><td>{SOURCE[r.source] ?? r.source}</td><td><code>{r.signature}</code></td>
+                <td>{r.filename ?? ""}</td><td>{r.mailbox ?? ""}</td><td className="muted">{[r.sender, r.subject].filter(Boolean).join(" · ")}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+    </>
   );
 }
 

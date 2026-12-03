@@ -76,6 +76,23 @@ export async function createOrganizationWithOwner(input: {
   });
 }
 
+/**
+ * Templates and its subfolders (template categories). Given a mailbox's folder rows,
+ * returns the ids of every folder whose ancestor chain reaches the Templates folder.
+ */
+export function templateFolderIds(folders: { id: string; parentId: string | null; kind: string }[]): Set<string> {
+  const byId = new Map(folders.map((f) => [f.id, f]));
+  const out = new Set<string>();
+  for (const f of folders) {
+    let cur: typeof f | undefined = f;
+    for (let depth = 0; cur && depth < 50; depth++) {
+      if (cur.kind === "templates") { out.add(f.id); break; }
+      cur = cur.parentId ? byId.get(cur.parentId) : undefined;
+    }
+  }
+  return out;
+}
+
 export async function folderByKind(tx: DBOrTx, mailboxId: string, kind: (typeof schema.folderKind.enumValues)[number]) {
   const f = await tx.query.folders.findFirst({ where: and(eq(schema.folders.mailboxId, mailboxId), eq(schema.folders.kind, kind)) });
   if (!f) throw new AppError("internal", `Mailbox is missing system folder ${kind}`);

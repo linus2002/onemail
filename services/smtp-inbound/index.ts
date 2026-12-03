@@ -59,7 +59,7 @@ const server = new SMTPServer({
         (results) => {
           const rejected = results.filter((r) => r.status === "rejected");
           if (rejected.length === results.length && results.length > 0) {
-            const reason = (rejected[0]!.reason ?? "550 5.7.1 Message rejected by recipient policy").replace(/^d{3}s+/, "");
+            const reason = (rejected[0]!.reason ?? "550 5.7.1 Message rejected by recipient policy").replace(/^\d{3}\s+/, "");
             return cb(Object.assign(new Error(reason), { responseCode: rejected[0]!.reason?.startsWith("552") ? 552 : 550 }));
           }
           if (results.every((r) => r.status === "over_quota")) return cb(Object.assign(new Error("4.2.2 Mailbox full"), { responseCode: 452 }));

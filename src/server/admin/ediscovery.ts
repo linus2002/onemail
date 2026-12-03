@@ -211,7 +211,24 @@ export async function runSearch(ctx: AdminCtx, caseId: string, searchId: string,
     await getDb().update(S).set({ lastRunAt: new Date(), lastCount: total.count }).where(eq(S.id, s.id));
     await audit({ orgId: ctx.orgId, actorUserId: ctx.userId, action: "admin.ediscovery.search_run", targetType: "ediscovery_case", targetId: c.id, meta: { name: c.name, search: s.name, query: s.query, matches: total.count } });
   }
-  return { ...page, total };
+  const review = page.items.length ? await getDb().select({ messageId: schema.ediscoveryReview.messageId, tag: schema.ediscoveryReview.tag }).from(schema.ediscoveryReview)
+    .where(and(eq(schema.ediscoveryReview.caseId, c.id), inArray(schema.ediscoveryReview.messageId, page.items.map((i) => i.id)))) : [];
+  const tagOf = new Map(review.map((r) => [r.messageId, r.tag]));
+  return { ...page, items: page.items.map((i) => ({ ...i, reviewTag: tagOf.get(i.id) ?? null })), total };
+}
+
+export const REVIEW_TAGS = ["relevant", "not_relevant", "privileged", "follow_up"] as const;
+
+/** Tag a message within a case (or clear the tag). The case must be open and the message the organization's. */
+export async function setReviewTag(ctx: AdminCtx, caseId: string, messageId: string, tag: (typeof REVIEW_TAGS)[number] | null) {
+  const c = await orgCase(ctx, caseId, true);
+  const owned = await baseSelect().where(and(eq(msg.id, messageId), eq(schema.mailboxes.orgId, ctx.orgId))).limit(1);
+  if (!owned.length) throw notFound("Message");
+  const db = getDb();
+  if (tag) await db.insert(schema.ediscoveryReview).values({ caseId: c.id, messageId, tag, taggedBy: ctx.userId }).onConflictDoUpdate({ target: [schema.ediscoveryReview.caseId, schema.ediscoveryReview.messageId], set: { tag, taggedBy: ctx.userId, updatedAt: new Date() } });
+  else await db.delete(schema.ediscoveryReview).where(and(eq(schema.ediscoveryReview.caseId, c.id), eq(schema.ediscoveryReview.messageId, messageId)));
+  await audit({ orgId: ctx.orgId, actorUserId: ctx.userId, action: "admin.ediscovery.review_tag", targetType: "ediscovery_case", targetId: c.id, meta: { messageId, tag } });
+  return { ok: true };
 }
 
 // ================================================================ content access (audited)
@@ -354,6 +371,25 @@ const download = (data: Buffer, filename: string, type: string, inline = false) 
 export function registerEdiscoveryRoutes(route: RouteRegistrar) {
   const c = (userId: string) => discoveryContext(userId);
   route("GET", "admin/ediscovery/cases", async ({ user }) => listCases(await c(user.userId)));
+  // Preserved copies of deleted mail (when Retention → "Keep copies of deleted mail" is on).
+  route("GET", "admin/ediscovery/preserved", async ({ user, query }) => {
+    const ctx = await c(user.userId);
+    const P = schema.preservedMessages;
+    const q = query.get("q")?.trim();
+    const like = q ? `%${q.replace(/[\\%_]/g, (ch) => "\\" + ch)}%` : null;
+    return getDb().select({ id: P.id, mailbox: P.mailboxAddress, subject: P.subject, from: P.fromAddress, receivedAt: P.receivedAt, deletedAt: P.deletedAt, expiresAt: P.expiresAt, sizeBytes: P.sizeBytes })
+      .from(P).where(and(eq(P.orgId, ctx.orgId), like ? sql`(${P.subject} ilike ${like} or ${P.fromAddress} ilike ${like} or ${P.mailboxAddress} ilike ${like})` : undefined))
+      .orderBy(desc(P.deletedAt)).limit(500);
+  });
+  route("GET", "admin/ediscovery/preserved/:id/eml", async ({ user, params }) => {
+    const ctx = await c(user.userId);
+    const row = await getDb().query.preservedMessages.findFirst({ where: and(eq(schema.preservedMessages.id, uuid.parse(params.id)), eq(schema.preservedMessages.orgId, ctx.orgId)) });
+    if (!row) throw notFound("Preserved message");
+    await audit({ orgId: ctx.orgId, actorUserId: ctx.userId, action: "admin.ediscovery.preserved_download", targetType: "preserved_message", targetId: row.id, meta: { mailbox: row.mailboxAddress, subject: row.subject } });
+    return new NextResponse(new Uint8Array(await blobStore().get(row.rawBlobKey)), { headers: {
+      "Content-Type": "message/rfc822", "Content-Disposition": `attachment; filename="preserved-${row.id}.eml"`, "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff",
+    } });
+  }, { raw: true });
   route("POST", "admin/ediscovery/cases", async ({ user, body }) => createCase(await c(user.userId), body));
   route("GET", "admin/ediscovery/cases/:id", async ({ user, params }) => getCase(await c(user.userId), uuid.parse(params.id)));
   route("PATCH", "admin/ediscovery/cases/:id", async ({ user, params, body }) => { await updateCase(await c(user.userId), uuid.parse(params.id), body); return { ok: true }; });
@@ -363,6 +399,8 @@ export function registerEdiscoveryRoutes(route: RouteRegistrar) {
   route("POST", "admin/ediscovery/cases/:id/searches", async ({ user, params, body }) => createSearch(await c(user.userId), uuid.parse(params.id), body));
   route("PATCH", "admin/ediscovery/cases/:id/searches/:sid", async ({ user, params, body }) => { await updateSearch(await c(user.userId), uuid.parse(params.id), uuid.parse(params.sid), body); return { ok: true }; });
   route("DELETE", "admin/ediscovery/cases/:id/searches/:sid", async ({ user, params }) => { await deleteSearch(await c(user.userId), uuid.parse(params.id), uuid.parse(params.sid)); return { ok: true }; });
+  route("PUT", "admin/ediscovery/cases/:id/review/:messageId", async ({ user, params, body }) =>
+    setReviewTag(await c(user.userId), uuid.parse(params.id), uuid.parse(params.messageId), z.object({ tag: z.enum(REVIEW_TAGS).nullable() }).parse(body).tag));
   route("GET", "admin/ediscovery/cases/:id/searches/:sid/results", async ({ user, params, query }) => runSearch(await c(user.userId), uuid.parse(params.id), uuid.parse(params.sid), query.get("cursor")));
   route("POST", "admin/ediscovery/cases/:id/searches/:sid/export", async ({ user, params }) => createExport(await c(user.userId), uuid.parse(params.id), uuid.parse(params.sid)));
 

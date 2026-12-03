@@ -32,3 +32,12 @@ export async function drainJobs(maxRounds = 20) {
     }
   }
 }
+
+/**
+ * Marks every domain verified. Unverified domains only receive locally from their own
+ * organization, so tests that send between organizations verify theirs, as a real setup would.
+ */
+export async function verifyDomains() {
+  const { getPool } = await import("@/server/db");
+  await getPool().query("update domains set verified_at = now() where verified_at is null");
+}

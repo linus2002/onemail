@@ -1,0 +1,1 @@
+CREATE UNIQUE INDEX "saved_searches_unique_name" ON "saved_searches" USING btree ("mailbox_id",lower("name"));

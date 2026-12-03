@@ -1,6 +1,6 @@
 "use client";
-import { useCallback, useEffect, useState } from "react";
-import { Bookmark, BookmarkPlus, ExternalLink, FolderPlus, Globe, Pencil, Search, Star, Trash2 } from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { Bookmark, BookmarkPlus, Download, ExternalLink, FolderPlus, Globe, Pencil, Search, Star, Trash2, Upload } from "lucide-react";
 import { api, ApiError } from "../api";
 import { Modal, useToast } from "../mail/ui";
 
@@ -18,8 +18,25 @@ export function BookmarksApp() {
   const load = useCallback(() => api<Bm[]>(`bookmarks${q ? `?q=${encodeURIComponent(q)}` : ""}`).then(setAll, (e: Error) => toast({ text: e.message })), [q, toast]);
   useEffect(() => { const t = setTimeout(() => void load(), 200); return () => clearTimeout(t); }, [load]);
 
-  const collections = [...new Set(["Unsorted", ...all.map((b) => b.collection), ...extra])].sort();
-  const shown = all.filter((b) => filter.kind === "all" || (filter.kind === "favorite" ? b.favorite : b.collection === filter.name));
+  // Collections are paths ("Work/Clients"); every parent shows in the tree too.
+  const withParents = (c: string) => c.split("/").map((_, i, parts) => parts.slice(0, i + 1).join("/"));
+  const collections = [...new Set(["Unsorted", ...all.flatMap((b) => withParents(b.collection)), ...extra.flatMap(withParents)])].sort((a, b) => a.localeCompare(b));
+  const inside = (b: Bm, c: string) => b.collection === c || b.collection.startsWith(`${c}/`);
+  const shown = all.filter((b) => filter.kind === "all" || (filter.kind === "favorite" ? b.favorite : inside(b, filter.name)));
+  const fileRef = useRef<HTMLInputElement>(null);
+  const importFile = async (f: File) => {
+    try {
+      const r = await api<{ imported: number; skipped: number }>("bookmarks/import", { body: { html: await f.text() } });
+      toast({ text: `Imported ${r.imported} bookmarks${r.skipped ? ` (${r.skipped} already here or skipped)` : ""}` });
+      await load();
+    } catch (e) { toast({ text: e instanceof ApiError ? e.message : String(e) }); }
+  };
+  const renameCollection = async (from: string) => {
+    const to = prompt(`Rename or move "${from}" (use / for nesting, e.g. Work/Clients)`, from)?.trim();
+    if (!to || to === from) return;
+    try { await api("bookmarks/collections/rename", { body: { from, to } }); setExtra((x) => x.map((c) => (c === from || c.startsWith(`${from}/`) ? to + c.slice(from.length) : c))); setFilter({ kind: "collection", name: to }); await load(); }
+    catch (e) { toast({ text: e instanceof ApiError ? e.message : String(e) }); }
+  };
   const nav = (f: Filter, label: string, n: number) => (
     <button key={label} className={`navitem${JSON.stringify(f) === JSON.stringify(filter) ? " active" : ""}`} onClick={() => setFilter(f)}><span>{label}</span>{n > 0 && <span className="count">{n}</span>}</button>
   );
@@ -42,12 +59,31 @@ export function BookmarksApp() {
         <div className="section-title">Bookmarks</div>
         {nav({ kind: "all" }, "All bookmarks", all.length)}
         {nav({ kind: "favorite" }, "Favourites", all.filter((b) => b.favorite).length)}
-        <div className="section-title">Collections<button className="icon-btn sm" title="New collection" onClick={() => { const n = prompt("Collection name")?.trim(); if (n) { setExtra((x) => [...x, n.slice(0, 60)]); setFilter({ kind: "collection", name: n.slice(0, 60) }); } }}><FolderPlus size={16} strokeWidth={1.6} /></button></div>
-        {collections.map((c) => nav({ kind: "collection", name: c }, c, all.filter((b) => b.collection === c).length))}
+        <div className="section-title">Collections<button className="icon-btn sm" title={filter.kind === "collection" ? `New collection inside ${filter.name}` : "New collection"} onClick={() => {
+          const parent = filter.kind === "collection" && filter.name !== "Unsorted" ? `${filter.name}/` : "";
+          const n = prompt(parent ? `New collection inside "${parent.slice(0, -1)}"` : "Collection name")?.trim().replace(/\//g, "-").slice(0, 60);
+          if (n) { setExtra((x) => [...x, parent + n]); setFilter({ kind: "collection", name: parent + n }); }
+        }}><FolderPlus size={16} strokeWidth={1.6} /></button></div>
+        {collections.map((c) => {
+          const depth = c.split("/").length - 1;
+          const label = c.split("/").pop()!;
+          const active = filter.kind === "collection" && filter.name === c;
+          return (
+            <button key={c} className={`navitem${active ? " active" : ""}`} style={{ paddingLeft: 22 + depth * 14 }} title={c} onClick={() => setFilter({ kind: "collection", name: c })}
+              onDoubleClick={() => { if (c !== "Unsorted") void renameCollection(c); }}>
+              <span>{label}</span>{all.filter((b) => inside(b, c)).length > 0 && <span className="count">{all.filter((b) => inside(b, c)).length}</span>}
+            </button>
+          );
+        })}
+        <div className="section-title">Tools</div>
+        <button className="navitem" onClick={() => fileRef.current?.click()}><Upload {...I} />Import from a browser</button>
+        <button className="navitem" onClick={() => { window.location.href = "/api/bookmarks/export"; }}><Download {...I} />Export (bookmarks.html)</button>
+        <input ref={fileRef} type="file" accept=".html,.htm,text/html" hidden onChange={(e) => { const f = e.target.files?.[0]; if (f) void importFile(f); e.target.value = ""; }} />
       </aside>
       <div className="app-main">
         <div className="app-toolbar">
-          <h2>{filter.kind === "all" ? "All bookmarks" : filter.kind === "favorite" ? "Favourites" : filter.name}</h2>
+          <h2>{filter.kind === "all" ? "All bookmarks" : filter.kind === "favorite" ? "Favourites" : filter.name.split("/").join(" › ")}</h2>
+          {filter.kind === "collection" && filter.name !== "Unsorted" && <button className="btn btn-ghost" onClick={() => void renameCollection(filter.name)}><Pencil {...I} />Rename or move</button>}
           <div className="search" style={{ marginLeft: "auto", width: 320 }}><Search size={16} strokeWidth={1.6} /><input placeholder="Search bookmarks" value={q} onChange={(e) => setQ(e.target.value)} /></div>
         </div>
         <div className="app-body">

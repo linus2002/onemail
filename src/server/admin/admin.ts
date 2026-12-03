@@ -4,8 +4,6 @@
  * (built-in super_admin / admin, or a custom admin role);
  * every mutation is written to the audit log.
  */
-import { generateKeyPairSync } from "node:crypto";
-import { resolveMx, resolveTxt } from "node:dns/promises";
 import { NextResponse } from "next/server";
 import { and, desc, eq, gt, inArray, isNull, lt, sql } from "drizzle-orm";
 import { z } from "zod";
@@ -13,7 +11,7 @@ import { getDb, schema } from "../db";
 import { AppError, notFound } from "../platform/errors";
 import { audit } from "../platform/audit";
 import { env } from "../env";
-import { encryptSecret, hashPassword, hashToken, randomToken } from "../security/crypto";
+import { hashPassword, hashToken, randomToken } from "../security/crypto";
 import { passwordSchema, createSession } from "../auth/service";
 import { createMailbox } from "../org/provisioning";
 import { composeMime, sendSystemMessage } from "../mail/system-send";
@@ -21,6 +19,9 @@ import { primaryMailbox } from "../apps/calendar-service";
 import { clientInfo, setSessionCookie } from "../api/http";
 import type { RouteRegistrar } from "../api/router";
 import { registerAliasAndGroupRoutes } from "./groups";
+import { registerDomainRoutingRoutes } from "./domain-routing";
+import { auditSettings, exportAudit, setAuditSettings } from "./audit-log";
+import { publicBranding, setAnnouncement, setLogo } from "./branding";
 import { registerPolicyRoutes } from "./policies";
 import { registerSecurityRoutes } from "./security";
 import { registerReportRoutes } from "./reports";
@@ -33,6 +34,7 @@ import { adminResetLink, adoptInvitationEmail } from "../auth/recovery";
 import { accessFor, assertAllowed, assertCustomRoleTarget, registerRoleRoutes, ruleFor } from "./roles";
 import { previewImport, runImport } from "./user-import";
 import { exportUsers } from "./user-export";
+import { cancelDkimRotation, dkimState, generateDkim, recordsFor, verifyDomain } from "./domain-dns";
 import { registerDirectoryRoutes } from "../directory/routes";
 import { registerSsoRoutes } from "../sso/routes";
 
@@ -65,6 +67,12 @@ export async function assertAddressFree(address: string) {
     ?? (await db.query.mailGroups.findFirst({ where: eq(schema.mailGroups.address, address) }))
     ?? (await db.query.authTokens.findFirst({ where: and(eq(schema.authTokens.kind, "org_invite"), eq(schema.authTokens.email, address), isNull(schema.authTokens.usedAt), gt(schema.authTokens.expiresAt, new Date())) }));
   if (taken) throw new AppError("conflict", `${address} is already in use or has a pending invitation`);
+  // name@alias-domain is name@target: an alias domain can't hold addresses of its own.
+  const domain = await db.query.domains.findFirst({ where: eq(schema.domains.name, address.slice(address.lastIndexOf("@") + 1)) });
+  if (domain?.aliasOfDomainId) {
+    const target = await db.query.domains.findFirst({ where: eq(schema.domains.id, domain.aliasOfDomainId) });
+    throw new AppError("invalid_input", `${domain.name} is an alias of ${target?.name ?? "another domain"}. Add the address on ${target?.name ?? "that domain"} instead.`);
+  }
 }
 
 // ================================================================ invitations
@@ -187,51 +195,9 @@ export async function deleteUser(ctx: AdminCtx, targetId: string) {
 }
 
 // ================================================================ domains
-export type TxtResolver = (name: string) => Promise<string[][]>;
-export type MxResolver = (name: string) => Promise<{ exchange: string; priority: number }[]>;
-
-function recordsFor(d: typeof schema.domains.$inferSelect) {
-  const host = env().SMTP_HOSTNAME;
-  return [
-    { purpose: "Ownership verification", type: "TXT", name: d.name, value: d.verificationToken },
-    { purpose: "Receive mail", type: "MX", name: d.name, value: `10 ${host}` },
-    { purpose: "Sender policy (SPF)", type: "TXT", name: d.name, value: `v=spf1 mx a:${host} -all` },
-    ...(d.dkimPublicKey ? [{ purpose: "Signing key (DKIM)", type: "TXT", name: `${d.dkimSelector}._domainkey.${d.name}`, value: `v=DKIM1; k=rsa; p=${d.dkimPublicKey}` }] : []),
-    { purpose: "Reporting policy (DMARC)", type: "TXT", name: `_dmarc.${d.name}`, value: `v=DMARC1; p=quarantine; rua=mailto:postmaster@${d.name}` },
-  ];
-}
-
-export async function verifyDomain(ctx: AdminCtx, domainId: string, resolvers: { txt: TxtResolver; mx: MxResolver } = { txt: resolveTxt, mx: resolveMx }) {
-  const db = getDb();
-  const d = await db.query.domains.findFirst({ where: and(eq(schema.domains.id, domainId), eq(schema.domains.orgId, ctx.orgId)) });
-  if (!d) throw notFound("Domain");
-  const txt = async (n: string) => (await resolvers.txt(n).catch(() => [] as string[][])).map((parts) => parts.join(""));
-  const [root, dkim, dmarc, mx] = await Promise.all([txt(d.name), txt(`${d.dkimSelector}._domainkey.${d.name}`), txt(`_dmarc.${d.name}`), resolvers.mx(d.name).catch(() => [])]);
-  const host = env().SMTP_HOSTNAME.toLowerCase();
-  const check = {
-    ownership: root.includes(d.verificationToken),
-    mx: mx.some((r) => r.exchange.toLowerCase().replace(/\.$/, "") === host),
-    spf: root.some((r) => r.startsWith("v=spf1")),
-    dkim: Boolean(d.dkimPublicKey) && dkim.some((r) => r.replace(/\s+/g, "").includes(`p=${d.dkimPublicKey}`)),
-    dmarc: dmarc.some((r) => r.startsWith("v=DMARC1")),
-    checkedAt: new Date().toISOString(),
-  };
-  await db.update(schema.domains).set({ lastDnsCheck: check, ...(check.ownership && !d.verifiedAt ? { verifiedAt: new Date() } : {}) }).where(eq(schema.domains.id, d.id));
-  await audit({ orgId: ctx.orgId, actorUserId: ctx.userId, action: "admin.domain.verify", targetType: "domain", targetId: d.id, meta: check });
-  return check;
-}
-
-export async function generateDkim(ctx: AdminCtx, domainId: string) {
-  const db = getDb();
-  const d = await db.query.domains.findFirst({ where: and(eq(schema.domains.id, domainId), eq(schema.domains.orgId, ctx.orgId)) });
-  if (!d) throw notFound("Domain");
-  const { publicKey, privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048, publicKeyEncoding: { type: "spki", format: "der" }, privateKeyEncoding: { type: "pkcs8", format: "pem" } });
-  // Rotating keys uses a new selector so the old DNS record can stay until mail in flight is verified.
-  const selector = d.dkimPublicKey ? `rm${Date.now().toString(36)}` : d.dkimSelector;
-  await db.update(schema.domains).set({ dkimSelector: selector, dkimPublicKey: publicKey.toString("base64"), dkimPrivateKeyEnc: encryptSecret(privateKey) }).where(eq(schema.domains.id, d.id));
-  await audit({ orgId: ctx.orgId, actorUserId: ctx.userId, action: "admin.domain.dkim_generate", targetType: "domain", targetId: d.id, meta: { selector } });
-  return { selector };
-}
+// DNS records, checks and DKIM keys: ./domain-dns.ts
+export { verifyDomain, generateDkim } from "./domain-dns";
+export type { TxtResolver, MxResolver } from "./domain-dns";
 
 // ================================================================ routes
 export function registerAdminRoutes(baseRoute: RouteRegistrar) {
@@ -259,7 +225,7 @@ export function registerAdminRoutes(baseRoute: RouteRegistrar) {
     return {
       org, role: ctx.role,
       users: { active: count((m) => m.status === "active"), suspended: count((m) => m.status === "suspended"), admins: count((m) => m.status === "active" && m.role !== "user"), invited: pending[0]?.n ?? 0 },
-      storage: storage[0], domains: domains.map((d) => ({ id: d.id, name: d.name, verified: Boolean(d.verifiedAt), dkim: Boolean(d.dkimPublicKey), isPrimary: d.isPrimary })),
+      storage: storage[0], domains: domains.map((d) => ({ id: d.id, name: d.name, verified: Boolean(d.verifiedAt), dkim: dkimState(d).status, isPrimary: d.isPrimary })),
       recent: ctx.permissions.has("audit") ? recent.map((r) => ({ ...r.log, actor: r.actor })) : [],
       access: { full: ctx.full, permissions: [...ctx.permissions], roleName: ctx.full ? null : ctx.customRoleName },
     };
@@ -272,6 +238,16 @@ export function registerAdminRoutes(baseRoute: RouteRegistrar) {
     await audit({ orgId: ctx.orgId, actorUserId: ctx.userId, action: "admin.org.update", meta: v });
     return { ok: true };
   });
+
+  route("PUT", "admin/org/logo", async ({ user, req }) => {
+    const ctx = await adminContext(user.userId);
+    const file = (await req.formData()).get("file");
+    if (!(file instanceof File)) throw new AppError("invalid_input", "No file uploaded");
+    return setLogo(ctx, Buffer.from(await file.arrayBuffer()));
+  });
+  route("DELETE", "admin/org/logo", async ({ user }) => setLogo(await adminContext(user.userId), null));
+  route("PUT", "admin/org/announcement", async ({ user, body }) => setAnnouncement(await adminContext(user.userId), (body as { announcement?: unknown } | null)?.announcement ?? null));
+  route("GET", "admin/org/branding", async ({ user }) => publicBranding((await adminContext(user.userId)).orgId));
 
   route("GET", "admin/users", async ({ user }) => {
     const ctx = await adminContext(user.userId);
@@ -309,6 +285,11 @@ export function registerAdminRoutes(baseRoute: RouteRegistrar) {
     await memberOf(ctx, id);
     await db().update(schema.sessions).set({ revokedAt: new Date() }).where(and(eq(schema.sessions.userId, id), isNull(schema.sessions.revokedAt)));
     await audit({ orgId: ctx.orgId, actorUserId: ctx.userId, action: "admin.user.sign_out", targetType: "user", targetId: id });
+    return { ok: true };
+  });
+  route("POST", "admin/users/:id/reset-mfa", async ({ user, params }) => {
+    const { adminResetMfa } = await import("../auth/mfa");
+    await adminResetMfa(await adminContext(user.userId), uuid.parse(params.id));
     return { ok: true };
   });
   route("DELETE", "admin/users/:id", async ({ user, params }) => {
@@ -361,8 +342,15 @@ export function registerAdminRoutes(baseRoute: RouteRegistrar) {
     const ctx = await adminContext(user.userId);
     const rows = await db().select().from(schema.domains).where(eq(schema.domains.orgId, ctx.orgId)).orderBy(desc(schema.domains.isPrimary), schema.domains.name);
     const counts = await db().select({ domainId: schema.mailboxes.domainId, n: sql<number>`count(*)::int` }).from(schema.mailboxes).where(eq(schema.mailboxes.orgId, ctx.orgId)).groupBy(schema.mailboxes.domainId);
+    const catchAllIds = rows.map((d) => d.catchAllMailboxId).filter((x): x is string => Boolean(x));
+    const catchAll = catchAllIds.length ? await db().select({ id: schema.mailboxes.id, address: schema.mailboxes.address, disabledAt: schema.mailboxes.disabledAt }).from(schema.mailboxes).where(inArray(schema.mailboxes.id, catchAllIds)) : [];
+    const catchAllOf = (id: string) => { const m = catchAll.find((x) => x.id === id); return { mailboxId: id, address: m?.address ?? "", disabled: Boolean(m?.disabledAt) }; };
     return rows.map((d) => ({
-      id: d.id, name: d.name, isPrimary: d.isPrimary, verifiedAt: d.verifiedAt, dkimSelector: d.dkimSelector, hasDkim: Boolean(d.dkimPublicKey),
+      id: d.id, name: d.name, isPrimary: d.isPrimary, verifiedAt: d.verifiedAt, dkim: dkimState(d),
+      aliasOf: d.aliasOfDomainId ? { id: d.aliasOfDomainId, name: rows.find((t) => t.id === d.aliasOfDomainId)?.name ?? "" } : null,
+      aliases: rows.filter((a) => a.aliasOfDomainId === d.id).map((a) => a.name),
+      catchAll: d.catchAllMailboxId ? catchAllOf(d.catchAllMailboxId) : null,
+      disclaimer: d.disclaimer ?? null,
       lastDnsCheck: d.lastDnsCheck, mailboxes: counts.find((c) => c.domainId === d.id)?.n ?? 0, records: recordsFor(d),
     }));
   });
@@ -376,12 +364,14 @@ export function registerAdminRoutes(baseRoute: RouteRegistrar) {
   });
   route("POST", "admin/domains/:id/verify", async ({ user, params }) => verifyDomain(await adminContext(user.userId), uuid.parse(params.id)));
   route("POST", "admin/domains/:id/dkim", async ({ user, params }) => generateDkim(await adminContext(user.userId), uuid.parse(params.id)));
+  route("DELETE", "admin/domains/:id/dkim/next", async ({ user, params }) => { await cancelDkimRotation(await adminContext(user.userId), uuid.parse(params.id)); return { ok: true }; });
   route("POST", "admin/domains/:id/primary", async ({ user, params }) => {
     const ctx = await adminContext(user.userId);
     const id = uuid.parse(params.id);
     const d = await db().query.domains.findFirst({ where: and(eq(schema.domains.id, id), eq(schema.domains.orgId, ctx.orgId)) });
     if (!d) throw notFound("Domain");
     if (!d.verifiedAt) throw new AppError("invalid_input", "Verify the domain before making it primary");
+    if (d.aliasOfDomainId) throw new AppError("invalid_input", "An alias domain can't be primary. Remove the alias first.");
     await db().transaction(async (tx) => {
       await tx.update(schema.domains).set({ isPrimary: false }).where(eq(schema.domains.orgId, ctx.orgId));
       await tx.update(schema.domains).set({ isPrimary: true }).where(eq(schema.domains.id, id));
@@ -394,6 +384,8 @@ export function registerAdminRoutes(baseRoute: RouteRegistrar) {
     const d = await db().query.domains.findFirst({ where: and(eq(schema.domains.id, uuid.parse(params.id)), eq(schema.domains.orgId, ctx.orgId)) });
     if (!d) throw notFound("Domain");
     if (d.isPrimary) throw new AppError("invalid_input", "The primary domain cannot be removed");
+    const aliased = await db().select({ name: schema.domains.name }).from(schema.domains).where(eq(schema.domains.aliasOfDomainId, d.id));
+    if (aliased.length) throw new AppError("invalid_input", `Remove the domain aliases that point here first: ${aliased.map((a) => a.name).join(", ")}`);
     if (await db().query.mailboxes.findFirst({ where: eq(schema.mailboxes.domainId, d.id) })) throw new AppError("invalid_input", "Remove or move the mailboxes on this domain first");
     if (await db().query.mailGroups.findFirst({ where: eq(schema.mailGroups.domainId, d.id) })) throw new AppError("invalid_input", "Delete the groups on this domain first");
     if ((await db().execute(sql`select 1 from mailbox_aliases a join mailboxes b on b.id = a.mailbox_id where b.org_id = ${ctx.orgId} and a.address like ${"%@" + d.name}`)).rows.length) throw new AppError("invalid_input", "Remove the aliases on this domain first");
@@ -403,6 +395,7 @@ export function registerAdminRoutes(baseRoute: RouteRegistrar) {
   });
 
   registerAliasAndGroupRoutes(route);
+  registerDomainRoutingRoutes(route);
   registerRoleRoutes(route, adminContext);
   registerDirectoryRoutes(route);
   registerSsoRoutes(route);
@@ -424,6 +417,17 @@ export function registerAdminRoutes(baseRoute: RouteRegistrar) {
   registerSharedRoutes(route);
   registerEdiscoveryRoutes(route);
 
+  route("GET", "admin/audit/export", async ({ user, query }) => {
+    const ctx = await adminContext(user.userId);
+    const d = (k: string) => { const v = query.get(k); return v && !Number.isNaN(Date.parse(v)) ? new Date(v) : null; };
+    const { csv } = await exportAudit(ctx, { action: query.get("action"), from: d("from"), to: d("to") });
+    return new NextResponse(csv, { headers: {
+      "Content-Type": "text/csv; charset=utf-8", "Content-Disposition": `attachment; filename="audit-log-${new Date().toISOString().slice(0, 10)}.csv"`,
+      "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff",
+    } });
+  }, { raw: true });
+  route("GET", "admin/audit/settings", async ({ user }) => { const ctx = await adminContext(user.userId); return { ...(await auditSettings(ctx.orgId)), canChange: ctx.role === "super_admin" }; });
+  route("PUT", "admin/audit/settings", async ({ user, body }) => setAuditSettings(await adminContext(user.userId), body));
   route("GET", "admin/audit", async ({ user, query }) => {
     const ctx = await adminContext(user.userId);
     const before = query.get("before");

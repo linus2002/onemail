@@ -6,6 +6,7 @@ import { Modal, useMenu, useToast } from "../mail/ui";
 import { formatSize } from "../mail/types";
 import { PeoplePicker, toggleIn, usePeople } from "./GroupsAliases";
 import { fmt as fmtDate, num } from "../time";
+import { readSpreadsheet } from "../spreadsheet";
 
 const I = { size: 16, strokeWidth: 1.6 } as const;
 const errText = (e: unknown) => (e instanceof ApiError ? e.message : String(e));
@@ -256,8 +257,8 @@ function AddAccountsModal({ migrationId, people, onTest, onClose, onAdded }: { m
         <div style={{ display: "grid", gap: 10 }}>
           <div className="muted">One account per line: <code>email here, username on old server, password</code></div>
           <textarea className="input" rows={8} value={csv} onChange={(e) => setCsv(e.target.value)} placeholder={"ann@yourcompany.com, ann@oldmail.com, app-password\nben@yourcompany.com, ben@oldmail.com, app-password"} style={{ fontFamily: "monospace", fontSize: 12 }} />
-          <div className="row"><input ref={fileRef} type="file" accept=".csv,text/csv,text/plain" hidden onChange={(e) => { const f = e.target.files?.[0]; if (f) void f.text().then(setCsv); e.target.value = ""; }} />
-            <button className="btn" onClick={() => fileRef.current?.click()}><Upload {...I} />Load a CSV file</button>
+          <div className="row"><input ref={fileRef} type="file" accept=".csv,.xlsx,.txt,text/csv,text/plain,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" hidden onChange={(e) => { const f = e.target.files?.[0]; if (f) void readSpreadsheet(f).then(setCsv, (err: Error) => alert(err.message)); e.target.value = ""; }} />
+            <button className="btn" onClick={() => fileRef.current?.click()}><Upload {...I} />Load a CSV or Excel file</button>
             <span className="muted">{parsed.rows.length} ready</span></div>
           {parsed.problems.length > 0 && <div className="error" style={{ fontSize: 11.5 }}>{parsed.problems.slice(0, 6).map((p) => <div key={p}>{p}</div>)}{parsed.problems.length > 6 && <div>…and {parsed.problems.length - 6} more</div>}</div>}
           {error && <div className="error">{error}</div>}
@@ -272,7 +273,7 @@ function AddAccountsModal({ migrationId, people, onTest, onClose, onAdded }: { m
 interface Case { id: string; name: string; description: string; status: "open" | "closed"; createdAt: string; updatedAt: string; closedAt: string | null; createdByName: string | null; searches: number }
 interface SavedSearch { id: string; name: string; query: string; allMailboxes: boolean; mailboxIds: string[]; includeSpamTrash: boolean; lastRunAt: string | null; lastCount: number | null }
 interface ExportRow { id: string; searchId: string | null; criteria: { name?: string; query?: string }; status: "pending" | "running" | "done" | "failed"; messageCount: number; sizeBytes: number; error: string | null; createdAt: string; finishedAt: string | null; createdByName: string | null }
-interface Hit { id: string; mailboxId: string; address: string; owner: string; folder: string; folderKind: string; subject: string; fromAddress: string | null; fromName: string | null; toList: { name?: string; address: string }[]; snippet: string; receivedAt: string; sizeBytes: number; hasAttachments: boolean }
+interface Hit { id: string; mailboxId: string; address: string; owner: string; folder: string; folderKind: string; subject: string; fromAddress: string | null; fromName: string | null; toList: { name?: string; address: string }[]; snippet: string; receivedAt: string; sizeBytes: number; hasAttachments: boolean; reviewTag?: string | null }
 interface Viewed extends Hit { textBody: string | null; htmlBody: string | null; ccList: { address: string }[]; bccList: { address: string }[]; sentAt: string | null; hasSource: boolean; attachments: { id: string; filename: string; contentType: string; sizeBytes: number; contentId: string | null; isInline: boolean }[] }
 
 export function EdiscoverySection() {
@@ -305,7 +306,36 @@ export function EdiscoverySection() {
           ))}</tbody>
         </table>
       )}
+      <PreservedMail />
       {creating && <CaseModal onClose={() => setCreating(false)} onSaved={(id) => { setCreating(false); if (id) setOpen(id); }} />}
+    </div>
+  );
+}
+
+/** Copies of permanently deleted mail (Retention → Keep copies of deleted mail). */
+function PreservedMail() {
+  const [q, setQ] = useState("");
+  const [rows, setRows] = useState<{ id: string; mailbox: string; subject: string; from: string | null; receivedAt: string; deletedAt: string; expiresAt: string; sizeBytes: number }[] | null>(null);
+  useEffect(() => { const t = setTimeout(() => void api<NonNullable<typeof rows>>(`admin/ediscovery/preserved${q ? `?q=${encodeURIComponent(q)}` : ""}`).then(setRows, () => setRows([])), 250); return () => clearTimeout(t); }, [q]);
+  return (
+    <div className="admin-card" style={{ marginTop: 16 }}>
+      <div className="row" style={{ justifyContent: "space-between", flexWrap: "wrap" }}>
+        <h3 style={{ margin: 0 }}>Preserved mail</h3>
+        <input className="input" style={{ maxWidth: 280 }} placeholder="Subject, sender or mailbox" value={q} onChange={(e) => setQ(e.target.value)} />
+      </div>
+      <div className="muted" style={{ fontSize: 11.5 }}>Copies of mail people deleted for good, kept while Retention → &quot;Keep copies of deleted mail&quot; is on. Every download is recorded in the audit log.</div>
+      {!rows ? <div className="empty">Loading…</div> : rows.length === 0 ? <div className="muted">Nothing preserved{q ? " matches" : " yet"}.</div> : (
+        <table className="table" style={{ fontSize: 12 }}>
+          <thead><tr><th>Mailbox</th><th>Message</th><th>Received</th><th>Deleted</th><th>Kept until</th><th /></tr></thead>
+          <tbody>{rows.map((r) => (
+            <tr key={r.id}>
+              <td>{r.mailbox}</td><td><div>{r.subject || "(no subject)"}</div><div className="muted">{r.from}</div></td>
+              <td className="muted">{fmtDate(r.receivedAt, "dateLong")}</td><td className="muted">{fmtDate(r.deletedAt, "dateLong")}</td><td className="muted">{fmtDate(r.expiresAt, "dateLong")}</td>
+              <td><a className="btn btn-ghost" href={`/api/admin/ediscovery/preserved/${r.id}/eml`}>Download .eml</a></td>
+            </tr>
+          ))}</tbody>
+        </table>
+      )}
     </div>
   );
 }
@@ -459,7 +489,12 @@ function Results({ caseId, search, onRan }: { caseId: string; search: SavedSearc
   const [cursor, setCursor] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [viewing, setViewing] = useState<string | null>(null);
+  const [tagFilter, setTagFilter] = useState<string>("");
   const url = `admin/ediscovery/cases/${caseId}/searches/${search.id}/results`;
+  const setTag = async (id: string, tag: string) => {
+    try { await api(`admin/ediscovery/cases/${caseId}/review/${id}`, { method: "PUT", body: { tag: tag || null } }); setItems((x) => x && x.map((h) => (h.id === id ? { ...h, reviewTag: tag || null } : h))); }
+    catch (e) { toast({ text: errText(e) }); }
+  };
   useEffect(() => {
     void api<{ items: Hit[]; nextCursor: string | null; total: { count: number; bytes: number } }>(url).then((r) => { setItems(r.items); setCursor(r.nextCursor); setTotal(r.total); onRan(); }, (e) => { setItems([]); toast({ text: errText(e) }); });
     // onRan refreshes counts in the parent; running once per search is intended.
@@ -472,18 +507,30 @@ function Results({ caseId, search, onRan }: { caseId: string; search: SavedSearc
   };
   return (
     <div className="admin-card">
-      <div className="row" style={{ justifyContent: "space-between" }}><strong>Results · {search.name}</strong>{total && <span className="muted">{fmt(total.count)} message{total.count === 1 ? "" : "s"} · {formatSize(total.bytes)}</span>}</div>
+      <div className="row" style={{ justifyContent: "space-between", flexWrap: "wrap" }}><strong>Results · {search.name}</strong>
+        <span className="row">
+          <select className="input" style={{ width: "auto" }} value={tagFilter} onChange={(e) => setTagFilter(e.target.value)} title="Show only messages with this review tag (among those loaded)">
+            <option value="">All loaded</option><option value="untagged">Not reviewed</option>{Object.entries(REVIEW).map(([k, l]) => <option key={k} value={k}>{l}</option>)}
+          </select>
+          {total && <span className="muted">{fmt(total.count)} message{total.count === 1 ? "" : "s"} · {formatSize(total.bytes)}</span>}
+        </span>
+      </div>
       {!items ? <div className="muted">Searching…</div> : items.length === 0 ? <div className="muted">No mail matches this search.</div> : (
         <>
           <table className="table" style={{ fontSize: 12.5 }}>
-            <thead><tr><th>Date</th><th>Mailbox</th><th>From</th><th>Subject</th><th>Folder</th></tr></thead>
-            <tbody>{items.map((h) => (
+            <thead><tr><th>Date</th><th>Mailbox</th><th>From</th><th>Subject</th><th>Folder</th><th>Review</th></tr></thead>
+            <tbody>{items.filter((h) => !tagFilter || (tagFilter === "untagged" ? !h.reviewTag : h.reviewTag === tagFilter)).map((h) => (
               <tr key={h.id} style={{ cursor: "pointer" }} onClick={() => setViewing(h.id)}>
                 <td className="muted" style={{ whiteSpace: "nowrap" }}>{fmtDate(h.receivedAt, "dateLong")}</td>
                 <td>{h.owner}<div className="muted" style={{ fontSize: 11 }}>{h.address}</div></td>
                 <td style={{ wordBreak: "break-all" }}>{h.fromName || h.fromAddress}</td>
                 <td><button className="link-btn" style={{ textAlign: "left" }} onClick={() => setViewing(h.id)}>{h.subject || "(no subject)"}</button>{h.hasAttachments && <Paperclip size={12} style={{ marginLeft: 4 }} />}<div className="muted" style={{ fontSize: 11 }}>{h.snippet.slice(0, 120)}</div></td>
                 <td className="muted">{h.folder}</td>
+                <td onClick={(e) => e.stopPropagation()}>
+                  <select className="input" style={{ width: "auto", padding: "2px 6px" }} value={h.reviewTag ?? ""} onChange={(e) => void setTag(h.id, e.target.value)}>
+                    <option value="">—</option>{Object.entries(REVIEW).map(([k, l]) => <option key={k} value={k}>{l}</option>)}
+                  </select>
+                </td>
               </tr>
             ))}</tbody>
           </table>
@@ -551,3 +598,5 @@ function HoldPeopleModal({ people, onClose, onHold }: { people: ReturnType<typeo
     </Modal>
   );
 }
+
+const REVIEW: Record<string, string> = { relevant: "Relevant", not_relevant: "Not relevant", privileged: "Privileged", follow_up: "Needs follow-up" };

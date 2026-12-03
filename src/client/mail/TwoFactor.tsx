@@ -1,0 +1,200 @@
+"use client";
+/**
+ * Two-factor authentication in the app: authenticator app, passkeys and security keys, recovery codes.
+ * Used by Settings → Security & sessions and by the "Secure your account" screen.
+ */
+import { useCallback, useEffect, useState } from "react";
+import { browserSupportsWebAuthn, startRegistration, WebAuthnError } from "@simplewebauthn/browser";
+import { Copy, Download, Fingerprint, KeyRound, Pencil, ShieldCheck, Smartphone, Trash2 } from "lucide-react";
+import { api, ApiError } from "../api";
+import { Modal, useToast } from "./ui";
+import { fmt as fmtDate } from "../time";
+
+const I = { size: 16, strokeWidth: 1.6 } as const;
+export const errText = (e: unknown) =>
+  e instanceof WebAuthnError || (e instanceof Error && e.name === "NotAllowedError") ? "Cancelled, or the passkey wasn't available. Try again." : e instanceof ApiError ? e.message : String((e as Error)?.message ?? e);
+
+export interface MfaStatus {
+  enabled: boolean; totp: boolean; recoveryCodesLeft: number; required: boolean; passwordRequired: boolean;
+  passkeys: { id: string; name: string; deviceType: string; backedUp: boolean; createdAt: string; lastUsedAt: string | null }[];
+}
+
+/** A short name for the device a passkey is being added on, e.g. "Chrome on Windows". */
+export function deviceName(ua: string | null | undefined): string {
+  if (!ua) return "Unknown device";
+  const browser = /Edg\//.test(ua) ? "Edge" : /OPR\//.test(ua) ? "Opera" : /Firefox\//.test(ua) ? "Firefox" : /Chrome\//.test(ua) ? "Chrome" : /Safari\//.test(ua) ? "Safari"
+    : /relaymail|imap|thunderbird|outlook/i.test(ua) ? ua.split(/[\s/]/)[0]! : "Browser";
+  const os = /iPhone|iPad/.test(ua) ? "iOS" : /Android/.test(ua) ? "Android" : /Windows/.test(ua) ? "Windows" : /Mac OS X|Macintosh/.test(ua) ? "macOS" : /CrOS/.test(ua) ? "ChromeOS" : /Linux/.test(ua) ? "Linux" : "";
+  return os ? `${browser} on ${os}` : browser;
+}
+
+/** Registers a passkey or security key on this device. Returns recovery codes when it was the first two-factor method. */
+export async function addPasskey(name: string): Promise<{ recoveryCodes?: string[] }> {
+  const optionsJSON = await api<Parameters<typeof startRegistration>[0]["optionsJSON"]>("me/passkeys/options", { method: "POST" });
+  const response = await startRegistration({ optionsJSON });
+  return api<{ recoveryCodes?: string[] }>("me/passkeys", { body: { name, response } });
+}
+
+/** Shown once: the codes are not stored readably anywhere. */
+export function RecoveryCodes({ codes, onDone }: { codes: string[]; onDone: () => void }) {
+  const toast = useToast();
+  const text = `Relaymail recovery codes (${new Date().toLocaleDateString()})\nEach code works once. Keep them somewhere safe.\n\n${codes.join("\n")}\n`;
+  const [saved, setSaved] = useState(false);
+  return (
+    <div style={{ display: "grid", gap: 10, maxWidth: 420 }}>
+      <div className="muted" style={{ fontSize: 12 }}>If you lose your phone or security key, sign in with one of these codes instead. Each works once. This is the only time they are shown, so save them now.</div>
+      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "4px 18px", fontFamily: "monospace", fontSize: 14, padding: "10px 14px", background: "var(--bg-soft)", borderRadius: 8 }}>
+        {codes.map((c) => <span key={c}>{c}</span>)}
+      </div>
+      <div className="row" style={{ flexWrap: "wrap" }}>
+        <button type="button" className="btn" onClick={() => void navigator.clipboard.writeText(text).then(() => { setSaved(true); toast({ text: "Copied" }); })}><Copy {...I} />Copy</button>
+        <button type="button" className="btn" onClick={() => {
+          const a = document.createElement("a");
+          a.href = URL.createObjectURL(new Blob([text], { type: "text/plain" }));
+          a.download = "relaymail-recovery-codes.txt";
+          a.click();
+          setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+          setSaved(true);
+        }}><Download {...I} />Download</button>
+      </div>
+      <label className="row" style={{ display: "flex" }}><input type="checkbox" className="check" checked={saved} onChange={(e) => setSaved(e.target.checked)} />I saved these codes</label>
+      <button type="button" className="btn btn-primary" disabled={!saved} onClick={onDone}>Done</button>
+    </div>
+  );
+}
+
+function PasswordModal({ title, text, confirm, danger, onSubmit, onClose }: { title: string; text: string; confirm: string; danger?: boolean; onSubmit: (password: string) => Promise<void>; onClose: () => void }) {
+  const [pw, setPw] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  return (
+    <Modal title={title} onClose={onClose}>
+      <form style={{ display: "grid", gap: 10 }} onSubmit={async (e) => {
+        e.preventDefault(); setBusy(true); setError(null);
+        try { await onSubmit(pw); } catch (err) { setError(errText(err)); } finally { setBusy(false); }
+      }}>
+        <div className="muted">{text}</div>
+        <label className="muted">Password<input className="input" type="password" autoComplete="current-password" autoFocus required value={pw} onChange={(e) => setPw(e.target.value)} /></label>
+        {error && <div className="error">{error}</div>}
+        <div className="row" style={{ justifyContent: "flex-end" }}>
+          <button type="button" className="btn" onClick={onClose}>Cancel</button>
+          <button className={`btn ${danger ? "btn-danger" : "btn-primary"}`} disabled={busy}>{confirm}</button>
+        </div>
+      </form>
+    </Modal>
+  );
+}
+
+/** Settings → Security & sessions: everything about two-factor. */
+export function TwoFactorSettings() {
+  const toast = useToast();
+  const [st, setSt] = useState<MfaStatus | null>(null);
+  const [totpSetup, setTotpSetup] = useState<{ secret: string; uri: string } | null>(null);
+  const [code, setCode] = useState("");
+  const [codes, setCodes] = useState<string[] | null>(null);
+  const [confirmAction, setConfirmAction] = useState<null | { title: string; text: string; confirm: string; danger?: boolean; run: (pw: string | undefined) => Promise<unknown>; ok: string }>(null);
+  const [busy, setBusy] = useState(false);
+  const webauthn = typeof window !== "undefined" && browserSupportsWebAuthn();
+  const load = useCallback(() => { void api<MfaStatus>("me/security").then(setSt, (e) => toast({ text: errText(e) })); }, [toast]);
+  useEffect(load, [load]);
+  if (!st) return <div className="muted">Loading…</div>;
+
+  const withCodes = (r: { recoveryCodes?: string[] }) => { if (r.recoveryCodes?.length) setCodes(r.recoveryCodes); };
+  /** Asks for the password only when the account has one (accounts made by single sign-on don't). */
+  const guarded = (a: NonNullable<typeof confirmAction>) => {
+    if (st.passwordRequired) { setConfirmAction(a); return; }
+    if (!confirm(`${a.title}? ${a.text}`)) return;
+    void a.run(undefined).then(() => { toast({ text: a.ok }); load(); }, (e) => toast({ text: errText(e) }));
+  };
+  const lastOne = (st.totp ? 1 : 0) + st.passkeys.length === 1;
+  const lastWarning = lastOne ? (st.required ? " Your organization requires two-factor, so add another method first." : " This is your last method: two-factor turns off and your recovery codes stop working.") : "";
+
+  const onAddPasskey = async () => {
+    const name = prompt("Name this passkey or security key", deviceName(navigator.userAgent));
+    if (!name?.trim()) return;
+    setBusy(true);
+    try { withCodes(await addPasskey(name.trim())); toast({ text: "Passkey added" }); load(); } catch (e) { toast({ text: errText(e) }); } finally { setBusy(false); }
+  };
+
+  return (
+    <div style={{ display: "grid", gap: 14, maxWidth: 560 }}>
+      <div className="row" style={{ gap: 8 }}>
+        <ShieldCheck {...I} color={st.enabled ? "#16a34a" : undefined} />
+        <span>{st.enabled ? "Two-factor authentication is on." : "Two-factor authentication is off."}</span>
+        {st.required && <span className="muted">Required by your organization.</span>}
+      </div>
+      {!st.enabled && <div className="muted" style={{ fontSize: 12 }}>Add a passkey or an authenticator app. Then signing in needs your password and that second step, so a stolen password alone isn&apos;t enough.</div>}
+
+      {/* passkeys and security keys */}
+      <div className="admin-card" style={{ margin: 0 }}>
+        <div className="row" style={{ justifyContent: "space-between", flexWrap: "wrap" }}>
+          <strong className="row" style={{ gap: 6 }}><Fingerprint {...I} />Passkeys and security keys</strong>
+          {webauthn ? <button className="btn" disabled={busy} onClick={() => void onAddPasskey()}>{busy ? "Waiting for your device…" : "Add a passkey"}</button>
+            : <span className="muted" style={{ fontSize: 12 }}>This browser can&apos;t use passkeys</span>}
+        </div>
+        <div className="muted" style={{ fontSize: 12 }}>Use your fingerprint, face, screen lock or a USB/NFC security key. Nothing to type, and it can&apos;t be phished.</div>
+        {st.passkeys.length === 0 ? <div className="muted" style={{ fontSize: 12 }}>None added.</div> : (
+          <table className="table"><tbody>
+            {st.passkeys.map((p) => (
+              <tr key={p.id}>
+                <td>{p.name}<div className="muted" style={{ fontSize: 11.5 }}>{p.deviceType === "multiDevice" ? "Synced passkey" : "Security key or single-device passkey"} · added {fmtDate(p.createdAt)}{p.lastUsedAt ? ` · last used ${fmtDate(p.lastUsedAt)}` : " · not used yet"}</div></td>
+                <td style={{ whiteSpace: "nowrap", textAlign: "right" }}>
+                  <button className="icon-btn sm" title="Rename" onClick={() => { const name = prompt("Name", p.name); if (name?.trim()) void api(`me/passkeys/${p.id}`, { method: "PATCH", body: { name } }).then(load, (e) => toast({ text: errText(e) })); }}><Pencil size={15} /></button>
+                  <button className="icon-btn sm" title="Remove" onClick={() => guarded({ title: `Remove “${p.name}”`, text: `You won't be able to sign in with it any more.${lastWarning}`, confirm: "Remove", danger: true, ok: "Passkey removed",
+                    run: (password) => api(`me/passkeys/${p.id}`, { method: "DELETE", body: { password } }) })}><Trash2 size={15} /></button>
+                </td>
+              </tr>
+            ))}
+          </tbody></table>
+        )}
+      </div>
+
+      {/* authenticator app */}
+      <div className="admin-card" style={{ margin: 0 }}>
+        <div className="row" style={{ justifyContent: "space-between", flexWrap: "wrap" }}>
+          <strong className="row" style={{ gap: 6 }}><Smartphone {...I} />Authenticator app</strong>
+          {st.totp ? <button className="btn btn-danger" onClick={() => guarded({ title: "Remove the authenticator app", text: `Codes from the app will no longer be accepted.${lastWarning}`, confirm: "Remove", danger: true, ok: "Authenticator app removed",
+              run: (password) => api("me/mfa/disable", { body: { password } }) })}>Remove</button>
+            : !totpSetup && <button className="btn" onClick={() => void api<{ secret: string; uri: string }>("me/mfa/setup", { method: "POST" }).then(setTotpSetup, (e) => toast({ text: errText(e) }))}>Set up</button>}
+        </div>
+        <div className="muted" style={{ fontSize: 12 }}>{st.totp ? "On. Enter the 6-digit code from the app when you sign in." : "A 6-digit code from Google Authenticator, Microsoft Authenticator, 1Password or similar."}</div>
+        {totpSetup && (
+          <form style={{ display: "grid", gap: 6 }} onSubmit={async (e) => {
+            e.preventDefault();
+            try { withCodes(await api<{ recoveryCodes?: string[] }>("me/mfa/confirm", { body: { code } })); setTotpSetup(null); setCode(""); toast({ text: "Authenticator app set up" }); load(); } catch (err) { toast({ text: errText(err) }); }
+          }}>
+            <div>Add this key to your authenticator app (or open the link on your phone), then enter the 6-digit code it shows:</div>
+            <code style={{ wordBreak: "break-all" }}>{totpSetup.secret}</code>
+            <a href={totpSetup.uri}>Open in authenticator app</a>
+            <div className="row">
+              <input className="input" inputMode="numeric" autoComplete="one-time-code" maxLength={6} required value={code} onChange={(e) => setCode(e.target.value.replace(/\D/g, ""))} placeholder="123456" style={{ maxWidth: 140 }} />
+              <button className="btn btn-primary">Verify and turn on</button>
+              <button type="button" className="btn" onClick={() => { setTotpSetup(null); setCode(""); }}>Cancel</button>
+            </div>
+          </form>
+        )}
+      </div>
+
+      {/* recovery codes */}
+      {st.enabled && (
+        <div className="admin-card" style={{ margin: 0 }}>
+          <div className="row" style={{ justifyContent: "space-between", flexWrap: "wrap" }}>
+            <strong className="row" style={{ gap: 6 }}><KeyRound {...I} />Recovery codes</strong>
+            <button className="btn" onClick={() => guarded({ title: "Make new recovery codes", text: "Your current codes stop working and 10 new ones are shown once.", confirm: "Make new codes", ok: "New recovery codes made",
+              run: async (password) => withCodes(await api<{ recoveryCodes: string[] }>("me/recovery-codes", { body: { password } })) })}>{st.recoveryCodesLeft ? "Make new codes" : "Make codes"}</button>
+          </div>
+          <div className={st.recoveryCodesLeft <= 3 ? "error" : "muted"} style={{ fontSize: 12 }}>
+            {st.recoveryCodesLeft ? `${st.recoveryCodesLeft} unused code${st.recoveryCodesLeft === 1 ? "" : "s"} left.` : "You have no recovery codes."}
+            {st.recoveryCodesLeft <= 3 && " Make a new set so you can still sign in if you lose your device."}
+          </div>
+        </div>
+      )}
+
+      {confirmAction && (
+        <PasswordModal title={confirmAction.title} text={confirmAction.text} confirm={confirmAction.confirm} danger={confirmAction.danger} onClose={() => setConfirmAction(null)}
+          onSubmit={async (pw) => { await confirmAction.run(pw); toast({ text: confirmAction.ok }); setConfirmAction(null); load(); }} />
+      )}
+      {codes && <Modal title="Save your recovery codes" onClose={() => undefined}><RecoveryCodes codes={codes} onDone={() => { setCodes(null); load(); }} /></Modal>}
+    </div>
+  );
+}

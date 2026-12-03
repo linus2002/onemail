@@ -1,6 +1,6 @@
 import "./helpers";
 import { beforeAll, describe, expect, it } from "vitest";
-import { drainJobs, resetDb } from "./helpers";
+import { drainJobs, resetDb, verifyDomains } from "./helpers";
 import { register, login, completeMfa, resolveSession, beginTotpSetup, confirmTotpSetup } from "@/server/auth/service";
 import { requireMailbox, type MailboxContext } from "@/server/auth/authz";
 import { sendMessage, cancelSend, prepareReply, saveDraft, type ComposeInput } from "@/server/mail/compose-service";
@@ -47,6 +47,7 @@ beforeAll(async () => {
   setTransport(fakeTransport);
   const a = await register({ orgName: "Acme", domain: "acme.test", localPart: "alice", displayName: "Alice A", password: PW }, client);
   const b = await register({ orgName: "Globex", domain: "globex.test", localPart: "bob", displayName: "Bob B", password: PW }, client);
+  await verifyDomains(); // the organizations mail each other
   alice = { userId: a.user.id, ctx: await requireMailbox(a.user.id, a.mailbox.id, "send") };
   bob = { userId: b.user.id, ctx: await requireMailbox(b.user.id, b.mailbox.id, "send") };
 });

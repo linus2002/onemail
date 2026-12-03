@@ -1,6 +1,6 @@
 /**
  * Search query language parser (pure). Supports free text plus operators:
- *   from: to: cc: subject: in:<folder> tag:<name> is:unread|read|flagged|answered|archived
+ *   from: to: cc: bcc: subject: attachment:<words inside text attachments> in:<folder> tag:<name> is:unread|read|flagged|answered|archived
  *   flag:info|important|followup  has:attachment  filename:<text>  priority:high|normal|low
  *   before:YYYY-MM-DD after:YYYY-MM-DD  larger:<n>[k|m]  smaller:<n>[k|m]
  * Quoted values ("quarterly report") and negation (-from:x, -word) are supported.
@@ -9,7 +9,7 @@
 
 export type SearchTerm =
   | { kind: "text"; value: string; negate: boolean }
-  | { kind: "field"; field: "from" | "to" | "cc" | "subject" | "filename"; value: string; negate: boolean }
+  | { kind: "field"; field: "from" | "to" | "cc" | "bcc" | "subject" | "filename" | "attachment"; value: string; negate: boolean }
   | { kind: "in"; folder: string }
   | { kind: "tag"; tag: string; negate: boolean }
   | { kind: "is"; state: "unread" | "read" | "flagged" | "answered" | "archived"; negate: boolean }
@@ -55,7 +55,7 @@ export function parseSearchQuery(q: string): ParsedQuery {
     const key = m[1]!.toLowerCase();
     const value = unquote(m[2]!).trim();
     switch (key) {
-      case "from": case "to": case "cc": case "subject": case "filename":
+      case "from": case "to": case "cc": case "bcc": case "subject": case "filename": case "attachment":
         terms.push({ kind: "field", field: key, value, negate });
         break;
       case "in": terms.push({ kind: "in", folder: value.toLowerCase() }); break;
@@ -99,4 +99,38 @@ export function parseSearchQuery(q: string): ParsedQuery {
     }
   }
   return { terms, errors };
+}
+
+/** What a search matched, for highlighting results. Negated terms are left out (they matched nothing). */
+export interface SearchHighlight {
+  /** Whole words, as the full-text index matches them (the 'simple' configuration: no stemming). */
+  words: string[];
+  /** Substrings of the subject (free text and subject: also match the subject by substring). */
+  phrases: string[];
+  /** Substrings of the sender's name or address (from:). */
+  from: string[];
+  /** Substrings of attachment names (filename:). */
+  filename: string[];
+}
+
+const MAX_HIGHLIGHT_TERMS = 20;
+const MAX_HIGHLIGHT_LENGTH = 100;
+
+export function highlightTerms(terms: SearchTerm[]): SearchHighlight {
+  const words = new Set<string>(), phrases = new Set<string>(), from = new Set<string>(), filename = new Set<string>();
+  const add = (set: Set<string>, v: string) => {
+    const s = v.trim().slice(0, MAX_HIGHLIGHT_LENGTH);
+    if (s && set.size < MAX_HIGHLIGHT_TERMS) set.add(s.toLowerCase());
+  };
+  for (const t of terms) {
+    if (t.kind === "text" && !t.negate) {
+      add(phrases, t.value);
+      for (const w of t.value.split(/[^\p{L}\p{N}]+/u)) add(words, w);
+    } else if (t.kind === "field" && !t.negate) {
+      if (t.field === "subject") add(phrases, t.value);
+      else if (t.field === "from") add(from, t.value);
+      else if (t.field === "filename") add(filename, t.value);
+    }
+  }
+  return { words: [...words], phrases: [...phrases], from: [...from], filename: [...filename] };
 }

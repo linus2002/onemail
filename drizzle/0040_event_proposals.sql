@@ -1,0 +1,1 @@
+ALTER TABLE "events" ADD COLUMN "proposals" jsonb DEFAULT '[]'::jsonb NOT NULL;

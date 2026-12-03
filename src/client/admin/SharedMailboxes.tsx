@@ -101,10 +101,20 @@ function SharedDetail({ id, onBack }: { id: string; onBack: () => void }) {
         <div className="row">
           <button className="btn" onClick={() => { const name = prompt("Name", d.displayName); if (name?.trim()) void run(() => api(base, { method: "PATCH", body: { displayName: name.trim() } }), "Renamed"); }}>Rename</button>
           <button className="btn" onClick={() => { const gb = prompt("Storage quota in GB", String(Math.round(d.quotaBytes / 1024 ** 3))); if (gb && Number(gb) > 0) void run(() => api(base, { method: "PATCH", body: { quotaGb: Number(gb) } }), "Quota updated"); }}>Change quota</button>
+          {d.disabled && <button className="btn btn-danger" onClick={() => {
+            const typed = prompt(`Delete ${d.address} and all its mail for good? This can't be undone.\n\nType the address to confirm:`);
+            if (typed !== null) void api(base, { method: "DELETE", body: { confirm: typed } }).then(() => { toast({ text: "Shared mailbox deleted" }); onBack(); }, (e) => toast({ text: errText(e) }));
+          }}>Delete for good</button>}
           <button className={d.disabled ? "btn btn-primary" : "btn btn-danger"} onClick={() => { if (d.disabled || confirm(`Turn off ${d.address}? It stops receiving mail (senders get a bounce) and members can no longer open it. Its mail is kept, and you can turn it back on.`)) void run(() => api(base, { method: "PATCH", body: { disabled: !d.disabled } }), d.disabled ? "Turned on" : "Turned off"); }}>{d.disabled ? "Turn on" : "Turn off"}</button>
         </div>
       </div>
       <div className="muted">{d.address} · {formatSize(d.usedBytes)} of {formatSize(d.quotaBytes)} used{d.disabled ? " · turned off" : ""}</div>
+      <label className="row muted" style={{ fontSize: 12.5, margin: "8px 0", flexWrap: "wrap" }}>Members who can send
+        <select className="input" style={{ width: "auto" }} value={(d as { sendMode?: string }).sendMode ?? "as"} onChange={(e) => void run(() => api(base, { method: "PATCH", body: { sendMode: e.target.value } }), e.target.value === "on_behalf" ? "Mail now shows who sent it" : "Mail now comes from the mailbox only")}>
+          <option value="as">send as {d.address}</option>
+          <option value="on_behalf">send on behalf of {d.address} (recipients see who sent it)</option>
+        </select>
+      </label>
 
       <div className="row" style={{ justifyContent: "space-between" }}><h3>Members ({d.members.length})</h3><button className="btn btn-primary" onClick={() => setAdding(true)}><UserPlus {...I} />Add members</button></div>
       {d.members.length === 0 ? <div className="muted">No one can open this mailbox yet. Add members to give them access.</div> : (

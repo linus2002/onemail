@@ -4,6 +4,7 @@ import { Download, FileUp, Upload } from "lucide-react";
 import { api, ApiError } from "../api";
 import { Modal } from "../mail/ui";
 import { accessNow } from "./Roles";
+import { readSpreadsheet } from "../spreadsheet";
 
 const I = { size: 16, strokeWidth: 1.6 } as const;
 const errText = (e: unknown) => (e instanceof ApiError ? e.message : String(e));
@@ -67,8 +68,8 @@ export function ImportUsersModal({ onClose, onDone }: { onClose: () => void; onD
   }
 
   return (
-    <Modal title="Import users from CSV" onClose={onClose}>
-      <div style={{ display: "grid", gap: 10, minWidth: "min(760px, 86vw)" }}>
+    <Modal title="Import users" onClose={onClose}>
+      <div style={{ display: "grid", gap: 10, width: "min(760px, 86vw)", maxWidth: "100%", minWidth: 0 }}>
         <div className="seg" style={{ justifySelf: "start" }}>
           <button className={mode === "invite" ? "on" : ""} onClick={() => { setMode("invite"); void check(csv, "invite"); }}>Send invitations</button>
           <button className={mode === "create" ? "on" : ""} onClick={() => { setMode("create"); void check(csv, "create"); }}>Create accounts now</button>
@@ -82,11 +83,13 @@ export function ImportUsersModal({ onClose, onDone }: { onClose: () => void; onD
           <button className="link-btn" onClick={() => download("user-import-template.csv", TEMPLATE)}>Download a template</button>
         </div>
         <div className="row">
-          <input ref={file} type="file" accept=".csv,text/csv,text/plain" hidden onChange={(e) => { const f = e.target.files?.[0]; if (f) void f.text().then((t) => { setCsv(t); void check(t); }); e.target.value = ""; }} />
-          <button className="btn" onClick={() => file.current?.click()}><FileUp {...I} />Choose a CSV file</button>
+          <input ref={file} type="file" accept=".csv,.xlsx,.xlsm,.txt,text/csv,text/plain,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" hidden
+            onChange={(e) => { const f = e.target.files?.[0]; e.target.value = ""; if (!f) return; setPreview(null);
+              void readSpreadsheet(f).then((t) => { setCsv(t); void check(t); }, (err: Error) => { setCsv(""); setError(err.message); }); }} />
+          <button className="btn" onClick={() => file.current?.click()}><FileUp {...I} />Choose a CSV or Excel file</button>
           <span className="muted" style={{ fontSize: 11.5 }}>or paste below</span>
         </div>
-        <textarea className="input" rows={5} value={csv} onChange={(e) => { setCsv(e.target.value); setPreview(null); }} onBlur={() => void check()} placeholder={TEMPLATE} style={{ fontFamily: "monospace", fontSize: 11.5 }} />
+        <textarea className="input" rows={5} value={csv} onChange={(e) => { setCsv(e.target.value); setPreview(null); }} onBlur={() => void check()} placeholder={TEMPLATE} style={{ fontFamily: "monospace", fontSize: 11.5, width: "100%", boxSizing: "border-box", resize: "vertical" }} />
         {error && <div className="error">{error}</div>}
         {preview && (
           <>

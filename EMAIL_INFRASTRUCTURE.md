@@ -4,7 +4,7 @@
 | Component | Process | Port | Notes |
 |---|---|---|---|
 | Inbound MX | `npm run smtp` (`services/smtp-inbound`) | `SMTP_INBOUND_PORT` (dev 2525; production 25) | Accepts hosted recipients only (550 for unknown; no relay). Size cap `SMTP_MAX_MESSAGE_BYTES` (default 40 MB, matching the reference policy cap). Per-IP connection rate limit. STARTTLS when `SMTP_TLS_KEY`/`SMTP_TLS_CERT` are set |
-| Processing | in the MX process | — | `ingestRaw` runs SPF/DKIM/DMARC (`mailauth`, live DNS), MIME parse, sanitize, spam score, dedupe, thread, filters, store |
+| Processing | in the MX process | — | `ingestRaw` runs SPF/DKIM/DMARC (`mailauth`, live DNS), MIME parse, attachment virus scan (ClamAV clamd when `CLAMAV_HOST` is set: infected → 550, scanner down → 451), sanitize, spam score, dedupe, thread, filters, store |
 | Worker | `npm run worker` | — | Send, remote delivery, retries, bounces, snooze, forwards, auto replies, vacation, cleanup. Scale horizontally |
 | Outbound | worker | 587 (relay) / 25 (direct) | `OUTBOUND_MODE=relay` (recommended) or `direct` |
 
@@ -18,9 +18,11 @@
 | Ownership | `example.com. TXT "relaymail-verify=…"` (`domains.verification_token`) |
 | PTR (direct mode only) | Reverse DNS of the sending IP → `SMTP_HOSTNAME` |
 
-**Current gaps.**
-- Outbound DKIM signing is implemented, but only for domains with `verified_at` set and a key present. The admin UI that generates keys and runs DNS verification is the next admin task (PROGRESS.md).
-- Until it exists, set `verified_at` and the keys manually, or send unsigned through a relay that signs for you.
+Admin → Domains lists these records with copy buttons and checks them live (`src/server/admin/domain-dns.ts`).
+- **Check results.** Each record is Found, Found with a note, Missing, Needs fixing or Couldn't check. The check catches an MX that points elsewhere or only as a fallback, more than one SPF record, `+all`, an SPF record that doesn't cover `SMTP_HOSTNAME`, more than one DMARC record or one without a policy, `p=none` (monitoring only), and a DKIM record holding a different or revoked key. A failed DNS lookup is reported as "couldn't check", never as missing.
+- **When signing starts.** Outgoing mail is DKIM-signed only when the domain is verified *and* the active key's record has been found (`domains.dkim_verified_at`), so receivers never get signatures they can't check.
+- **Key rotation.** Rotating creates a next key under a new selector (`dkim_next_*`). Mail stays signed with the current key until the new record is found; then the new key takes over and the old selector is shown as safe to delete after 7 days (`dkim_retired_*`). A rotation can be cancelled.
+- **Background checks.** The hourly maintenance job re-checks each domain daily, and hourly while something waits on DNS (unverified domain, unpublished key, rotation). Verification, signing start and rotation completion are audit-logged.
 
 ## Delivery semantics
 - **Retries.** 4xx and network errors retry with exponential backoff (30 s → 6 h cap, ±20% jitter), up to 12 attempts. A 5xx response, or exhausted attempts, marks the delivery `bounced`/`failed` and generates a multipart/report DSN into the sender's Inbox.
@@ -38,7 +40,6 @@
 
 ## Not yet implemented (needs infrastructure decisions)
 - **Production spam filtering.** The heuristic classifier is a baseline; plan an rspamd adapter behind the `Classifier` interface.
-- **Malware scanning.** A ClamAV (clamd) hook should set `attachments.scan_status` and block downloads of infected files.
 
 ## Health checks
 - **Web:** `GET /login` returns 200.

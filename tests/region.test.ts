@@ -94,6 +94,15 @@ describe("Language & region preferences", () => {
     expect(await regionFor(userId)).toMatchObject({ timeZone: "America/Sao_Paulo", locale: "de-DE", hour12: false });
   });
 
+  it("replaces the snooze presets as a whole and refuses unnamed or too many", async () => {
+    const presets = [{ label: "In an hour", minutes: 60 }, { label: "Monday-ish", minutes: 4 * 1440 }];
+    await updatePreferences(userId, { snoozePresets: presets });
+    expect((await getPreferences(userId)).snoozePresets).toEqual(presets);
+    await expect(updatePreferences(userId, { snoozePresets: [{ label: "  ", minutes: 60 }] })).rejects.toThrow();
+    await expect(updatePreferences(userId, { snoozePresets: Array.from({ length: 8 }, (_, i) => ({ label: `P${i}`, minutes: 60 })) })).rejects.toThrow();
+    expect((await getPreferences(userId)).snoozePresets).toEqual(presets);
+  });
+
   it("writes reply headers in the replying person's zone and format", async () => {
     await updatePreferences(userId, { region: { timeZone: "Asia/Tokyo", locale: "en-GB" }, reading: { time24h: true } });
     await ingestRaw(Buffer.from("From: Ada <ada@far.example>\r\nTo: kai@tz.test\r\nSubject: Meeting\r\nMessage-ID: <tz1@far>\r\nDate: Tue, 04 Mar 2025 15:05:00 +0000\r\n\r\nhi\r\n"),

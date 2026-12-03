@@ -8,13 +8,21 @@ import { and, asc, desc, eq, gte, ilike, inArray, isNull, lt, or, sql, type SQL 
 import { z } from "zod";
 import { getDb, schema } from "../db";
 import { AppError, notFound } from "../platform/errors";
+import { blobStore } from "../platform/storage";
+import { sniffImage } from "../admin/branding";
 import { requireMailbox } from "../auth/authz";
 import { sanitizeEmailHtml, htmlToText } from "../mail/sanitize";
 import { expand, parseRRule } from "./recurrence";
-import { parseCsv, parseIcs, parseVcf, toCsv, toIcs, toVcf, type CardContact } from "./formats";
+import { parseCsv, parseIcs, parseVcf, toCsv, toIcs, toVcf, type CardContact, parseLdif } from "./formats";
 import type { RouteRegistrar } from "../api/router";
-import { scheduleTaskReminder } from "./task-service";
-import { createEvent, deleteEvent, getInvitation, rsvp, updateEvent } from "./calendar-service";
+import { scheduleTaskReminder, scheduleNoteReminder } from "./task-service";
+import { createEvent, deleteEvent, getInvitation, rsvp, updateEvent, detachOccurrence, proposeTime, acceptProposal, declineProposal } from "./calendar-service";
+import { messageToNote, messageToTask } from "./mail-to-app";
+import { parseBookmarkHtml, segment, toBookmarkHtml } from "./bookmark-html";
+import { calendarSharesOf, freeBusy, setSharedVisible, shareCalendar, sharedWithMe, unshareCalendar } from "./calendar-sharing";
+import { noteFor, noteShares, notesSharedWith, shareNote, unshareNote } from "./note-sharing";
+import { MAX_APP_FILE_BYTES, addFile, deleteFile, deleteFilesOf, downloadFile, listFiles, type FileOwner } from "./app-files";
+import { TASK_REPEATS, assigneeFor, notifyAssignee, spawnNext, taskFor, visibleTasks } from "./task-sharing";
 
 const uuid = z.string().uuid();
 const MAX_IMPORT = 5 * 1024 * 1024;
@@ -56,18 +64,24 @@ const eventSchema = z.object({
 
 export async function listOccurrences(userId: string, from: Date, to: Date) {
   const db = getDb();
-  const cals = await ensureDefaultCalendar(userId);
-  const ids = cals.filter((c) => c.visible).map((c) => c.id);
+  const own = await ensureDefaultCalendar(userId);
+  const shared = await sharedWithMe(userId);
+  // Shared calendars: free/busy ones show "Busy" blocks only.
+  const level = new Map<string, string>([...own.map((c) => [c.id, "owner"] as [string, string]), ...shared.map((s) => [s.calendar.id, s.permission] as [string, string])]);
+  const cals = [...own.filter((c) => c.visible), ...shared.filter((s) => s.visible).map((s) => s.calendar)];
+  const ids = cals.map((c) => c.id);
   if (!ids.length) return [];
   const rows = await db.select().from(schema.events).where(and(inArray(schema.events.calendarId, ids),
     or(sql`${schema.events.rrule} is not null`, and(lt(schema.events.startsAt, to), gte(schema.events.endsAt, from)))));
-  const out: Array<Omit<typeof rows[number], "startsAt" | "endsAt"> & { startsAt: string; endsAt: string; occurrence: string; color: string; seriesStartsAt: string; seriesEndsAt: string }> = [];
+  const out: Array<Omit<typeof rows[number], "startsAt" | "endsAt" | "organizer"> & { organizer: string | null; startsAt: string; endsAt: string; occurrence: string; color: string; seriesStartsAt: string; seriesEndsAt: string; access: string }> = [];
   const color = new Map(cals.map((c) => [c.id, c.color]));
   for (const e of rows) {
     const dur = e.endsAt.getTime() - e.startsAt.getTime();
     const starts = e.rrule ? expand(e.startsAt, parseRRule(e.rrule), from, to, dur, e.exdates, 500, e.timezone) : [e.startsAt];
     for (const s of starts) {
-      out.push({ ...e, startsAt: s.toISOString(), endsAt: new Date(s.getTime() + dur).toISOString(), occurrence: s.toISOString(), color: color.get(e.calendarId) ?? COLORS[0]!, seriesStartsAt: e.startsAt.toISOString(), seriesEndsAt: e.endsAt.toISOString() });
+      const lvl = level.get(e.calendarId) ?? "owner";
+      const masked = lvl === "free_busy" ? { title: "Busy", description: "", location: "", attendees: [], organizer: null } : {};
+      out.push({ ...e, ...masked, startsAt: s.toISOString(), endsAt: new Date(s.getTime() + dur).toISOString(), occurrence: s.toISOString(), color: color.get(e.calendarId) ?? COLORS[0]!, seriesStartsAt: e.startsAt.toISOString(), seriesEndsAt: e.endsAt.toISOString(), access: lvl });
     }
   }
   return out.sort((a, b) => a.startsAt.localeCompare(b.startsAt));
@@ -91,7 +105,7 @@ const contactSchema = z.object({
   .refine((c) => c.displayName, "Enter a name or an email address");
 
 async function myContacts(userId: string) {
-  return getDb().select().from(schema.contacts).where(eq(schema.contacts.ownerUserId, userId));
+  return getDb().select().from(schema.contacts).where(and(eq(schema.contacts.ownerUserId, userId), isNull(schema.contacts.deletedAt)));
 }
 async function orgOf(userId: string) {
   const m = await getDb().query.orgMembers.findFirst({ where: eq(schema.orgMembers.userId, userId) });
@@ -125,7 +139,20 @@ export function registerAppRoutes(route: RouteRegistrar) {
   const db = () => getDb();
 
   // ---------------- calendar
-  route("GET", "calendars", async ({ user }) => ensureDefaultCalendar(user.userId));
+  route("GET", "calendars", async ({ user }) => [
+    ...(await ensureDefaultCalendar(user.userId)).map((c) => ({ ...c, access: "owner" })),
+    ...(await sharedWithMe(user.userId)).map((s) => ({ ...s.calendar, visible: s.visible, isDefault: false, access: s.permission, owner: { name: s.ownerName, email: s.ownerEmail } })),
+  ]);
+  route("GET", "calendars/:id/shares", async ({ user, params }) => calendarSharesOf(user.userId, uuid.parse(params.id)));
+  route("POST", "calendars/:id/shares", async ({ user, params, body }) => shareCalendar(user.userId, uuid.parse(params.id), body));
+  route("DELETE", "calendars/:id/shares/:userId", async ({ user, params }) => unshareCalendar(user.userId, uuid.parse(params.id), params.userId === "me" ? user.userId : uuid.parse(params.userId)));
+  route("PATCH", "calendars/:id/shared-visibility", async ({ user, params, body }) => setSharedVisible(user.userId, uuid.parse(params.id), z.object({ visible: z.boolean() }).parse(body).visible));
+  route("GET", "calendar/freebusy", async ({ user, query }) => {
+    const from = z.coerce.date().parse(query.get("from")), to = z.coerce.date().parse(query.get("to"));
+    if (to <= from || to.getTime() - from.getTime() > 62 * 86400_000) throw new AppError("invalid_input", "Range must be between 1 minute and 62 days");
+    const emails = (query.get("emails") ?? "").split(",").map((e) => e.trim().toLowerCase()).filter((e) => z.string().email().safeParse(e).success);
+    return freeBusy(user.userId, emails, from, to);
+  });
   route("POST", "calendars", async ({ user, body }) => {
     const v = z.object({ name: z.string().trim().min(1).max(100), color: z.string().regex(/^#[0-9a-f]{6}$/i) }).parse(body);
     const [row] = await db().insert(schema.calendars).values({ userId: user.userId, ...v }).returning();
@@ -149,7 +176,12 @@ export function registerAppRoutes(route: RouteRegistrar) {
     return listOccurrences(user.userId, from, to);
   });
   route("POST", "calendar/events", async ({ user, body }) => createEvent(user.userId, eventSchema.parse(body)));
-  route("PUT", "calendar/events/:id", async ({ user, params, body }) => { await updateEvent(user.userId, uuid.parse(params.id), eventSchema.parse(body)); return { ok: true }; });
+  route("PUT", "calendar/events/:id", async ({ user, params, body, query }) => {
+    // ?occurrence=<start>: change only that date of a repeating event.
+    const occurrence = query.get("occurrence");
+    if (occurrence && !Number.isNaN(Date.parse(occurrence))) { await detachOccurrence(user.userId, uuid.parse(params.id), occurrence, eventSchema.parse(body)); return { ok: true }; }
+    await updateEvent(user.userId, uuid.parse(params.id), eventSchema.parse(body)); return { ok: true };
+  });
   route("DELETE", "calendar/events/:id", async ({ user, params, query }) => { await deleteEvent(user.userId, uuid.parse(params.id), query.get("occurrence")); return { ok: true }; });
 
   // ---------------- invitations (iTIP) and notifications
@@ -162,7 +194,36 @@ export function registerAppRoutes(route: RouteRegistrar) {
     const { status } = z.object({ status: z.enum(["accepted", "tentative", "declined"]) }).parse(body);
     return rsvp(user.userId, mb.mailboxId, uuid.parse(params.id), status);
   });
-  route("GET", "notifications", async ({ user }) => db().select().from(schema.notifications).where(eq(schema.notifications.userId, user.userId)).orderBy(desc(schema.notifications.createdAt)).limit(30));
+  route("POST", "mailboxes/:mb/messages/:id/propose", async ({ user, params, body }) => {
+    const mb = await requireMailbox(user.userId, params.mb!, "send");
+    const v = z.object({ startsAt: z.coerce.date(), endsAt: z.coerce.date(), comment: z.string().max(1000).optional() }).parse(body);
+    return proposeTime(user.userId, mb.mailboxId, uuid.parse(params.id), v);
+  });
+  route("POST", "calendar/events/:id/proposals/:decision", async ({ user, params, body }) => {
+    const { email } = z.object({ email: z.string().email() }).parse(body);
+    if (params.decision === "accept") return acceptProposal(user.userId, uuid.parse(params.id), email);
+    if (params.decision === "decline") return declineProposal(user.userId, uuid.parse(params.id), email);
+    throw notFound("Action");
+  });
+  // Notification centre: newest first, 30 at a time (?before=<iso> for older ones, ?unread=1 for unread only).
+  route("GET", "notifications", async ({ user, query }) => {
+    const before = query.get("before");
+    const N = schema.notifications;
+    return db().select().from(N).where(and(eq(N.userId, user.userId), before ? lt(N.createdAt, new Date(before)) : undefined, query.get("unread") === "1" ? isNull(N.readAt) : undefined))
+      .orderBy(desc(N.createdAt)).limit(30);
+  });
+  route("POST", "notifications/:id/read", async ({ user, params }) => {
+    await db().update(schema.notifications).set({ readAt: new Date() }).where(and(eq(schema.notifications.id, uuid.parse(params.id)), eq(schema.notifications.userId, user.userId), isNull(schema.notifications.readAt)));
+    return { ok: true };
+  });
+  route("DELETE", "notifications/:id", async ({ user, params }) => {
+    await db().delete(schema.notifications).where(and(eq(schema.notifications.id, uuid.parse(params.id)), eq(schema.notifications.userId, user.userId)));
+    return { ok: true };
+  });
+  route("DELETE", "notifications", async ({ user }) => {
+    await db().delete(schema.notifications).where(eq(schema.notifications.userId, user.userId));
+    return { ok: true };
+  });
   route("POST", "notifications/read", async ({ user }) => {
     await db().update(schema.notifications).set({ readAt: new Date() }).where(and(eq(schema.notifications.userId, user.userId), isNull(schema.notifications.readAt)));
     return { ok: true };
@@ -193,43 +254,62 @@ export function registerAppRoutes(route: RouteRegistrar) {
     reminderAt: z.coerce.date().nullable(),
     reminderVia: z.enum(["both", "notification", "email"]),
     parentId: uuid.nullable(),
+    repeat: z.enum(TASK_REPEATS).nullable(),
+    /** Email of a colleague to assign it to; "" or null unassigns. */
+    assignee: z.string().trim().toLowerCase().max(320).nullable(),
   });
   const taskSchema = taskFields.extend({
     notes: taskFields.shape.notes.default(""), list: taskFields.shape.list.default("Personal"), priority: taskFields.shape.priority.default("none"),
     status: taskFields.shape.status.default("open"), dueAt: taskFields.shape.dueAt.default(null), reminderAt: taskFields.shape.reminderAt.default(null), reminderVia: taskFields.shape.reminderVia.default("both"), parentId: taskFields.shape.parentId.default(null),
+    repeat: taskFields.shape.repeat.default(null), assignee: taskFields.shape.assignee.default(null),
   });
-  route("GET", "tasks", async ({ user }) => db().select().from(schema.tasks).where(eq(schema.tasks.userId, user.userId))
-    .orderBy(asc(schema.tasks.status), sql`${schema.tasks.dueAt} asc nulls last`, desc(schema.tasks.createdAt)));
+  route("GET", "tasks", async ({ user }) => {
+    const rows = await db().select().from(schema.tasks).where(visibleTasks(user.userId))
+      .orderBy(asc(schema.tasks.status), sql`${schema.tasks.dueAt} asc nulls last`, desc(schema.tasks.createdAt));
+    const ids = [...new Set(rows.flatMap((r) => [r.userId, r.assigneeUserId]).filter((x): x is string => Boolean(x)))];
+    const people = ids.length ? await db().select({ id: schema.users.id, name: schema.users.displayName, email: schema.users.email }).from(schema.users).where(inArray(schema.users.id, ids)) : [];
+    const who = (id: string | null) => (id ? people.find((p) => p.id === id) ?? null : null);
+    return rows.map((r) => ({ ...r, mine: r.userId === user.userId, owner: who(r.userId), assignee: who(r.assigneeUserId) }));
+  });
   route("POST", "tasks", async ({ user, body }) => {
-    const v = taskSchema.parse(body);
+    const { assignee, ...v } = taskSchema.parse(body);
     if (v.parentId) {
       const parent = await db().query.tasks.findFirst({ where: and(eq(schema.tasks.id, v.parentId), eq(schema.tasks.userId, user.userId)) });
       if (!parent) throw notFound("Parent task");
       v.list = parent.list;
     }
-    const [row] = await db().insert(schema.tasks).values({ ...v, userId: user.userId, completedAt: v.status === "completed" ? new Date() : null }).returning();
+    const assigneeUserId = v.parentId ? null : await assigneeFor(user.userId, assignee);
+    const [row] = await db().insert(schema.tasks).values({ ...v, assigneeUserId, userId: user.userId, completedAt: v.status === "completed" ? new Date() : null }).returning();
     await scheduleTaskReminder(row!);
+    await notifyAssignee(row!, user.userId);
     return row;
   });
   route("PATCH", "tasks/:id", async ({ user, params, body }) => {
-    const v = taskFields.omit({ parentId: true }).partial().parse(body);
+    const { assignee, ...v } = taskFields.omit({ parentId: true }).partial().parse(body);
+    const { task, role } = await taskFor(user.userId, uuid.parse(params.id));
+    // The assignee may only move it through its statuses; everything else is the creator's.
+    if (role === "assignee" && (Object.keys(v).some((k) => k !== "status") || assignee !== undefined)) throw new AppError("forbidden", "Only the person who created this task can change it");
     const patch: Partial<typeof schema.tasks.$inferInsert> = { ...v, updatedAt: new Date() };
     if (v.status) patch.completedAt = v.status === "completed" ? new Date() : null;
-    const res = await db().update(schema.tasks).set(patch).where(and(eq(schema.tasks.id, uuid.parse(params.id)), eq(schema.tasks.userId, user.userId))).returning();
-    if (!res.length) throw notFound("Task");
-    if (v.list) await db().update(schema.tasks).set({ list: v.list }).where(and(eq(schema.tasks.parentId, params.id!), eq(schema.tasks.userId, user.userId)));
-    await scheduleTaskReminder(res[0]!);
-    return res[0];
+    if (assignee !== undefined) patch.assigneeUserId = task.parentId ? null : await assigneeFor(user.userId, assignee);
+    const [row] = await db().update(schema.tasks).set(patch).where(eq(schema.tasks.id, task.id)).returning();
+    if (v.list) await db().update(schema.tasks).set({ list: v.list }).where(and(eq(schema.tasks.parentId, task.id), eq(schema.tasks.userId, task.userId)));
+    await scheduleTaskReminder(row!);
+    if (patch.assigneeUserId && patch.assigneeUserId !== task.assigneeUserId) await notifyAssignee(row!, user.userId);
+    // Completing a repeating task lines up the next one.
+    const next = v.status === "completed" && task.status !== "completed" ? await spawnNext(row!) : null;
+    return { ...row!, next };
   });
   route("DELETE", "tasks/:id", async ({ user, params }) => {
     const id = uuid.parse(params.id);
-    await db().delete(schema.tasks).where(and(eq(schema.tasks.userId, user.userId), or(eq(schema.tasks.id, id), eq(schema.tasks.parentId, id))));
+    const gone = await db().delete(schema.tasks).where(and(eq(schema.tasks.userId, user.userId), or(eq(schema.tasks.id, id), eq(schema.tasks.parentId, id)))).returning({ id: schema.tasks.id });
+    await deleteFilesOf("task", gone.map((t) => t.id));
     return { ok: true };
   });
 
   // ---------------- Notes
-  const noteFields = z.object({ title: z.string().max(500), html: z.string().max(1_000_000), color: z.enum(["default", "yellow", "green", "blue", "pink", "purple"]), pinned: z.boolean() });
-  const noteSchema = noteFields.extend({ title: noteFields.shape.title.default(""), html: noteFields.shape.html.default(""), color: noteFields.shape.color.default("default"), pinned: noteFields.shape.pinned.default(false) });
+  const noteFields = z.object({ title: z.string().max(500), html: z.string().max(1_000_000), color: z.enum(["default", "yellow", "green", "blue", "pink", "purple"]), pinned: z.boolean(), notebook: z.string().trim().min(1).max(60), remindAt: z.coerce.date().nullable() });
+  const noteSchema = noteFields.extend({ title: noteFields.shape.title.default(""), html: noteFields.shape.html.default(""), color: noteFields.shape.color.default("default"), pinned: noteFields.shape.pinned.default(false), notebook: noteFields.shape.notebook.default("Notes"), remindAt: noteFields.shape.remindAt.default(null) });
   const cleanNote = (v: Partial<z.infer<typeof noteFields>>) => {
     if (v.html === undefined) return v;
     const html = sanitizeEmailHtml(v.html, { allowRemoteImages: true }).html;
@@ -237,48 +317,82 @@ export function registerAppRoutes(route: RouteRegistrar) {
   };
   route("GET", "notes", async ({ user, query }) => {
     const q = query.get("q")?.trim();
-    return db().select().from(schema.notes).where(and(eq(schema.notes.userId, user.userId), q ? or(ilike(schema.notes.title, like(q)), ilike(schema.notes.text, like(q))) : undefined))
+    const mine = await db().select().from(schema.notes).where(and(eq(schema.notes.userId, user.userId), q ? or(ilike(schema.notes.title, like(q)), ilike(schema.notes.text, like(q))) : undefined))
       .orderBy(desc(schema.notes.pinned), desc(schema.notes.updatedAt)).limit(500);
+    const ql = q?.toLowerCase();
+    const shared = (await notesSharedWith(user.userId)).filter((n) => !ql || n.title.toLowerCase().includes(ql) || n.text.toLowerCase().includes(ql));
+    return [...mine.map((n) => ({ ...n, role: "owner" as const })), ...shared.sort((a, b) => b.updatedAt.getTime() - a.updatedAt.getTime())];
   });
   route("POST", "notes", async ({ user, body }) => {
     const [row] = await db().insert(schema.notes).values({ userId: user.userId, ...(cleanNote(noteSchema.parse(body)) as z.infer<typeof noteSchema>) }).returning();
+    await scheduleNoteReminder(row!);
     return row;
   });
   route("PATCH", "notes/:id", async ({ user, params, body }) => {
-    const res = await db().update(schema.notes).set({ ...cleanNote(noteFields.partial().parse(body)), updatedAt: new Date() })
-      .where(and(eq(schema.notes.id, uuid.parse(params.id)), eq(schema.notes.userId, user.userId))).returning();
-    if (!res.length) throw notFound("Note");
-    return res[0];
+    const { note, role } = await noteFor(user.userId, uuid.parse(params.id));
+    const v = noteFields.partial().parse(body);
+    if (role === "viewer") throw new AppError("forbidden", "You can view this note but not change it");
+    // Editors change the content; colour, pin, notebook and reminder stay the owner's.
+    const patch = role === "owner" ? v : { ...(v.title !== undefined ? { title: v.title } : {}), ...(v.html !== undefined ? { html: v.html } : {}) };
+    const res = await db().update(schema.notes).set({ ...cleanNote(patch), updatedAt: new Date() }).where(eq(schema.notes.id, note.id)).returning();
+    if (role === "owner") await scheduleNoteReminder(res[0]!);
+    return { ...res[0]!, role };
   });
-  route("DELETE", "notes/:id", async ({ user, params }) => {
-    await db().delete(schema.notes).where(and(eq(schema.notes.id, uuid.parse(params.id)), eq(schema.notes.userId, user.userId)));
+  route("GET", "notes/:id/shares", ({ user, params }) => noteShares(user.userId, uuid.parse(params.id)));
+  route("POST", "notes/:id/shares", async ({ user, params, body }) => {
+    const v = z.object({ email: z.string().trim().toLowerCase().email().max(320), canEdit: z.boolean().default(false) }).parse(body);
+    return shareNote(user.userId, uuid.parse(params.id), v.email, v.canEdit);
+  });
+  route("DELETE", "notes/:id/shares/:userId", async ({ user, params }) => {
+    const target = params.userId === "me" ? user.userId : uuid.parse(params.userId);
+    await unshareNote(user.userId, uuid.parse(params.id), target);
     return { ok: true };
   });
+  /** Rename a notebook (moves its notes); renaming onto an existing notebook merges them. */
+  route("POST", "notes/notebooks/rename", async ({ user, body }) => {
+    const v = z.object({ from: z.string().trim().min(1).max(60), to: z.string().trim().min(1).max(60) }).parse(body);
+    await db().update(schema.notes).set({ notebook: v.to }).where(and(eq(schema.notes.userId, user.userId), eq(schema.notes.notebook, v.from)));
+    return { ok: true };
+  });
+  route("DELETE", "notes/:id", async ({ user, params }) => {
+    const gone = await db().delete(schema.notes).where(and(eq(schema.notes.id, uuid.parse(params.id)), eq(schema.notes.userId, user.userId))).returning({ id: schema.notes.id });
+    await deleteFilesOf("note", gone.map((n) => n.id));
+    return { ok: true };
+  });
+
+  // ---------------- files on notes and tasks
+  const fileKind = (k: string | undefined) => (k === "notes" ? "note" : "task") as FileOwner;
+  for (const k of ["notes", "tasks"] as const) {
+    route("GET", `${k}/:id/files`, ({ user, params }) => listFiles(user.userId, fileKind(k), uuid.parse(params.id)));
+    route("POST", `${k}/:id/files`, async ({ user, params, req }) => {
+      const file = (await req.formData()).get("file");
+      if (!(file instanceof File)) throw new AppError("invalid_input", "No file uploaded");
+      if (file.size > MAX_APP_FILE_BYTES) throw new AppError("quota_exceeded", `Files are limited to ${MAX_APP_FILE_BYTES / 1024 / 1024} MB`);
+      return addFile(user, fileKind(k), uuid.parse(params.id), { name: file.name, type: file.type, data: Buffer.from(await file.arrayBuffer()) });
+    });
+    route("GET", `${k}/:id/files/:fileId`, ({ user, params, query }) => downloadFile(user.userId, fileKind(k), uuid.parse(params.id), uuid.parse(params.fileId), query.get("download") === "1"), { raw: true });
+    route("DELETE", `${k}/:id/files/:fileId`, async ({ user, params }) => { await deleteFile(user.userId, fileKind(k), uuid.parse(params.id), uuid.parse(params.fileId)); return { ok: true }; });
+  }
 
   // ---------------- email → task / note
   route("POST", "mailboxes/:mb/messages/:id/to-task", async ({ user, params }) => {
     const mb = await requireMailbox(user.userId, params.mb!, "read");
     const msg = await db().query.messages.findFirst({ where: and(eq(schema.messages.id, uuid.parse(params.id)), eq(schema.messages.mailboxId, mb.mailboxId)) });
     if (!msg) throw notFound("Message");
-    const [row] = await db().insert(schema.tasks).values({
-      userId: user.userId, title: msg.subject || "(no subject)", sourceMessageId: msg.id,
-      notes: `From: ${msg.fromName ?? ""} <${msg.fromAddress ?? ""}>\n\n${(msg.textBody ?? "").slice(0, 5000)}`,
-    }).returning();
-    return row;
+    return messageToTask(user.userId, msg);
   });
   route("POST", "mailboxes/:mb/messages/:id/to-note", async ({ user, params }) => {
     const mb = await requireMailbox(user.userId, params.mb!, "read");
     const msg = await db().query.messages.findFirst({ where: and(eq(schema.messages.id, uuid.parse(params.id)), eq(schema.messages.mailboxId, mb.mailboxId)) });
     if (!msg) throw notFound("Message");
-    const html = msg.htmlBody ?? `<p>${(msg.textBody ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/\n/g, "<br>")}</p>`;
-    const [row] = await db().insert(schema.notes).values({ userId: user.userId, title: msg.subject || "(no subject)", sourceMessageId: msg.id, ...(cleanNote({ html }) as { html: string; text: string }) }).returning();
-    return row;
+    return messageToNote(user.userId, msg);
   });
 
   // ---------------- Contacts
   route("GET", "contacts", async ({ user, query }) => {
     const q = query.get("q")?.trim();
-    const conds: SQL[] = [eq(schema.contacts.ownerUserId, user.userId)];
+    // ?trash=1 lists the Trash instead of the address book.
+    const conds: SQL[] = [eq(schema.contacts.ownerUserId, user.userId), query.get("trash") === "1" ? sql`${schema.contacts.deletedAt} is not null` : isNull(schema.contacts.deletedAt)];
     if (q) conds.push(sql`(${schema.contacts.displayName} ilike ${like(q)} or ${schema.contacts.company} ilike ${like(q)} or ${schema.contacts.emails}::text ilike ${like(q)})`);
     const group = query.get("group");
     if (group) conds.push(sql`${schema.contacts.groups} ? ${group}`);
@@ -291,27 +405,75 @@ export function registerAppRoutes(route: RouteRegistrar) {
   });
   route("PUT", "contacts/:id", async ({ user, params, body }) => {
     const res = await db().update(schema.contacts).set({ ...contactSchema.parse(body), updatedAt: new Date() })
-      .where(and(eq(schema.contacts.id, uuid.parse(params.id)), eq(schema.contacts.ownerUserId, user.userId))).returning();
+      .where(and(eq(schema.contacts.id, uuid.parse(params.id)), eq(schema.contacts.ownerUserId, user.userId), isNull(schema.contacts.deletedAt))).returning();
     if (!res.length) throw notFound("Contact");
     return res[0];
   });
   route("PATCH", "contacts/:id/favorite", async ({ user, params, body }) => {
     const { favorite } = z.object({ favorite: z.boolean() }).parse(body);
-    await db().update(schema.contacts).set({ favorite }).where(and(eq(schema.contacts.id, uuid.parse(params.id)), eq(schema.contacts.ownerUserId, user.userId)));
+    await db().update(schema.contacts).set({ favorite }).where(and(eq(schema.contacts.id, uuid.parse(params.id)), eq(schema.contacts.ownerUserId, user.userId), isNull(schema.contacts.deletedAt)));
     return { ok: true };
   });
   route("POST", "contacts/delete", async ({ user, body }) => {
     const { ids } = z.object({ ids: z.array(uuid).min(1).max(2000) }).parse(body);
-    await db().delete(schema.contacts).where(and(eq(schema.contacts.ownerUserId, user.userId), inArray(schema.contacts.id, ids)));
+    // To Trash; restorable for 30 days.
+    await db().update(schema.contacts).set({ deletedAt: new Date() }).where(and(eq(schema.contacts.ownerUserId, user.userId), inArray(schema.contacts.id, ids), isNull(schema.contacts.deletedAt)));
     return { ok: true };
   });
+  /** Organization directory: active people, groups and shared mailboxes of my organization (read-only). */
+  route("GET", "contacts/directory", async ({ user }) => {
+    const orgId = await orgOf(user.userId);
+    const people = await db().select({ id: schema.users.id, name: schema.users.displayName, email: schema.mailboxes.address })
+      .from(schema.orgMembers).innerJoin(schema.users, eq(schema.users.id, schema.orgMembers.userId))
+      .innerJoin(schema.mailboxAccess, and(eq(schema.mailboxAccess.userId, schema.users.id), eq(schema.mailboxAccess.permission, "owner")))
+      .innerJoin(schema.mailboxes, and(eq(schema.mailboxes.id, schema.mailboxAccess.mailboxId), eq(schema.mailboxes.kind, "user"), isNull(schema.mailboxes.disabledAt)))
+      .where(and(eq(schema.orgMembers.orgId, orgId), eq(schema.orgMembers.status, "active")));
+    const groups = await db().select({ id: schema.mailGroups.id, name: schema.mailGroups.name, email: schema.mailGroups.address }).from(schema.mailGroups).where(eq(schema.mailGroups.orgId, orgId));
+    const shared = await db().select({ id: schema.mailboxes.id, name: schema.mailboxes.displayName, email: schema.mailboxes.address }).from(schema.mailboxes)
+      .where(and(eq(schema.mailboxes.orgId, orgId), eq(schema.mailboxes.kind, "shared"), isNull(schema.mailboxes.disabledAt)));
+    const sort = <T extends { name: string }>(l: T[]) => l.sort((a, b) => a.name.localeCompare(b.name));
+    return { people: sort(people), groups: sort(groups), shared: sort(shared) };
+  });
+  route("POST", "contacts/restore", async ({ user, body }) => {
+    const { ids } = z.object({ ids: z.array(uuid).min(1).max(2000) }).parse(body);
+    await db().update(schema.contacts).set({ deletedAt: null }).where(and(eq(schema.contacts.ownerUserId, user.userId), inArray(schema.contacts.id, ids)));
+    return { ok: true };
+  });
+  /** Deletes contacts in Trash for good: the given ones, or all of them. */
+  route("POST", "contacts/purge", async ({ user, body }) => {
+    const { ids } = z.object({ ids: z.array(uuid).max(2000).optional() }).parse(body ?? {});
+    await db().delete(schema.contacts).where(and(eq(schema.contacts.ownerUserId, user.userId), sql`${schema.contacts.deletedAt} is not null`, ids ? inArray(schema.contacts.id, ids) : undefined));
+    return { ok: true };
+  });
+  route("PUT", "contacts/:id/photo", async ({ user, params, req }) => {
+    const file = (await req.formData()).get("file");
+    if (!(file instanceof File)) throw new AppError("invalid_input", "No file uploaded");
+    const buf = Buffer.from(await file.arrayBuffer());
+    if (buf.length > 512 * 1024) throw new AppError("invalid_input", "A contact photo can be at most 512 KB");
+    const type = sniffImage(buf);
+    if (!type) throw new AppError("invalid_input", "Use a PNG, JPEG or WebP image");
+    const { key } = await blobStore().put(buf);
+    const res = await db().update(schema.contacts).set({ photoKey: key, photoType: type, updatedAt: new Date() })
+      .where(and(eq(schema.contacts.id, uuid.parse(params.id)), eq(schema.contacts.ownerUserId, user.userId), isNull(schema.contacts.deletedAt))).returning({ id: schema.contacts.id });
+    if (!res.length) throw notFound("Contact");
+    return { ok: true, photoVersion: key.slice(0, 12) };
+  });
+  route("DELETE", "contacts/:id/photo", async ({ user, params }) => {
+    await db().update(schema.contacts).set({ photoKey: null, photoType: null }).where(and(eq(schema.contacts.id, uuid.parse(params.id)), eq(schema.contacts.ownerUserId, user.userId)));
+    return { ok: true };
+  });
+  route("GET", "contacts/:id/photo", async ({ user, params }) => {
+    const c = await db().query.contacts.findFirst({ where: and(eq(schema.contacts.id, uuid.parse(params.id)), eq(schema.contacts.ownerUserId, user.userId)) });
+    if (!c?.photoKey || !c.photoType) throw notFound("Photo");
+    return new NextResponse(new Uint8Array(await blobStore().get(c.photoKey)), { headers: { "Content-Type": c.photoType, "X-Content-Type-Options": "nosniff", "Cache-Control": "private, max-age=86400", "Content-Security-Policy": "default-src 'none'" } });
+  }, { raw: true });
   route("GET", "contacts/export", async ({ user, query }) => {
     const cards = (await myContacts(user.userId)).map(toCard);
     return query.get("format") === "csv" ? download(toCsv(cards), "text/csv", "contacts.csv") : download(toVcf(cards), "text/vcard", "contacts.vcf");
   });
   route("POST", "contacts/import", async ({ user, body }) => {
-    const { text, format } = z.object({ text: z.string().max(MAX_IMPORT), format: z.enum(["vcf", "csv"]) }).parse(body);
-    const parsed = (format === "csv" ? parseCsv(text) : parseVcf(text)).slice(0, 5000);
+    const { text, format } = z.object({ text: z.string().max(MAX_IMPORT), format: z.enum(["vcf", "csv", "ldif"]) }).parse(body);
+    const parsed = (format === "csv" ? parseCsv(text) : format === "ldif" ? parseLdif(text) : parseVcf(text)).slice(0, 5000);
     const valid = parsed.map((c) => contactSchema.safeParse({ ...c, emails: c.emails.filter((e) => z.string().email().safeParse(e).success) })).filter((r) => r.success).map((r) => r.data);
     if (!valid.length) throw new AppError("invalid_input", "No contacts found in this file");
     const orgId = await orgOf(user.userId);
@@ -321,7 +483,7 @@ export function registerAppRoutes(route: RouteRegistrar) {
   route("GET", "contacts/duplicates", async ({ user }) => findDuplicates(await myContacts(user.userId)));
   route("POST", "contacts/merge", async ({ user, body }) => {
     const { keepId, mergeIds } = z.object({ keepId: uuid, mergeIds: z.array(uuid).min(1).max(50) }).parse(body);
-    const all = await db().select().from(schema.contacts).where(and(eq(schema.contacts.ownerUserId, user.userId), inArray(schema.contacts.id, [keepId, ...mergeIds])));
+    const all = await db().select().from(schema.contacts).where(and(eq(schema.contacts.ownerUserId, user.userId), inArray(schema.contacts.id, [keepId, ...mergeIds]), isNull(schema.contacts.deletedAt)));
     const keep = all.find((c) => c.id === keepId);
     if (!keep || all.length !== mergeIds.length + 1) throw notFound("Contacts");
     const others = all.filter((c) => c.id !== keepId);
@@ -348,7 +510,8 @@ export function registerAppRoutes(route: RouteRegistrar) {
     url: z.string().trim().max(2000).url().refine((u) => /^https?:\/\//i.test(u), "Only http and https links are allowed"),
     title: z.string().trim().max(500).default(""),
     description: z.string().max(5000).default(""),
-    collection: z.string().trim().min(1).max(60).default("Unsorted"),
+    // Nested collections are paths: "Work/Clients".
+    collection: z.string().trim().max(200).default("Unsorted").transform((c) => c.split("/").map(segment).filter(Boolean).slice(0, 6).join("/") || "Unsorted"),
     tags: z.array(z.string().trim().min(1).max(40)).max(30).default([]),
     favorite: z.boolean().default(false),
   }).transform((b) => ({ ...b, title: b.title || new URL(b.url).hostname }));
@@ -370,6 +533,31 @@ export function registerAppRoutes(route: RouteRegistrar) {
   route("DELETE", "bookmarks/:id", async ({ user, params }) => {
     await db().delete(schema.bookmarks).where(and(eq(schema.bookmarks.id, uuid.parse(params.id)), eq(schema.bookmarks.userId, user.userId)));
     return { ok: true };
+  });
+  /** Rename or move a collection (and everything inside it): "Work" -> "Clients/Work". */
+  route("POST", "bookmarks/collections/rename", async ({ user, body }) => {
+    const v = z.object({ from: z.string().trim().min(1).max(200), to: z.string().trim().min(1).max(200) }).parse(body);
+    const norm = (c: string) => c.split("/").map(segment).filter(Boolean).join("/");
+    const from = norm(v.from), to = norm(v.to);
+    if (!from || !to) throw new AppError("invalid_input", "Give a collection name");
+    if (to === from || to.startsWith(`${from}/`)) throw new AppError("invalid_input", "A collection can't move inside itself");
+    const esc = from.replace(/[\\%_]/g, (c) => "\\" + c);
+    await db().update(schema.bookmarks).set({ collection: sql`${to} || substr(${schema.bookmarks.collection}, ${from.length + 1})` })
+      .where(and(eq(schema.bookmarks.userId, user.userId), or(eq(schema.bookmarks.collection, from), sql`${schema.bookmarks.collection} like ${esc + "/%"}`)));
+    return { ok: true };
+  });
+  route("GET", "bookmarks/export", async ({ user }) => {
+    const rows = await db().select().from(schema.bookmarks).where(eq(schema.bookmarks.userId, user.userId)).orderBy(asc(schema.bookmarks.collection), desc(schema.bookmarks.createdAt));
+    return new NextResponse(toBookmarkHtml(rows), { headers: { "Content-Type": "text/html; charset=utf-8", "Content-Disposition": 'attachment; filename="bookmarks.html"', "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff" } });
+  }, { raw: true });
+  route("POST", "bookmarks/import", async ({ user, body }) => {
+    const { html } = z.object({ html: z.string().max(10_000_000) }).parse(body);
+    const parsed = parseBookmarkHtml(html);
+    if (!parsed.length) throw new AppError("invalid_input", "No http(s) bookmarks found in this file");
+    const existing = new Set((await db().select({ url: schema.bookmarks.url }).from(schema.bookmarks).where(eq(schema.bookmarks.userId, user.userId))).map((r) => r.url));
+    const fresh = parsed.filter((b) => !existing.has(b.url) && (existing.add(b.url), true));
+    for (let i = 0; i < fresh.length; i += 500) await db().insert(schema.bookmarks).values(fresh.slice(i, i + 500).map((b) => ({ ...b, userId: user.userId })));
+    return { imported: fresh.length, skipped: parsed.length - fresh.length };
   });
 
 }

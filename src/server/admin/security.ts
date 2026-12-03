@@ -4,6 +4,7 @@
  * "require password change" for a user. Org admins only; audit-logged.
  */
 import { and, desc, eq, inArray, sql } from "drizzle-orm";
+import { secondFactorSql } from "../auth/mfa";
 import { z } from "zod";
 import { getDb, schema } from "../db";
 import { AppError, notFound } from "../platform/errors";
@@ -17,7 +18,7 @@ export async function securityOverview(ctx: AdminCtx, currentIp: string | null) 
   const settings = await securityForOrg(ctx.orgId);
   const people = await getDb().select({
     userId: schema.users.id, displayName: schema.users.displayName, email: schema.users.email, role: schema.orgMembers.role,
-    mfa: sql<boolean>`${schema.users.totpEnabledAt} is not null`, passwordChangedAt: sql<Date>`coalesce(${schema.users.passwordChangedAt}, ${schema.users.createdAt})`,
+    mfa: secondFactorSql, passwordChangedAt: sql<Date>`coalesce(${schema.users.passwordChangedAt}, ${schema.users.createdAt})`,
     mustChangePassword: schema.users.mustChangePassword,
   }).from(schema.orgMembers).innerJoin(schema.users, eq(schema.users.id, schema.orgMembers.userId))
     .where(and(eq(schema.orgMembers.orgId, ctx.orgId), eq(schema.users.status, "active"))).orderBy(schema.users.displayName);
@@ -68,6 +69,13 @@ export function registerSecurityRoutes(route: RouteRegistrar) {
   route("GET", "admin/security", async ({ user, req }) => securityOverview(await adminContext(user.userId), clientInfo(req).ip));
   route("PUT", "admin/security", async ({ user, req, body }) => updateSecurity(await adminContext(user.userId), body, clientInfo(req).ip));
   route("GET", "admin/security/sign-ins", async ({ user, query }) => orgSignIns(await adminContext(user.userId), { failedOnly: query.get("failed") === "1" }));
+  /** Viruses found in the organization's mail and files, newest first. */
+  route("GET", "admin/security/virus-detections", async ({ user }) => {
+    const ctx = await adminContext(user.userId);
+    const V = schema.virusDetections;
+    return getDb().select({ id: V.id, source: V.source, signature: V.signature, filename: V.filename, sender: V.sender, subject: V.subject, createdAt: V.createdAt, mailbox: schema.mailboxes.address })
+      .from(V).leftJoin(schema.mailboxes, eq(schema.mailboxes.id, V.mailboxId)).where(eq(V.orgId, ctx.orgId)).orderBy(desc(V.createdAt)).limit(200);
+  });
   route("POST", "admin/users/:id/require-password-change", async ({ user, params }) => {
     await requirePasswordChange(await adminContext(user.userId), z.string().uuid().parse(params.id));
     return { ok: true };

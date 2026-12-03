@@ -4,7 +4,8 @@
  * Mail policy (per mailbox, from its assigned policy or the org default):
  *   who the user may send to / receive from, recipients per message, hourly
  *   and daily sending limits, attachment size and blocked file types, and
- *   automatic forwarding to external addresses.
+ *   automatic forwarding to external addresses, and content rules (dlp.ts) that stop
+ *   outgoing mail carrying card numbers, IBANs, SSNs or chosen keywords.
  *
  * Spam control (per organization): spam sensitivity, what to do with mail that
  * fails SPF / DKIM / DMARC or scores very high, and allow / block lists of
@@ -16,6 +17,8 @@ import { z } from "zod";
 import { getDb, schema } from "../db";
 import { AppError } from "../platform/errors";
 import { domainOf, isValidEmail, normalizeEmail } from "./address";
+import { isSealerDomain } from "./arc";
+import { checkContent, dlpRuleSchema } from "./dlp";
 
 // ================================================================ mail policy rules
 const domainName = z.string().trim().toLowerCase().transform((s) => s.replace(/^@/, ""))
@@ -45,6 +48,10 @@ export const policyRulesSchema = z.object({
   /** Mail clients: IMAP (with SMTP sending) and POP. */
   imapAccess: z.boolean().default(true),
   popAccess: z.boolean().default(true),
+  /** Message links anyone can open without signing in (organization-only links are always allowed). */
+  publicLinks: z.boolean().default(true),
+  /** Content rules (data-loss prevention): outgoing mail that matches is refused. */
+  contentRules: z.array(dlpRuleSchema).max(50).default([]),
 });
 export type PolicyRules = z.output<typeof policyRulesSchema>;
 export const DEFAULT_RULES: PolicyRules = policyRulesSchema.parse({});
@@ -100,7 +107,7 @@ async function sentSince(mailboxId: string, ms: number): Promise<number> {
  * Checks a message a user is about to send against their mail policy.
  * Throws a user-facing error naming the rule that blocks it.
  */
-export async function checkOutbound(mailboxId: string, recipients: string[], attachments: { filename: string; sizeBytes: number }[]) {
+export async function checkOutbound(mailboxId: string, recipients: string[], attachments: { filename: string; sizeBytes: number }[], content?: string) {
   const { orgId, rules } = await policyForMailbox(mailboxId);
   if (recipients.length > rules.maxRecipients) {
     throw new AppError("forbidden", `Your organization's mail policy allows at most ${rules.maxRecipients} recipient${rules.maxRecipients === 1 ? "" : "s"} per message`);
@@ -124,6 +131,12 @@ export async function checkOutbound(mailboxId: string, recipients: string[], att
   if (rules.dailyLimit && (await sentSince(mailboxId, 86400_000)) >= rules.dailyLimit) {
     throw new AppError("rate_limited", `You have reached your sending limit of ${rules.dailyLimit} messages per day. Try again tomorrow.`);
   }
+  if (content !== undefined && rules.contentRules.length) {
+    const internal = await orgDomainNames(orgId);
+    const external = recipients.some((r) => !internal.has(domainOf(normalizeEmail(r))));
+    const hit = checkContent(rules.contentRules, content, external);
+    if (hit) throw new AppError("forbidden", `This message can't be sent: ${hit.reason}, which your organization's content rule "${hit.rule}" doesn't allow`);
+  }
   return rules;
 }
 
@@ -137,7 +150,14 @@ export const spamSettingsSchema = z.object({
   highScoreAction: z.enum(["spam", "quarantine", "reject"]).default("spam"),
   spfFail: authAction.default("score"),
   dkimFail: authAction.default("score"),
-  dmarcFail: authAction.default("score"),
+  /** "policy" follows the sender domain's published DMARC policy (see spam.ts). */
+  dmarcFail: z.enum(["policy", "score", "spam", "quarantine", "reject"]).default("policy"),
+  /** Forwarders (ARC-Seal d= domains) trusted to vouch for mail they changed; see arc.ts. */
+  trustedArcSealers: z.array(z.string().trim().toLowerCase().transform((d) => d.replace(/^@/, "").replace(/\.$/, ""))
+    .refine(isSealerDomain, "Enter a domain such as google.com")).max(50, "Up to 50 trusted forwarders")
+    .transform((list) => [...new Set(list)]).default([]),
+  /** Once a day, tell people about mail quarantined for them (sender, subject, time). */
+  quarantineDigest: z.boolean().default(false),
 });
 export type SpamSettings = z.output<typeof spamSettingsSchema>;
 export const DEFAULT_SPAM: SpamSettings = spamSettingsSchema.parse({});

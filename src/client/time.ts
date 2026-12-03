@@ -11,13 +11,19 @@ type RegionPrefs = { timeZone: string; locale: string; dateOrder: "auto" | "dmy"
 export const deviceTimeZone = () => { try { return Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC"; } catch { return "UTC"; } };
 
 let region: t.Region = { timeZone: deviceTimeZone(), locale: undefined, hour12: true, dateOrder: "auto" };
+/** Calendar → "View in another time zone": a temporary zone over the person's setting (null = none). */
+let zoneOverride: string | null = null;
+export function overrideZone(tz: string | null) {
+  zoneOverride = tz && t.isValidTimeZone(tz) ? tz : null;
+  if (zoneOverride) region = { ...region, timeZone: zoneOverride };
+}
 let weekStartDay = t.localeWeekStart(undefined);
 
 export function configureRegion(p: { region?: RegionPrefs; reading?: { time24h?: boolean } } | null | undefined) {
   const r = p?.region;
   const locale = r && r.locale !== "auto" ? r.locale : undefined;
   region = {
-    timeZone: r && r.timeZone !== "auto" && t.isValidTimeZone(r.timeZone) ? r.timeZone : deviceTimeZone(),
+    timeZone: zoneOverride ?? (r && r.timeZone !== "auto" && t.isValidTimeZone(r.timeZone) ? r.timeZone : deviceTimeZone()),
     locale, hour12: !(p?.reading?.time24h ?? false), dateOrder: r?.dateOrder ?? "auto",
   };
   weekStartDay = r && r.weekStart !== "auto" ? Number(r.weekStart) : t.localeWeekStart(locale);

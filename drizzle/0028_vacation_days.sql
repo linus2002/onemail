@@ -1,0 +1,1 @@
+ALTER TABLE "vacation_responders" ADD COLUMN "active_days" integer[];

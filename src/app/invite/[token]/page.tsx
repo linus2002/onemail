@@ -1,7 +1,8 @@
 "use client";
 import { use, useEffect, useState } from "react";
-import { Mail } from "lucide-react";
 import { api, ApiError } from "@/client/api";
+import { PasswordStrength } from "@/client/PasswordStrength";
+import { Logo } from "@/client/Logo";
 
 type Info = { orgName: string; address: string; displayName: string; state: "valid" | "used" | "expired"; expiresAt: string };
 
@@ -31,7 +32,7 @@ export default function InvitePage({ params }: { params: Promise<{ token: string
   return (
     <main className="auth-wrap">
       <form className="auth-card" onSubmit={accept}>
-        <div className="brand"><Mail size={25} strokeWidth={1.5} />Mail</div>
+        <div className="brand"><Logo size={24} />Mail</div>
         {!info && !error && <div className="muted">Loading invitation…</div>}
         {!info && error && <><h1>Invitation not found</h1><div className="muted">{error} Ask your administrator to send a new one.</div></>}
         {info && info.state !== "valid" && <><h1>Invitation {info.state === "used" ? "already used" : "expired"}</h1>
@@ -42,6 +43,7 @@ export default function InvitePage({ params }: { params: Promise<{ token: string
             <div className="muted">Your email address will be <strong style={{ color: "var(--fg)" }}>{info.address}</strong></div>
             <label>Your name<input className="input" required value={name} onChange={(e) => setName(e.target.value)} /></label>
             <label>Choose a password (at least 10 characters)<input className="input" type="password" autoComplete="new-password" minLength={10} required value={pw} onChange={(e) => setPw(e.target.value)} autoFocus /></label>
+            <PasswordStrength password={pw} />
             <label>Confirm password<input className="input" type="password" autoComplete="new-password" minLength={10} required value={pw2} onChange={(e) => setPw2(e.target.value)} /></label>
             {error && <div className="error" role="alert">{error}</div>}
             <button className="btn btn-primary" disabled={busy}>{busy ? "Setting up…" : "Accept invitation"}</button>

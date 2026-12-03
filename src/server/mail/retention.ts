@@ -22,12 +22,14 @@ export type RetentionFolder = (typeof RETENTION_FOLDERS)[number];
 
 export const retentionSettingsSchema = z.object({
   minimumDays: z.number().int().min(1).max(3650).nullable().default(null),
+  /** Keep copies of permanently deleted mail this many days (eDiscovery → Preserved mail); null = off. */
+  preserveDeletedDays: z.number().int().min(1).max(3650).nullable().default(null),
 });
 export type RetentionSettings = z.output<typeof retentionSettingsSchema>;
 
 export function parseRetention(raw: unknown): RetentionSettings {
   const r = retentionSettingsSchema.safeParse(raw ?? {});
-  return r.success ? r.data : { minimumDays: null };
+  return r.success ? r.data : { minimumDays: null, preserveDeletedDays: null };
 }
 
 export async function retentionForOrg(orgId: string): Promise<RetentionSettings> {

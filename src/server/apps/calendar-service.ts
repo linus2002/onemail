@@ -24,6 +24,8 @@ import { composeMime, sendSystemMessage } from "../mail/system-send";
 import { ingestRaw } from "../mail/ingest";
 import { expand, parseRRule } from "./recurrence";
 import { buildItip, parseItip, type ItipEvent, type ItipMethod, type PartStat } from "./formats";
+import { formatForUser } from "../settings/preferences";
+import { writableCalendar } from "./calendar-sharing";
 
 type EventRow = typeof schema.events.$inferSelect;
 export interface EventInput {
@@ -40,12 +42,14 @@ async function ownCalendar(userId: string, id: string) {
   return c;
 }
 
+/** An event the user may change: in their own calendar, or one shared with them for editing. */
 async function ownEvent(userId: string, id: string) {
   const e = await getDb().query.events.findFirst({ where: eq(schema.events.id, id) });
   if (!e) throw notFound("Event");
-  const cal = await ownCalendar(userId, e.calendarId);
-  return { event: e, calendar: cal };
+  const { calendar, level } = await writableCalendar(userId, e.calendarId);
+  return { event: e, calendar, level };
 }
+const guestsNeedOwner = () => new AppError("forbidden", "Only the calendar's owner can invite guests to its events");
 
 /** The user's primary mailbox (organizer identity for invitations, reminder destination). */
 export async function primaryMailbox(userId: string) {
@@ -58,16 +62,17 @@ export async function primaryMailbox(userId: string) {
 const dedupeAttendees = (list: Attendee[], organizer?: string) =>
   [...new Map(list.filter((a) => a.email.toLowerCase() !== organizer?.toLowerCase()).map((a) => [a.email.toLowerCase(), { ...a, email: a.email.toLowerCase() }])).values()];
 
-function toItip(e: EventRow, organizer: { email: string; name?: string } | null): ItipEvent {
+function toItip(e: EventRow, organizer: { email: string; name?: string } | null, recurrenceId: Date | null = null): ItipEvent {
   return {
-    uid: e.uid, title: e.title, description: e.description, location: e.location, startsAt: e.startsAt, endsAt: e.endsAt, allDay: e.allDay, rrule: e.rrule,
+    uid: e.uid, title: e.title, description: e.description, location: e.location, startsAt: e.startsAt, endsAt: e.endsAt, allDay: e.allDay, rrule: e.rrule, recurrenceId,
     sequence: e.sequence, organizer, attendees: e.attendees.map((a) => ({ email: a.email, name: a.name, partstat: STATUS_TO_PARTSTAT[a.status] })),
   };
 }
 
 // ================================================================ event writes
 export async function createEvent(userId: string, input: EventInput) {
-  await ownCalendar(userId, input.calendarId);
+  const { level } = await writableCalendar(userId, input.calendarId);
+  if (level !== "owner" && input.attendees.length) throw guestsNeedOwner();
   const me = await primaryMailbox(userId);
   const attendees = dedupeAttendees(input.attendees.map((a) => ({ ...a, status: "needs_action" as const })), me?.address);
   const [row] = await getDb().insert(schema.events).values({ ...input, attendees, uid: `${crypto.randomUUID()}@relaymail` }).returning();
@@ -76,9 +81,23 @@ export async function createEvent(userId: string, input: EventInput) {
   return row!;
 }
 
-export async function updateEvent(userId: string, id: string, input: EventInput) {
+/**
+ * Change one date of a repeating event: that occurrence leaves the series (guests get a
+ * cancellation for that date) and becomes its own event with the changes (guests get an
+ * invitation for it). Works with any calendar app the guests use.
+ */
+export async function detachOccurrence(userId: string, id: string, occurrence: string, input: EventInput) {
   const { event } = await ownEvent(userId, id);
-  await ownCalendar(userId, input.calendarId);
+  if (!event.rrule) throw new AppError("invalid_input", "This event doesn't repeat");
+  if (event.organizer) throw new AppError("forbidden", "Only the organizer can change this event");
+  await deleteEvent(userId, id, occurrence);
+  return createEvent(userId, { ...input, rrule: null });
+}
+
+export async function updateEvent(userId: string, id: string, input: EventInput) {
+  const { event, level } = await ownEvent(userId, id);
+  const target = await writableCalendar(userId, input.calendarId);
+  if ((level !== "owner" || target.level !== "owner") && (event.attendees.length || input.attendees.length)) throw guestsNeedOwner();
   const db = getDb();
   if (event.organizer) {
     // Invitation copy: the organizer owns the details; the attendee may only move it or change their reminder.
@@ -100,10 +119,19 @@ export async function updateEvent(userId: string, id: string, input: EventInput)
 const snapshot = (e: EventRow) => ({ ...e, startsAt: e.startsAt.toISOString(), endsAt: e.endsAt.toISOString(), createdAt: e.createdAt.toISOString(), updatedAt: e.updatedAt.toISOString() });
 
 export async function deleteEvent(userId: string, id: string, occurrence: string | null) {
-  const { event } = await ownEvent(userId, id);
+  const { event, level } = await ownEvent(userId, id);
+  if (level !== "owner" && !event.organizer && event.attendees.length) throw guestsNeedOwner();
   const db = getDb();
   if (occurrence && event.rrule) {
-    await db.update(schema.events).set({ exdates: [...event.exdates, new Date(occurrence).toISOString()] }).where(eq(schema.events.id, id));
+    const occ = new Date(occurrence);
+    const sequence = event.sequence + 1;
+    await db.update(schema.events).set({ exdates: [...event.exdates, occ.toISOString()], sequence }).where(eq(schema.events.id, id));
+    // Guests hear about this date only (RECURRENCE-ID); the rest of the series stays.
+    if (!event.organizer && event.attendees.length) {
+      const dur = event.endsAt.getTime() - event.startsAt.getTime();
+      await enqueue("calendar.invite", { method: "CANCEL", to: event.attendees.map((a) => a.email), ownerId: userId, recurrenceId: occ.toISOString(),
+        snapshot: snapshot({ ...event, sequence, startsAt: occ, endsAt: new Date(occ.getTime() + dur) }) });
+    }
     return;
   }
   await db.delete(schema.events).where(eq(schema.events.id, id));
@@ -186,14 +214,15 @@ export const inviteJob: JobHandler = async (p) => {
   const mb = await primaryMailbox(ownerId);
   if (!mb) return;
   const organizer = { email: mb.address, name: mb.displayName };
-  const ics = buildItip(method, toItip(event, organizer));
+  const recurrenceId = p.recurrenceId ? new Date(String(p.recurrenceId)) : null;
+  const ics = buildItip(method, toItip(event, organizer, recurrenceId));
   const when = fmtWhen(event.startsAt, event.endsAt, event.allDay, event.timezone);
-  const prefix = method === "CANCEL" ? "Cancelled" : event.sequence > 0 ? "Updated invitation" : "Invitation";
+  const prefix = method === "CANCEL" ? "Cancelled" : method === "DECLINECOUNTER" ? "Time kept" : event.sequence > 0 ? "Updated invitation" : "Invitation";
   const subject = `${prefix}: ${event.title} @ ${when}`;
   const raw = await composeMime({
     from: { name: mb.displayName, address: mb.address }, to, subject,
     text: [
-      method === "CANCEL" ? `${mb.displayName} has cancelled this event.` : `${mb.displayName} has invited you to an event.`, "",
+      method === "CANCEL" ? `${mb.displayName} has cancelled this event.` : method === "DECLINECOUNTER" ? `${mb.displayName} kept the original time for this event.` : `${mb.displayName} has invited you to an event.`, "",
       event.title, `When: ${when}`, event.location ? `Where: ${event.location}` : "", `Organizer: ${mb.displayName} <${mb.address}>`,
       `Guests: ${event.attendees.map((a) => a.email).join(", ")}`, event.description ? `\n${event.description}` : "",
     ].filter((l) => l !== "").join("\n"),
@@ -283,6 +312,54 @@ export async function rsvp(userId: string, mailboxId: string, messageId: string,
   return { status };
 }
 
+/** Guest: suggest another time for an invitation (iTIP COUNTER to the organizer). */
+export async function proposeTime(userId: string, mailboxId: string, messageId: string, input: { startsAt: Date; endsAt: Date; comment?: string }) {
+  if (input.endsAt <= input.startsAt) throw new AppError("invalid_input", "The end must be after the start");
+  const { itip } = await messageItip(mailboxId, messageId);
+  if (!itip || itip.method !== "REQUEST" || !itip.event.organizer) throw new AppError("invalid_input", "This message is not an open invitation");
+  const ev = itip.event;
+  const mine = await myAddresses(mailboxId);
+  if (mine.includes(ev.organizer!.email)) throw new AppError("invalid_input", "You are the organizer of this event");
+  const myEmail = ev.attendees.find((a) => mine.includes(a.email))?.email ?? mine[0]!;
+  const me = await getDb().query.mailboxes.findFirst({ where: eq(schema.mailboxes.id, mailboxId) });
+  const comment = input.comment?.trim().slice(0, 1000) || undefined;
+  const ics = buildItip("COUNTER", { ...ev, startsAt: input.startsAt, endsAt: input.endsAt, rrule: null, comment, attendees: [{ email: myEmail, name: me?.displayName, partstat: "TENTATIVE" }] });
+  const when = fmtWhen(input.startsAt, input.endsAt, ev.allDay, "UTC");
+  const raw = await composeMime({
+    from: { name: me?.displayName ?? myEmail, address: myEmail }, to: ev.organizer!.email, subject: `New time proposed: ${ev.title}`,
+    text: [`${me?.displayName ?? myEmail} proposes a new time for "${ev.title}": ${when}.`, comment ? `\n${comment}` : ""].filter(Boolean).join("\n"),
+    icalEvent: { method: "COUNTER", filename: "counter.ics", content: ics },
+  });
+  await sendSystemMessage(mailboxId, raw, myEmail, [ev.organizer!.email], { subject: `New time proposed: ${ev.title}`, snippet: "Proposed new time" });
+  return { ok: true };
+}
+
+/** Organizer: take a guest's proposed time — the event moves and everyone gets the update. */
+export async function acceptProposal(userId: string, eventId: string, email: string) {
+  const { event, level } = await ownEvent(userId, eventId);
+  if (level !== "owner" || event.organizer) throw new AppError("forbidden", "Only the organizer can change this event");
+  const p = event.proposals.find((x) => x.email.toLowerCase() === email.toLowerCase());
+  if (!p) throw notFound("Proposal");
+  const startsAt = new Date(p.startsAt), endsAt = new Date(p.endsAt);
+  await updateEvent(userId, eventId, {
+    calendarId: event.calendarId, title: event.title, description: event.description, location: event.location, startsAt, endsAt, allDay: event.allDay,
+    timezone: event.timezone, rrule: event.rrule, reminderMinutes: event.reminderMinutes, attendees: event.attendees,
+  });
+  await getDb().update(schema.events).set({ proposals: [] }).where(eq(schema.events.id, eventId));
+  return { ok: true };
+}
+
+/** Organizer: say no to a proposal (iTIP DECLINECOUNTER to that guest). */
+export async function declineProposal(userId: string, eventId: string, email: string) {
+  const { event, level } = await ownEvent(userId, eventId);
+  if (level !== "owner" || event.organizer) throw new AppError("forbidden", "Only the organizer can change this event");
+  const p = event.proposals.find((x) => x.email.toLowerCase() === email.toLowerCase());
+  if (!p) throw notFound("Proposal");
+  await getDb().update(schema.events).set({ proposals: event.proposals.filter((x) => x !== p) }).where(eq(schema.events.id, eventId));
+  await enqueue("calendar.invite", { eventId, method: "DECLINECOUNTER", to: [p.email] });
+  return { ok: true };
+}
+
 async function defaultCalendarId(userId: string) {
   const db = getDb();
   const cal = await db.query.calendars.findFirst({ where: and(eq(schema.calendars.userId, userId), eq(schema.calendars.isDefault, true)) });
@@ -302,6 +379,27 @@ export const itipJob: JobHandler = async (p) => {
   const sender = msg.fromAddress.toLowerCase();
   const events = await userEventsByUid(owner.userId, itip.event.uid);
 
+  if (itip.method === "COUNTER") {
+    // Organizer side: a guest proposes a new time (only a guest of the event, from their own address).
+    const guest = itip.event.attendees.find((a) => a.email === sender);
+    for (const e of events.filter((x) => !x.organizer && x.attendees.some((a) => a.email.toLowerCase() === sender))) {
+      const proposal = { email: sender, name: guest?.name, startsAt: itip.event.startsAt.toISOString(), endsAt: itip.event.endsAt.toISOString(), comment: itip.event.comment, receivedAt: new Date().toISOString() };
+      await db.update(schema.events).set({ proposals: [...e.proposals.filter((x) => x.email.toLowerCase() !== sender), proposal] }).where(eq(schema.events.id, e.id));
+      const title = `${guest?.name ?? sender} proposed a new time for "${e.title}"`;
+      await db.insert(schema.notifications).values({ userId: owner.userId, kind: "calendar.counter", title, link: `calendar:${e.id}` });
+      await publish({ type: "notification", userId: owner.userId, title });
+    }
+    return;
+  }
+  if (itip.method === "DECLINECOUNTER") {
+    const copy = events.find((x) => x.organizer?.toLowerCase() === sender);
+    if (copy) {
+      const title = `The organizer kept the time for "${copy.title}"`;
+      await db.insert(schema.notifications).values({ userId: owner.userId, kind: "calendar.counter", title, link: `calendar:${copy.id}` });
+      await publish({ type: "notification", userId: owner.userId, title });
+    }
+    return;
+  }
   if (itip.method === "REPLY") {
     // Organizer side: only the attendee themself may change their status.
     const answer = itip.event.attendees.find((a) => a.email === sender);
@@ -319,8 +417,13 @@ export const itipJob: JobHandler = async (p) => {
   // Attendee side: only the organizer may cancel or update their event.
   const copies = events.filter((e) => e.organizer?.toLowerCase() === sender && itip.event.organizer?.email === sender);
   if (itip.method === "CANCEL") {
-    for (const e of copies) await db.delete(schema.events).where(eq(schema.events.id, e.id));
-    if (copies.length) await publish({ type: "notification", userId: owner.userId, title: `Cancelled: ${itip.event.title}` });
+    const rid = itip.event.recurrenceId;
+    for (const e of copies) {
+      // One date of a repeating event: hide that occurrence; otherwise the whole event goes.
+      if (rid && e.rrule) await db.update(schema.events).set({ exdates: [...new Set([...e.exdates, rid.toISOString()])], sequence: Math.max(e.sequence, itip.event.sequence) }).where(eq(schema.events.id, e.id));
+      else await db.delete(schema.events).where(eq(schema.events.id, e.id));
+    }
+    if (copies.length) await publish({ type: "notification", userId: owner.userId, title: rid ? `Cancelled: ${itip.event.title} on ${await formatForUser(owner.userId, rid, "date")}` : `Cancelled: ${itip.event.title}` });
     return;
   }
   if (itip.method === "REQUEST") {

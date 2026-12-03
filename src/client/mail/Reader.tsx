@@ -1,18 +1,25 @@
 "use client";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { CalendarDays, Check, CircleHelp, MapPin, UserRound, Users } from "lucide-react";
-import { AlertTriangle, Archive, ArchiveRestore, ChevronDown, Clock, CornerUpLeft, CornerUpRight, FolderInput, MoreHorizontal, OctagonAlert, Paperclip, Pencil, ReplyAll, RotateCcw, ShieldCheck, Tag as TagIcon, Trash2, X } from "lucide-react";
+import { AlertTriangle, Archive, ArchiveRestore, ChevronDown, Clock, CornerUpLeft, Download, CornerUpRight, FolderInput, MoreHorizontal, OctagonAlert, Paperclip, Pencil, ReplyAll, RotateCcw, ShieldCheck, Tag as TagIcon, Trash2, X } from "lucide-react";
 import { api } from "../api";
 import { useToast } from "./ui";
 import { ShareToStreams } from "../apps/StreamsApp";
+import { AttachmentViewer, canPreview } from "./AttachmentViewer";
 
 const I = { size: 18, strokeWidth: 1.6 } as const;
-import { displayFrom, formatSize, type Action, type Folder, type MessageDetail, type Preferences, type Tag } from "./types";
+import { displayFrom, formatSize, type Action, type Folder, type MessageDetail, type Preferences, type RecallResult, type Tag } from "./types";
 import type { MenuItem } from "./ui";
-import { fmt as fmtDate, regionNow } from "../time";
+import { fmt as fmtDate, regionNow, fromInput, toInput } from "../time";
+import { highlight, markDom, type Matchers } from "./highlight";
+import { mailMoveTargets, templateFolderIds } from "./folders";
+import { ShareLinksDialog } from "./ShareLinks";
+import { Assignment } from "./Assignment";
 
 interface Props {
   mailboxId: string;
+  /** Shared mailbox: show assignment and "handled" controls. */
+  shared?: boolean;
   messageId: string;
   conversationId: string | null;
   conversationMode: boolean;
@@ -22,16 +29,19 @@ interface Props {
   reloadKey: number;
   onAction: (ids: string[], action: Action, label: string) => void;
   onReply: (messageId: string, mode: "reply" | "reply_all" | "forward") => void;
+  onForwardAsAttachment: (messageIds: string[]) => void;
   onEditDraft: (m: MessageDetail) => void;
   openMenu: (el: HTMLElement, items: MenuItem[]) => void;
   onClose: () => void;
   snoozeItems: (ids: string[]) => MenuItem[];
+  /** Opened from a search: mark what matched. */
+  highlight?: Matchers | null;
 }
 
 function buildSrcDoc(html: string, allowRemote: boolean): string {
   const csp = `default-src 'none'; style-src 'unsafe-inline'; font-src data:; img-src 'self' data: blob:${allowRemote ? " https: http:" : ""};`;
   return `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${csp}"><base target="_blank">
-<style>body{margin:0;font:13px/1.5 "Segoe UI",system-ui,Arial,sans-serif;color:#1d2330;word-wrap:break-word;overflow-wrap:anywhere}img{max-width:100%;height:auto}blockquote{border-left:2px solid #ccc;margin:0 0 0 4px;padding-left:10px;color:#555}pre{white-space:pre-wrap}</style>
+<style>body{margin:0;font:13px/1.5 "Segoe UI",system-ui,Arial,sans-serif;color:#1d2330;word-wrap:break-word;overflow-wrap:anywhere}img{max-width:100%;height:auto}blockquote{border-left:2px solid #ccc;margin:0 0 0 4px;padding-left:10px;color:#555}pre{white-space:pre-wrap}mark.rm-hit{background:#ffe58a;color:inherit;border-radius:2px}</style>
 </head><body>${html}</body></html>`;
 }
 
@@ -39,6 +49,7 @@ export function InvitationCard({ mailboxId, messageId }: { mailboxId: string; me
   const toast = useToast();
   const [inv, setInv] = useState<Invitation | null | undefined>(undefined);
   const [busy, setBusy] = useState(false);
+  const [proposing, setProposing] = useState<{ start: string; end: string; comment: string } | null>(null);
   const load = () => api<Invitation | null>(`mailboxes/${mailboxId}/messages/${messageId}/invitation`).then(setInv, () => setInv(null));
   useEffect(() => { void load(); }, [mailboxId, messageId]); // eslint-disable-line react-hooks/exhaustive-deps
   if (!inv) return null;
@@ -56,7 +67,7 @@ export function InvitationCard({ mailboxId, messageId }: { mailboxId: string; me
   return (
     <div className="invite-card">
       <div className="invite-head"><CalendarDays size={17} strokeWidth={1.6} /><div>
-        <div className="invite-kind">{inv.method === "CANCEL" ? "Event cancelled" : inv.method === "REPLY" ? "Invitation response" : "Invitation"}</div>
+        <div className="invite-kind">{inv.method === "CANCEL" ? "Event cancelled" : inv.method === "REPLY" ? "Invitation response" : inv.method === "COUNTER" ? "New time proposed (see the event in your calendar)" : inv.method === "DECLINECOUNTER" ? "The organizer kept the original time" : "Invitation"}</div>
         <div className="invite-title" style={inv.method === "CANCEL" ? { textDecoration: "line-through" } : undefined}>{inv.title}</div></div></div>
       <div className="invite-row"><Clock size={17} strokeWidth={1.6} />{when}{inv.rrule && <span className="muted"> · repeats</span>}</div>
       {inv.location && <div className="invite-row"><MapPin size={17} strokeWidth={1.6} />{inv.location}</div>}
@@ -69,26 +80,50 @@ export function InvitationCard({ mailboxId, messageId }: { mailboxId: string; me
             <button className={`btn${inv.myStatus === "accepted" ? " btn-primary" : ""}`} disabled={busy} onClick={() => void answer("accepted")}><Check size={17} strokeWidth={1.6} />Yes</button>
             <button className={`btn${inv.myStatus === "tentative" ? " btn-primary" : ""}`} disabled={busy} onClick={() => void answer("tentative")}><CircleHelp size={17} strokeWidth={1.6} />Maybe</button>
             <button className={`btn${inv.myStatus === "declined" ? " btn-primary" : ""}`} disabled={busy} onClick={() => void answer("declined")}><X size={17} strokeWidth={1.6} />No</button>
+            {!inv.allDay && !inv.rrule && <button className="btn btn-ghost" disabled={busy} onClick={() => setProposing({ start: toInput(start), end: toInput(end), comment: "" })}>Propose new time</button>}
           </div>)}
+      {proposing && (
+        <form className="row" style={{ marginTop: 6, flexWrap: "wrap" }} onSubmit={async (e) => {
+          e.preventDefault();
+          const s = fromInput(proposing.start), en = fromInput(proposing.end);
+          if (!s || !en || en <= s) { toast({ text: "The end must be after the start" }); return; }
+          setBusy(true);
+          try { await api(`mailboxes/${mailboxId}/messages/${messageId}/propose`, { body: { startsAt: s.toISOString(), endsAt: en.toISOString(), comment: proposing.comment || undefined } }); toast({ text: "Your proposal was sent to the organizer" }); setProposing(null); }
+          catch (err) { toast({ text: (err as Error).message }); } finally { setBusy(false); }
+        }}>
+          <input className="input" style={{ width: "auto" }} type="datetime-local" value={proposing.start} onChange={(e) => setProposing({ ...proposing, start: e.target.value })} />
+          <span className="muted">to</span>
+          <input className="input" style={{ width: "auto" }} type="datetime-local" value={proposing.end} onChange={(e) => setProposing({ ...proposing, end: e.target.value })} />
+          <input className="input" style={{ flex: 1, minWidth: 160 }} placeholder="Note for the organizer (optional)" maxLength={1000} value={proposing.comment} onChange={(e) => setProposing({ ...proposing, comment: e.target.value })} />
+          <button className="btn btn-primary" disabled={busy}>Send proposal</button>
+          <button type="button" className="btn btn-ghost" onClick={() => setProposing(null)}>Cancel</button>
+        </form>
+      )}
       {inv.method === "CANCEL" && <div className="muted">The organizer cancelled this event; it has been removed from your calendar.</div>}
     </div>
   );
 }
 
 interface Invitation {
-  method: "REQUEST" | "REPLY" | "CANCEL" | null; uid: string; title: string; description: string; location: string; startsAt: string; endsAt: string; allDay: boolean; rrule: string | null;
+  method: "REQUEST" | "REPLY" | "CANCEL" | "COUNTER" | "DECLINECOUNTER" | null; uid: string; title: string; description: string; location: string; startsAt: string; endsAt: string; allDay: boolean; rrule: string | null;
   organizer: { email: string; name?: string } | null; attendees: { email: string; name?: string; partstat: string }[]; myStatus: string | null; inCalendar: boolean; isOrganizer: boolean; outdated: boolean;
 }
 
-function MessageBody({ mailboxId, m, prefs }: { mailboxId: string; m: MessageDetail; prefs: Preferences }) {
+/** attachmentBase: where this message's attachments are served (a shared folder uses its own route). */
+export function MessageBody({ mailboxId, m, prefs, hl, attachmentBase }: { mailboxId: string; m: MessageDetail; prefs: Preferences; hl?: Matchers | null; attachmentBase?: string }) {
+  const base = attachmentBase ?? `/api/mailboxes/${mailboxId}/attachments`;
   const frame = useRef<HTMLIFrameElement>(null);
   const [allowRemote, setAllowRemote] = useState(prefs.reading.remoteImages === "always");
   const [height, setHeight] = useState(120);
+  const [viewing, setViewing] = useState<number | null>(null);
+  const closeViewer = useCallback(() => setViewing(null), []);
+  const files = m.attachments.filter((a) => !a.isInline);
+  const previewable = files.filter(canPreview);
   const byCid = new Map(m.attachments.filter((a) => a.contentId).map((a) => [a.contentId!.replace(/^<|>$/g, ""), a.id]));
   let html = m.htmlBody ?? `<pre>${(m.textBody ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;")}</pre>`;
   html = html.replace(/src="cid:([^"]+)"/gi, (_s, cid: string) => {
     const id = byCid.get(cid);
-    return id ? `src="/api/mailboxes/${mailboxId}/attachments/${id}"` : 'src=""';
+    return id ? `src="${base}/${id}"` : 'src=""';
   });
   const hasRemote = /<img[^>]+src="https?:/i.test(html);
 
@@ -110,22 +145,52 @@ function MessageBody({ mailboxId, m, prefs }: { mailboxId: string; m: MessageDet
         sandbox="allow-same-origin allow-popups allow-popups-to-escape-sandbox allow-modals"
         srcDoc={buildSrcDoc(html, allowRemote)}
         style={{ height }}
-        onLoad={() => { measure(); setTimeout(measure, 300); }}
+        // Marks are added to the frame's own document after it loads; a new srcDoc (e.g. Show images) starts clean and is marked again.
+        onLoad={() => { const body = frame.current?.contentDocument?.body; if (body) markDom(body, hl?.body); measure(); setTimeout(measure, 300); }}
       />
-      {m.attachments.filter((a) => !a.isInline).length > 0 && (
+      {files.length > 0 && (
         <div className="atts">
-          {m.attachments.filter((a) => !a.isInline).map((a) => (
-            <a key={a.id} className="att" href={`/api/mailboxes/${mailboxId}/attachments/${a.id}?download=1`}><Paperclip {...I} /> {a.filename} <span className="muted">{formatSize(a.sizeBytes)}</span></a>
+          {files.map((a) => a.scanStatus === "infected" ? (
+            <span key={a.id} className="att att-infected" title="This file contains a virus, so it can't be opened or downloaded"><OctagonAlert {...I} /> {highlight(a.filename, hl?.filename)} <span>Virus detected</span></span>
+          ) : canPreview(a) ? (
+            <span key={a.id} className="att-chip">
+              <button type="button" className="att" title="Preview" onClick={() => setViewing(previewable.indexOf(a))}><Paperclip {...I} /> {highlight(a.filename, hl?.filename)} <span className="muted">{formatSize(a.sizeBytes)}</span></button>
+              <a className="att-dl" title="Download" href={`${base}/${a.id}?download=1`}><Download size={15} /></a>
+            </span>
+          ) : (
+            <a key={a.id} className="att" title="Download" href={`${base}/${a.id}?download=1`}><Paperclip {...I} /> {highlight(a.filename, hl?.filename)} <span className="muted">{formatSize(a.sizeBytes)}</span></a>
           ))}
         </div>
       )}
+      {viewing !== null && previewable.length > 0 && <AttachmentViewer mailboxId={mailboxId} base={base} attachments={previewable} start={viewing} onClose={closeViewer} />}
     </>
+  );
+}
+
+/** Matches the server's rule (mail/recall.ts): your sent mail, once, within 24 hours. */
+const RECALL_WINDOW_MS = 24 * 3600_000;
+function canRecall(m: MessageDetail, folderKind: string | undefined): boolean {
+  if (m.direction !== "outbound" || m.recalledAt || folderKind !== "sent") return false;
+  const sent = new Date(m.sentAt ?? m.receivedAt).getTime();
+  return Date.now() - sent < RECALL_WINDOW_MS;
+}
+
+function RecallBanner({ at, r }: { at: string; r: RecallResult }) {
+  const list = (a: string[]) => a.join(", ");
+  return (
+    <div className="banner" style={{ display: "block" }}>
+      <div><strong>Recalled {fmtDate(at)}.</strong> {r.recalled.length ? `Removed for ${list(r.recalled)}.` : "No copies could be removed."}</div>
+      {r.alreadyRead.length > 0 && <div>Already read, so not recalled: {list(r.alreadyRead)}</div>}
+      {r.kept.length > 0 && <div>Kept by your organization's retention rules or a legal hold: {list(r.kept)}</div>}
+      {r.outside.length > 0 && <div>Outside your organization, can't be recalled: {list(r.outside)}</div>}
+    </div>
   );
 }
 
 export function Reader(p: Props) {
   const toast = useToast();
   const [messages, setMessages] = useState<MessageDetail[] | null>(null);
+  const [shareOpen, setShareOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [showHeaders, setShowHeaders] = useState<string | null>(null);
@@ -159,15 +224,31 @@ export function Reader(p: Props) {
   const ids = messages.map((m) => m.id);
   const inTrash = folder?.kind === "trash";
   const inSpam = folder?.kind === "spam";
-  const isDraft = folder?.kind === "drafts" || folder?.kind === "templates";
+  const tplFolders = templateFolderIds(p.folders);
+  const isTemplate = tplFolders.has(primary.folderId);
+  const isDraft = folder?.kind === "drafts" || isTemplate;
   const tagById = new Map(p.tags.map((t) => [t.id, t]));
 
-  const moveItems = (copy: boolean): MenuItem[] => p.folders.filter((f) => !["drafts", "outbox", "templates", "snoozed"].includes(f.kind)).map((f) => ({
+  const recall = async (msg: MessageDetail) => {
+    if (!confirm("Recall this message?\n\nUnread copies are removed from the mailboxes of people in your organization. "
+      + "Copies already read, and mail sent outside your organization, can't be recalled.")) return;
+    const notify = confirm("Tell the people in your organization who received it that you recalled it?\n\nOK sends them a short notice; Cancel recalls without one.");
+    try {
+      const r = await api<RecallResult>(`mailboxes/${p.mailboxId}/messages/${msg.id}/recall`, { body: { notify } });
+      setMessages((list) => list && list.map((x) => (x.id === msg.id ? { ...x, recalledAt: new Date().toISOString(), recallResult: r } : x)));
+      toast({ text: r.recalled.length ? `Recalled from ${r.recalled.length} ${r.recalled.length === 1 ? "person" : "people"}` : "Nothing could be recalled — see the details on the message" });
+    } catch (e) { toast({ text: (e as Error).message }); }
+  };
+
+  // Templates move between template categories; other mail between ordinary folders.
+  const moveItems = (copy: boolean): MenuItem[] => (isTemplate ? p.folders.filter((f) => tplFolders.has(f.id) && f.id !== primary.folderId) : mailMoveTargets(p.folders)).map((f) => ({
     label: f.name, onClick: () => p.onAction([primary.id], copy ? { op: "copy", folderId: f.id } : { op: "move", folderId: f.id }, copy ? `Copied to ${f.name}` : `Moved to ${f.name}`),
   }));
 
   return (
     <div className="reader">
+      {shareOpen && <ShareLinksDialog mailboxId={p.mailboxId} messageId={primary.id} subject={primary.subject} canShare onClose={() => setShareOpen(false)} />}
+      {p.shared && !isDraft && <Assignment mailboxId={p.mailboxId} message={primary} onChanged={() => setMessages((list) => list && [...list])} />}
       <div className="reader-toolbar">
         <button className="icon-btn" onClick={p.onClose} title="Close (Esc)"><X size={16} strokeWidth={1.6} /></button>
         {isDraft ? <button className="btn btn-primary" onClick={() => p.onEditDraft(primary)}><Pencil {...I} />Edit draft</button> : (
@@ -196,18 +277,24 @@ export function Reader(p: Props) {
           { label: "Flag: Follow-up", onClick: () => p.onAction([primary.id], { op: "flag", flag: "followup" }, "Flagged") },
           { label: "Clear flag", onClick: () => p.onAction([primary.id], { op: "flag", flag: "none" }, "Flag cleared") },
           { divider: true, label: "" },
+          ...(isDraft ? [] : [{ label: "Forward as attachment", onClick: () => p.onForwardAsAttachment([primary.id]) }]),
+          ...(canRecall(primary, folder?.kind) ? [{ label: "Recall message…", onClick: () => void recall(primary) }] : []),
+          ...(isDraft ? [] : [{ label: "Share link…", onClick: () => setShareOpen(true) }]),
           { label: "Copy to folder…", onClick: () => setTimeout(() => p.openMenu(document.querySelector(".reader-toolbar") as HTMLElement, moveItems(true)), 0) },
           { label: "Add to ToDo", onClick: () => void api(`mailboxes/${p.mailboxId}/messages/${primary.id}/to-task`, { method: "POST" }).then(() => toast({ text: "Added to ToDo" }), (e: Error) => toast({ text: e.message })) },
           { label: "Share to Streams…", onClick: () => setSharing(true) },
           { label: "Add as note", onClick: () => void api(`mailboxes/${p.mailboxId}/messages/${primary.id}/to-note`, { method: "POST" }).then(() => toast({ text: "Saved to Notes" }), (e: Error) => toast({ text: e.message })) },
-          { label: "Print", onClick: () => (document.querySelector(".bodyframe") as HTMLIFrameElement | null)?.contentWindow?.print() },
+          { label: "Print", onClick: () => void printPage(`/api/mailboxes/${p.mailboxId}/messages/${primary.id}/printable`) },
+          ...(messages.length > 1 ? [{ label: `Print conversation (${messages.length})`, onClick: () => void printPage(`/api/mailboxes/${p.mailboxId}/messages/${primary.id}/printable?conversation=1`) }] : []),
+          { label: "Save as HTML", onClick: () => { window.location.href = `/api/mailboxes/${p.mailboxId}/messages/${primary.id}/printable?download=1${messages.length > 1 ? "&conversation=1" : ""}`; } },
+          ...(typeof window !== "undefined" && window.location.pathname === "/mail" ? [{ label: "Open in new window", onClick: () => window.open(`/mail/message?mb=${encodeURIComponent(p.mailboxId)}&id=${encodeURIComponent(primary.id)}`, "_blank", "popup,width=960,height=820") }] : []),
           { label: "Show original", onClick: () => window.open(`/api/mailboxes/${p.mailboxId}/messages/${primary.id}/original`, "_blank", "noopener") },
           { label: "Download (.eml)", onClick: () => { window.location.href = `/api/mailboxes/${p.mailboxId}/messages/${primary.id}/original?download=1`; } },
           { label: showHeaders === primary.id ? "Hide headers" : "Show headers", onClick: () => setShowHeaders(showHeaders === primary.id ? null : primary.id) },
         ])} title="More actions"><MoreHorizontal {...I} /></button>
       </div>
       <div className="msg" style={{ borderBottom: 0, paddingBottom: 0 }}>
-        <h2>{primary.subject || "(no subject)"} {primary.tagIds.map((t) => tagById.get(t)).filter(Boolean).map((t) => <span key={t!.id} className="chip" style={{ background: t!.color }}>{t!.name}</span>)}</h2>
+        <h2>{primary.subject ? highlight(primary.subject, p.highlight?.subject) : "(no subject)"} {primary.tagIds.map((t) => tagById.get(t)).filter(Boolean).map((t) => <span key={t!.id} className="chip" style={{ background: t!.color }}>{t!.name}</span>)}</h2>
       </div>
       {messages.map((m) => {
         const open = expanded.has(m.id) || messages.length === 1;
@@ -230,17 +317,19 @@ export function Reader(p: Props) {
             {open && (
               <>
                 {m.folderId === p.folders.find((f) => f.kind === "spam")?.id && m.spamScore !== null && <div className="banner"><AlertTriangle {...I} />This message was classified as spam (score {m.spamScore.toFixed(1)}). Links and images may be unsafe.</div>}
-                {m.authResults?.dmarc === "fail" && <div className="banner error"><AlertTriangle {...I} />This sender failed DMARC authentication — it may be impersonating the domain shown.</div>}
+                {m.authResults?.dmarc === "fail" && m.authResults.dmarcOverride?.startsWith("arc:") && <div className="banner"><ShieldCheck {...I} />Changed in transit by {m.authResults.dmarcOverride.slice(4)}, a forwarder your organization trusts. It confirmed the original sender was authentic.</div>}
+                {m.authResults?.dmarc === "fail" && !m.authResults.dmarcOverride && <div className="banner error"><AlertTriangle {...I} />This sender failed DMARC authentication — it may be impersonating the domain shown.</div>}
                 {m.deliveries.some((d) => d.state === "bounced" || d.state === "failed") && <div className="banner error">Delivery failed for: {m.deliveries.filter((d) => d.state === "bounced" || d.state === "failed").map((d) => `${d.recipient} (${d.lastError ?? d.state})`).join("; ")}</div>}
                 {m.deliveries.some((d) => d.state === "deferred" || d.state === "queued" || d.state === "sending") && <div className="banner">Delivery in progress for {m.deliveries.filter((d) => ["deferred", "queued", "sending"].includes(d.state)).map((d) => d.recipient).join(", ")}</div>}
-                {m.scheduledSendAt && <div className="banner">Scheduled to send {fmtDate(m.scheduledSendAt)}</div>}
+                {m.scheduledSendAt && <div className="banner">Scheduled to send {fmtDate(m.scheduledSendAt)}{m.sendRepeat && <> · repeats {REPEAT_LABEL[m.sendRepeat.freq]}{m.sendRepeat.endsOn ? ` until ${m.sendRepeat.endsOn}` : m.sendRepeat.remaining !== undefined ? ` (${m.sendRepeat.remaining} more after this)` : ""}. Cancel sending to stop the series.</>}</div>}
+                {m.recalledAt && m.recallResult && <RecallBanner at={m.recalledAt} r={m.recallResult} />}
                 {showHeaders === m.id && (
                   <pre className="banner" style={{ whiteSpace: "pre-wrap", display: "block", maxHeight: 300, overflow: "auto", fontSize: 9 }}>
                     {(m.headers ?? []).map(([, line]) => line).join("\n") || "No stored headers (message composed here)."}
                   </pre>
                 )}
                 {m.attachments.some((a) => /^(text\/calendar|application\/ics)/i.test(a.contentType) || /\.ics$/i.test(a.filename)) && <InvitationCard mailboxId={p.mailboxId} messageId={m.id} />}
-                <MessageBody mailboxId={p.mailboxId} m={m} prefs={p.prefs} />
+                <MessageBody hl={p.highlight} mailboxId={p.mailboxId} m={m} prefs={p.prefs} />
               </>
             )}
           </article>
@@ -249,4 +338,18 @@ export function Reader(p: Props) {
       {sharing && <ShareToStreams mailboxId={p.mailboxId} messageId={primary.id} subject={primary.subject} onClose={() => setSharing(false)} />}
     </div>
   );
+}
+
+const REPEAT_LABEL = { daily: "every day", weekdays: "every weekday", weekly: "every week", monthly: "every month" } as const;
+
+/** Prints server-built printable HTML from a hidden frame: same-origin (so print() can be called) but no scripts. */
+async function printPage(url: string) {
+  const res = await fetch(url, { credentials: "same-origin" });
+  if (!res.ok) return;
+  const frame = document.createElement("iframe");
+  frame.setAttribute("sandbox", "allow-same-origin allow-modals");
+  frame.style.cssText = "position:fixed;width:0;height:0;border:0;right:0;bottom:0";
+  frame.srcdoc = await res.text();
+  frame.onload = () => { frame.contentWindow?.print(); setTimeout(() => frame.remove(), 60_000); };
+  document.body.appendChild(frame);
 }

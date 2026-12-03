@@ -1,7 +1,8 @@
 "use client";
 import { use, useEffect, useState } from "react";
-import { Mail } from "lucide-react";
 import { api, ApiError } from "@/client/api";
+import { PasswordStrength } from "@/client/PasswordStrength";
+import { Logo } from "@/client/Logo";
 
 type Info = { state: "valid"; email: string; expiresAt: string; passwordRules: string[]; twoFactor: boolean } | { state: "invalid" | "used" | "expired" };
 
@@ -28,7 +29,7 @@ export default function ResetPasswordPage({ params }: { params: Promise<{ token:
   return (
     <main className="auth-wrap">
       <form className="auth-card" onSubmit={submit}>
-        <div className="brand"><Mail size={25} strokeWidth={1.5} />Mail</div>
+        <div className="brand"><Logo size={24} />Mail</div>
         {!info && <div className="muted">Checking your link…</div>}
         {done && (
           <>
@@ -49,6 +50,7 @@ export default function ResetPasswordPage({ params }: { params: Promise<{ token:
             <h1>Choose a new password</h1>
             <div className="muted">For <strong style={{ color: "var(--fg)" }}>{info.email}</strong></div>
             <label>New password<input className="input" type="password" autoComplete="new-password" required value={pw} onChange={(e) => setPw(e.target.value)} autoFocus /></label>
+            <PasswordStrength password={pw} />
             <label>Confirm new password<input className="input" type="password" autoComplete="new-password" required value={pw2} onChange={(e) => setPw2(e.target.value)} /></label>
             {info.passwordRules.length > 0 && <ul className="muted" style={{ margin: 0, paddingLeft: 18, fontSize: 11.5 }}>{info.passwordRules.map((r) => <li key={r}>{r}</li>)}</ul>}
             {error && <div className="error" role="alert">{error}</div>}

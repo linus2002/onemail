@@ -1,0 +1,109 @@
+/**
+ * Calendar sharing and free/busy.
+ *  - The owner shares a calendar with people of the same organization: free_busy (busy
+ *    times only), view (all details) or edit (add, change, delete events — but only the
+ *    owner invites guests, so invitations always come from the owner).
+ *  - Free/busy lookup: busy intervals of colleagues for the event editor (times only).
+ */
+import { and, eq, gte, inArray, lt, or, sql } from "drizzle-orm";
+import { z } from "zod";
+import { getDb, schema } from "../db";
+import { AppError, notFound } from "../platform/errors";
+import { expand, parseRRule } from "./recurrence";
+
+export type CalendarLevel = "owner" | "edit" | "view" | "free_busy";
+const S = schema.calendarShares;
+const RANK: Record<CalendarLevel, number> = { free_busy: 0, view: 1, edit: 2, owner: 3 };
+
+export async function calendarAccess(userId: string, calendarId: string): Promise<{ calendar: typeof schema.calendars.$inferSelect; level: CalendarLevel }> {
+  const db = getDb();
+  const calendar = await db.query.calendars.findFirst({ where: eq(schema.calendars.id, calendarId) });
+  if (!calendar) throw notFound("Calendar");
+  if (calendar.userId === userId) return { calendar, level: "owner" };
+  const share = await db.query.calendarShares.findFirst({ where: and(eq(S.calendarId, calendarId), eq(S.userId, userId)) });
+  if (!share) throw notFound("Calendar");
+  return { calendar, level: share.permission as CalendarLevel };
+}
+
+/** Owner or editor; anything less is refused (and unknown calendars look the same as foreign ones). */
+export async function writableCalendar(userId: string, calendarId: string) {
+  const a = await calendarAccess(userId, calendarId);
+  if (RANK[a.level] < RANK.edit) throw new AppError("forbidden", "You can only view this calendar");
+  return a;
+}
+
+async function orgOf(userId: string) {
+  return (await getDb().query.orgMembers.findFirst({ where: eq(schema.orgMembers.userId, userId) }))?.orgId ?? null;
+}
+
+export const shareSchema = z.object({ email: z.string().trim().toLowerCase().email(), permission: z.enum(["free_busy", "view", "edit"]) });
+
+export async function shareCalendar(ownerId: string, calendarId: string, raw: unknown) {
+  const v = shareSchema.parse(raw);
+  const { level } = await calendarAccess(ownerId, calendarId);
+  if (level !== "owner") throw new AppError("forbidden", "Only the owner can share this calendar");
+  const db = getDb();
+  const target = await db.query.users.findFirst({ where: eq(schema.users.email, v.email) });
+  const sameOrg = target && (await orgOf(target.id)) === (await orgOf(ownerId));
+  if (!target || !sameOrg) throw new AppError("invalid_input", "Calendars can be shared with people in your organization");
+  if (target.id === ownerId) throw new AppError("invalid_input", "That's your own calendar");
+  await db.insert(S).values({ calendarId, userId: target.id, permission: v.permission }).onConflictDoUpdate({ target: [S.calendarId, S.userId], set: { permission: v.permission } });
+  return { ok: true };
+}
+
+export async function unshareCalendar(actorId: string, calendarId: string, userId: string) {
+  const { level } = await calendarAccess(actorId, calendarId);
+  // The owner removes anyone; a recipient can remove themselves.
+  if (level !== "owner" && actorId !== userId) throw new AppError("forbidden", "Only the owner can change sharing");
+  await getDb().delete(S).where(and(eq(S.calendarId, calendarId), eq(S.userId, userId)));
+  return { ok: true };
+}
+
+export async function calendarSharesOf(ownerId: string, calendarId: string) {
+  const { level } = await calendarAccess(ownerId, calendarId);
+  if (level !== "owner") throw new AppError("forbidden", "Only the owner can see who it's shared with");
+  return getDb().select({ userId: S.userId, permission: S.permission, displayName: schema.users.displayName, email: schema.users.email })
+    .from(S).innerJoin(schema.users, eq(schema.users.id, S.userId)).where(eq(S.calendarId, calendarId));
+}
+
+/** Calendars others shared with me, for the calendar list. */
+export async function sharedWithMe(userId: string) {
+  return getDb().select({ calendar: schema.calendars, permission: S.permission, visible: S.visible, ownerName: schema.users.displayName, ownerEmail: schema.users.email })
+    .from(S).innerJoin(schema.calendars, eq(schema.calendars.id, S.calendarId)).innerJoin(schema.users, eq(schema.users.id, schema.calendars.userId))
+    .where(eq(S.userId, userId));
+}
+
+export async function setSharedVisible(userId: string, calendarId: string, visible: boolean) {
+  const res = await getDb().update(S).set({ visible }).where(and(eq(S.calendarId, calendarId), eq(S.userId, userId))).returning();
+  if (!res.length) throw notFound("Calendar");
+  return { ok: true };
+}
+
+/**
+ * Busy times of colleagues (same organization) between from and to, from all their calendars.
+ * Only intervals: no titles or places. Cancelled-for-me occurrences (exdates) don't count.
+ */
+export async function freeBusy(viewerId: string, emails: string[], from: Date, to: Date) {
+  const db = getDb();
+  const org = await orgOf(viewerId);
+  const people = emails.length ? await db.select({ id: schema.users.id, email: schema.users.email }).from(schema.users).where(inArray(schema.users.email, emails.slice(0, 20))) : [];
+  const out: Record<string, { start: string; end: string }[] | null> = {};
+  for (const e of emails.slice(0, 20)) out[e] = null; // null = not someone we can look up (outside the organization)
+  for (const p of people) {
+    if ((await orgOf(p.id)) !== org) continue;
+    const cals = await db.select({ id: schema.calendars.id }).from(schema.calendars).where(eq(schema.calendars.userId, p.id));
+    if (!cals.length) { out[p.email] = []; continue; }
+    const rows = await db.select().from(schema.events).where(and(inArray(schema.events.calendarId, cals.map((c) => c.id)),
+      or(sql`${schema.events.rrule} is not null`, and(lt(schema.events.startsAt, to), gte(schema.events.endsAt, from)))));
+    const busy: { start: string; end: string }[] = [];
+    for (const ev of rows) {
+      // Invitations they declined don't make them busy.
+      if (ev.organizer && ev.attendees.find((a) => a.email.toLowerCase() === p.email.toLowerCase())?.status === "declined") continue;
+      const dur = ev.endsAt.getTime() - ev.startsAt.getTime();
+      const starts = ev.rrule ? expand(ev.startsAt, parseRRule(ev.rrule), from, to, dur, ev.exdates, 500, ev.timezone) : [ev.startsAt];
+      for (const s of starts) if (s < to && s.getTime() + dur > from.getTime()) busy.push({ start: s.toISOString(), end: new Date(s.getTime() + dur).toISOString() });
+    }
+    out[p.email] = busy.sort((a, b) => a.start.localeCompare(b.start));
+  }
+  return out;
+}

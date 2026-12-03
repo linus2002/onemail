@@ -1,0 +1,5 @@
+-- Catch-all ids were never enforced: drop any that point at a missing mailbox before adding the key.
+UPDATE "domains" SET "catch_all_mailbox_id" = NULL WHERE "catch_all_mailbox_id" IS NOT NULL AND NOT EXISTS (SELECT 1 FROM "mailboxes" m WHERE m."id" = "domains"."catch_all_mailbox_id");--> statement-breakpoint
+ALTER TABLE "domains" ADD COLUMN "alias_of_domain_id" uuid;--> statement-breakpoint
+ALTER TABLE "domains" ADD CONSTRAINT "domains_catch_all_mailbox_id_mailboxes_id_fk" FOREIGN KEY ("catch_all_mailbox_id") REFERENCES "public"."mailboxes"("id") ON DELETE set null ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "domains" ADD CONSTRAINT "domains_alias_of_domain_id_domains_id_fk" FOREIGN KEY ("alias_of_domain_id") REFERENCES "public"."domains"("id") ON DELETE restrict ON UPDATE no action;

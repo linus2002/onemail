@@ -2,6 +2,7 @@
 import { use, useState } from "react";
 import { Mail } from "lucide-react";
 import { api, ApiError } from "@/client/api";
+import { Logo } from "@/client/Logo";
 
 // Confirmation needs a click: some mail scanners open links automatically, and that alone must not confirm an address.
 export default function VerifyEmailPage({ params }: { params: Promise<{ token: string }> }) {
@@ -19,7 +20,7 @@ export default function VerifyEmailPage({ params }: { params: Promise<{ token: s
   return (
     <main className="auth-wrap">
       <div className="auth-card">
-        <div className="brand"><Mail size={25} strokeWidth={1.5} />Mail</div>
+        <div className="brand"><Logo size={24} />Mail</div>
         {!state && (
           <>
             <h1>Confirm your recovery email</h1>

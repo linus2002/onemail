@@ -1,13 +1,13 @@
 "use client";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { api, ApiError } from "../api";
 import { Composer, type ComposeInit } from "./Composer";
 import { MessageList } from "./MessageList";
 import { Reader } from "./Reader";
 import { Settings } from "./Settings";
 import {
-  Archive, Bell, ChevronDown, Filter, FolderInput, Inbox, Keyboard, LayoutList, Mail, Mail as MailIcon, MailOpen, MessagesSquare, Moon, MoreVertical, ArrowDownUp,
-  PanelBottom, PanelRight, Paperclip, PenLine, RefreshCw, Rows3, Search, SearchCheck, Settings as SettingsIcon, SquarePlus, Sun, Tag as TagIcon, Trash2, X,
+  Archive, Bell, ChevronDown, Clock, Filter, FolderInput, Inbox, Keyboard, LayoutList, Mail, MailOpen, MessagesSquare, Moon, MoreVertical, ArrowDownUp,
+  BookmarkPlus, PanelBottom, PanelRight, Paperclip, PenLine, RefreshCw, Rows3, Search, SearchCheck, Settings as SettingsIcon, SquarePlus, Sun, Tag as TagIcon, Trash2, X,
 } from "lucide-react";
 import { Bookmark, CalendarDays, ListTodo, MessageSquareText, NotebookPen, Users } from "lucide-react";
 import { BookmarksApp } from "../apps/BookmarksApp";
@@ -16,10 +16,16 @@ import { CalendarApp } from "../apps/CalendarApp";
 import { ContactsApp } from "../apps/ContactsApp";
 import { NotesApp } from "../apps/NotesApp";
 import { TodoApp } from "../apps/TodoApp";
-import { formatSize, type Action, type Folder, type ListItem, type Mailbox, type MessageDetail, type Preferences, type Tag, type View } from "./types";
+import { formatSize, type Action, type Folder, type ListItem, type Mailbox, type MessageDetail, type Preferences, type SavedSearch, type Tag, type View } from "./types";
 import SecureAccount from "./SecureAccount";
 import { EmptyState, Modal, PromptModal, ToastProvider, useMenu, useToast, type MenuItem } from "./ui";
 import { configureRegion, deviceTimeZone, fmt as fmtDate, fromInput, toInput } from "../time";
+import { matchers, type SearchHighlight } from "./highlight";
+import { addToHistory, clearAllHistory, clearHistory, loadHistory, removeFromHistory } from "./search-history";
+import { mailMoveTargets, templateFolderIds } from "./folders";
+import { NotificationPanel, type Note } from "./Notifications";
+import { Logo } from "../Logo";
+import { ShareFolderDialog, SharedFolderView, type SharedFolder } from "./SharedFolders";
 
 const VIEWS: [View, string, boolean?][] = [
   [{ kind: "unread" }, "Unread", true], [{ kind: "all" }, "All messages"], [{ kind: "flagged" }, "Flagged"],
@@ -35,7 +41,8 @@ const APPS: { key: AppKey; label: string; Icon: typeof Mail }[] = [
 ];
 
 const LAST_MAILBOX = "rm.mailbox";
-type Tab = { id: string; kind: "mail" } | { id: string; kind: "compose"; init: ComposeInit; title: string; mailboxId: string } | { id: string; kind: "settings" } | { id: string; kind: "message"; messageId: string; conversationId: string | null; title: string };
+type Prefill = { from: string; to: string; cc: string; subject: string; html: string; forwardOfMessageId?: string; forwardAttachments: { id: string; filename: string; sizeBytes: number }[] };
+type Tab = { id: string; kind: "mail" } | { id: "search"; kind: "search"; query: string } | { id: string; kind: "compose"; init: ComposeInit; title: string; mailboxId: string } | { id: string; kind: "settings" } | { id: string; kind: "message"; messageId: string; conversationId: string | null; title: string; highlight?: SearchHighlight };
 
 export default function MailApp() {
   // The organization's security policy may require steps (new password, two-factor) before the app can be used.
@@ -56,6 +63,7 @@ function viewParams(v: View): Record<string, string> {
     case "folder": return { view: "folder", folderId: v.folderId };
     case "flagged": return v.flag ? { view: "flagged", flag: v.flag } : { view: "flagged" };
     case "tag": return { view: "tag", tagId: v.tagId };
+    case "assigned": return v.who === "open" ? { view: "all", open: "true" } : { view: "all", assignee: v.who };
     default: return { view: v.kind };
   }
 }
@@ -63,11 +71,15 @@ function viewParams(v: View): Record<string, string> {
 function Workspace() {
   const toast = useToast();
   const menu = useMenu();
-  const [me, setMe] = useState<{ user: { email: string; displayName: string }; orgRole: "super_admin" | "admin" | "user"; adminAccess?: boolean; mailboxes: Mailbox[]; preferences: Preferences } | null>(null);
+  const [me, setMe] = useState<{ user: { id: string; email: string; displayName: string }; orgRole: "super_admin" | "admin" | "user"; adminAccess?: boolean; mailboxes: Mailbox[]; preferences: Preferences;
+    branding?: { logoVersion: string | null; announcement: { id: string; text: string; level: "info" | "warning"; until: string | null } | null } | null } | null>(null);
+  const [dismissedNotice, setDismissedNotice] = useState<string | null>(null);
+  useEffect(() => { try { setDismissedNotice(localStorage.getItem("rm.announcement.dismissed")); } catch { /* storage unavailable */ } }, []);
   const [prefs, setPrefs] = useState<Preferences | null>(null);
   const [mailboxId, setMailboxId] = useState<string | null>(null);
   const [folders, setFolders] = useState<Folder[]>([]);
   const [tags, setTags] = useState<Tag[]>([]);
+  const [savedSearches, setSavedSearches] = useState<SavedSearch[]>([]);
   const [view, setView] = useState<View | null>(null);
   type Sort = "date_desc" | "date_asc" | "size_desc" | "size_asc";
   const [sort, setSort] = useState<Sort>("date_desc");
@@ -77,6 +89,11 @@ function Workspace() {
   const [cursor, setCursor] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [searchErrors, setSearchErrors] = useState<string[]>([]);
+  const [searchHighlight, setSearchHighlight] = useState<SearchHighlight | undefined>(undefined);
+  const hl = useMemo(() => matchers(searchHighlight), [searchHighlight]);
+  const [history, setHistory] = useState<string[]>([]);
+  const [histOpen, setHistOpen] = useState(false);
+  const [histIdx, setHistIdx] = useState(-1);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [open, setOpen] = useState<ListItem | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
@@ -91,7 +108,21 @@ function Workspace() {
   const [streamTick, setStreamTick] = useState(0);
   const [streamFocus, setStreamFocus] = useState<string | null>(null);
   const [recent, setRecent] = useState<{ from: string; subject: string; folderId: string }[]>([]);
-  const [notes, setNotes] = useState<{ id: string; title: string; body: string | null; link: string | null; readAt: string | null }[]>([]);
+  const [notes, setNotes] = useState<Note[]>([]);
+  const [notifOpen, setNotifOpen] = useState(false);
+  // Folder pane → Colour… (declared with the other state: hooks must come before the loading early return).
+  const [folderColor, setFolderColor] = useState<Folder | null>(null);
+  // Folder sharing: folders others shared with me, the one open, and which of my folders are shared.
+  const [sharedWithMe, setSharedWithMe] = useState<SharedFolder[]>([]);
+  const [activeShare, setActiveShare] = useState<string | null>(null);
+  const [shareDialog, setShareDialog] = useState<Folder | null>(null);
+  const [mySharedIds, setMySharedIds] = useState<Set<string>>(new Set());
+  // Account switching: every account signed in on this browser (active one first).
+  const [accountList, setAccountList] = useState<{ userId: string; email: string; displayName: string; active: boolean }[]>([]);
+  useEffect(() => { void api<typeof accountList>("auth/accounts").then(setAccountList, () => undefined); }, []);
+  const loadSharedWithMe = useCallback(() => api<SharedFolder[]>("shared-folders").then(setSharedWithMe, () => undefined), []);
+  // A search runs over my own mailbox, so it closes a shared folder.
+  useEffect(() => { if (activeQuery) setActiveShare(null); }, [activeQuery]);
   const loadNotes = useCallback(() => api<typeof notes>("notifications").then(setNotes, () => undefined), []);
   const listVersion = useRef(0);
   const mailboxIdRef = useRef<string | null>(null);
@@ -116,7 +147,7 @@ function Workspace() {
   /** Switch between my mailbox and shared mailboxes: everything shown belongs to one mailbox at a time. */
   const switchMailbox = useCallback((id: string) => {
     if (id === mailboxId) return;
-    setView(null); setFolders([]); setTags([]); setItems([]); setCursor(null); setSelected(new Set()); setOpen(null); setRecent([]);
+    setView(null); setFolders([]); setTags([]); setSavedSearches([]); setItems([]); setCursor(null); setSelected(new Set()); setOpen(null); setRecent([]);
     setQuery(""); setActiveQuery("");
     setTabs((t) => t.filter((x) => x.kind !== "message")); // message tabs belong to the old mailbox; drafts keep theirs
     setActiveTab("mail");
@@ -153,11 +184,14 @@ function Workspace() {
 
   const loadFolders = useCallback(async () => {
     if (!mailboxId) return;
-    const r = await api<{ folders: Folder[]; tags: Tag[] }>(`mailboxes/${mailboxId}/folders`);
+    const r = await api<{ folders: Folder[]; tags: Tag[]; savedSearches: SavedSearch[] }>(`mailboxes/${mailboxId}/folders`);
     setFolders(r.folders);
     setTags(r.tags);
+    setSavedSearches(r.savedSearches ?? []);
     setView((v) => v ?? { kind: "folder", folderId: r.folders.find((f) => f.kind === "inbox")!.id });
-  }, [mailboxId]);
+    void api<string[]>(`mailboxes/${mailboxId}/folder-shares`).then((ids) => setMySharedIds(new Set(ids)), () => undefined);
+    void loadSharedWithMe();
+  }, [mailboxId, loadSharedWithMe]);
   useEffect(() => { void loadFolders(); }, [loadFolders]);
 
   // ---------------------------------------------------------------- listing
@@ -173,11 +207,12 @@ function Workspace() {
       ...(append && cursor ? { cursor } : {}),
     });
     try {
-      const r = await api<{ items: ListItem[]; nextCursor: string | null; errors?: string[] }>(`mailboxes/${mailboxId}/messages?${params}`);
+      const r = await api<{ items: ListItem[]; nextCursor: string | null; errors?: string[]; highlight?: SearchHighlight }>(`mailboxes/${mailboxId}/messages?${params}`);
       if (version !== listVersion.current) return; // stale response
       setItems((cur) => (append ? [...cur, ...r.items.filter((i) => !cur.some((c) => c.id === i.id))] : r.items));
       setCursor(r.nextCursor);
       setSearchErrors(r.errors ?? []);
+      if (!append) setSearchHighlight(r.highlight);
     } catch (e) {
       toast({ text: (e as Error).message });
     } finally {
@@ -191,6 +226,18 @@ function Workspace() {
     void loadList(false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [mailboxId, view, activeQuery, prefs?.conversation.enabled, sort]);
+
+  // Recent searches for this person and mailbox (kept in this browser).
+  const userId = me?.user.id;
+  useEffect(() => { setHistory(userId && mailboxId ? loadHistory(userId, mailboxId) : []); }, [userId, mailboxId]);
+  useEffect(() => { if (activeQuery && userId && mailboxId) setHistory(addToHistory(userId, mailboxId, activeQuery)); }, [activeQuery, userId, mailboxId]);
+  // Search results get their own tab, so the Mail tab keeps showing the folder.
+  useEffect(() => {
+    if (!activeQuery) return;
+    setTabs((t) => (t.some((x) => x.id === "search") ? t.map((x) => (x.id === "search" ? { id: "search", kind: "search", query: activeQuery } : x)) : [...t, { id: "search", kind: "search", query: activeQuery }]));
+    setActiveTab("search");
+  }, [activeQuery]);
+  const closeSearch = () => { setTabs((t) => t.filter((x) => x.id !== "search")); setQuery(""); setActiveQuery(""); setActiveTab("mail"); };
 
   const refresh = useCallback(() => {
     void loadFolders();
@@ -262,7 +309,7 @@ function Workspace() {
         lastUndo.current = null;
         void api(`mailboxes/${mailboxId}/messages/actions`, { body: { ids: uids, action: ua } }).then(() => { toast({ text: "Action undone" }); refreshRef.current(); });
       } : null;
-      if (undo && label) lastUndo.current = undo; // Ctrl+Z
+      if (undo && (label || action.op === "flag")) lastUndo.current = undo; // Ctrl+Z (also for the quiet flag toggle in the list)
       if (label) toast({ text: label, action: undo ? { label: "Undo", run: undo } : undefined });
       void loadFolders();
     } catch (e) {
@@ -272,6 +319,35 @@ function Workspace() {
   }, [mailboxId, open, toast, loadFolders]);
 
   const lastUndo = useRef<(() => void) | null>(null);
+
+  // ---------------------------------------------------------------- reading pane size (per device)
+  const mailviewRef = useRef<HTMLDivElement>(null);
+  const [dragging, setDragging] = useState(false);
+  const [paneFrac, setPaneFrac] = useState<{ vertical?: number; horizontal?: number }>({});
+  // Loaded after mount so the server-rendered markup matches the first client render.
+  useEffect(() => { try { setPaneFrac(JSON.parse(localStorage.getItem("rm.paneSize") ?? "{}") as { vertical?: number; horizontal?: number }); } catch { /* storage unavailable */ } }, []);
+  const setPane = useCallback((o: "vertical" | "horizontal", frac: number | null) => {
+    setPaneFrac((cur) => {
+      const next = { ...cur };
+      if (frac === null) delete next[o]; else next[o] = Math.min(0.8, Math.max(0.2, Math.round(frac * 1000) / 1000));
+      try { localStorage.setItem("rm.paneSize", JSON.stringify(next)); } catch { /* storage unavailable */ }
+      return next;
+    });
+  }, []);
+  const startPaneDrag = useCallback((e: ReactPointerEvent<HTMLDivElement>) => {
+    const box = mailviewRef.current?.getBoundingClientRect();
+    const o = prefs?.appearance.readingPane;
+    if (!box || (o !== "vertical" && o !== "horizontal")) return;
+    e.preventDefault();
+    const handle = e.currentTarget;
+    handle.setPointerCapture(e.pointerId);
+    setDragging(true);
+    const move = (ev: PointerEvent) => setPane(o, o === "vertical" ? (ev.clientX - box.left) / box.width : (ev.clientY - box.top) / box.height);
+    const up = () => { setDragging(false); handle.removeEventListener("pointermove", move); handle.removeEventListener("pointerup", up); handle.removeEventListener("pointercancel", up); };
+    handle.addEventListener("pointermove", move);
+    handle.addEventListener("pointerup", up);
+    handle.addEventListener("pointercancel", up);
+  }, [prefs?.appearance.readingPane, setPane]);
 
   const snoozeItems = useCallback((ids: string[]): MenuItem[] => [
     ...(prefs?.snoozePresets ?? []).map((s) => ({ label: s.label, onClick: () => void act(ids, { op: "snooze", until: new Date(Date.now() + s.minutes * 60_000).toISOString() }, `Snoozed: ${s.label}`) })),
@@ -284,24 +360,39 @@ function Workspace() {
 
   // ---------------------------------------------------------------- open / read marking
   const openTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
+  /** "When I move to another email": what to mark read once the open message changes. */
+  const readOnLeave = useRef<{ mailboxId: string; ids: string[] } | null>(null);
+  const flushReadOnLeave = (stayingOn?: string) => {
+    const pending = readOnLeave.current;
+    if (!pending || (stayingOn && pending.mailboxId === mailboxId && pending.ids.includes(stayingOn))) return;
+    readOnLeave.current = null;
+    if (pending.mailboxId === mailboxId) void act(pending.ids, { op: "mark_read" }, "");
+    else void api(`mailboxes/${pending.mailboxId}/messages/actions`, { body: { ids: pending.ids, action: { op: "mark_read" } } }).catch(() => undefined);
+  };
+  // Closing the reader or switching mailbox also counts as moving on.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  useEffect(() => { flushReadOnLeave(open?.id); }, [open?.id, mailboxId]);
   const openItem = useCallback((item: ListItem) => {
     if (!prefs || !mailboxId) return;
     const folder = folders.find((f) => f.id === item.folderId);
     if (folder?.kind === "drafts") { void editDraft(item.id); return; }
     if (prefs.appearance.readingPane === "off") {
       const id = `msg-${item.id}`;
-      setTabs((t) => (t.some((x) => x.id === id) ? t : [...t, { id, kind: "message", messageId: item.id, conversationId: item.conversationId, title: item.subject || "(no subject)" }]));
+      setTabs((t) => (t.some((x) => x.id === id) ? t : [...t, { id, kind: "message", messageId: item.id, conversationId: item.conversationId, title: item.subject || "(no subject)", highlight: activeQuery ? searchHighlight : undefined }]));
       setActiveTab(id);
     }
+    flushReadOnLeave(item.id);
     setOpen(item);
     clearTimeout(openTimer.current);
     if (!item.isRead && prefs.reading.markRead !== "never") {
       const ids = prefs.conversation.enabled ? items.filter((i) => i.conversationId && i.conversationId === item.conversationId).map((i) => i.id) : [];
       const mark = () => void act(ids.length ? ids : [item.id], { op: "mark_read" }, "");
-      if (prefs.reading.markRead === "on_open") mark(); else openTimer.current = setTimeout(mark, prefs.reading.markReadDelaySeconds * 1000);
+      if (prefs.reading.markRead === "on_open") mark();
+      else if (prefs.reading.markRead === "on_change") readOnLeave.current = { mailboxId, ids: ids.length ? ids : [item.id] };
+      else openTimer.current = setTimeout(mark, prefs.reading.markReadDelaySeconds * 1000);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [prefs, mailboxId, folders, items, act]);
+  }, [prefs, mailboxId, folders, items, act, activeQuery, searchHighlight]);
 
   // ---------------------------------------------------------------- compose
   const openCompose = useCallback((init: Omit<ComposeInit, "key">) => {
@@ -315,8 +406,16 @@ function Workspace() {
   const reply = useCallback(async (messageId: string, mode: "reply" | "reply_all" | "forward") => {
     if (!mailboxId) return;
     try {
-      const r = await api<{ from: string; to: string; cc: string; subject: string; html: string; inReplyToMessageId?: string; forwardOfMessageId?: string; forwardAttachmentIds: string[] }>(`mailboxes/${mailboxId}/prepare/${messageId}?mode=${mode}`);
-      openCompose({ ...r, replyMode: mode, attachments: r.forwardAttachmentIds.map((id) => ({ id, filename: "Forwarded attachment", sizeBytes: 0 })) });
+      const r = await api<Prefill & { inReplyToMessageId?: string }>(`mailboxes/${mailboxId}/prepare/${messageId}?mode=${mode}`);
+      openCompose({ ...r, replyMode: mode, attachments: r.forwardAttachments });
+    } catch (e) { toast({ text: (e as Error).message }); }
+  }, [mailboxId, openCompose, toast]);
+  /** Each message goes along as an .eml attachment, headers and attachments intact. */
+  const forwardAsAttachment = useCallback(async (ids: string[]) => {
+    if (!mailboxId || !ids.length) return;
+    try {
+      const r = await api<Prefill>(`mailboxes/${mailboxId}/prepare/forward-as-attachment`, { body: { ids } });
+      openCompose({ ...r, replyMode: "forward", attachments: r.forwardAttachments });
     } catch (e) { toast({ text: (e as Error).message }); }
   }, [mailboxId, openCompose, toast]);
   async function editDraft(id: string) {
@@ -326,12 +425,22 @@ function Workspace() {
   }
   function openDraft(m: MessageDetail) {
     const fmt = (l: { name?: string; address: string }[]) => l.map((a) => (a.name ? `"${a.name}" <${a.address}>` : a.address)).join(", ");
-    const isTemplate = folders.find((f) => f.id === m.folderId)?.kind === "templates";
+    const isTemplate = templateFolderIds(folders).has(m.folderId);
+    if (isTemplate) { void startFromTemplate(m); return; }
     openCompose({
       draftId: isTemplate ? undefined : m.id, from: m.fromAddress ?? mailbox!.address, to: fmt(m.toList), cc: fmt(m.ccList), bcc: fmt(m.bccList), subject: m.subject,
       html: m.htmlBody ?? m.textBody ?? "", plainText: !m.htmlBody && Boolean(m.textBody),
       attachments: m.attachments.map((a) => ({ id: a.id, filename: a.filename, sizeBytes: a.sizeBytes, contentId: a.contentId, isInline: a.isInline })),
     });
+  }
+  /** A new message from a template, with its own copies of the template's attachments. */
+  async function startFromTemplate(m: MessageDetail) {
+    try {
+      const t = await api<{ subject: string; html: string | null; text: string | null; plainText: boolean; from: string | null; to: { name?: string; address: string }[]; cc: { name?: string; address: string }[]; bcc: { name?: string; address: string }[];
+        attachments: { id: string; filename: string; sizeBytes: number; contentId: string | null; isInline: boolean }[] }>(`mailboxes/${mailboxId}/templates/${m.id}/use`, { method: "POST" });
+      const fmt = (l: { name?: string; address: string }[]) => l.map((a) => (a.name ? `"${a.name}" <${a.address}>` : a.address)).join(", ");
+      openCompose({ from: t.from ?? mailbox!.address, to: fmt(t.to), cc: fmt(t.cc), bcc: fmt(t.bcc), subject: t.subject, html: t.html ?? t.text ?? "", plainText: t.plainText, attachments: t.attachments });
+    } catch (e) { toast({ text: e instanceof ApiError ? e.message : "Could not open the template" }); }
   }
   const closeTab = (id: string) => {
     setTabs((t) => t.filter((x) => x.id !== id));
@@ -345,7 +454,7 @@ function Workspace() {
     const onKey = (e: KeyboardEvent) => {
       const t = e.target as HTMLElement;
       if (t.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(t.tagName)) return;
-      if (app !== "mail" || (activeTab !== "mail" && !activeTab.startsWith("msg-"))) return;
+      if (app !== "mail" || (activeTab !== "mail" && activeTab !== "search" && !activeTab.startsWith("msg-"))) return;
       const idx = open ? items.findIndex((i) => i.id === open.id) : -1;
       const target = selected.size ? [...selected] : open ? [open.id] : [];
       if (pendingG) {
@@ -380,12 +489,14 @@ function Workspace() {
   }, [prefs, app, activeTab, items, open, selected, folders, newMessage, openItem, reply, act]);
 
   // ---------------------------------------------------------------- folder tree
+  const templateIdsMemo = useMemo(() => templateFolderIds(folders), [folders]);
   const tree = useMemo(() => {
     const byParent = new Map<string | null, Folder[]>();
     for (const f of folders) byParent.set(f.parentId, [...(byParent.get(f.parentId) ?? []), f]);
     const out: { f: Folder; depth: number }[] = [];
     const walk = (parent: string | null, depth: number) => {
-      const children = (byParent.get(parent) ?? []).sort((a, b) => (a.kind === "custom" && b.kind === "custom" ? a.name.localeCompare(b.name) : a.position - b.position));
+      // System folders first (their fixed order), then custom folders by manual order, then name.
+      const children = (byParent.get(parent) ?? []).sort((a, b) => (Number(a.kind === "custom") - Number(b.kind === "custom")) || a.position - b.position || a.name.localeCompare(b.name));
       for (const f of children) { out.push({ f, depth }); walk(f.id, depth + 1); }
     };
     walk(null, 0);
@@ -395,21 +506,61 @@ function Workspace() {
   if (!me || !prefs || !mailbox) return <div className="empty">{me && !mailbox ? "No mailbox is assigned to your account." : "Loading…"}</div>;
 
   const currentFolder = view?.kind === "folder" ? folders.find((f) => f.id === view.folderId) : undefined;
-  const title = activeQuery ? `Search: ${activeQuery}` : currentFolder?.name
-    ?? (view?.kind === "tag" ? `Tag: ${tags.find((t) => t.id === view.tagId)?.name ?? ""}` : { unread: "Unread", flagged: "Flagged", archived: "Archived", attachments: "With attachments", all: "All messages" }[view?.kind as string] ?? "");
-  const goView = (v: View, nextSort: Sort = "date_desc") => { setActiveQuery(""); setQuery(""); setSort(nextSort); setView(v); setActiveTab("mail"); if (window.innerWidth < 820) setPaneOpen(false); };
-  const isView = (v: View) => !activeQuery && JSON.stringify(v) === JSON.stringify(view);
+  const savedHere = activeQuery ? savedSearches.find((x) => x.query === activeQuery) : undefined;
+  const title = savedHere ? savedHere.name : activeQuery ? `Search: ${activeQuery}` : currentFolder?.name
+    ?? (view?.kind === "assigned" ? { me: "Assigned to me", none: "Unassigned", open: "Not handled yet" }[view.who]
+      : view?.kind === "tag" ? `Tag: ${tags.find((t) => t.id === view.tagId)?.name ?? ""}` : { unread: "Unread", flagged: "Flagged", archived: "Archived", attachments: "With attachments", all: "All messages" }[view?.kind as string] ?? "");
+  const goView = (v: View, nextSort: Sort = "date_desc") => { setActiveShare(null); setActiveQuery(""); setQuery(""); setSort(nextSort); setView(v); setActiveTab("mail"); if (window.innerWidth < 820) setPaneOpen(false); };
+  const isView = (v: View) => !activeShare && !activeQuery && JSON.stringify(v) === JSON.stringify(view);
+  const runSearch = (q: string) => { setQuery(q); setActiveQuery(q); setActiveTab("mail"); if (window.innerWidth < 820) setPaneOpen(false); };
+  // While typing, recent searches containing the text; an empty box shows them all.
+  const typed = query.trim().toLowerCase();
+  const shownHistory = history.filter((h) => !typed || (h.toLowerCase().includes(typed) && h !== query.trim()));
+  const pickHistory = (h: string) => { setHistOpen(false); setHistIdx(-1); runSearch(h); (document.getElementById("rm-search") as HTMLInputElement | null)?.blur(); };
+  const canOrganize = mailbox.permission !== "read";
+  const saveSearch = (q: string) => setPrompt({ title: "Save this search", label: `Name for “${q.length > 60 ? `${q.slice(0, 57)}…` : q}”`, initial: q.slice(0, 60), onSubmit: async (name) => {
+    await api(`mailboxes/${mailbox.id}/saved-searches`, { body: { name, query: q } });
+    await loadFolders();
+    toast({ text: `Saved “${name.trim()}”` });
+  } });
+  const savedSearchMenu = (x: SavedSearch): MenuItem[] => [
+    { label: "Run search", onClick: () => runSearch(x.query) },
+    ...(canOrganize ? [
+      { label: "Rename…", onClick: () => setPrompt({ title: "Rename saved search", label: "Name", initial: x.name, onSubmit: async (name: string) => { await api(`mailboxes/${mailbox.id}/saved-searches/${x.id}`, { method: "PATCH", body: { name } }); await loadFolders(); } }) },
+      { label: "Edit search…", onClick: () => setPrompt({ title: `Edit “${x.name}”`, label: "Search (as in the search box, e.g. from:anna has:attachment)", initial: x.query, onSubmit: async (query: string) => {
+        await api(`mailboxes/${mailbox.id}/saved-searches/${x.id}`, { method: "PATCH", body: { query } });
+        await loadFolders();
+        if (activeQuery === x.query) runSearch(query.trim());
+      } }) },
+      { label: "Delete saved search", danger: true, onClick: () => { if (confirm(`Delete the saved search "${x.name}"? No messages are deleted.`)) void api(`mailboxes/${mailbox.id}/saved-searches/${x.id}`, { method: "DELETE" }).then(loadFolders, (e: Error) => toast({ text: e.message })); } },
+    ] : []),
+  ];
   const sel = [...selected];
   const totalUnread = folders.filter((f) => ["inbox", "custom", "snoozed"].includes(f.kind)).reduce((n, f) => n + f.unread, 0);
 
+  /** Custom sibling folders in display order. */
+  const siblingsOf = (f: Folder) => tree.filter((t) => t.f.kind === "custom" && t.f.parentId === f.parentId).map((t) => t.f);
+  async function moveFolder(f: Folder, delta: number) {
+    const list = siblingsOf(f);
+    const i = list.indexOf(f), j = i + delta;
+    if (i < 0 || j < 0 || j >= list.length) return;
+    [list[i], list[j]] = [list[j]!, list[i]!];
+    await api(`mailboxes/${mailboxId}/folders/reorder`, { body: { ids: list.map((x) => x.id) } });
+    await loadFolders();
+  }
   const folderMenu = (f: Folder): MenuItem[] => [
     { label: "New subfolder…", onClick: () => setPrompt({ title: "New subfolder", label: `Inside "${f.name}"`, onSubmit: async (name) => { await api(`mailboxes/${mailboxId}/folders`, { body: { name, parentId: f.id } }); await loadFolders(); } }) },
     { label: "Mark all as read", onClick: () => void api(`mailboxes/${mailboxId}/folders/${f.id}/mark-read`, { method: "POST" }).then(refresh) },
     ...(f.kind === "custom" ? [
       { label: "Rename…", onClick: () => setPrompt({ title: "Rename folder", label: "Folder name", initial: f.name, onSubmit: async (name: string) => { await api(`mailboxes/${mailboxId}/folders/${f.id}`, { method: "PATCH", body: { name } }); await loadFolders(); } }) },
+      { label: "Move up", disabled: siblingsOf(f).indexOf(f) <= 0, onClick: () => void moveFolder(f, -1) },
+      { label: "Move down", disabled: siblingsOf(f).indexOf(f) === siblingsOf(f).length - 1, onClick: () => void moveFolder(f, 1) },
+      { label: "Colour…", onClick: () => setFolderColor(f) },
       { label: "Move to top level", disabled: !f.parentId, onClick: () => void api(`mailboxes/${mailboxId}/folders/${f.id}`, { method: "PATCH", body: { parentId: null } }).then(loadFolders) },
       { label: "Delete folder", danger: true, onClick: () => { if (confirm(`Delete "${f.name}" and its subfolders? Messages will be moved to Trash.`)) void api(`mailboxes/${mailboxId}/folders/${f.id}`, { method: "DELETE" }).then(() => { if (isView({ kind: "folder", folderId: f.id })) goView({ kind: "folder", folderId: folders.find((x) => x.kind === "inbox")!.id }); refresh(); }); } },
     ] : []),
+    ...(mailbox?.permission === "owner" && ["inbox", "sent", "archive", "custom"].includes(f.kind) && !templateIdsMemo.has(f.id)
+      ? [{ label: mySharedIds.has(f.id) ? "Sharing…" : "Share folder…", onClick: () => setShareDialog(f) }] : []),
     ...(f.kind === "trash" || f.kind === "spam" ? [{ label: `Empty ${f.name}`, danger: true, onClick: () => { if (confirm(`Permanently delete all messages in ${f.name}?`)) void api(`mailboxes/${mailboxId}/folders/${f.id}/empty`, { method: "POST" }).then(refresh); } }] : []),
   ];
 
@@ -426,6 +577,7 @@ function Workspace() {
       { label: "Reply", onClick: () => void reply(item.id, "reply") },
       { label: "Reply all", onClick: () => void reply(item.id, "reply_all") },
       { label: "Forward", onClick: () => void reply(item.id, "forward") },
+      { label: ids.length > 1 ? `Forward ${ids.length} as attachments` : "Forward as attachment", onClick: () => void forwardAsAttachment(ids) },
       { divider: true, label: "" },
       { label: item.isRead ? "Mark as unread" : "Mark as read", onClick: () => void act(ids, { op: item.isRead ? "mark_unread" : "mark_read" }, "") },
       { label: "Archive", onClick: () => void act(ids, { op: "archive" }, "Archived") },
@@ -437,7 +589,7 @@ function Workspace() {
     ]);
   };
 
-  const moveTargets = folders.filter((f) => !["drafts", "outbox", "templates", "snoozed"].includes(f.kind));
+  const moveTargets = mailMoveTargets(folders);
   const bulkBar = sel.length > 0 && (
     <>
       <span className="muted" style={{ marginRight: 6 }}>{sel.length} selected</span>
@@ -453,6 +605,8 @@ function Workspace() {
         { label: "Flag for follow-up", onClick: () => void act(sel, { op: "flag", flag: "followup" }, "Flagged") },
         { label: "Clear flag", onClick: () => void act(sel, { op: "flag", flag: "none" }, "Flag cleared") },
         { divider: true, label: "" }, ...snoozeItems(sel),
+        { divider: true, label: "" },
+        { label: sel.length > 1 ? `Forward ${sel.length} as attachments` : "Forward as attachment", onClick: () => void forwardAsAttachment(sel) },
         ...(currentFolder?.kind === "spam" ? [{ label: "Not spam", onClick: () => void act(sel, { op: "not_spam" }, "Moved to Inbox") }] : [{ label: "Mark as spam", onClick: () => void act(sel, { op: "spam" }, "Marked as spam") }]),
         ...(currentFolder?.kind === "trash" ? [{ label: "Restore", onClick: () => void act(sel, { op: "restore" }, "Restored") }] : []),
       ])}><MoreVertical size={17} strokeWidth={1.6} /></button>
@@ -460,11 +614,11 @@ function Workspace() {
   );
 
   const messageTab = tabs.find((t) => t.id === activeTab && t.kind === "message") as Extract<Tab, { kind: "message" }> | undefined;
-  const readerFor = (messageId: string, conversationId: string | null, onClose: () => void) => (
+  const readerFor = (messageId: string, conversationId: string | null, onClose: () => void, highlight: ReturnType<typeof matchers> = null) => (
     <Reader
-      mailboxId={mailbox.id} messageId={messageId} conversationId={conversationId} conversationMode={prefs.conversation.enabled}
+      mailboxId={mailbox.id} shared={mailbox.kind === "shared"} messageId={messageId} conversationId={conversationId} conversationMode={prefs.conversation.enabled}
       folders={folders} tags={tags} prefs={prefs} reloadKey={reloadKey} onAction={(ids, a, l) => void act(ids, a, l)}
-      onReply={(id, mode) => void reply(id, mode)} onEditDraft={openDraft} openMenu={menu.openAt} onClose={onClose} snoozeItems={snoozeItems}
+      highlight={highlight} onReply={(id, mode) => void reply(id, mode)} onForwardAsAttachment={(ids) => void forwardAsAttachment(ids)} onEditDraft={openDraft} openMenu={menu.openAt} onClose={onClose} snoozeItems={snoozeItems}
     />
   );
   const openSettings = () => { if (!tabs.some((t) => t.kind === "settings")) setTabs((t) => [...t, { id: "settings", kind: "settings" }]); setActiveTab("settings"); };
@@ -478,47 +632,87 @@ function Workspace() {
   return (
     <div className="ws">
       <div className={`ws-brand${paneOpen ? "" : " narrow"}`}>
-        <button className="icon-btn" onClick={() => setPaneOpen((v) => !v)} title={paneOpen ? "Hide folder pane" : "Show folder pane"} aria-label="Toggle folder pane"><MailIcon size={23} strokeWidth={1.5} /></button>
+        <button className="icon-btn" onClick={() => setPaneOpen((v) => !v)} title={paneOpen ? "Hide folder pane" : "Show folder pane"} aria-label="Toggle folder pane"><Logo size={22} /></button>
         {(paneOpen || app !== "mail") && <span>{APPS.find((a) => a.key === app)!.label}</span>}
+        {paneOpen && me?.branding?.logoVersion && <img src={`/api/org/logo?v=${me.branding.logoVersion}`} alt="Organization logo" style={{ height: 24, maxWidth: 110, objectFit: "contain", marginLeft: "auto" }} />}
       </div>
+      {me?.branding?.announcement && dismissedNotice !== me.branding.announcement.id && (
+        <div className={`org-notice ${me.branding.announcement.level}`} role="status">
+          <span style={{ flex: 1 }}>{me.branding.announcement.text}</span>
+          <button className="icon-btn sm" aria-label="Dismiss announcement" onClick={() => { const id = me.branding!.announcement!.id; setDismissedNotice(id); try { localStorage.setItem("rm.announcement.dismissed", id); } catch { /* storage unavailable */ } }}><X size={15} /></button>
+        </div>
+      )}
       <header className="ws-head">
         <div className="tabs" role="tablist">
           {app !== "mail" && (() => { const A = APPS.find((a) => a.key === app)!; return <button role="tab" aria-selected className="tab active"><span className="tab-ico"><A.Icon size={16} strokeWidth={1.6} /></span><span>{A.label}</span></button>; })()}
           {app === "mail" && tabs.map((t) => (
-            <button key={t.id} role="tab" aria-selected={activeTab === t.id} className={`tab${activeTab === t.id ? " active" : ""}`} onClick={() => setActiveTab(t.id)}>
-              <span className="tab-ico">{t.kind === "mail" ? <Inbox size={16} strokeWidth={1.6} /> : t.kind === "settings" ? <SettingsIcon size={16} strokeWidth={1.6} /> : t.kind === "compose" ? <PenLine size={16} strokeWidth={1.6} /> : <Mail size={16} strokeWidth={1.6} />}</span>
-              <span>{t.kind === "mail" ? "Mail" : t.kind === "settings" ? "Settings" : t.title}</span>
-              {t.kind !== "mail" && <span className="x" role="button" aria-label="Close tab" onClick={(e) => { e.stopPropagation(); if (t.kind === "compose") { setActiveTab(t.id); return; } closeTab(t.id); }}><X size={15} /></span>}
+            <button key={t.id} role="tab" aria-selected={activeTab === t.id} className={`tab${activeTab === t.id ? " active" : ""}`} onClick={() => {
+              // Mail shows the folder (the Search tab keeps its query); Search brings the results back.
+              if (t.kind === "mail" && activeQuery) { setActiveQuery(""); setQuery(""); }
+              if (t.kind === "search" && activeQuery !== t.query) { setQuery(t.query); setActiveQuery(t.query); }
+              setActiveTab(t.id);
+            }}>
+              <span className="tab-ico">{t.kind === "mail" ? <Inbox size={16} strokeWidth={1.6} /> : t.kind === "settings" ? <SettingsIcon size={16} strokeWidth={1.6} /> : t.kind === "compose" ? <PenLine size={16} strokeWidth={1.6} /> : t.kind === "search" ? <Search size={16} strokeWidth={1.6} /> : <Mail size={16} strokeWidth={1.6} />}</span>
+              <span>{t.kind === "mail" ? "Mail" : t.kind === "settings" ? "Settings" : t.kind === "search" ? `Search: ${t.query.length > 24 ? `${t.query.slice(0, 24)}…` : t.query}` : t.title}</span>
+              {t.kind !== "mail" && <span className="x" role="button" aria-label="Close tab" onClick={(e) => { e.stopPropagation(); if (t.kind === "compose") { setActiveTab(t.id); return; } if (t.kind === "search") { closeSearch(); return; } closeTab(t.id); }}><X size={15} /></span>}
             </button>
           ))}
         </div>
         <div className="head-tools">
-          <form className="search" onSubmit={(e) => { e.preventDefault(); setActiveQuery(query.trim()); setActiveTab("mail"); }}>
+          <form className="search" role="search" onSubmit={(e) => { e.preventDefault(); setHistOpen(false); setActiveQuery(query.trim()); setActiveTab("mail"); }}>
             <Search size={17} strokeWidth={1.6} />
             <button type="button" className="scope" onClick={() => setAdvanced(true)} title="Advanced search">Mail<ChevronDown size={15} /></button>
-            <input id="rm-search" placeholder="Search ( / )" value={query} onChange={(e) => setQuery(e.target.value)} aria-label="Search mail" />
-            {activeQuery && <button type="button" className="icon-btn sm" title="Clear search" onClick={() => { setQuery(""); setActiveQuery(""); }}><X size={16} /></button>}
+            <input id="rm-search" placeholder="Search ( / )" value={query} aria-label="Search mail" autoComplete="off"
+              role="combobox" aria-expanded={histOpen && shownHistory.length > 0} aria-controls="rm-search-history" aria-autocomplete="list" aria-activedescendant={histOpen && histIdx >= 0 ? `rm-sh-${histIdx}` : undefined}
+              onChange={(e) => { setQuery(e.target.value); setHistOpen(true); setHistIdx(-1); }}
+              onFocus={() => { setHistOpen(true); setHistIdx(-1); }} onBlur={() => setHistOpen(false)}
+              onKeyDown={(e) => {
+                if (e.key === "Escape") { setHistOpen(false); return; }
+                if (!shownHistory.length) return;
+                if (e.key === "ArrowDown") { e.preventDefault(); setHistOpen(true); setHistIdx((i) => (i + 1) % shownHistory.length); }
+                else if (e.key === "ArrowUp") { e.preventDefault(); setHistOpen(true); setHistIdx((i) => (i <= 0 ? shownHistory.length - 1 : i - 1)); }
+                else if (e.key === "Enter" && histOpen && histIdx >= 0 && shownHistory[histIdx]) { e.preventDefault(); pickHistory(shownHistory[histIdx]); }
+              }} />
+            {histOpen && shownHistory.length > 0 && (
+              // preventDefault on mousedown keeps focus in the box, so a click lands before the list closes.
+              <div className="search-history" id="rm-search-history" role="listbox" aria-label="Recent searches" onMouseDown={(e) => e.preventDefault()}>
+                <div className="sh-title">Recent searches</div>
+                {shownHistory.map((h, i) => (
+                  <div key={h} id={`rm-sh-${i}`} role="option" aria-selected={i === histIdx} className={`sh-item${i === histIdx ? " active" : ""}`} onClick={() => pickHistory(h)} title={h}>
+                    <Clock size={15} strokeWidth={1.6} /><span className="sh-text">{h}</span>
+                    <button type="button" className="icon-btn sm" title="Remove from history" aria-label={`Remove “${h}” from history`}
+                      onClick={(e) => { e.stopPropagation(); setHistIdx(-1); setHistory(removeFromHistory(me.user.id, mailbox.id, h)); }}><X size={14} /></button>
+                  </div>
+                ))}
+                <button type="button" className="sh-clear" onClick={() => { setHistory(clearHistory(me.user.id, mailbox.id)); setHistOpen(false); }}>Clear search history</button>
+              </div>
+            )}
+            {activeQuery && canOrganize && !savedHere && <button type="button" className="icon-btn sm" title="Save this search" aria-label="Save this search" onClick={() => saveSearch(activeQuery)}><BookmarkPlus size={16} strokeWidth={1.6} /></button>}
+            {activeQuery && <button type="button" className="icon-btn sm" title="Clear search" onClick={closeSearch}><X size={16} /></button>}
           </form>
           <button className="icon-btn" title="Sync now" onClick={refresh}><RefreshCw {...ic} /></button>
-          <button className="icon-btn" title="Notifications" onClick={(e) => {
-            const items: MenuItem[] = [
-              ...notes.map((n) => ({ label: `${n.readAt ? "" : "● "}${n.title}${n.body ? ` — ${n.body}` : ""}`, onClick: () => { if (n.link?.startsWith("calendar:")) setApp("calendar"); else if (n.link?.startsWith("todo:")) setApp("todo"); else if (n.link?.startsWith("streams:")) { setStreamFocus(n.link.slice(8)); setApp("streams"); } } })),
-              ...(notes.length && recent.length ? [{ divider: true, label: "" }] : []),
-              ...recent.map((n) => ({ label: `New mail · ${n.from}: ${n.subject || "(no subject)"}`, onClick: () => { setApp("mail"); const f = folders.find((x) => x.id === n.folderId); if (f) goView({ kind: "folder", folderId: f.id }); } })),
-            ];
-            menu.openAt(e.currentTarget, items.length ? items : [{ label: "No notifications", disabled: true }]);
-            setRecent([]);
-            if (notes.some((n) => !n.readAt)) void api("notifications/read", { method: "POST" }).then(loadNotes);
-          }}>
-            <span style={{ position: "relative", display: "grid" }}><Bell {...ic} />{(recent.length > 0 || notes.some((n) => !n.readAt)) && <span style={{ position: "absolute", top: -2, right: -2, width: 8, height: 8, borderRadius: 4, background: "var(--danger)" }} />}</span>
-          </button>
+          <span style={{ position: "relative" }}>
+            <button className="icon-btn" title="Notifications" data-notif-toggle aria-expanded={notifOpen} onClick={() => { if (notifOpen) setRecent([]); setNotifOpen((o) => !o); }}>
+              <span style={{ position: "relative", display: "grid" }}><Bell {...ic} />{(recent.length > 0 || notes.some((n) => !n.readAt)) && <span style={{ position: "absolute", top: -2, right: -2, width: 8, height: 8, borderRadius: 4, background: "var(--danger)" }} />}</span>
+            </button>
+            {notifOpen && (
+              <NotificationPanel notes={notes} recent={recent} onReload={() => void loadNotes()}
+                onClose={() => { setNotifOpen(false); setRecent([]); }}
+                onOpenNote={(n) => { if (n.link?.startsWith("calendar:")) setApp("calendar"); else if (n.link?.startsWith("todo:")) setApp("todo"); else if (n.link?.startsWith("notes:")) setApp("notes"); else if (n.link?.startsWith("streams:")) { setStreamFocus(n.link.slice(8)); setApp("streams"); } else if (n.link?.startsWith("folder-share:")) { const id = n.link.slice(13); setApp("mail"); setActiveTab("mail"); void loadSharedWithMe().then(() => setActiveShare(id)); } }}
+                onOpenMail={(n) => { setApp("mail"); const f = folders.find((x) => x.id === n.folderId); if (f) goView({ kind: "folder", folderId: f.id }); }} />
+            )}
+          </span>
           <button className="avatar online" title={me.user.email} onClick={(e) => menu.openAt(e.currentTarget, [
             { label: `${me.user.displayName} · ${me.user.email}`, disabled: true },
             { divider: true, label: "" },
             { label: "Settings", onClick: openSettings },
             ...(me.adminAccess || me.orgRole !== "user" ? [{ label: "Admin console", onClick: () => { window.location.href = "/admin"; } }] : []),
             { label: "Keyboard shortcuts", onClick: () => setShortcutsHelp(true) },
-            { label: "Sign out", onClick: () => void api("auth/logout", { method: "POST" }).then(() => { window.location.href = "/login"; }) },
+            { divider: true, label: "" },
+            ...accountList.filter((a) => !a.active).map((a) => ({ label: `Switch to ${a.displayName} · ${a.email}`, onClick: () => void api("auth/accounts/switch", { body: { userId: a.userId } }).then(() => { window.location.href = "/mail"; }, (e: Error) => { toast({ text: e.message }); void api<typeof accountList>("auth/accounts").then(setAccountList, () => undefined); }) })),
+            { label: "Add another account", onClick: () => void api("auth/accounts/add", { method: "POST" }).then(() => { window.location.href = "/login?add=1"; }, (e: Error) => toast({ text: e.message })) },
+            { label: accountList.length > 1 ? `Sign out of ${me.user.email}` : "Sign out", onClick: () => { clearAllHistory(me.user.id); void api<{ next: { email: string } | null }>("auth/logout", { method: "POST" }).then((r) => { window.location.href = r.next ? "/mail" : "/login"; }); } },
+            ...(accountList.length > 1 ? [{ label: "Sign out of all accounts", onClick: () => { clearAllHistory(); void api("auth/logout-all", { method: "POST" }).then(() => { window.location.href = "/login"; }); } }] : []),
           ])}>{initials}</button>
         </div>
       </header>
@@ -568,12 +762,23 @@ function Workspace() {
             return (
               <button key={f.id} className={`navitem${isView({ kind: "folder", folderId: f.id }) ? " active" : ""}${f.unread > 0 && f.kind !== "drafts" ? " unread" : ""}${dropTarget === f.id ? " drop" : ""}`} style={{ paddingLeft: 14 + depth * 16 }}
                 onClick={() => goView({ kind: "folder", folderId: f.id })} onContextMenu={(e) => menu.open(e, folderMenu(f))}
-                {...(["drafts", "outbox", "templates", "snoozed"].includes(f.kind) ? {} : dropProps(f.id, (ids) => void act(ids, { op: "move", folderId: f.id }, `Moved to ${f.name}`)))}>
-                <span>{f.name}</span>
+                {...(["drafts", "outbox", "templates", "snoozed"].includes(f.kind) || templateIdsMemo.has(f.id) ? {} : dropProps(f.id, (ids) => void act(ids, { op: "move", folderId: f.id }, `Moved to ${f.name}`)))}>
+                <span className="row" style={{ gap: 6, minWidth: 0 }}>{f.color && <span aria-hidden style={{ width: 8, height: 8, borderRadius: "50%", background: f.color, flex: "none" }} />}<span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{f.name}</span>{mySharedIds.has(f.id) && <Users size={13} strokeWidth={1.7} aria-label="Shared" style={{ flex: "none", opacity: .6 }} />}</span>
                 {n > 0 && <span className="count">{n}</span>}
               </button>
             );
           })}
+          {sharedWithMe.length > 0 && <div className="section-title">Shared with me</div>}
+          {sharedWithMe.map((s) => (
+            <button key={s.id} className={`navitem${activeShare === s.id ? " active" : ""}${s.unread > 0 ? " unread" : ""}`} title={`${s.folderName} · shared by ${s.ownerName} (${s.ownerAddress})`}
+              onClick={() => { setActiveShare(s.id); setActiveTab("mail"); setOpen(null); if (window.innerWidth < 820) setPaneOpen(false); }}>
+              <span style={{ minWidth: 0, display: "grid" }}>
+                <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{s.folderName}</span>
+                <span className="sub" style={{ fontSize: 11, fontWeight: 400, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{s.ownerName}</span>
+              </span>
+              {s.unread > 0 && <span className="count">{s.unread}</span>}
+            </button>
+          ))}
           <div className="section-title">Tags<button className="icon-btn sm" title="New tag" onClick={() => setPrompt({ title: "New tag", label: "Tag name (max 25 characters)", onSubmit: async (name) => {
             const palette = ["#d92d20", "#e8710a", "#d4a106", "#16a34a", "#2563eb", "#9334e6", "#0891b2", "#4b5563"];
             await api(`mailboxes/${mailbox.id}/tags`, { body: { name, color: palette[tags.length % palette.length] } });
@@ -591,7 +796,16 @@ function Workspace() {
             </button>
           ))}
           {tags.length === 0 && <div className="muted" style={{ padding: "2px 22px", fontSize: 11.5 }}>No tags yet</div>}
+          {savedSearches.length > 0 && <div className="section-title">Saved searches</div>}
+          {savedSearches.map((x) => (
+            <button key={x.id} className={`navitem${activeQuery === x.query ? " active" : ""}`} title={x.query} onClick={() => runSearch(x.query)} onContextMenu={(e) => menu.open(e, savedSearchMenu(x))}>
+              <span style={{ display: "flex", alignItems: "center", gap: 6, overflow: "hidden" }}><Search size={14} strokeWidth={1.6} style={{ flexShrink: 0 }} /><span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{x.name}</span></span>
+            </button>
+          ))}
           <div className="section-title">Views</div>
+          {mailbox.kind === "shared" && ([[{ kind: "assigned", who: "me" }, "Assigned to me"], [{ kind: "assigned", who: "none" }, "Unassigned"], [{ kind: "assigned", who: "open" }, "Not handled yet"]] as [View, string][]).map(([v, l]) => (
+            <button key={l} className={`navitem${isView(v) ? " active" : ""}`} onClick={() => goView(v)}><span>{l}</span></button>
+          ))}
           {VIEWS.map(([v, l, unreadCount]) => (
             <button key={l} className={`navitem${isView(v) ? " active" : ""}`} onClick={() => goView(v)}>
               <span className={l.startsWith("  ") ? "sub" : undefined} style={l.startsWith("  ") ? { paddingLeft: 14 } : undefined}>{l.trim()}</span>
@@ -608,20 +822,38 @@ function Workspace() {
       {app === "mail" && <main className="main">
         {tabs.map((t) => { if (t.kind !== "compose") return null; const box = me.mailboxes.find((m) => m.id === t.mailboxId) ?? mailbox; return (
           <div key={t.id} style={{ display: activeTab === t.id ? "flex" : "none", flex: 1, minHeight: 0, flexDirection: "column" }}>
-            <Composer init={t.init} mailboxId={box.id} fromAddresses={[box.address, ...(box.aliases ?? []), ...(box.sendAs ?? [])]} prefs={prefs} onClose={() => { closeTab(t.id); refresh(); }}
+            <Composer init={t.init} mailboxId={box.id} fromAddresses={[box.address, ...(box.aliases ?? []), ...(box.domainAliasAddresses ?? []), ...(box.sendAs ?? [])]} prefs={prefs} onClose={() => { closeTab(t.id); refresh(); }}
               onTitle={(title) => setTabs((list) => list.map((x) => (x.id === t.id && x.kind === "compose" && x.title !== title ? { ...x, title } : x)))} />
           </div>
         ); })}
         {activeTab === "settings" && <div style={{ flex: 1, minHeight: 0 }}><Settings onShowFolder={(folderId) => goView({ kind: "folder", folderId }, "size_desc")} mailboxId={mailbox.id} mailboxAddress={mailbox.address} mailboxName={mailbox.displayName} sharedMailbox={mailbox.permission === "owner" ? undefined : { displayName: mailbox.displayName, canChange: canSend }} prefs={prefs} folders={folders} tags={tags} onPrefs={setPrefs} /></div>}
-        {messageTab && readerFor(messageTab.messageId, messageTab.conversationId, () => closeTab(messageTab.id))}
+        {messageTab && readerFor(messageTab.messageId, messageTab.conversationId, () => closeTab(messageTab.id), matchers(messageTab.highlight))}
 
-        {activeTab === "mail" && (
-          <div className={`mailview ${prefs.appearance.readingPane}${open ? " has-open" : ""}`}>
+        {activeTab === "mail" && activeShare && (() => {
+          const s = sharedWithMe.find((x) => x.id === activeShare);
+          return s ? <SharedFolderView key={s.id} share={s} prefs={prefs} onChanged={() => void loadSharedWithMe()} onLeave={() => { setActiveShare(null); void loadSharedWithMe(); }} />
+            : <div className="reader"><EmptyState kind="reader" text="This folder is no longer shared with you." /></div>;
+        })()}
+        {(activeTab === "search" || (activeTab === "mail" && !activeShare)) && (
+          <div ref={mailviewRef} className={`mailview ${prefs.appearance.readingPane}${open ? " has-open" : ""}`}
+            style={paneFrac[prefs.appearance.readingPane as "vertical" | "horizontal"] ? { ["--list-frac" as string]: paneFrac[prefs.appearance.readingPane as "vertical" | "horizontal"], ["--list-size" as string]: `${(paneFrac[prefs.appearance.readingPane as "vertical" | "horizontal"]! * 100).toFixed(2)}%` } : undefined}>
+            {prefs.appearance.readingPane !== "off" && (
+              <div className={`pane-resizer${dragging ? " dragging" : ""}`} role="separator" tabIndex={0} aria-orientation={prefs.appearance.readingPane === "vertical" ? "vertical" : "horizontal"}
+                aria-label="Resize the reading pane" aria-valuemin={20} aria-valuemax={80} aria-valuenow={Math.round((paneFrac[prefs.appearance.readingPane as "vertical" | "horizontal"] ?? (prefs.appearance.readingPane === "vertical" ? 0.44 : 0.45)) * 100)}
+                onPointerDown={startPaneDrag} onDoubleClick={() => setPane(prefs.appearance.readingPane as "vertical" | "horizontal", null)}
+                onKeyDown={(e) => {
+                  const o = prefs.appearance.readingPane as "vertical" | "horizontal";
+                  const step = (o === "vertical" ? ["ArrowLeft", "ArrowRight"] : ["ArrowUp", "ArrowDown"]).indexOf(e.key);
+                  if (step < 0) return;
+                  e.preventDefault();
+                  setPane(o, (paneFrac[o] ?? (o === "vertical" ? 0.44 : 0.45)) + (step ? 0.03 : -0.03));
+                }} />
+            )}
             <div className="listpane">
               <div className="list-head">
                 <button className="title btn-ghost" style={{ border: 0, background: "none", padding: 0 }}
-                  onClick={(e) => currentFolder && menu.openAt(e.currentTarget, folderMenu(currentFolder))} disabled={!currentFolder}>
-                  {title}{currentFolder && <ChevronDown size={16} />}
+                  onClick={(e) => { if (savedHere) menu.openAt(e.currentTarget, savedSearchMenu(savedHere)); else if (currentFolder) menu.openAt(e.currentTarget, folderMenu(currentFolder)); }} disabled={!currentFolder && !savedHere}>
+                  {title}{(currentFolder || savedHere) && <ChevronDown size={16} />}
                 </button>
                 {currentFolder && unreadHere > 0 && (
                   <button className="unread-link" onClick={() => { const s = `in:${currentFolder.kind === "custom" ? `"${currentFolder.name}"` : currentFolder.kind} is:unread`; setQuery(s); setActiveQuery(s); }}>
@@ -660,6 +892,7 @@ function Workspace() {
               </div>
               {searchErrors.length > 0 && <div className="banner error" style={{ margin: "8px 24px" }}>{searchErrors.join("; ")}</div>}
               <MessageList grouped={sort.startsWith("date")} items={items} loading={loading} hasMore={Boolean(cursor)} loadMore={() => void loadList(true)} selected={selected} openId={open?.id ?? null} tags={tags} prefs={prefs}
+                highlight={activeQuery ? hl : null}
                 emptyText={activeQuery ? "No messages match your search." : `No messages in ${title}.`}
                 onSelect={(s) => setSelected(s)} onOpen={openItem} onContextMenu={listMenu}
                 onQuickAction={(item, op) => void act([item.id], { op }, op === "trash" ? "Moved to Trash" : "Archived")}
@@ -669,7 +902,7 @@ function Workspace() {
                   { label: "Follow-up", onClick: () => void act([item.id], { op: "flag", flag: "followup" }, "") },
                 ]) : void act([item.id], { op: "flag", flag: "none" }, "")} />
             </div>
-            {prefs.appearance.readingPane !== "off" && (open ? readerFor(open.id, open.conversationId, () => setOpen(null))
+            {prefs.appearance.readingPane !== "off" && (open ? readerFor(open.id, open.conversationId, () => setOpen(null), activeQuery ? hl : null)
               : <div className="reader"><EmptyState kind="reader" text="Select a message to read it." /></div>)}
           </div>
         )}
@@ -685,6 +918,21 @@ function Workspace() {
       </aside>
 
       {menu.node}
+      {folderColor && (
+        <Modal title={`Colour for ${folderColor.name}`} onClose={() => setFolderColor(null)}>
+          <div className="row" style={{ flexWrap: "wrap", gap: 8 }}>
+            {[null, "#d92d20", "#e8710a", "#d4a106", "#16a34a", "#2563eb", "#9334e6", "#0891b2", "#4b5563"].map((c) => (
+              <button key={c ?? "none"} className="btn" aria-label={c ? `Colour ${c}` : "No colour"} aria-pressed={folderColor.color === c}
+                style={{ width: 36, height: 36, padding: 0, borderRadius: "50%", background: c ?? "transparent", outline: folderColor.color === c ? "2px solid var(--fg)" : undefined }}
+                onClick={async () => { await api(`mailboxes/${mailboxId}/folders/${folderColor.id}`, { method: "PATCH", body: { color: c } }); setFolderColor(null); await loadFolders(); }}>
+                {c ? "" : "∅"}
+              </button>
+            ))}
+          </div>
+        </Modal>
+      )}
+      {shareDialog && mailbox && <ShareFolderDialog mailboxId={mailbox.id} folder={shareDialog} onClose={() => setShareDialog(null)}
+        onChanged={() => void api<string[]>(`mailboxes/${mailbox.id}/folder-shares`).then((ids) => setMySharedIds(new Set(ids)), () => undefined)} />}
       {prompt && <PromptModal title={prompt.title} label={prompt.label} initial={prompt.initial} onSubmit={prompt.onSubmit} onClose={() => setPrompt(null)} />}
       {advanced && <AdvancedSearch folders={folders} tags={tags} onClose={() => setAdvanced(false)} onSearch={(q) => { setQuery(q); setActiveQuery(q); setAdvanced(false); setActiveTab("mail"); }} />}
       {shortcutsHelp && (
@@ -701,10 +949,10 @@ function Workspace() {
 }
 
 function AdvancedSearch({ folders, tags, onClose, onSearch }: { folders: Folder[]; tags: Tag[]; onClose: () => void; onSearch: (q: string) => void }) {
-  const [f, setF] = useState({ words: "", from: "", to: "", subject: "", folder: "", tag: "", after: "", before: "", status: "", attachment: false, filename: "" });
+  const [f, setF] = useState({ words: "", from: "", to: "", cc: "", bcc: "", content: "", subject: "", folder: "", tag: "", after: "", before: "", status: "", attachment: false, filename: "" });
   const q = (v: string) => (/\s/.test(v) ? `"${v.replace(/"/g, "")}"` : v);
   const build = () => [
-    f.from && `from:${q(f.from)}`, f.to && `to:${q(f.to)}`, f.subject && `subject:${q(f.subject)}`, f.folder && `in:${q(f.folder)}`, f.tag && `tag:${q(f.tag)}`,
+    f.from && `from:${q(f.from)}`, f.to && `to:${q(f.to)}`, f.cc && `cc:${q(f.cc)}`, f.bcc && `bcc:${q(f.bcc)}`, f.content && `attachment:${q(f.content)}`, f.subject && `subject:${q(f.subject)}`, f.folder && `in:${q(f.folder)}`, f.tag && `tag:${q(f.tag)}`,
     f.after && `after:${f.after}`, f.before && `before:${f.before}`, f.status && `is:${f.status}`, f.attachment && "has:attachment", f.filename && `filename:${q(f.filename)}`, f.words,
   ].filter(Boolean).join(" ");
   const set = (k: keyof typeof f) => (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement>) => setF({ ...f, [k]: e.target.type === "checkbox" ? (e.target as HTMLInputElement).checked : e.target.value });
@@ -713,6 +961,7 @@ function AdvancedSearch({ folders, tags, onClose, onSearch }: { folders: Folder[
       <form style={{ display: "grid", gap: 8 }} onSubmit={(e) => { e.preventDefault(); onSearch(build()); }}>
         <label className="muted">Has the words<input className="input" value={f.words} onChange={set("words")} autoFocus /></label>
         <div className="row"><label className="muted" style={{ flex: 1 }}>From<input className="input" value={f.from} onChange={set("from")} /></label><label className="muted" style={{ flex: 1 }}>To<input className="input" value={f.to} onChange={set("to")} /></label></div>
+        <div className="row"><label className="muted" style={{ flex: 1 }}>Cc<input className="input" value={f.cc} onChange={set("cc")} /></label><label className="muted" style={{ flex: 1 }} title="Only known for mail you sent">Bcc<input className="input" value={f.bcc} onChange={set("bcc")} /></label></div>
         <label className="muted">Subject<input className="input" value={f.subject} onChange={set("subject")} /></label>
         <div className="row">
           <label className="muted" style={{ flex: 1 }}>Folder<select className="input" value={f.folder} onChange={set("folder")}><option value="">Any (excl. Spam/Trash)</option>{folders.map((x) => <option key={x.id} value={x.kind === "custom" ? x.name : x.kind}>{x.name}</option>)}</select></label>
@@ -723,6 +972,7 @@ function AdvancedSearch({ folders, tags, onClose, onSearch }: { folders: Folder[
           <label className="muted" style={{ flex: 1 }}>Status<select className="input" value={f.status} onChange={set("status")}><option value="">Any</option><option value="unread">Unread</option><option value="read">Read</option><option value="flagged">Flagged</option><option value="answered">Replied</option><option value="archived">Archived</option></select></label>
           <label className="muted" style={{ flex: 1 }}>Attachment name<input className="input" value={f.filename} onChange={set("filename")} /></label>
         </div>
+        <label className="muted" title="Text files, CSV, JSON, XML and HTML attachments">Words inside attachments<input className="input" value={f.content} onChange={set("content")} /></label>
         <label className="row"><input type="checkbox" checked={f.attachment} onChange={set("attachment")} /> Has attachment</label>
         <div className="muted" style={{ fontSize: 10 }}>Query: <code>{build() || "—"}</code></div>
         <div className="row" style={{ justifyContent: "flex-end" }}><button type="button" className="btn" onClick={onClose}>Cancel</button><button className="btn btn-primary" disabled={!build()}>Search</button></div>

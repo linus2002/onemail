@@ -228,6 +228,8 @@ export const syncJob: JobHandler = async (payload) => {
         for await (const m of source.fetch(wanted)) {
           const r = await ingestRaw(m.source, { mailFrom: "", rcptTo: [] }, {
             importToFolderId: folderId, importMailboxId: a.mailboxId,
+            // Received mail gets spam scoring, sender lists and filters like mail delivered here; sent mail doesn't.
+            importRules: t.direction === "inbound",
             importMeta: { receivedAt: m.internalDate, isRead: m.flags.has("\\Seen"), flagged: m.flags.has("\\Flagged"), answered: m.flags.has("\\Answered"), direction: t.direction, silent: fresh },
           }).catch(() => []);
           const status = r[0]?.status;
@@ -235,7 +237,7 @@ export const syncJob: JobHandler = async (payload) => {
             await save({ lastError: "Your mailbox is full, so new mail from this account can't be copied. Free up space and it will continue." });
             return next();
           }
-          if (status === "delivered") { imported++; if (!fresh) newMail++; }
+          if (status === "delivered" || status === "spam") { imported++; if (!fresh) newMail++; }
         }
         fs.lastUid = chunk[chunk.length - 1]!;
         await save();

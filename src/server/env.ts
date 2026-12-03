@@ -18,6 +18,12 @@ const schema = z.object({
   SMTP_RELAY_USER: z.string().optional(),
   SMTP_RELAY_PASS: z.string().optional(),
   SMTP_RELAY_SECURE: z.enum(["true", "false"]).default("false").transform((v) => v === "true"),
+  /** ClamAV clamd (TCP). Unset = attachment scanning off. See security/virus-scan.ts. */
+  CLAMAV_HOST: z.string().optional(),
+  CLAMAV_PORT: z.coerce.number().default(3310),
+  CLAMAV_TIMEOUT_MS: z.coerce.number().default(30_000),
+  /** Keep equal to clamd's StreamMaxLength; bigger files are stored as "too_large" (not scanned). */
+  CLAMAV_MAX_BYTES: z.coerce.number().default(25 * 1024 * 1024),
   NODE_ENV: z.enum(["development", "test", "production"]).default("development"),
 });
 

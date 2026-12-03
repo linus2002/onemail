@@ -10,6 +10,7 @@ import { AppError, notFound } from "../platform/errors";
 import { audit } from "../platform/audit";
 import { adminContext, assertAddressFree, memberOf, type AdminCtx } from "./admin";
 import type { RouteRegistrar } from "../api/router";
+import { groupExtras, updateGroupExtras } from "../mail/group-delivery";
 
 const uuid = z.string().uuid();
 const localPart = z.string().trim().toLowerCase().regex(/^[a-z0-9._+-]{1,64}$/, "Use letters, numbers, dots, dashes or underscores")
@@ -143,6 +144,9 @@ export function registerAliasAndGroupRoutes(route: RouteRegistrar) {
     return createGroup(ctx, g, memberMailboxIds);
   });
   route("GET", "admin/groups/:id", async ({ user, params }) => groupDetail(await adminContext(user.userId), uuid.parse(params.id)));
+  // Moderation, members outside the organization, groups inside this group.
+  route("GET", "admin/groups/:id/extras", async ({ user, params }) => { const ctx = await adminContext(user.userId); await groupDetail(ctx, uuid.parse(params.id)); return groupExtras(params.id!); });
+  route("PATCH", "admin/groups/:id/extras", async ({ user, params, body }) => updateGroupExtras(await adminContext(user.userId), uuid.parse(params.id), body));
   route("PATCH", "admin/groups/:id", async ({ user, params, body }) => {
     const ctx = await adminContext(user.userId);
     const g = await orgGroup(ctx, uuid.parse(params.id));

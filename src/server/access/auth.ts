@@ -12,6 +12,7 @@
  *   when IMAP or POP is.
  */
 import { randomInt } from "node:crypto";
+import { hasSecondFactor } from "../auth/mfa";
 import { and, count, desc, eq, gt, sql } from "drizzle-orm";
 import { getDb, schema } from "../db";
 import { AppError } from "../platform/errors";
@@ -55,7 +56,7 @@ export async function authenticateClient(login: string, password: string, protoc
     try { accountOk = await checkDirectoryPassword(user, password); } catch (e) { await record(user.id, false, "directory_unavailable"); throw new ClientAuthError((e as Error).message); }
   } else if (!app) accountOk = await verifyPassword(password, user?.passwordHash ?? "scrypt$32768$8$1$AAAAAAAAAAAAAAAAAAAAAA==$AAAA");
   if (!user || (!app && !accountOk)) { await record(user?.id ?? null, false, "bad_credentials"); throw new ClientAuthError("Incorrect email address or password"); }
-  if (!app && user.totpEnabledAt) { await record(user.id, false, "app_password_required"); throw new ClientAuthError("Two-factor authentication is on for this account. Create an app password in Settings → Mail apps and use it here."); }
+  if (!app && (await hasSecondFactor(user))) { await record(user.id, false, "app_password_required"); throw new ClientAuthError("Two-factor authentication is on for this account. Create an app password in Settings → Mail apps and use it here."); }
   if (user.status !== "active") { await record(user.id, false, `status_${user.status}`); throw new ClientAuthError("This account is suspended. Contact your administrator."); }
   if (!app && user.mustChangePassword) { await record(user.id, false, "password_change_required"); throw new ClientAuthError("Sign in on the web and choose a new password first."); }
   const member = await membershipOf(user.id);
@@ -98,7 +99,7 @@ export async function clientSettings(userId: string) {
   const port = (v: string | undefined, d: number) => Number(v ?? d);
   return {
     imapEnabled: u.imapEnabled, popEnabled: u.popEnabled, popDeleteAction: u.popDeleteAction,
-    orgAllows: { imap: rules.imapAccess, pop: rules.popAccess }, twoFactor: Boolean(u.totpEnabledAt), username: u.email,
+    orgAllows: { imap: rules.imapAccess, pop: rules.popAccess }, twoFactor: await hasSecondFactor(u), username: u.email,
     servers: {
       imap: { host, port: port(process.env.IMAPS_PORT, 993), security: "SSL/TLS" },
       pop: { host, port: port(process.env.POP3S_PORT, 995), security: "SSL/TLS" },

@@ -1,12 +1,12 @@
 import "./helpers";
 import { beforeAll, describe, expect, it } from "vitest";
 import { and, eq } from "drizzle-orm";
-import { drainJobs, resetDb } from "./helpers";
+import { drainJobs, resetDb, verifyDomains } from "./helpers";
 import { register } from "@/server/auth/service";
 import { getDb, schema } from "@/server/db";
 import { setTransport, type Transport } from "@/server/mail/delivery";
 import { ensureDefaultCalendar } from "@/server/apps/routes";
-import { createEvent, deleteEvent, getInvitation, nextReminderOccurrence, rsvp, updateEvent, type EventInput } from "@/server/apps/calendar-service";
+import { acceptProposal, createEvent, declineProposal, deleteEvent, detachOccurrence, getInvitation, nextReminderOccurrence, proposeTime, rsvp, updateEvent, type EventInput } from "@/server/apps/calendar-service";
 import { buildItip, parseItip } from "@/server/apps/formats";
 import { ingestRaw } from "@/server/mail/ingest";
 import { composeMime } from "@/server/mail/system-send";
@@ -31,6 +31,7 @@ beforeAll(async () => {
   setTransport(fake);
   const a = await register({ orgName: "Org", domain: "org.test", localPart: "olivia", displayName: "Olivia Org", password: "a-very-strong-password" }, client);
   const b = await register({ orgName: "Att", domain: "att.test", localPart: "adam", displayName: "Adam Att", password: "a-very-strong-password" }, client);
+  await verifyDomains(); // the organizations mail each other
   org = { userId: a.user.id, mailboxId: a.mailbox.id, calId: (await ensureDefaultCalendar(a.user.id))[0]!.id };
   att = { userId: b.user.id, mailboxId: b.mailbox.id };
 });
@@ -119,5 +120,81 @@ describe("reminders", () => {
     const reminders = notes.filter((n) => n.kind === "calendar.reminder");
     expect(reminders.map((n) => n.title)).toEqual(["Reminder: Call with bank (moved)"]); // the pre-edit job was a no-op
     expect((await inbox(org.mailboxId)).some((m) => m.subject.startsWith("Reminder: Call with bank (moved)"))).toBe(true);
+  });
+});
+
+describe("one date of a repeating event", () => {
+  it("cancelling one occurrence tells guests about that date only, and their copy keeps the rest", async () => {
+    const start = new Date(Date.UTC(2027, 0, 4, 9)); // a Monday
+    const e = await createEvent(org.userId, input({ title: "Standup", startsAt: start, endsAt: new Date(start.getTime() + 900_000), rrule: "FREQ=WEEKLY", attendees: [{ email: "adam@att.test", status: "needs_action" }] }));
+    await drainJobs();
+    const inviteMail = (await inbox(att.mailboxId)).find((m) => m.subject.startsWith("Invitation: Standup"))!;
+    await rsvp(att.userId, att.mailboxId, inviteMail.id, "accepted");
+    await drainJobs();
+    const second = new Date(start.getTime() + 7 * 86400_000);
+    await deleteEvent(org.userId, e.id, second.toISOString());
+    await drainJobs();
+    const cancel = (await inbox(att.mailboxId)).find((m) => m.subject.startsWith("Cancelled: Standup"));
+    expect(cancel).toBeDefined();
+    const ics = (await getDb().select().from(schema.attachments).where(eq(schema.attachments.messageId, cancel!.id)))[0];
+    const { blobStore } = await import("@/server/platform/storage");
+    const text = (await blobStore().get(ics!.blobKey)).toString();
+    expect(text).toContain("RECURRENCE-ID:20270111T090000Z");
+    expect(text).not.toContain("RRULE");
+    const copy = (await getDb().select().from(schema.events).where(and(eq(schema.events.organizer, "olivia@org.test"), eq(schema.events.title, "Standup"))))[0];
+    expect(copy).toBeDefined(); // still there
+    expect(copy!.exdates).toContain(second.toISOString());
+  });
+
+  it("changing one occurrence takes it out of the series as its own event", async () => {
+    const start = new Date(Date.UTC(2027, 1, 1, 14));
+    const e = await createEvent(org.userId, input({ title: "Sync", startsAt: start, endsAt: new Date(start.getTime() + 1800_000), rrule: "FREQ=WEEKLY" }));
+    const third = new Date(start.getTime() + 14 * 86400_000);
+    const moved = await detachOccurrence(org.userId, e.id, third.toISOString(), input({ title: "Sync (moved)", startsAt: new Date(third.getTime() + 3600_000), endsAt: new Date(third.getTime() + 5400_000), rrule: "FREQ=WEEKLY" }));
+    expect(moved.rrule).toBeNull();
+    const series = await getDb().query.events.findFirst({ where: eq(schema.events.id, e.id) });
+    expect(series!.exdates).toContain(third.toISOString());
+    expect(series!.rrule).toBe("FREQ=WEEKLY");
+    const plain = await createEvent(org.userId, input({ title: "Once" }));
+    await expect(detachOccurrence(org.userId, plain.id, plain.startsAt.toISOString(), input())).rejects.toThrow(/doesn't repeat/);
+  });
+});
+
+describe("propose a new time (COUNTER)", () => {
+  it("a guest's proposal reaches the organizer, who can accept it (everyone updated) or decline it", async () => {
+    const start = new Date(Date.UTC(2027, 3, 5, 10));
+    const e = await createEvent(org.userId, input({ title: "Budget", startsAt: start, endsAt: new Date(start.getTime() + 3600_000), attendees: [{ email: "adam@att.test", status: "needs_action" }] }));
+    await drainJobs();
+    const inviteMail = (await inbox(att.mailboxId)).find((m) => m.subject.startsWith("Invitation: Budget"))!;
+    const proposed = new Date(start.getTime() + 2 * 3600_000);
+    await proposeTime(att.userId, att.mailboxId, inviteMail.id, { startsAt: proposed, endsAt: new Date(proposed.getTime() + 3600_000), comment: "I have a clash at 10" });
+    await drainJobs();
+    let ev = await getDb().query.events.findFirst({ where: eq(schema.events.id, e.id) });
+    expect(ev!.proposals).toHaveLength(1);
+    expect(ev!.proposals[0]).toMatchObject({ email: "adam@att.test", startsAt: proposed.toISOString(), comment: "I have a clash at 10" });
+    const note = (await getDb().select().from(schema.notifications).where(eq(schema.notifications.userId, org.userId))).find((n) => n.kind === "calendar.counter");
+    expect(note?.title).toMatch(/proposed a new time for "Budget"/);
+
+    await acceptProposal(org.userId, e.id, "adam@att.test");
+    await drainJobs();
+    ev = await getDb().query.events.findFirst({ where: eq(schema.events.id, e.id) });
+    expect(ev!.startsAt.toISOString()).toBe(proposed.toISOString());
+    expect(ev!.proposals).toEqual([]);
+    expect((await inbox(att.mailboxId)).some((m) => m.subject.startsWith("Updated invitation: Budget"))).toBe(true);
+  });
+
+  it("declining tells the guest, and only invitations can get proposals", async () => {
+    const start = new Date(Date.UTC(2027, 3, 6, 10));
+    const e = await createEvent(org.userId, input({ title: "Retro", startsAt: start, endsAt: new Date(start.getTime() + 3600_000), attendees: [{ email: "adam@att.test", status: "needs_action" }] }));
+    await drainJobs();
+    const inviteMail = (await inbox(att.mailboxId)).find((m) => m.subject.startsWith("Invitation: Retro"))!;
+    await proposeTime(att.userId, att.mailboxId, inviteMail.id, { startsAt: new Date(start.getTime() + 86400_000), endsAt: new Date(start.getTime() + 86400_000 + 3600_000) });
+    await drainJobs();
+    await declineProposal(org.userId, e.id, "adam@att.test");
+    await drainJobs();
+    expect((await inbox(att.mailboxId)).some((m) => m.subject.startsWith("Time kept: Retro"))).toBe(true);
+    expect((await getDb().query.events.findFirst({ where: eq(schema.events.id, e.id) }))!.startsAt.toISOString()).toBe(start.toISOString());
+    await expect(acceptProposal(org.userId, e.id, "adam@att.test")).rejects.toThrow(/not found/i);
+    await expect(proposeTime(att.userId, att.mailboxId, inviteMail.id, { startsAt: start, endsAt: start })).rejects.toThrow(/after the start/);
   });
 });

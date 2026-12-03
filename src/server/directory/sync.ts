@@ -152,7 +152,8 @@ export async function syncDirectory(orgId: string, actorUserId: string | null, o
 
   const org = (await db.query.organizations.findFirst({ where: eq(schema.organizations.id, orgId) }))!;
   const domains = await db.select().from(schema.domains).where(eq(schema.domains.orgId, orgId));
-  const domainByName = new Map(domains.map((d) => [d.name.toLowerCase(), d]));
+  // An alias domain stands for its target: name@alias is name@target.
+  const domainByName = new Map(domains.map((d) => [d.name.toLowerCase(), d.aliasOfDomainId ? domains.find((t) => t.id === d.aliasOfDomainId) : d]));
   const members = await db.select({ u: schema.users, m: schema.orgMembers }).from(schema.orgMembers).innerJoin(schema.users, eq(schema.users.id, schema.orgMembers.userId)).where(eq(schema.orgMembers.orgId, orgId));
   const managed = members.filter((x) => x.u.directoryManaged);
   const byEmail = new Map(members.map((x) => [x.u.email.toLowerCase(), x]));
@@ -176,6 +177,8 @@ export async function syncDirectory(orgId: string, actorUserId: string | null, o
   const seenEmails = new Set<string>();
   for (const e of entries) {
     if (!e.email) { add("skipped", report.skipped, { email: e.dn, reason: "No email address in the directory" }); continue; }
+    const target = domainByName.get(e.email.split("@")[1] ?? "");
+    if (target && target.name.toLowerCase() !== e.email.split("@")[1]) e.email = `${e.email.split("@")[0]}@${target.name}`.toLowerCase();
     if (seenEmails.has(e.email)) { add("skipped", report.skipped, { email: e.email, reason: "Two directory entries have this address" }); continue; }
     seenEmails.add(e.email);
     const domain = domainByName.get(e.email.split("@")[1] ?? "");

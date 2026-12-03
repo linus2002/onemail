@@ -24,6 +24,7 @@ import { ACCOUNT_EMAIL_QUEUE } from "../mail/delivery";
 import { normalizeEmail } from "../mail/address";
 import { assertPasswordAllowed, membershipOf, passwordRules, securityForOrg } from "./security-policy";
 import { passwordSchema, type ClientInfo } from "./service";
+import { hasSecondFactor } from "./mfa";
 import type { AdminCtx } from "../admin/admin";
 import { formatForUser } from "../settings/preferences";
 
@@ -49,7 +50,7 @@ async function senderFor(orgId: string | null | undefined) {
 export async function queueAccountEmail(orgId: string | null | undefined, to: string, subject: string, lines: string[]) {
   const from = await senderFor(orgId);
   const raw = await composeMime({ from: { name: "Relaymail", address: from }, to, subject, text: lines.join("\n"), headers: { "Auto-Submitted": "auto-generated" } });
-  await enqueue(ACCOUNT_EMAIL_QUEUE, { from, to, rawEnc: encryptSecret(raw.toString("base64")) }, { maxAttempts: 6 });
+  await enqueue(ACCOUNT_EMAIL_QUEUE, { from, to, orgId: orgId ?? null, rawEnc: encryptSecret(raw.toString("base64")) }, { maxAttempts: 6 });
 }
 
 const since = (ms: number) => new Date(Date.now() - ms);
@@ -192,7 +193,7 @@ export async function lookupReset(token: string) {
   const user = await getDb().query.users.findFirst({ where: eq(U.id, row.userId) });
   if (!user || user.status !== "active" || user.directoryManaged) return { state: "invalid" as const };
   const security = await securityForOrg(row.orgId);
-  return { state, email: user.email, expiresAt: row.expiresAt, passwordRules: passwordRules(security.password), twoFactor: Boolean(user.totpEnabledAt) };
+  return { state, email: user.email, expiresAt: row.expiresAt, passwordRules: passwordRules(security.password), twoFactor: await hasSecondFactor(user) };
 }
 
 export async function resetPassword(token: string, password: string, client: ClientInfo) {

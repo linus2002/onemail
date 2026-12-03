@@ -2,6 +2,7 @@
 import { use, useEffect, useState } from "react";
 import { Mail } from "lucide-react";
 import { api, ApiError } from "@/client/api";
+import { Logo } from "@/client/Logo";
 
 type Info = { state: "valid" | "used" | "expired" | "invalid"; to?: string; from?: { address: string; displayName: string } | null };
 
@@ -24,7 +25,7 @@ export default function ConfirmForwardingPage({ params }: { params: Promise<{ to
   return (
     <main className="auth-wrap">
       <div className="auth-card">
-        <div className="brand"><Mail size={25} strokeWidth={1.5} />Mail</div>
+        <div className="brand"><Logo size={24} />Mail</div>
         {!info && <div className="muted">Checking the link…</div>}
         {info && info.state !== "valid" && !done && (
           <><h1>{info.state === "expired" ? "This link has expired" : info.state === "used" ? "This link was already used" : "This link isn't valid"}</h1>

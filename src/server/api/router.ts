@@ -10,11 +10,12 @@ import { getDb, schema } from "../db";
 import { AppError, notFound } from "../platform/errors";
 import { blobStore } from "../platform/storage";
 import * as auth from "../auth/service";
+import * as mfa from "../auth/mfa";
 import { listAccessibleMailboxes, requireMailbox, type Capability } from "../auth/authz";
 import * as mail from "../mail/mailbox-service";
 import * as compose from "../mail/compose-service";
 import { filterInputSchema } from "../mail/rules";
-import { getPreferences, updatePreferences } from "../settings/preferences";
+import { getPreferences, regionFor, updatePreferences } from "../settings/preferences";
 import { assertSameOrigin, clearSessionCookie, clientInfo, sessionUser, setSessionCookie, SESSION_COOKIE } from "./http";
 import type { SessionUser } from "../auth/service";
 import { registerAppRoutes } from "../apps/routes";
@@ -25,9 +26,28 @@ import * as recovery from "../auth/recovery";
 import * as external from "../mail/external-sync";
 import * as forwarding from "../mail/forwarding";
 import * as sendAs from "../mail/send-as";
+import { withDomainAliases } from "../mail/domain-alias";
+import { runFilterOnExisting, runFilterSchema } from "../mail/filter-run";
+import * as autoArchive from "../mail/auto-archive";
+import { repeatInputSchema, repeatRule } from "../mail/send-repeat";
+import { printableHtml } from "../mail/print";
+import { attachmentText } from "../mail/attachment-text";
+import * as share from "../mail/share";
+import * as folderShares from "../mail/folder-shares";
+import * as accounts from "../auth/accounts";
+import * as mailImport from "../mail/mail-import";
+import * as pstImport from "../mail/pst-import";
+import { orgLogo, publicBranding } from "../admin/branding";
+import { toVcf } from "../apps/formats";
+import * as assignment from "../mail/assignment";
 import * as mailApps from "../access/auth";
 import * as storage from "../mail/storage";
+import * as savedSearches from "../mail/saved-searches";
+import { assertDownloadable, scanUpload } from "../security/virus-scan";
+import { recallMessage } from "../mail/recall";
+import { attachmentPreview } from "../mail/attachment-preview";
 import { adminContext } from "../admin/admin";
+import * as groupDelivery from "../mail/group-delivery";
 
 type Ctx = { req: NextRequest; params: Record<string, string>; user: SessionUser; body: unknown; query: URLSearchParams };
 type Handler = (ctx: Ctx) => Promise<unknown>;
@@ -45,6 +65,12 @@ export type RouteRegistrar = typeof route;
 const mb = (ctx: Ctx, cap: Capability) => requireMailbox(ctx.user.userId, ctx.params.mb!, cap);
 const uuid = z.string().uuid();
 export const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
+/** A JSON response that keeps the cookies already set on `res`. */
+function withBody(res: NextResponse, body: unknown) {
+  const out = NextResponse.json(body, { headers: { "Cache-Control": "private, no-store" } });
+  for (const c of res.cookies.getAll()) out.cookies.set(c);
+  return out;
+}
 
 // ---------------------------------------------------------------- auth
 route("POST", "auth/register", async ({ req, body }) => {
@@ -58,24 +84,55 @@ route("POST", "auth/register", async ({ req, body }) => {
 route("POST", "auth/login", async ({ req, body }) => {
   const { email, password } = z.object({ email: z.string().min(3).max(320), password: z.string().min(1).max(256) }).parse(body);
   const r = await auth.login(email, password, clientInfo(req));
-  const res = NextResponse.json({ status: r.status });
+  const res = NextResponse.json(r.status === "mfa_required" ? { status: r.status, methods: r.methods } : { status: r.status });
   setSessionCookie(res, r.token);
   return res;
 }, { public: true });
 
-route("POST", "auth/mfa", async ({ req, body }) => {
-  const { code } = z.object({ code: z.string().min(6).max(8) }).parse(body);
+// The second step of signing in: the session cookie is a sign-in waiting for two-factor.
+const pendingToken = (req: NextRequest) => {
   const token = req.cookies.get(SESSION_COOKIE)?.value;
   if (!token) throw new AppError("unauthenticated", "Sign in again");
-  await auth.completeMfa(token, code);
+  return token;
+};
+route("POST", "auth/mfa", async ({ req, body }) => {
+  const v = z.union([z.object({ code: z.string().min(6).max(8) }), z.object({ recoveryCode: z.string().min(1).max(40) })]).parse(body);
+  if ("code" in v) { await auth.completeMfa(pendingToken(req), v.code); return { ok: true }; }
+  return { ok: true, ...(await mfa.completeWithRecoveryCode(pendingToken(req), v.recoveryCode)) };
+}, { public: true });
+route("GET", "auth/mfa/methods", async ({ req }) => mfa.pendingMethods(pendingToken(req)), { public: true });
+route("POST", "auth/mfa/passkey/options", async ({ req }) => mfa.passkeySignInOptions(pendingToken(req)), { public: true });
+route("POST", "auth/mfa/passkey", async ({ req, body }) => {
+  const { response } = z.object({ response: z.object({ id: z.string().max(1024) }).passthrough() }).parse(body);
+  await mfa.completeWithPasskey(pendingToken(req), response as never);
   return { ok: true };
 }, { public: true });
 
+// Signing out of one account switches to the next account signed in on this browser, if any.
 route("POST", "auth/logout", async ({ req }) => {
-  const token = req.cookies.get(SESSION_COOKIE)?.value;
-  if (token) await auth.logout(token);
   const res = NextResponse.json({ ok: true });
-  clearSessionCookie(res);
+  const { next } = await accounts.signOutActive(req, res);
+  return withBody(res, { ok: true, next });
+}, { public: true });
+
+// ---------------------------------------------------------------- account switching (see auth/accounts.ts)
+route("GET", "auth/accounts", async ({ req }) => {
+  const res = NextResponse.json([]);
+  return withBody(res, await accounts.listAccounts(req, res));
+}, { public: true });
+route("POST", "auth/accounts/add", async ({ req }) => {
+  const res = NextResponse.json({ ok: true });
+  await accounts.beginAddAccount(req, res);
+  return res;
+}, { public: true });
+route("POST", "auth/accounts/switch", async ({ req, body }) => {
+  const { userId } = z.object({ userId: uuid.nullable().default(null) }).parse(body ?? {});
+  const res = NextResponse.json({ ok: true });
+  return withBody(res, await accounts.switchAccount(req, res, userId));
+}, { public: true });
+route("POST", "auth/logout-all", async ({ req }) => {
+  const res = NextResponse.json({ ok: true });
+  await accounts.signOutAll(req, res);
   return res;
 }, { public: true });
 
@@ -99,8 +156,14 @@ route("GET", "me", async ({ user }) => ({
   passwordRules: passwordRules((user.security ?? DEFAULT_SECURITY).password),
   orgRole: (await getDb().query.orgMembers.findFirst({ where: eq(schema.orgMembers.userId, user.userId) }))?.role ?? "user",
   adminAccess: await adminContext(user.userId).then(() => true, () => false),
+  // Organization logo (version for caching) and the current announcement banner.
+  branding: await getDb().query.orgMembers.findFirst({ where: eq(schema.orgMembers.userId, user.userId) }).then((m) => (m ? publicBranding(m.orgId) : null)),
   // Each mailbox carries its verified Send-mail-as addresses for the composer's From list.
-  mailboxes: await Promise.all((await listAccessibleMailboxes(user.userId)).map(async (m) => ({ ...m, sendAs: (await sendAs.verifiedSendAs(m.id)).map((s) => s.address) }))),
+  mailboxes: await Promise.all((await listAccessibleMailboxes(user.userId)).map(async (m) => {
+    const own = [m.address, ...m.aliases].map((a) => a.toLowerCase());
+    const domainAliasAddresses = (await withDomainAliases(m.orgId, own)).filter((a) => !own.includes(a));
+    return { ...m, domainAliasAddresses, sendAs: (await sendAs.verifiedSendAs(m.id)).map((s) => s.address) };
+  })),
   preferences: await getPreferences(user.userId),
 }), { restricted: true });
 route("PATCH", "me/preferences", async ({ user, body }) => updatePreferences(user.userId, body));
@@ -128,11 +191,28 @@ route("PATCH", "me/mail-apps", async ({ user, body }) => {
 route("POST", "me/app-passwords", async ({ user, body }) => mailApps.createAppPassword(user.userId, z.object({ name: z.string().max(60) }).parse(body).name));
 route("DELETE", "me/app-passwords/:id", async ({ user, params }) => { await mailApps.revokeAppPassword(user.userId, uuid.parse(params.id)); return { ok: true }; });
 route("POST", "me/mfa/setup", async ({ user }) => auth.beginTotpSetup(user.userId), { restricted: true });
-route("POST", "me/mfa/confirm", async ({ user, body }) => { await auth.confirmTotpSetup(user.userId, z.object({ code: z.string() }).parse(body).code); return { ok: true }; }, { restricted: true });
-route("POST", "me/mfa/disable", async ({ user, body }) => { await auth.disableTotp(user.userId, z.object({ password: z.string() }).parse(body).password); return { ok: true }; });
+route("POST", "me/mfa/confirm", async ({ user, body }) => ({ ok: true, ...(await auth.confirmTotpSetup(user.userId, z.object({ code: z.string() }).parse(body).code)) }), { restricted: true });
+// ---------------------------------------------------------------- two-factor: overview, passkeys, recovery codes
+route("GET", "me/security", async ({ user }) => mfa.mfaStatus(user.userId), { restricted: true });
+route("POST", "me/passkeys/options", async ({ user }) => mfa.passkeyRegistrationOptions(user.userId, user.sessionId), { restricted: true });
+route("POST", "me/passkeys", async ({ user, body }) => {
+  const v = z.object({ name: z.string(), response: z.object({ id: z.string().max(1024) }).passthrough() }).parse(body);
+  return mfa.addPasskey(user.userId, user.sessionId, v.name, v.response as never);
+}, { restricted: true });
+route("PATCH", "me/passkeys/:id", async ({ user, params, body }) => { await mfa.renamePasskey(user.userId, uuid.parse(params.id), z.object({ name: z.string() }).parse(body).name); return { ok: true }; });
+route("DELETE", "me/passkeys/:id", async ({ user, params, body }) => {
+  await mfa.removePasskey(user.userId, uuid.parse(params.id), z.object({ password: z.string().max(256).optional() }).parse(body ?? {}).password);
+  return { ok: true };
+});
+route("POST", "me/recovery-codes", async ({ user, body }) => ({ recoveryCodes: await mfa.regenerateRecoveryCodes(user.userId, z.object({ password: z.string().max(256).optional() }).parse(body ?? {}).password) }));
+route("POST", "me/sessions/sign-out-others", async ({ user }) => ({ signedOut: await auth.revokeOtherSessions(user.userId, user.sessionId) }));
+route("POST", "me/mfa/disable", async ({ user, body }) => { await auth.disableTotp(user.userId, z.object({ password: z.string().max(256).optional() }).parse(body ?? {}).password ?? ""); return { ok: true }; });
 
 // ---------------------------------------------------------------- folders & tags
-route("GET", "mailboxes/:mb/folders", async (c) => { const x = await mb(c, "read"); return { folders: await mail.listFolders(x.mailboxId), tags: await mail.listTags(x.mailboxId) }; });
+route("GET", "mailboxes/:mb/folders", async (c) => {
+  const x = await mb(c, "read");
+  return { folders: await mail.listFolders(x.mailboxId), tags: await mail.listTags(x.mailboxId), savedSearches: await savedSearches.listSavedSearches(x.mailboxId) };
+});
 route("POST", "mailboxes/:mb/folders", async (c) => {
   const x = await mb(c, "write");
   const { name, parentId } = z.object({ name: z.string(), parentId: uuid.nullable().default(null) }).parse(c.body);
@@ -140,8 +220,17 @@ route("POST", "mailboxes/:mb/folders", async (c) => {
 });
 route("PATCH", "mailboxes/:mb/folders/:id", async (c) => {
   const x = await mb(c, "write");
-  const patch = z.object({ name: z.string().optional(), parentId: uuid.nullable().optional(), color: z.string().max(20).nullable().optional(), position: z.number().int().optional() }).parse(c.body);
+  const patch = z.object({ name: z.string().optional(), parentId: uuid.nullable().optional(), color: z.string().regex(/^#[0-9a-fA-F]{6}$/, "Choose a colour").nullable().optional(), position: z.number().int().min(0).max(100000).optional() }).parse(c.body);
   await mail.updateFolder(x.mailboxId, uuid.parse(c.params.id), patch);
+  return { ok: true };
+});
+/** Manual order of sibling custom folders: ids in the new order. */
+route("POST", "mailboxes/:mb/folders/reorder", async (c) => {
+  const x = await mb(c, "write");
+  const { ids } = z.object({ ids: z.array(uuid).min(1).max(500) }).parse(c.body);
+  await getDb().transaction(async (tx) => {
+    for (const [i, id] of ids.entries()) await tx.update(schema.folders).set({ position: i + 1 }).where(and(eq(schema.folders.id, id), eq(schema.folders.mailboxId, x.mailboxId), eq(schema.folders.kind, "custom")));
+  });
   return { ok: true };
 });
 route("DELETE", "mailboxes/:mb/folders/:id", async (c) => { const x = await mb(c, "write"); await mail.deleteFolder(x.mailboxId, uuid.parse(c.params.id)); return { ok: true }; });
@@ -150,6 +239,12 @@ route("POST", "mailboxes/:mb/folders/:id/mark-read", async (c) => { const x = aw
 route("POST", "mailboxes/:mb/tags", async (c) => { const x = await mb(c, "write"); return mail.createTag(x.mailboxId, z.object({ name: z.string(), color: z.string() }).parse(c.body)); });
 route("PATCH", "mailboxes/:mb/tags/:id", async (c) => { const x = await mb(c, "write"); await mail.updateTag(x.mailboxId, uuid.parse(c.params.id), c.body as never); return { ok: true }; });
 route("DELETE", "mailboxes/:mb/tags/:id", async (c) => { const x = await mb(c, "write"); await mail.deleteTag(x.mailboxId, uuid.parse(c.params.id)); return { ok: true }; });
+
+// ---------------------------------------------------------------- saved searches (shared by everyone with access to the mailbox)
+route("GET", "mailboxes/:mb/saved-searches", async (c) => savedSearches.listSavedSearches((await mb(c, "read")).mailboxId));
+route("POST", "mailboxes/:mb/saved-searches", async (c) => savedSearches.createSavedSearch((await mb(c, "write")).mailboxId, c.body));
+route("PATCH", "mailboxes/:mb/saved-searches/:id", async (c) => savedSearches.updateSavedSearch((await mb(c, "write")).mailboxId, uuid.parse(c.params.id), c.body));
+route("DELETE", "mailboxes/:mb/saved-searches/:id", async (c) => { await savedSearches.deleteSavedSearch((await mb(c, "write")).mailboxId, uuid.parse(c.params.id)); return { ok: true }; });
 
 // ---------------------------------------------------------------- external accounts (owner only: they bring outside credentials)
 route("GET", "mailboxes/:mb/external-accounts", async (c) => external.listAccounts((await mb(c, "admin")).mailboxId));
@@ -180,7 +275,20 @@ route("GET", "mailboxes/:mb/storage", async (c) => storage.storageOverview((awai
 // ---------------------------------------------------------------- messages
 route("GET", "mailboxes/:mb/messages", async (c) => {
   const x = await mb(c, "read");
-  return mail.listMessages(x.mailboxId, mail.listQuerySchema.parse(Object.fromEntries(c.query)));
+  return mail.listMessages(x.mailboxId, mail.listQuerySchema.parse(Object.fromEntries(c.query)), c.user.userId);
+});
+// ---------------------------------------------------------------- moderated groups (for their moderators)
+route("GET", "groups/held", async (c) => groupDelivery.heldForModerator(c.user.userId));
+route("POST", "groups/held/:id", async (c) => groupDelivery.decideHeld(c.user.userId, uuid.parse(c.params.id), z.object({ decision: z.enum(["approved", "rejected"]) }).parse(c.body).decision));
+// ---------------------------------------------------------------- shared mailboxes: assignment
+route("GET", "mailboxes/:mb/members", async (c) => assignment.mailboxMembers((await mb(c, "read")).mailboxId));
+route("POST", "mailboxes/:mb/messages/:id/assign", async (c) => {
+  const { userId } = z.object({ userId: uuid.nullable() }).parse(c.body);
+  return assignment.assignMessage(await mb(c, "write"), c.user.userId, uuid.parse(c.params.id), userId);
+});
+route("POST", "mailboxes/:mb/messages/:id/handled", async (c) => {
+  const { handled } = z.object({ handled: z.boolean() }).parse(c.body);
+  return assignment.setHandled(await mb(c, "write"), c.user.userId, uuid.parse(c.params.id), handled);
 });
 route("GET", "mailboxes/:mb/messages/:id", async (c) => { const x = await mb(c, "read"); return mail.getMessage(x.mailboxId, uuid.parse(c.params.id)); });
 route("GET", "mailboxes/:mb/conversations/:id", async (c) => { const x = await mb(c, "read"); return mail.getConversation(x.mailboxId, uuid.parse(c.params.id)); });
@@ -190,6 +298,88 @@ route("POST", "mailboxes/:mb/messages/actions", async (c) => {
   return mail.applyAction(x.mailboxId, ids, action, c.user);
 });
 /** View original (RFC 5322 source) — served as text/plain, never rendered. */
+// ---------------------------------------------------------------- message links (permalinks)
+route("POST", "mailboxes/:mb/messages/:id/share", async (c) => share.createShare(await mb(c, "send"), c.user.userId, uuid.parse(c.params.id), c.body ?? {}));
+route("GET", "mailboxes/:mb/messages/:id/shares", async (c) => share.listShares(await mb(c, "read"), uuid.parse(c.params.id)));
+route("DELETE", "mailboxes/:mb/shares/:id", async (c) => { await share.revokeShare(await mb(c, "send"), c.user.userId, uuid.parse(c.params.id)); return { ok: true }; });
+/** The viewer may be signed in (needed for organization-only links) or not. */
+const optionalViewer = async (req: NextRequest) => {
+  const u = await auth.resolveSession(req.cookies.get(SESSION_COOKIE)?.value).catch(() => null);
+  return u ? { userId: u.userId } : null;
+};
+const sharePage = (status: number, text: string) => new NextResponse(`<!doctype html><meta charset="utf-8"><title>Relaymail</title><p style="font:15px system-ui;margin:40px">${text}</p>`,
+  { status, headers: { "Content-Type": "text/html; charset=utf-8", "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'", "Cache-Control": "no-store", "Referrer-Policy": "no-referrer" } });
+// ---------------------------------------------------------------- folder sharing (owner side needs the mailbox's admin capability)
+route("GET", "mailboxes/:mb/folder-shares", async (c) => folderShares.sharedFolderIds((await mb(c, "read")).mailboxId));
+route("GET", "mailboxes/:mb/folders/:id/shares", async (c) => folderShares.listFolderShares(await mb(c, "admin"), uuid.parse(c.params.id)));
+route("POST", "mailboxes/:mb/folders/:id/shares", async (c) => folderShares.shareFolder(await mb(c, "admin"), c.user.userId, uuid.parse(c.params.id), c.body));
+route("PATCH", "mailboxes/:mb/folder-shares/:id", async (c) => {
+  const { permission } = z.object({ permission: folderShares.permissionSchema }).parse(c.body);
+  await folderShares.updateFolderShare(await mb(c, "admin"), c.user.userId, uuid.parse(c.params.id), permission);
+  return { ok: true };
+});
+route("DELETE", "mailboxes/:mb/folder-shares/:id", async (c) => { await folderShares.removeFolderShare(await mb(c, "admin"), c.user.userId, uuid.parse(c.params.id)); return { ok: true }; });
+// Recipient side: everything is resolved from the share id, never from a mailbox id.
+route("GET", "shared-folders", async ({ user }) => folderShares.foldersSharedWith(user.userId));
+route("DELETE", "shared-folders/:id", async ({ user, params }) => { await folderShares.leaveFolderShare(user.userId, uuid.parse(params.id)); return { ok: true }; });
+route("GET", "shared-folders/:id/messages", async ({ user, params, query }) => folderShares.listSharedMessages(await folderShares.requireFolderShare(user.userId, uuid.parse(params.id)), Object.fromEntries(query)));
+route("GET", "shared-folders/:id/messages/:msg", async ({ user, params }) => folderShares.getSharedMessage(await folderShares.requireFolderShare(user.userId, uuid.parse(params.id)), uuid.parse(params.msg)));
+route("POST", "shared-folders/:id/actions", async ({ user, params, body }) => folderShares.sharedAction(user.userId, uuid.parse(params.id), body));
+route("GET", "shared-folders/:id/attachments/:att", async ({ user, params, query }) => {
+  const s = await folderShares.requireFolderShare(user.userId, uuid.parse(params.id));
+  return serveAttachment(await folderShares.sharedAttachment(s, uuid.parse(params.att)), query);
+}, { raw: true });
+
+route("GET", "share/:token", async ({ req, params }) => {
+  try {
+    const html = await share.viewShare(params.token!, await optionalViewer(req));
+    return new NextResponse(html, { headers: {
+      "Content-Type": "text/html; charset=utf-8",
+      // Downloads (attachment links) are same-origin GETs; nothing else may load or run.
+      "Content-Security-Policy": "default-src 'none'; img-src data:; style-src 'unsafe-inline'; sandbox allow-downloads allow-same-origin",
+      "X-Content-Type-Options": "nosniff", "Cache-Control": "private, no-store", "Referrer-Policy": "no-referrer", "X-Robots-Tag": "noindex",
+    } });
+  } catch (e) {
+    if (e instanceof AppError && e.code === "unauthenticated") return NextResponse.redirect(new URL(`/login?returnTo=${encodeURIComponent(`/share/${params.token}`)}`, req.url));
+    if (e instanceof AppError) return sharePage(404, "This link isn't available. It may have expired or been turned off.");
+    throw e;
+  }
+}, { public: true, raw: true });
+route("GET", "share/:token/attachments/:id", async ({ req, params }) => {
+  try {
+    const att = await share.shareAttachment(params.token!, uuid.parse(params.id), await optionalViewer(req));
+    const data = await blobStore().get(att.blobKey);
+    return new NextResponse(new Uint8Array(data), { headers: {
+      "Content-Type": "application/octet-stream", "Content-Disposition": `attachment; filename*=UTF-8''${encodeURIComponent(att.filename)}`,
+      "X-Content-Type-Options": "nosniff", "Cache-Control": "private, no-store", "Referrer-Policy": "no-referrer",
+    } });
+  } catch (e) {
+    if (e instanceof AppError || e instanceof z.ZodError) return sharePage(404, "This file isn't available.");
+    throw e;
+  }
+}, { public: true, raw: true });
+
+/** The organization's logo, for its signed-in members. */
+route("GET", "org/logo", async ({ user }) => {
+  const m = await getDb().query.orgMembers.findFirst({ where: eq(schema.orgMembers.userId, user.userId) });
+  if (!m) throw notFound("Logo");
+  const { bytes, type } = await orgLogo(m.orgId);
+  return new NextResponse(new Uint8Array(bytes), { headers: { "Content-Type": type, "X-Content-Type-Options": "nosniff", "Cache-Control": "private, max-age=86400", "Content-Security-Policy": "default-src 'none'" } });
+}, { raw: true });
+
+/** Printable HTML of a message or its conversation; download=1 saves it as an .html file. */
+route("GET", "mailboxes/:mb/messages/:id/printable", async (c) => {
+  const x = await mb(c, "read");
+  const { html, filename } = await printableHtml(x.mailboxId, c.user.userId, uuid.parse(c.params.id), { conversation: c.query.get("conversation") === "1" });
+  const download = c.query.get("download") === "1";
+  return new NextResponse(html, { headers: {
+    "Content-Type": "text/html; charset=utf-8",
+    "Content-Disposition": `${download ? "attachment" : "inline"}; filename="${filename.replace(/"/g, "")}"; filename*=UTF-8''${encodeURIComponent(filename)}`,
+    // Opened directly, the page can't run anything or load anything (images are embedded).
+    "Content-Security-Policy": "default-src 'none'; img-src data:; style-src 'unsafe-inline'; sandbox allow-modals",
+    "X-Content-Type-Options": "nosniff", "Cache-Control": "private, no-store",
+  } });
+}, { raw: true });
 route("GET", "mailboxes/:mb/messages/:id/original", async (c) => {
   const x = await mb(c, "read");
   const msg = await getDb().query.messages.findFirst({ where: and(eq(schema.messages.id, uuid.parse(c.params.id)), eq(schema.messages.mailboxId, x.mailboxId)) });
@@ -211,34 +401,88 @@ route("POST", "mailboxes/:mb/attachments", async (c) => {
   if (!(file instanceof File)) throw new AppError("invalid_input", "No file uploaded");
   if (file.size > MAX_UPLOAD_BYTES) throw new AppError("quota_exceeded", `Attachments are limited to ${MAX_UPLOAD_BYTES / 1024 / 1024} MB`);
   const buf = Buffer.from(await file.arrayBuffer());
+  const filename = (file.name || "file").replace(/[\r\n"\\/]/g, "_").slice(0, 255);
+  const scanStatus = await scanUpload(buf, filename, { orgId: x.orgId, mailboxId: x.mailboxId, source: "upload" }); // throws for a virus or an unreachable scanner, before anything is stored
   const { key } = await blobStore().put(buf);
   const inline = form.get("inline") === "1";
   const [row] = await getDb().insert(schema.attachments).values({
-    mailboxId: x.mailboxId, filename: (file.name || "file").replace(/[\r\n"\\/]/g, "_").slice(0, 255),
+    mailboxId: x.mailboxId, filename,
     contentType: file.type || "application/octet-stream", sizeBytes: buf.length, blobKey: key,
-    isInline: inline, contentId: inline ? `${crypto.randomUUID()}@relaymail` : null,
+    isInline: inline, contentId: inline ? `${crypto.randomUUID()}@relaymail` : null, scanStatus,
+    textContent: inline ? null : attachmentText(buf, file.type || "", filename),
   }).returning({ id: schema.attachments.id, filename: schema.attachments.filename, sizeBytes: schema.attachments.sizeBytes, contentType: schema.attachments.contentType, contentId: schema.attachments.contentId });
   return row;
 }, { raw: false });
-route("GET", "mailboxes/:mb/attachments/:id", async (c) => {
-  const x = await mb(c, "read");
-  const att = await getDb().query.attachments.findFirst({ where: and(eq(schema.attachments.id, uuid.parse(c.params.id)), eq(schema.attachments.mailboxId, x.mailboxId)) });
-  if (!att) throw notFound("Attachment");
+/** Settings → Import mail: a batch of messages split from an .mbox file (or .eml files) by the browser. */
+route("POST", "mailboxes/:mb/import", async (c) => {
+  const x = await mb(c, "write");
+  const form = await c.req.formData();
+  const folderId = uuid.parse(form.get("folderId"));
+  const files = form.getAll("message").filter((f): f is File => f instanceof File);
+  if (!files.length) throw new AppError("invalid_input", "No messages in this upload");
+  if (files.length > mailImport.MAX_BATCH_MESSAGES) throw new AppError("invalid_input", `At most ${mailImport.MAX_BATCH_MESSAGES} messages per upload`);
+  const total = files.reduce((n, f) => n + f.size, 0);
+  if (total > Math.max(mailImport.MAX_BATCH_BYTES, mailImport.MAX_MESSAGE_BYTES)) throw new AppError("invalid_input", "This upload is too large");
+  const messages = await Promise.all(files.map(async (f) => Buffer.from(await f.arrayBuffer())));
+  return mailImport.importBatch(x, c.user.userId, folderId, messages, { final: form.get("final") === "1", fileName: String(form.get("fileName") ?? "") });
+}, { raw: false });
+/** Settings → Import mail: Outlook .pst files, uploaded in chunks, then imported by the worker (mail/pst-import.ts). */
+route("GET", "mailboxes/:mb/imports", async (c) => pstImport.listImports(await mb(c, "write")));
+route("POST", "mailboxes/:mb/imports", async (c) => {
+  const v = z.object({ fileName: z.string().min(1).max(300), sizeBytes: z.number().int().positive(), folderId: uuid.nullable().default(null) }).parse(c.body);
+  return pstImport.createPstImport(await mb(c, "write"), c.user.userId, v);
+});
+route("PUT", "mailboxes/:mb/imports/:id/chunk", async (c) => {
+  const x = await mb(c, "write");
+  const offset = z.coerce.number().int().min(0).parse(c.query.get("offset"));
+  const len = Number(c.req.headers.get("content-length") ?? "0");
+  if (len > pstImport.MAX_CHUNK_BYTES) throw new AppError("invalid_input", "Chunk too large");
+  return pstImport.appendChunk(x, uuid.parse(c.params.id), offset, Buffer.from(await c.req.arrayBuffer()));
+});
+route("POST", "mailboxes/:mb/imports/:id/finish", async (c) => pstImport.finishUpload(await mb(c, "write"), c.user.userId, uuid.parse(c.params.id)));
+route("POST", "mailboxes/:mb/imports/:id/stop", async (c) => pstImport.stopImport(await mb(c, "write"), uuid.parse(c.params.id)));
+/** "Attach my vCard": a contact card for the sender (name, the From address, organization). */
+route("POST", "mailboxes/:mb/attachments/vcard", async (c) => {
+  const x = await mb(c, "send");
+  const { from } = z.object({ from: z.string().trim().toLowerCase().email() }).parse(c.body);
+  if (!(await compose.allowedFromAddresses(getDb(), x.mailboxId, x.address)).includes(from)) throw new AppError("forbidden", "You can't send as this address");
+  const org = await getDb().query.organizations.findFirst({ where: eq(schema.organizations.id, x.orgId) });
+  const u = x.permission === "owner" ? await getDb().query.users.findFirst({ where: eq(schema.users.id, c.user.userId) }) : null;
+  const name = (u?.displayName ?? x.displayName).trim() || from;
+  const [first = "", ...rest] = name.split(/\s+/);
+  const vcf = toVcf([{ firstName: first, lastName: rest.join(" "), displayName: name, emails: [from], phones: [], company: org?.name ?? null, jobTitle: null, address: null, birthday: null, notes: null, groups: [] }]);
+  const buf = Buffer.from(vcf, "utf8");
+  const { key } = await blobStore().put(buf);
+  const filename = `${name.replace(/[\\/:*?"<>|\r\n]+/g, " ").trim().slice(0, 80) || "contact"}.vcf`;
+  const [row] = await getDb().insert(schema.attachments).values({ mailboxId: x.mailboxId, filename, contentType: "text/vcard", sizeBytes: buf.length, blobKey: key, scanStatus: "clean", textContent: vcf.slice(0, 2000) })
+    .returning({ id: schema.attachments.id, filename: schema.attachments.filename, sizeBytes: schema.attachments.sizeBytes, contentType: schema.attachments.contentType });
+  return row;
+});
+/** Sends a stored attachment: preview, inline image, or download. Never serves active content inline. */
+async function serveAttachment(att: typeof schema.attachments.$inferSelect, query: URLSearchParams) {
+  assertDownloadable(att);
+  if (query.get("preview") === "1") return attachmentPreview(att);
   const data = await blobStore().get(att.blobKey);
-  // Only images may render inline (needed for cid: images); everything else downloads. Never serve active content inline.
-  const safeInline = /^image\/(png|jpe?g|gif|webp)$/i.test(att.contentType) && c.query.get("download") !== "1";
+  // Only images may render inline (needed for cid: images); everything else downloads.
+  const safeInline = /^image\/(png|jpe?g|gif|webp)$/i.test(att.contentType) && query.get("download") !== "1";
   return new NextResponse(new Uint8Array(data), { headers: {
     "Content-Type": safeInline ? att.contentType : "application/octet-stream",
     "Content-Disposition": `${safeInline ? "inline" : "attachment"}; filename*=UTF-8''${encodeURIComponent(att.filename)}`,
     "X-Content-Type-Options": "nosniff", "Content-Security-Policy": "default-src 'none'; sandbox", "Cache-Control": "private, max-age=3600",
   } });
+}
+route("GET", "mailboxes/:mb/attachments/:id", async (c) => {
+  const x = await mb(c, "read");
+  const att = await getDb().query.attachments.findFirst({ where: and(eq(schema.attachments.id, uuid.parse(c.params.id)), eq(schema.attachments.mailboxId, x.mailboxId)) });
+  if (!att) throw notFound("Attachment");
+  return serveAttachment(att, c.query);
 }, { raw: true });
 route("GET", "mailboxes/:mb/attachments", async (c) => {
   const x = await mb(c, "read");
   const q = c.query.get("q") ?? "";
   return getDb().select({
     id: schema.attachments.id, filename: schema.attachments.filename, contentType: schema.attachments.contentType, sizeBytes: schema.attachments.sizeBytes,
-    messageId: schema.attachments.messageId, createdAt: schema.attachments.createdAt, subject: schema.messages.subject, fromAddress: schema.messages.fromAddress,
+    scanStatus: schema.attachments.scanStatus, messageId: schema.attachments.messageId, createdAt: schema.attachments.createdAt, subject: schema.messages.subject, fromAddress: schema.messages.fromAddress,
   }).from(schema.attachments).innerJoin(schema.messages, eq(schema.messages.id, schema.attachments.messageId))
     .where(and(eq(schema.attachments.mailboxId, x.mailboxId), eq(schema.attachments.isInline, false), q ? ilike(schema.attachments.filename, `%${q}%`) : undefined))
     .orderBy(desc(schema.attachments.createdAt)).limit(200);
@@ -246,14 +490,21 @@ route("GET", "mailboxes/:mb/attachments", async (c) => {
 
 // ---------------------------------------------------------------- compose
 route("POST", "mailboxes/:mb/drafts", async (c) => compose.saveDraft(await mb(c, "write"), compose.composeSchema.parse(c.body)));
+route("POST", "mailboxes/:mb/templates/:id/use", async (c) => compose.useTemplate(await mb(c, "write"), uuid.parse(c.params.id)));
 route("DELETE", "mailboxes/:mb/drafts/:id", async (c) => { await compose.discardDraft(await mb(c, "write"), uuid.parse(c.params.id)); return { ok: true }; });
 route("POST", "mailboxes/:mb/send", async (c) => {
   const x = await mb(c, "send");
-  const body = z.object({ message: compose.composeSchema, scheduledAt: z.coerce.date().optional() }).parse(c.body);
+  const body = z.object({ message: compose.composeSchema, scheduledAt: z.coerce.date().optional(), repeat: repeatInputSchema.optional() }).parse(c.body);
   const prefs = await getPreferences(c.user.userId);
-  return compose.sendMessage(x, body.message, { undoSeconds: body.scheduledAt ? 0 : prefs.compose.undoSendSeconds, scheduledAt: body.scheduledAt });
+  const repeat = body.repeat && body.scheduledAt ? repeatRule(body.repeat, body.scheduledAt, (await regionFor(c.user.userId)).timeZone) : undefined;
+  return compose.sendMessage(x, body.message, { undoSeconds: body.scheduledAt ? 0 : prefs.compose.undoSendSeconds, scheduledAt: body.scheduledAt, repeat, actorUserId: c.user.userId });
 });
 route("POST", "mailboxes/:mb/send/:id/cancel", async (c) => { await compose.cancelSend(await mb(c, "send"), uuid.parse(c.params.id)); return { ok: true }; });
+route("POST", "mailboxes/:mb/messages/:id/recall", async (c) => recallMessage(await mb(c, "send"), uuid.parse(c.params.id), c.user.userId, z.object({ notify: z.boolean().default(false) }).parse(c.body ?? {})));
+route("POST", "mailboxes/:mb/prepare/forward-as-attachment", async (c) => {
+  const { ids } = z.object({ ids: z.array(uuid).min(1).max(compose.MAX_FORWARD_AS_ATTACHMENT) }).parse(c.body);
+  return compose.prepareForwardAsAttachment(await mb(c, "read"), ids);
+});
 route("GET", "mailboxes/:mb/prepare/:id", async (c) => {
   const mode = z.enum(["reply", "reply_all", "forward"]).parse(c.query.get("mode"));
   return compose.prepareReply(await mb(c, "read"), uuid.parse(c.params.id), mode, c.user.userId);
@@ -278,6 +529,18 @@ route("PUT", "mailboxes/:mb/filters/:id", async (c) => {
   const res = await getDb().update(schema.filters).set(f).where(and(eq(schema.filters.id, uuid.parse(c.params.id)), eq(schema.filters.mailboxId, x.mailboxId))).returning();
   if (!res.length) throw notFound("Filter");
   return res[0];
+});
+route("GET", "mailboxes/:mb/auto-archive", async (c) => autoArchive.listAutoArchive((await mb(c, "read")).mailboxId));
+route("PUT", "mailboxes/:mb/auto-archive", async (c) => autoArchive.saveAutoArchive(await mb(c, "write"), c.body));
+route("DELETE", "mailboxes/:mb/auto-archive/:id", async (c) => { await autoArchive.deleteAutoArchive(await mb(c, "write"), uuid.parse(c.params.id)); return { ok: true }; });
+/** Runs an incoming filter on mail already in a folder (Inbox by default). */
+route("POST", "mailboxes/:mb/filters/:id/run", async (c) => runFilterOnExisting(await mb(c, "send"), uuid.parse(c.params.id), runFilterSchema.parse(c.body ?? {})));
+/** Starts the match count again from zero (the run history is kept). */
+route("POST", "mailboxes/:mb/filters/:id/reset-count", async (c) => {
+  const x = await mb(c, "send");
+  const res = await getDb().update(schema.filters).set({ matchCount: 0 }).where(and(eq(schema.filters.id, uuid.parse(c.params.id)), eq(schema.filters.mailboxId, x.mailboxId))).returning({ id: schema.filters.id });
+  if (!res.length) throw notFound("Filter");
+  return { ok: true };
 });
 route("POST", "mailboxes/:mb/filters/reorder", async (c) => {
   const x = await mb(c, "send");
@@ -312,6 +575,7 @@ const vacationSchema = z.object({
   subject: z.string().max(998), body: z.string().max(50000), externalBody: z.string().max(50000).nullable(),
   replyToOrg: z.boolean(), replyToExternal: z.boolean(), externalScope: z.enum(["all", "contacts", "non_contacts"]),
   intervalDays: z.number().int().min(0).max(30), directOnly: z.boolean(),
+  activeDays: z.array(z.number().int().min(0).max(6)).min(1, "Choose at least one day").max(7).transform((d) => [...new Set(d)].sort()).nullable().default(null),
 }).refine((v) => !v.startsAt || !v.endsAt || v.startsAt < v.endsAt, "End must be after start");
 route("GET", "mailboxes/:mb/vacation", async (c) => {
   const x = await mb(c, "read");
@@ -328,15 +592,28 @@ route("PUT", "mailboxes/:mb/vacation", async (c) => {
 // ---------------------------------------------------------------- signatures
 route("GET", "signatures", async ({ user }) => getDb().select().from(schema.signatures).where(eq(schema.signatures.userId, user.userId)));
 const sigSchema = z.object({ name: z.string().trim().min(1).max(100), html: z.string().max(100_000), defaultForNew: z.array(z.string().email()).max(50), defaultForReply: z.array(z.string().email()).max(50) });
+/** One default signature per address and kind: a signature taking an address drops it from the person's others. */
+async function releaseDefaults(userId: string, keepId: string, v: { defaultForNew: string[]; defaultForReply: string[] }) {
+  const others = await getDb().select().from(schema.signatures).where(and(eq(schema.signatures.userId, userId), sql`${schema.signatures.id} <> ${keepId}`));
+  const lower = (l: string[]) => new Set(l.map((a) => a.toLowerCase()));
+  const nw = lower(v.defaultForNew), rp = lower(v.defaultForReply);
+  for (const o of others) {
+    const dn = o.defaultForNew.filter((a) => !nw.has(a.toLowerCase())), dr = o.defaultForReply.filter((a) => !rp.has(a.toLowerCase()));
+    if (dn.length !== o.defaultForNew.length || dr.length !== o.defaultForReply.length) await getDb().update(schema.signatures).set({ defaultForNew: dn, defaultForReply: dr }).where(eq(schema.signatures.id, o.id));
+  }
+}
 route("POST", "signatures", async ({ user, body }) => {
   const v = sigSchema.parse(body);
   const [row] = await getDb().insert(schema.signatures).values({ userId: user.userId, ...v, html: (await import("../mail/sanitize")).sanitizeEmailHtml(v.html, { allowRemoteImages: true }).html }).returning();
+  await releaseDefaults(user.userId, row!.id, v);
   return row;
 });
 route("PUT", "signatures/:id", async ({ user, body, params }) => {
   const v = sigSchema.parse(body);
   const html = (await import("../mail/sanitize")).sanitizeEmailHtml(v.html, { allowRemoteImages: true }).html;
-  await getDb().update(schema.signatures).set({ ...v, html }).where(and(eq(schema.signatures.id, uuid.parse(params.id)), eq(schema.signatures.userId, user.userId)));
+  const res = await getDb().update(schema.signatures).set({ ...v, html }).where(and(eq(schema.signatures.id, uuid.parse(params.id)), eq(schema.signatures.userId, user.userId))).returning({ id: schema.signatures.id });
+  if (!res.length) throw notFound("Signature");
+  await releaseDefaults(user.userId, res[0]!.id, v);
   return { ok: true };
 });
 route("DELETE", "signatures/:id", async ({ user, params }) => {
@@ -356,7 +633,7 @@ route("GET", "contacts/suggest", async ({ user, query }) => {
       .orderBy(desc(schema.recipientStats.useCount)).limit(8),
     db.execute<{ address: string; name: string }>(sql`
       select e.value #>> '{}' as address, c.display_name as name from contacts c, jsonb_array_elements(c.emails) e
-      where (c.owner_user_id = ${user.userId} or (c.owner_user_id is null and c.org_id in (select org_id from org_members where user_id = ${user.userId})))
+      where c.deleted_at is null and (c.owner_user_id = ${user.userId} or (c.owner_user_id is null and c.org_id in (select org_id from org_members where user_id = ${user.userId})))
         and ((e.value #>> '{}') ilike ${like} or c.display_name ilike ${like}) limit 8`),
   ]);
   const seen = new Set<string>();

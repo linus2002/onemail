@@ -252,6 +252,7 @@ function GroupDetail({ id, onBack }: { id: string; onBack: () => void }) {
           </tbody>
         </table>
       )}
+      <GroupExtras groupId={g.id} />
       {adding && <AddMembersModal people={people} existing={new Set(g.members.map((m) => m.mailboxId))} onClose={() => setAdding(false)}
         onAdd={(ids, role) => void run(() => api(`admin/groups/${g.id}/members`, { body: { mailboxIds: ids, role } }), `Added ${ids.length} member${ids.length === 1 ? "" : "s"}`).then(() => setAdding(false))} />}
       {menu.node}
@@ -271,5 +272,40 @@ function AddMembersModal({ people, existing, onClose, onAdd }: { people: AliasUs
         <button className="btn btn-primary" disabled={!selected.size} onClick={() => onAdd([...selected], role)}><UserPlus {...I} />Add {selected.size || ""}</button>
       </div>
     </Modal>
+  );
+}
+
+/** Moderation, members outside the organization, and groups inside this group. */
+function GroupExtras({ groupId }: { groupId: string }) {
+  const toast = useToast();
+  const [x, setX] = useState<{ moderated: boolean; external: string[]; groups: { id: string; name: string; address: string }[] } | null>(null);
+  const [all, setAll] = useState<{ id: string; name: string; address: string }[]>([]);
+  const [email, setEmail] = useState("");
+  const [pick, setPick] = useState("");
+  const load = () => api<NonNullable<typeof x>>(`admin/groups/${groupId}/extras`).then(setX, (e) => toast({ text: errText(e) }));
+  useEffect(() => { void load(); void api<{ id: string; name: string; address: string }[]>("admin/groups").then(setAll).catch(() => undefined); }, [groupId]); // eslint-disable-line react-hooks/exhaustive-deps
+  const patch = async (body: Record<string, unknown>, ok: string) => { try { setX(await api(`admin/groups/${groupId}/extras`, { method: "PATCH", body })); toast({ text: ok }); } catch (e) { toast({ text: errText(e) }); } };
+  if (!x) return null;
+  return (
+    <div className="admin-card" style={{ marginTop: 16 }}>
+      <label className="row"><input type="checkbox" checked={x.moderated} onChange={(e) => void patch({ moderated: e.target.checked }, e.target.checked ? "Mail now needs a moderator's approval" : "Moderation turned off")} />
+        Moderated: mail from anyone but a moderator waits for approval (moderators approve it in Settings → Group moderation)</label>
+      <h4 style={{ margin: "12px 0 4px" }}>Members outside the organization</h4>
+      {x.external.length === 0 && <div className="muted">None.</div>}
+      {x.external.map((e) => <div key={e} className="row" style={{ justifyContent: "space-between" }}><span>{e}</span><button className="btn btn-ghost" onClick={() => void patch({ removeExternal: [e] }, "Removed")}>Remove</button></div>)}
+      <form className="row" onSubmit={(ev) => { ev.preventDefault(); if (email.trim()) void patch({ addExternal: [email.trim()] }, "Added").then(() => setEmail("")); }}>
+        <input className="input" type="email" placeholder="someone@partner.example" value={email} onChange={(e) => setEmail(e.target.value)} /><button className="btn">Add</button>
+      </form>
+      <h4 style={{ margin: "12px 0 4px" }}>Groups inside this group</h4>
+      {x.groups.length === 0 && <div className="muted">None.</div>}
+      {x.groups.map((c) => <div key={c.id} className="row" style={{ justifyContent: "space-between" }}><span>{c.name} <span className="muted">{c.address}</span></span><button className="btn btn-ghost" onClick={() => void patch({ removeGroups: [c.id] }, "Removed")}>Remove</button></div>)}
+      <div className="row">
+        <select className="input" value={pick} onChange={(e) => setPick(e.target.value)}>
+          <option value="">Choose a group…</option>
+          {all.filter((c) => c.id !== groupId && !x.groups.some((y) => y.id === c.id)).map((c) => <option key={c.id} value={c.id}>{c.name} ({c.address})</option>)}
+        </select>
+        <button className="btn" disabled={!pick} onClick={() => void patch({ addGroups: [pick] }, "Group added").then(() => setPick(""))}>Add group</button>
+      </div>
+    </div>
   );
 }

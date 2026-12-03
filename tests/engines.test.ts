@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { evaluateFilters, filterInputSchema, type RuleFilter, type RuleMessage } from "@/server/mail/rules";
+import { conditionSchema, evaluateCondition, evaluateFilters, filterInputSchema, type RuleFilter, type RuleMessage } from "@/server/mail/rules";
 import { parseSearchQuery } from "@/server/mail/search-query";
 import { normalizeSubject, threadCandidateIds, parseReferencesHeader } from "@/server/mail/threading";
 import { sanitizeEmailHtml, htmlToText } from "@/server/mail/sanitize";
@@ -131,6 +131,34 @@ describe("spam engine", () => {
     expect(c.classify({ ...base, auth: { dmarc: "fail", spf: "fail" }, lists: { ...base.lists, allow: ["x@spam.test"] } }).action).toBe("deliver");
     expect(c.classify({ ...base, lists: { ...base.lists, block: ["x@spam.test"] } }).action).toBe("spam");
   });
+  it("follows the sender's published DMARC policy by default", () => {
+    const fail = (dmarcPolicy?: string) => c.classify({ ...base, auth: { dmarc: "fail", dmarcPolicy, dmarcDomain: "spam.test" } });
+    const rejected = fail("reject");
+    expect(rejected.action).toBe("reject");
+    expect(rejected.smtpReason).toBe("550 5.7.1 Unauthenticated email from spam.test is not accepted due to the domain's DMARC policy");
+    expect(rejected.reasons).toEqual(["DMARC fail (spam.test publishes p=reject)"]);
+    expect(fail("quarantine").action).toBe("spam");
+    expect(fail("none")).toMatchObject({ action: "deliver", score: 4 }); // scored only
+    expect(fail(undefined).action).toBe("deliver"); // no record found
+    expect(fail("constructor").action).toBe("deliver"); // unknown values are ignored
+  });
+  it("applies the policy only to an actual DMARC fail", () => {
+    for (const dmarc of ["pass", "temperror", "none"]) {
+      expect(c.classify({ ...base, auth: { dmarc, dmarcPolicy: "reject" } }).action).toBe("deliver");
+    }
+  });
+  it("lets the organization override the sender's policy", () => {
+    const auth = { dmarc: "fail", dmarcPolicy: "reject" };
+    expect(c.classify({ ...base, auth, policy: { dmarcFail: "score" } }).action).toBe("deliver");
+    expect(c.classify({ ...base, auth, policy: { dmarcFail: "quarantine" } }).action).toBe("quarantine");
+    expect(c.classify({ ...base, auth, orgAllowed: true }).action).toBe("deliver");
+    // A person's own allowed list does not beat a forged-sender rejection.
+    expect(c.classify({ ...base, auth, lists: { ...base.lists, allow: ["x@spam.test"] } }).action).toBe("reject");
+  });
+  it("keeps sender text out of the SMTP reply", () => {
+    const v = c.classify({ ...base, from: "x@evil.test\r\n250 OK", auth: { dmarc: "fail", dmarcPolicy: "reject" } });
+    expect(v.smtpReason).toBe("550 5.7.1 Unauthenticated email from evil.test250ok is not accepted due to the domain's DMARC policy");
+  });
 });
 
 describe("priority headers", () => {
@@ -150,7 +178,9 @@ describe("security primitives", () => {
   it("encrypts secrets with authentication", () => {
     const enc = encryptSecret("imap-password");
     expect(decryptSecret(enc)).toBe("imap-password");
-    const tampered = enc.slice(0, -2) + (enc.endsWith("A") ? "B" : "A") + enc.slice(-1);
+    // Always change the character (the old version left it as is about 1 time in 64, so the test flaked).
+    const c = enc.at(-2)!;
+    const tampered = enc.slice(0, -2) + (c === "A" ? "B" : "A") + enc.slice(-1);
     expect(() => decryptSecret(tampered)).toThrow();
   });
   it("implements RFC 4226/6238 test vectors", () => {
@@ -166,5 +196,77 @@ describe("security primitives", () => {
     expect(backoffMs(1, () => 0.5)).toBe(30_000);
     expect(backoffMs(3, () => 0.5)).toBe(120_000);
     expect(backoffMs(50, () => 0.5)).toBe(6 * 3600_000);
+  });
+});
+
+describe("filter condition: when mail arrives", () => {
+  const msg = (iso: string, timeZone = "Europe/Berlin") => ({
+    from: "a@b.example", to: [], cc: [], bcc: [], deliveredTo: "", subject: "", content: "", priority: "normal" as const,
+    attachments: [], mailboxAddresses: [], receivedAt: new Date(iso), timeZone,
+  });
+  const cond = (value: string[], op: "between" | "not_between" = "between") => conditionSchema.parse({ field: "received_at", op, value });
+
+  it("matches a time-of-day window on the owner's clock, also across midnight", () => {
+    const afterHours = cond(["18:00", "08:00"]);
+    expect(evaluateCondition(afterHours, msg("2026-06-01T20:30:00Z"))).toBe(true); // 22:30 in Berlin
+    expect(evaluateCondition(afterHours, msg("2026-06-01T04:00:00Z"))).toBe(true); // 06:00
+    expect(evaluateCondition(afterHours, msg("2026-06-01T10:00:00Z"))).toBe(false); // 12:00
+    expect(evaluateCondition(afterHours, msg("2026-06-01T10:00:00Z", "Pacific/Auckland"))).toBe(true); // 22:00 in Auckland
+    expect(evaluateCondition(cond(["09:00", "17:00"], "not_between"), msg("2026-06-01T06:00:00Z"))).toBe(true); // 08:00 is outside 09–17
+  });
+
+  it("matches a date range, inclusive", () => {
+    const range = cond(["2026-12-24", "2026-12-26"]);
+    expect(evaluateCondition(range, msg("2026-12-26T23:30:00Z"))).toBe(false); // 00:30 on the 27th in Berlin (UTC+1)
+    expect(evaluateCondition(range, msg("2026-12-24T00:30:00Z"))).toBe(true);
+  });
+
+  it("refuses malformed ranges and 'between' on other fields", () => {
+    expect(() => conditionSchema.parse({ field: "received_at", op: "between", value: ["18:00", "2026-01-01"] })).toThrow();
+    expect(() => conditionSchema.parse({ field: "received_at", op: "between", value: ["2026-02-01", "2026-01-01"] })).toThrow();
+    expect(() => conditionSchema.parse({ field: "received_at", op: "contains", value: "x" })).toThrow();
+    expect(() => conditionSchema.parse({ field: "subject", op: "between", value: ["a", "b"] })).toThrow();
+  });
+});
+
+describe("filter match: advanced pattern", () => {
+  const base = { from: "boss@acme.example", to: ["me@x.example"], cc: [], bcc: [], deliveredTo: "", subject: "Invoice overdue", content: "", priority: "normal" as const, attachments: [], mailboxAddresses: [] };
+  const conds = [
+    { field: "from" as const, op: "contains" as const, value: "acme" },
+    { field: "from" as const, op: "contains" as const, value: "globex" },
+    { field: "subject" as const, op: "contains" as const, value: "newsletter" },
+  ];
+  const rule = (pattern: string): RuleFilter => ({ id: "f", enabled: true, position: 0, match: "pattern", pattern, conditions: conds, actions: [{ type: "flag", flag: "important" }], stopProcessing: false });
+  const hits = (pattern: string, m = base) => evaluateFilters([rule(pattern)], m).matched.length === 1;
+
+  it("combines conditions with and / or / not and brackets", () => {
+    expect(hits("(1 or 2) and not 3")).toBe(true);
+    expect(hits("(1 or 2) and not 3", { ...base, subject: "Weekly newsletter" })).toBe(false);
+    expect(hits("2 or 3")).toBe(false);
+    expect(hits("1 || 2 && 3")).toBe(true); // and binds tighter: 1 || (2 && 3)
+    expect(hits("!(1)")).toBe(false);
+  });
+
+  it("validates patterns when the filter is saved", () => {
+    const input = (pattern: string, actions: unknown[] = [{ type: "flag", flag: "important" }]) => filterInputSchema.safeParse({ name: "P", direction: "incoming", match: "pattern", pattern, conditions: conds, actions });
+    expect(input("(1 or 2) and not 3").success).toBe(true);
+    expect(input("1 and 4").error?.issues[0]?.message).toMatch(/no condition 4/);
+    expect(input("(1 or 2").error?.issues[0]?.message).toMatch(/bracket/);
+    expect(input("1 2").error?.issues[0]?.message).toMatch(/Unexpected/);
+    expect(input("").success).toBe(false);
+    expect(input("1 or 2", [{ type: "delete" }]).success).toBe(false);
+    expect(input("1 and 2", [{ type: "delete" }]).success).toBe(true);
+  });
+});
+
+describe("password strength meter", () => {
+  it("ranks common, short and repetitive passwords low and long varied ones high", async () => {
+    const { passwordStrength } = await import("@/lib/password-strength");
+    expect(passwordStrength("password1").score).toBe(0);
+    expect(passwordStrength("aaaaaaaaaaaaaaaa").score).toBeLessThanOrEqual(1);
+    expect(passwordStrength("ann.lee2024!", ["ann"]).hints).toContain("Don't use your name or email address.");
+    expect(passwordStrength("correct horse battery staple").score).toBeGreaterThanOrEqual(3);
+    expect(passwordStrength("T7#qL9v!xR2@mZ").score).toBe(4);
+    expect(passwordStrength("").score).toBe(0);
   });
 });

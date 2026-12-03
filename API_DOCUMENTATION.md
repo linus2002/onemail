@@ -12,8 +12,10 @@ Base path `/api`, JSON in and out. Routes are defined in `src/server/api/router.
 | Method & path | Body | Result |
 |---|---|---|
 | POST `auth/register` *(public)* | `{orgName, domain, localPart, displayName, password}` | Sets cookie; `{ok, mailboxId}` |
-| POST `auth/login` *(public)* | `{email, password}` | Sets cookie; `{status: "ok" \| "mfa_required"}` |
-| POST `auth/mfa` *(public, pending cookie)* | `{code}` | Completes 2FA |
+| POST `auth/login` *(public)* | `{email, password}` | Sets cookie; `{status: "ok"}` or `{status: "mfa_required", methods: {totp, passkey, recoveryCode}}` |
+| POST `auth/mfa` *(public, pending cookie)* | `{code}` or `{recoveryCode}` | Completes two-factor (a recovery code answers `{recoveryCodesLeft}`). 5 attempts per sign-in across all methods; then 401 "Too many incorrect attempts" and the sign-in is cancelled |
+| GET `auth/mfa/methods` *(public, pending cookie)* | | `{totp, passkey, recoveryCode}` (used after single sign-on) |
+| POST `auth/mfa/passkey/options` · POST `auth/mfa/passkey` `{response}` *(public, pending cookie)* | | WebAuthn request options (challenge valid 5 minutes, single use), then the assertion from `startAuthentication()` |
 | POST `auth/logout` | — | Revokes session, clears cookie |
 | GET `auth/sso/start?email=&returnTo=` *(public, navigation)* | — | Sets the `rm_sso` browser-binding cookie and redirects (302) to the organization's identity provider; on error redirects to `/login?sso_error=` |
 | POST `auth/saml/:orgId/acs` *(public, cross-site form post from the IdP)* | `SAMLResponse` (form-urlencoded) | Sets the session cookie and redirects (303) to `returnTo`, or to `/login?mfa=1` when Relaymail two-factor is on; on error to `/login?sso_error=` |
@@ -23,6 +25,14 @@ Base path `/api`, JSON in and out. Routes are defined in `src/server/api/router.
 | DELETE `admin/sso` *(super admin)* | — | Removes single sign-on |
 | POST `admin/sso/metadata` *(super admin)* | `{xml}` | Reads IdP metadata; returns `{idpEntityId, idpSsoUrl, idpCerts}` without saving |
 
+| GET `admin/domains` *(Domains permission)* | — | `[{id, name, isPrimary, verifiedAt, mailboxes, records[{key, purpose, type, name, value}], lastDnsCheck {checkedAt, details{ownership, mx, spf, dkim, dkimNext?, dmarc: {status: ok\|warning\|missing\|wrong\|error, note?}}}, dkim {selector, status: none\|waiting\|signing, nextSelector, retired {selector, name, removableAfter}}, aliasOf {id, name}?, aliases[name], catchAll {mailboxId, address, disabled}?}]` |
+| POST `admin/domains/:id/verify` | — | Checks DNS now → `lastDnsCheck`; verifies ownership, starts DKIM signing, finishes a key rotation when their records are found |
+| POST `admin/domains/:id/dkim` | — | First key, or replaces a key that isn't signing yet → `{selector, rotation: false}`; when signing, starts a rotation → `{selector, rotation: true}` (mail stays signed with the current key until the new record is found) |
+| DELETE `admin/domains/:id/dkim/next` | — | Cancels a rotation |
+| GET `admin/domains/catch-all-targets` | — | Active mailboxes (personal and shared) that can receive a catch-all → `[{id, address, displayName, kind}]` |
+| PUT `admin/domains/:id/alias` | `{targetId: uuid\|null}` | Makes the domain an alias of another organization domain (mail to name@alias is delivered as name@target, including its aliases, groups and catch-all), or `null` to stop. Refused for the primary domain, a domain with mailboxes, groups, email aliases, pending invitations or a catch-all, a domain other domains alias, or a target that is itself an alias. Takes effect once the alias domain is verified |
+| PUT `admin/domains/:id/catch-all` | `{mailboxId: uuid\|null}` | Sends mail to unknown addresses on the domain to an active mailbox of the organization, or `null` to turn it off. Not for alias domains (the target's applies). Only used while the domain is verified; an existing but turned-off address is refused, never caught |
+
 `auth/login` answers 403 with `details.sso: true` when the organization requires single sign-on (everyone except the super admin).
 
 ## Account
@@ -30,19 +40,24 @@ Base path `/api`, JSON in and out. Routes are defined in `src/server/api/router.
 |---|---|
 | GET `me` | `{user, mailboxes[], preferences}` |
 | PATCH `me/preferences` | Deep-partial preferences → full validated document (schema: `src/server/settings/preferences.ts`) |
-| GET `me/sessions` · DELETE `me/sessions/:id` | Active sessions, revoke one |
+| GET `me/sessions` · DELETE `me/sessions/:id` · POST `me/sessions/sign-out-others` | Active sessions, revoke one, revoke all but this one → `{signedOut}` |
 | GET `me/login-history` | Last 50 sign-in attempts |
 | POST `me/password` | `{current, next}`; other sessions revoked |
-| POST `me/mfa/setup` → `{secret, uri}` · POST `me/mfa/confirm` `{code}` · POST `me/mfa/disable` `{password}` | TOTP lifecycle |
+| POST `me/mfa/setup` → `{secret, uri}` · POST `me/mfa/confirm` `{code}` → `{recoveryCodes?}` · POST `me/mfa/disable` `{password}` | Authenticator app. `recoveryCodes` comes back only when it is the first two-factor method |
+| GET `me/security` | `{enabled, totp, passkeys[{id, name, deviceType, backedUp, createdAt, lastUsedAt}], recoveryCodesLeft, required, passwordRequired}` |
+| POST `me/passkeys/options` → WebAuthn creation options · POST `me/passkeys` `{name≤60, response}` → `{id, recoveryCodes?}` · PATCH `me/passkeys/:id` `{name}` · DELETE `me/passkeys/:id` `{password}` | Passkeys and security keys (up to 20). RP ID = APP_ORIGIN's hostname |
+| POST `me/recovery-codes` `{password}` → `{recoveryCodes}` | New set of 10; the old ones stop working |
+| POST `admin/users/:id/reset-mfa` *(Users permission)* | Removes someone's authenticator app, passkeys and recovery codes and signs them out; not yourself or the super admin; only the super admin resets admins |
 
 ## Folders & tags
 | | |
 |---|---|
-| GET `mailboxes/:mb/folders` | `{folders[{id,name,kind,parentId,total,unread}], tags[]}` (counts exclude archived) |
+| GET `mailboxes/:mb/folders` | `{folders[{id,name,kind,parentId,total,unread}], tags[], savedSearches[{id,name,query}]}` (counts exclude archived) |
 | POST `mailboxes/:mb/folders` `{name, parentId?}` · PATCH `…/folders/:id` `{name?, parentId?, color?, position?}` · DELETE `…/folders/:id` | Custom folders only; delete moves the subtree's mail to Trash |
 | POST `…/folders/:id/empty` | Trash or Spam only (permanent; audited) |
 | POST `…/folders/:id/mark-read` | |
 | POST `mailboxes/:mb/tags` `{name≤25, color #rrggbb}` · PATCH/DELETE `…/tags/:id` | |
+| GET `mailboxes/:mb/saved-searches` · POST `{name≤60, query≤1000}` · PATCH `…/saved-searches/:id` `{name?, query?}` · DELETE `…/saved-searches/:id` | Saved searches belong to the mailbox (everyone with access sees them). Listing needs read access; changes need write. The query uses the search-box language and is rejected if it doesn't parse. Names are unique per mailbox ignoring case (409); at most 50 per mailbox. Changes send `folders.changed` |
 
 ## Messages
 **GET `mailboxes/:mb/messages`.** Query parameters:
@@ -53,7 +68,7 @@ Base path `/api`, JSON in and out. Routes are defined in `src/server/api/router.
 - `sort` = date_desc | date_asc | size_desc | size_asc
 - `cursor`, `limit` ≤ 200
 
-Returns `{items[], nextCursor, errors?}` with keyset pagination. Conversation grouping returns one row per thread, with `threadCount`.
+Returns `{items[], nextCursor, errors?, highlight?}` with keyset pagination. With `q`, `highlight` is `{words[], phrases[], from[], filename[]}` (lower-case, negated terms left out, up to 20 each): `words` match whole words as the full-text index does, the others match by substring in the subject, sender and attachment names. Conversation grouping returns one row per thread, with `threadCount`.
 
 | | |
 |---|---|
@@ -67,6 +82,7 @@ Returns `{items[], nextCursor, errors?}` with keyset pagination. Conversation gr
 |---|---|
 | POST `mailboxes/:mb/attachments` (multipart: `file`, `inline=1?`) | ≤ 25 MB → `{id, filename, sizeBytes, contentType, contentId}` |
 | GET `…/attachments/:id[?download=1]` | Only images render inline; everything else is `application/octet-stream` with `attachment` disposition, `nosniff`, `CSP sandbox` |
+| GET `…/attachments/:id?preview=1` | Reader preview (`src/lib/attachment-preview.ts` decides what qualifies; the extension is used when the type is generic). PNG/JPEG/GIF/WebP inline with their type; PDF inline as `application/pdf` with CSP `default-src 'none'; object-src 'self'; frame-ancestors 'self'`; HTML and text as `text/plain; charset=utf-8` (decoded from UTF-8, UTF-16 with BOM or Windows-1252), at most 1 MB, with `X-Preview-Kind: html\|text` and `X-Preview-Truncated: 0\|1`. Anything else → 400; infected → 403 |
 | GET `…/attachments?q=` | Attachment browser (latest 200) |
 
 ## Compose
@@ -76,7 +92,9 @@ Returns `{items[], nextCursor, errors?}` with keyset pagination. Conversation gr
 | DELETE `…/drafts/:id` | Discard |
 | POST `…/send` `{message: ComposeInput, scheduledAt?}` | → `{messageId, sendAt}`. The undo window comes from preferences |
 | POST `…/send/:id/cancel` | Undo send / stop schedule → message back to Drafts (409 if already dispatched) |
-| GET `…/prepare/:id?mode=reply\|reply_all\|forward` | Prefilled `{from, to, cc, subject, html, inReplyToMessageId?, forwardOfMessageId?, forwardAttachmentIds[]}` |
+| POST `…/messages/:id/recall` | Recall a sent message (send permission; within 24 h; once, 409 after). Removes unread copies in the sender's organization and returns `{ recalled, alreadyRead, kept, outside }` (mailbox / recipient addresses); also stored as `recallResult` on the Sent copy |
+| GET `…/prepare/:id?mode=reply\|reply_all\|forward` | Prefilled `{from, to, cc, subject, html, inReplyToMessageId?, forwardOfMessageId?, forwardAttachmentIds[], forwardAttachments[{id, filename, sizeBytes, contentType}]}` |
+| POST `…/prepare/forward-as-attachment` `{ids[1–20]}` | Forward as attachment. Each message becomes a `message/rfc822` attachment (`<subject>.eml`) holding its original source with any `Bcc:` header removed; drafts are built as they would be sent. At most 25 MB in total. → `{from, to:"", cc:"", subject, html:"", forwardOfMessageId? (one message only), forwardAttachments[]}`. Needs read access; sending needs send access as usual |
 | GET `contacts/suggest?q=` | Autocomplete `[{address, name}]` |
 
 ## Automation

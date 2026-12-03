@@ -15,8 +15,16 @@ import { normalizeSubject } from "../mail/threading";
 import { buildMime, bumpRecipientStats } from "../mail/compose-service";
 import { composeMime, sendSystemMessage } from "../mail/system-send";
 import { inviteJob, itipJob, reminderJob } from "../apps/calendar-service";
-import { taskReminderJob } from "../apps/task-service";
-import { ACCOUNT_EMAIL_QUEUE, bounce, deliverAccountEmail, deliverRedirect, deliverRemote } from "../mail/delivery";
+import { taskReminderJob, noteReminderJob } from "../apps/task-service";
+import { mailboxAddressSet } from "../mail/domain-alias";
+import { sendQuarantineDigests } from "../mail/quarantine-digest";
+import { sendScheduledReports } from "../admin/report-schedule";
+import { failStuckImports, pstImportJob, PST_QUEUE } from "../mail/pst-import";
+import { runAutoArchive } from "../mail/auto-archive";
+import { queueNextOccurrence } from "../mail/send-repeat";
+import { mailToAppJob } from "../apps/mail-to-app";
+import { purgeAuditLogs } from "../admin/audit-log";
+import { ACCOUNT_EMAIL_QUEUE, bounce, deliverAccountEmail, deliverGroupRelay, deliverRedirect, deliverRemote } from "../mail/delivery";
 import { REDIRECT_QUEUE } from "../mail/forwarding";
 import { ingestRaw, resolveRecipient } from "../mail/ingest";
 import { purgeOldTrash } from "../mail/mailbox-service";
@@ -29,6 +37,9 @@ import { ensureSyncScheduled, syncJob, SYNC_QUEUE } from "../mail/external-sync"
 import { reconcileUsage } from "../mail/storage";
 import { DIRECTORY_QUEUE, directoryJob, ensureDirectorySyncScheduled } from "../directory/sync";
 import { purgeSamlCache } from "../sso/saml";
+import { recheckDomains } from "../admin/domain-dns";
+import { regionFor } from "../settings/preferences";
+import { wallOf } from "../../lib/time";
 
 const m = schema.messages;
 const str = (v: unknown) => (typeof v === "string" ? v : "");
@@ -43,9 +54,10 @@ const send: JobHandler = async (p) => {
   const { raw, messageIdHeader, envelope } = await buildMime(messageId);
   const { key } = await blobStore().put(raw);
 
+  const sender = await db.query.mailboxes.findFirst({ where: eq(schema.mailboxes.id, mailboxId), columns: { orgId: true } });
   const local: string[] = [];
   const remote: string[] = [];
-  for (const rcpt of envelope.to) ((await resolveRecipient(rcpt)) ? local : remote).push(rcpt);
+  for (const rcpt of envelope.to) ((await resolveRecipient(rcpt, { senderOrgId: sender?.orgId ?? null })) ? local : remote).push(rcpt);
 
   await db.transaction(async (tx) => {
     let target = (await folderByKind(tx, mailboxId, "sent")).id;
@@ -63,8 +75,10 @@ const send: JobHandler = async (p) => {
     } else {
       await tx.update(schema.conversations).set({ lastMessageAt: now }).where(eq(schema.conversations.id, conversationId));
     }
+    // Recurring send: queue the next occurrence before this one leaves the Outbox.
+    if (msg.sendRepeat) await queueNextOccurrence(tx, msg, p);
     await tx.update(m).set({
-      folderId: target, messageIdHeader, rawBlobKey: key, sentAt: now, receivedAt: now, sizeBytes: raw.length, scheduledSendAt: null,
+      folderId: target, messageIdHeader, rawBlobKey: key, sentAt: now, receivedAt: now, sizeBytes: raw.length, scheduledSendAt: null, sendRepeat: null,
       isArchived: Boolean(p.archive), conversationId,
     }).where(eq(m.id, messageId));
     await tx.update(schema.mailboxes).set({ usedBytes: sql`${schema.mailboxes.usedBytes} + ${raw.length}` }).where(eq(schema.mailboxes.id, mailboxId));
@@ -85,7 +99,6 @@ const send: JobHandler = async (p) => {
     const owner = await tx.query.mailboxAccess.findFirst({ where: and(eq(schema.mailboxAccess.mailboxId, mailboxId), eq(schema.mailboxAccess.permission, "owner")) });
     if (owner) await bumpRecipientStats(tx, owner.userId, [...msg.toList, ...msg.ccList, ...msg.bccList]);
   });
-  const sender = await db.query.mailboxes.findFirst({ where: eq(schema.mailboxes.id, mailboxId), columns: { orgId: true } });
   await recordStat(sender?.orgId, mailboxId, "sent");
   await recordStat(sender?.orgId, mailboxId, "external_recipients", remote.length);
   if (local.length) {
@@ -168,8 +181,16 @@ const vacation: JobHandler = async (p) => {
   const msg = await db.query.messages.findFirst({ where: and(eq(m.id, str(p.messageId)), eq(m.mailboxId, mailboxId)) });
   const mailbox = await db.query.mailboxes.findFirst({ where: eq(schema.mailboxes.id, mailboxId) });
   if (!msg || !mailbox || !shouldAutoReply(msg, mailbox.address)) return;
+  if (v.activeDays?.length && v.activeDays.length < 7) {
+    // Day of the week on the owner's clock.
+    const owner = await db.query.mailboxAccess.findFirst({ where: and(eq(schema.mailboxAccess.mailboxId, mailboxId), eq(schema.mailboxAccess.permission, "owner")) });
+    if (!v.activeDays.includes(wallOf(now, (await regionFor(owner?.userId)).timeZone).dow)) return;
+  }
   const sender = msg.fromAddress!;
-  if (v.directOnly && !msg.toList.some((a) => a.address === mailbox.address)) return;
+  if (v.directOnly) {
+    const mine = new Set(await mailboxAddressSet(mailbox));
+    if (!msg.toList.some((a) => mine.has(a.address.toLowerCase()))) return;
+  }
   const senderOrgDomain = await db.query.domains.findFirst({ where: and(eq(schema.domains.name, domainOf(sender)), eq(schema.domains.orgId, mailbox.orgId)) });
   const isInternal = Boolean(senderOrgDomain);
   if (isInternal && !v.replyToOrg) return;
@@ -177,7 +198,7 @@ const vacation: JobHandler = async (p) => {
     if (!v.replyToExternal) return;
     if (v.externalScope !== "all") {
       const owner = await db.query.mailboxAccess.findFirst({ where: and(eq(schema.mailboxAccess.mailboxId, mailboxId), eq(schema.mailboxAccess.permission, "owner")) });
-      const known = owner ? await db.execute(sql`select 1 from contacts where owner_user_id = ${owner.userId} and emails ? ${sender} limit 1`) : { rows: [] };
+      const known = owner ? await db.execute(sql`select 1 from contacts where owner_user_id = ${owner.userId} and deleted_at is null and emails ? ${sender} limit 1`) : { rows: [] };
       const inContacts = known.rows.length > 0;
       if (v.externalScope === "contacts" && !inContacts) return;
       if (v.externalScope === "non_contacts" && inContacts) return;
@@ -218,6 +239,14 @@ const maintenance: JobHandler = async () => {
   await ensureSyncScheduled();
   await reconcileUsage();
   await ensureDirectorySyncScheduled(); // keep storage counters (used by quota checks) equal to the real totals
+  await recheckDomains().catch((e: unknown) => console.error("[maintenance] domain DNS checks failed", e));
+  await getDb().execute(sql`delete from preserved_messages where expires_at < now()`).catch((e: unknown) => console.error("[maintenance] preserved mail purge failed", e));
+  await getDb().execute(sql`delete from contacts where deleted_at < now() - interval '30 days'`).catch((e: unknown) => console.error("[maintenance] contact trash purge failed", e));
+  await purgeAuditLogs().catch((e: unknown) => console.error("[maintenance] audit retention failed", e));
+  await runAutoArchive().catch((e: unknown) => console.error("[maintenance] auto-archive failed", e));
+  await sendQuarantineDigests().catch((e: unknown) => console.error("[maintenance] quarantine digests failed", e));
+  await sendScheduledReports().catch((e: unknown) => console.error("[maintenance] scheduled reports failed", e));
+  await failStuckImports().catch((e: unknown) => console.error("[maintenance] import cleanup failed", e));
   return { requeueAt: new Date(Date.now() + 3600_000) };
 };
 
@@ -229,16 +258,20 @@ export const handlers: Record<string, JobHandler> = {
   "mail.auto_reply": autoReply,
   "mail.vacation": vacation,
   "mail.expire": expire,
+  "mail.to_app": mailToAppJob,
+  "note.reminder": noteReminderJob,
+  "group.relay": (p) => deliverGroupRelay({ from: str(p.from), rawKey: str(p.rawKey), to: Array.isArray(p.to) ? p.to.map(String) : [], tries: Number(p.tries ?? 0) }),
   maintenance,
   "calendar.reminder": reminderJob,
   "calendar.invite": inviteJob,
   "calendar.itip": itipJob,
   "task.reminder": taskReminderJob,
   [MIGRATION_QUEUE]: migrationJob,
+  [PST_QUEUE]: pstImportJob,
   [EXPORT_QUEUE]: exportJob,
   [SYNC_QUEUE]: syncJob,
   [DIRECTORY_QUEUE]: directoryJob,
   [REDIRECT_QUEUE]: (p, ctx) => deliverRedirect({ mailboxId: str(p.mailboxId), messageId: str(p.messageId), to: Array.isArray(p.to) ? p.to.map(String) : [], tries: Number(p.tries ?? 0) }, ctx.attempt),
-  [ACCOUNT_EMAIL_QUEUE]: (p, ctx) => deliverAccountEmail({ from: str(p.from), to: str(p.to), rawEnc: str(p.rawEnc) }, ctx.attempt),
+  [ACCOUNT_EMAIL_QUEUE]: (p, ctx) => deliverAccountEmail({ from: str(p.from), to: str(p.to), orgId: str(p.orgId) || null, rawEnc: str(p.rawEnc) }, ctx.attempt),
 };
 

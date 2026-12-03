@@ -8,7 +8,7 @@
  * and api/http.ts (per-request IP check and required account actions).
  */
 import { BlockList, isIP } from "node:net";
-import { eq } from "drizzle-orm";
+import { and, desc, eq, gt, inArray, isNull, ne } from "drizzle-orm";
 import { z } from "zod";
 import { getDb, schema } from "../db";
 import { AppError } from "../platform/errors";
@@ -32,6 +32,8 @@ export const securitySchema = z.object({
   sessions: z.object({
     idleTimeoutMinutes: z.number().int().min(15).max(43_200).nullable().default(null),
     maxLifetimeHours: z.number().int().min(1).max(720).nullable().default(null),
+    /** Most devices a person can be signed in on at once; signing in on one more signs out the least recently used. null = no limit. */
+    maxPerUser: z.number().int().min(1).max(100).nullable().default(null),
   }).prefault({}),
   ipRestriction: z.object({
     enabled: z.boolean().default(false),
@@ -133,9 +135,25 @@ export const ipBlockedError = (ip: string | null | undefined) =>
 // ================================================================ required account actions
 export type RequiredAction = "mfa_setup" | "password_change";
 
-export function requiredActions(s: SecuritySettings, u: { role: string | null; totpEnabled: boolean; mustChangePassword: boolean; passwordChangedAt: Date }): RequiredAction[] {
+export function requiredActions(s: SecuritySettings, u: { role: string | null; mfaEnabled: boolean; mustChangePassword: boolean; passwordChangedAt: Date }): RequiredAction[] {
   const out: RequiredAction[] = [];
   if (u.mustChangePassword || passwordExpired(s.password, u.passwordChangedAt)) out.push("password_change");
-  if (!u.totpEnabled && mfaRequired(s, u.role)) out.push("mfa_setup");
+  if (!u.mfaEnabled && mfaRequired(s, u.role)) out.push("mfa_setup");
   return out;
+}
+
+// ================================================================ how many devices at once
+/**
+ * The organization's "most devices per person" limit: once a sign-in is complete, the least recently
+ * used other sessions beyond the limit are signed out. `keepSessionId` (the new sign-in) always stays.
+ */
+export async function enforceSessionCap(userId: string, keepSessionId: string) {
+  const max = (await securityForOrg((await membershipOf(userId))?.orgId)).sessions.maxPerUser;
+  if (!max) return;
+  const S = schema.sessions;
+  const others = await getDb().select({ id: S.id }).from(S)
+    .where(and(eq(S.userId, userId), ne(S.id, keepSessionId), isNull(S.revokedAt), eq(S.mfaPending, false), gt(S.expiresAt, new Date())))
+    .orderBy(desc(S.lastSeenAt), desc(S.createdAt));
+  const extra = others.slice(max - 1).map((o) => o.id);
+  if (extra.length) await getDb().update(S).set({ revokedAt: new Date() }).where(inArray(S.id, extra));
 }
