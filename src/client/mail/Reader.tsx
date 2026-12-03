@@ -3,7 +3,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { CalendarDays, Check, CircleHelp, MapPin, UserRound, Users } from "lucide-react";
 import { AlertTriangle, Archive, ArchiveRestore, ChevronDown, Clock, CornerUpLeft, Download, CornerUpRight, FolderInput, MoreHorizontal, OctagonAlert, Paperclip, Pencil, ReplyAll, RotateCcw, ShieldCheck, Tag as TagIcon, Trash2, X } from "lucide-react";
 import { api } from "../api";
-import { useToast } from "./ui";
+import { LoadingMail, useToast } from "./ui";
 import { ShareToStreams } from "../apps/StreamsApp";
 import { AttachmentViewer, canPreview } from "./AttachmentViewer";
 
@@ -218,7 +218,7 @@ export function Reader(p: Props) {
   useEffect(() => setExpanded(new Set()), [p.messageId]);
 
   if (error) return <div className="reader"><div className="empty error">{error}</div></div>;
-  if (!messages) return <div className="reader"><div className="empty">Loading…</div></div>;
+  if (!messages) return <div className="reader"><LoadingMail text="Opening message…" /></div>;
   const primary = messages.find((m) => m.id === p.messageId) ?? messages[0]!;
   const folder = p.folders.find((f) => f.id === primary.folderId);
   const ids = messages.map((m) => m.id);

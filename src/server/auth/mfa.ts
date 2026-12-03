@@ -13,6 +13,7 @@
  *   party is APP_ORIGIN (its hostname is the RP ID).
  */
 import { randomBytes } from "node:crypto";
+import { groupRequiresMfa } from "../mail/group-policy";
 import { and, asc, count, eq, isNull, sql } from "drizzle-orm";
 import {
   generateAuthenticationOptions, generateRegistrationOptions, verifyAuthenticationResponse, verifyRegistrationResponse,
@@ -74,7 +75,7 @@ export async function mfaStatus(userId: string) {
     totp: Boolean(user.totpEnabledAt),
     passkeys,
     recoveryCodesLeft: user.recoveryCodesHash?.length ?? 0,
-    required: mfaRequired(await securityForOrg(member?.orgId), member?.role),
+    required: mfaRequired(await securityForOrg(member?.orgId), member?.role) || (await groupRequiresMfa(userId)),
     /** Removing a factor asks for the password, unless the account has none (created by single sign-on). */
     passwordRequired: hasPassword(user),
   };
@@ -98,7 +99,7 @@ async function loadUser(userId: string) {
 /** Removing a factor must not leave someone without two-factor when their organization requires it. */
 async function assertMayRemoveLastFactor(userId: string) {
   const member = await membershipOf(userId);
-  if (mfaRequired(await securityForOrg(member?.orgId), member?.role)) {
+  if (mfaRequired(await securityForOrg(member?.orgId), member?.role) || (await groupRequiresMfa(userId))) {
     throw new AppError("forbidden", "Your organization requires two-factor authentication. Add another method before removing this one.");
   }
 }

@@ -2,7 +2,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ArrowLeft, Download, FileSearch, Gavel, Paperclip, Play, Plug, Plus, RefreshCw, Search, Square, Trash2, Upload } from "lucide-react";
 import { api, ApiError } from "../api";
-import { Modal, useMenu, useToast } from "../mail/ui";
+import { Modal, useMenu, useToast, LoadingMail } from "../mail/ui";
 import { formatSize } from "../mail/types";
 import { PeoplePicker, toggleIn, usePeople } from "./GroupsAliases";
 import { fmt as fmtDate, num } from "../time";
@@ -53,7 +53,7 @@ export function MigrationSection() {
     <div className="admin-page">
       <div className="row" style={{ justifyContent: "space-between" }}><h2>Migration</h2><button className="btn btn-primary" onClick={() => setCreating(true)}><Plus {...I} />New migration</button></div>
       <div className="muted">Copy existing mail into people's mailboxes from another provider over IMAP (Gmail, Microsoft 365, Yahoo, another Relaymail or any IMAP server). Folders, read and flagged state, and original dates are kept. You can run it again before switching over; it only copies mail that arrived since.</div>
-      {!rows ? <div className="empty">Loading…</div> : rows.length === 0 ? (
+      {!rows ? <LoadingMail /> : rows.length === 0 ? (
         <div className="admin-card"><strong>No migrations yet</strong><div className="muted">Create a migration for the server you're moving from, add each person's sign-in for that server, then start it. Mail is copied in the background; people can keep working.</div></div>
       ) : (
         <table className="table">
@@ -127,7 +127,7 @@ function MigrationDetailView({ id, onBack }: { id: string; onBack: () => void })
     setTest({ title, r: null });
     try { setTest({ title, r: await api<TestResult>(`admin/migrations/${id}/test`, { body }) }); } catch (e) { setTest(null); toast({ text: errText(e) }); }
   };
-  if (!d) return <div className="empty">Loading…</div>;
+  if (!d) return <LoadingMail />;
   const totals = d.accounts.reduce((t, a) => ({ done: t.done + a.messagesImported, total: t.total + a.messagesTotal }), { done: 0, total: 0 });
   const startable = d.accounts.filter((a) => !["queued", "running"].includes(a.status));
 
@@ -291,7 +291,7 @@ export function EdiscoverySection() {
     <div className="admin-page">
       <div className="row" style={{ justifyContent: "space-between" }}><h2>eDiscovery</h2><button className="btn btn-primary" onClick={() => setCreating(true)}><Plus {...I} />New case</button></div>
       <div className="muted">Search everyone's mail for legal, HR or compliance requests, review what you find, and export it. Each case keeps its searches and exports together, and every message you open or download is recorded in the audit log.</div>
-      {!cases ? <div className="empty">Loading…</div> : cases.length === 0 ? (
+      {!cases ? <LoadingMail /> : cases.length === 0 ? (
         <div className="admin-card"><strong>No cases yet</strong><div className="muted">Create a case for each matter, then add searches to it.</div></div>
       ) : (
         <table className="table">
@@ -324,7 +324,7 @@ function PreservedMail() {
         <input className="input" style={{ maxWidth: 280 }} placeholder="Subject, sender or mailbox" value={q} onChange={(e) => setQ(e.target.value)} />
       </div>
       <div className="muted" style={{ fontSize: 11.5 }}>Copies of mail people deleted for good, kept while Retention → &quot;Keep copies of deleted mail&quot; is on. Every download is recorded in the audit log.</div>
-      {!rows ? <div className="empty">Loading…</div> : rows.length === 0 ? <div className="muted">Nothing preserved{q ? " matches" : " yet"}.</div> : (
+      {!rows ? <LoadingMail /> : rows.length === 0 ? <div className="muted">Nothing preserved{q ? " matches" : " yet"}.</div> : (
         <table className="table" style={{ fontSize: 12 }}>
           <thead><tr><th>Mailbox</th><th>Message</th><th>Received</th><th>Deleted</th><th>Kept until</th><th /></tr></thead>
           <tbody>{rows.map((r) => (
@@ -375,7 +375,7 @@ function CaseView({ id, onBack }: { id: string; onBack: () => void }) {
   const pending = d?.exports.some((e) => e.status === "pending" || e.status === "running");
   useEffect(() => { if (!pending) return; const t = setInterval(load, 3000); return () => clearInterval(t); }, [pending, load]);
   const run = async (fn: () => Promise<unknown>, ok: string) => { try { await fn(); toast({ text: ok }); load(); } catch (e) { toast({ text: errText(e) }); } };
-  if (!d) return <div className="empty">Loading…</div>;
+  if (!d) return <LoadingMail />;
   const c = d.case, isOpen = c.status === "open";
   const search = d.searches.find((s) => s.id === selected) ?? null;
   const nameOf = (mid: string) => people.find((p) => p.mailboxId === mid)?.displayName ?? "1 person";
@@ -435,7 +435,7 @@ function CaseView({ id, onBack }: { id: string; onBack: () => void }) {
               <td className="num">{e.status === "done" ? fmt(e.messageCount) : "—"}</td>
               <td className="muted">{e.status === "done" ? formatSize(e.sizeBytes) : "—"}</td>
               <td style={{ whiteSpace: "nowrap", width: 1 }}>
-                {e.status === "done" && isOpen && <><a className="btn" href={`${base}/exports/${e.id}/mbox`}><Download {...I} />Mail (.mbox)</a>{" "}<a className="btn" href={`${base}/exports/${e.id}/manifest`}><Download {...I} />List (.csv)</a>{" "}</>}
+                {e.status === "done" && isOpen && <><a className="btn" href={`${base}/exports/${e.id}/zip`} title="One .eml file per message, by mailbox and folder, with the list. Drag .eml files into Outlook, or load the ZIP into a review tool."><Download {...I} />Mail (.eml in .zip)</a>{" "}<a className="btn" href={`${base}/exports/${e.id}/mbox`}><Download {...I} />Mail (.mbox)</a>{" "}<a className="btn" href={`${base}/exports/${e.id}/manifest`}><Download {...I} />List (.csv)</a>{" "}</>}
                 <button className="icon-btn sm" title="Delete export" onClick={() => { if (confirm("Delete this export file?")) void run(() => api(`admin/ediscovery/cases/${id}/exports/${e.id}`, { method: "DELETE" }), "Export deleted"); }}><Trash2 size={15} /></button>
               </td>
             </tr>

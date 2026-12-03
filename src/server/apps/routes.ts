@@ -59,6 +59,7 @@ const eventSchema = z.object({
   timezone: z.string().max(64).refine(isValidTimeZone, "Unknown time zone").default("UTC"),
   rrule: rruleSchema.default(null),
   reminderMinutes: z.number().int().min(0).max(40320).nullable().default(null),
+  showAs: z.enum(["busy", "free", "out_of_office"]).default("busy"),
   attendees: z.array(z.object({ email: z.string().email(), name: z.string().max(200).optional(), status: z.enum(["needs_action", "accepted", "declined", "tentative"]).default("needs_action") })).max(200).default([]),
 }).refine((e) => e.endsAt >= e.startsAt, { message: "End must be after start", path: ["endsAt"] });
 

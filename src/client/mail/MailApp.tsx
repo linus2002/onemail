@@ -18,7 +18,7 @@ import { NotesApp } from "../apps/NotesApp";
 import { TodoApp } from "../apps/TodoApp";
 import { formatSize, type Action, type Folder, type ListItem, type Mailbox, type MessageDetail, type Preferences, type SavedSearch, type Tag, type View } from "./types";
 import SecureAccount from "./SecureAccount";
-import { EmptyState, Modal, PromptModal, ToastProvider, useMenu, useToast, type MenuItem } from "./ui";
+import { EmptyState, LoadingBar, LoadingMail, Modal, PromptModal, ToastProvider, useMenu, useToast, type MenuItem } from "./ui";
 import { configureRegion, deviceTimeZone, fmt as fmtDate, fromInput, toInput } from "../time";
 import { matchers, type SearchHighlight } from "./highlight";
 import { addToHistory, clearAllHistory, clearHistory, loadHistory, removeFromHistory } from "./search-history";
@@ -195,20 +195,48 @@ function Workspace() {
   useEffect(() => { void loadFolders(); }, [loadFolders]);
 
   // ---------------------------------------------------------------- listing
+  /**
+   * Recently shown lists (first page), by mailbox + view + sort: switching back to a folder shows it at once
+   * and refreshes it in the background. Hovering a folder fills this ahead of the click.
+   */
+  type ListPage = { items: ListItem[]; nextCursor: string | null; errors?: string[]; highlight?: SearchHighlight };
+  const listCache = useRef(new Map<string, ListPage>());
+  const listParams = useCallback((v: View, q: string) => (prefs ? new URLSearchParams({
+    ...(q ? { view: "all", q } : viewParams(v)),
+    conversation: String(prefs.conversation.enabled && sort.startsWith("date")),
+    sort,
+    limit: "50",
+  }) : null), [prefs, sort]);
+  const cacheKey = (mb: string, p: URLSearchParams) => `${mb}?${p}`;
+  const prefetchView = useCallback((v: View) => {
+    const p = listParams(v, "");
+    if (!mailboxId || !p) return;
+    const key = cacheKey(mailboxId, p);
+    if (listCache.current.has(key)) return;
+    void api<ListPage>(`mailboxes/${mailboxId}/messages?${p}`).then((r) => { if (!listCache.current.has(key)) listCache.current.set(key, r); }, () => undefined);
+  }, [mailboxId, listParams]);
+
   const loadList = useCallback(async (append: boolean) => {
     if (!mailboxId || !view || !prefs) return;
     const version = append ? listVersion.current : ++listVersion.current;
+    const base = listParams(view, activeQuery)!;
+    const key = cacheKey(mailboxId, base);
+    if (!append) {
+      // Show the last copy of this list right away (or nothing, so the skeleton shows, never another folder's mail).
+      const hit = listCache.current.get(key);
+      setItems(hit?.items ?? []);
+      setCursor(hit?.nextCursor ?? null);
+    }
     setLoading(true);
-    const params = new URLSearchParams({
-      ...(activeQuery ? { view: "all", q: activeQuery } : viewParams(view)),
-      conversation: String(prefs.conversation.enabled && sort.startsWith("date")),
-      sort,
-      limit: "50",
-      ...(append && cursor ? { cursor } : {}),
-    });
+    const params = new URLSearchParams(base);
+    if (append && cursor) params.set("cursor", cursor);
     try {
-      const r = await api<{ items: ListItem[]; nextCursor: string | null; errors?: string[]; highlight?: SearchHighlight }>(`mailboxes/${mailboxId}/messages?${params}`);
+      const r = await api<ListPage>(`mailboxes/${mailboxId}/messages?${params}`);
       if (version !== listVersion.current) return; // stale response
+      if (!append) {
+        listCache.current.set(key, r);
+        if (listCache.current.size > 40) listCache.current.delete(listCache.current.keys().next().value!); // keep it small
+      }
       setItems((cur) => (append ? [...cur, ...r.items.filter((i) => !cur.some((c) => c.id === i.id))] : r.items));
       setCursor(r.nextCursor);
       setSearchErrors(r.errors ?? []);
@@ -218,7 +246,7 @@ function Workspace() {
     } finally {
       if (version === listVersion.current) setLoading(false);
     }
-  }, [mailboxId, view, prefs, activeQuery, cursor, toast, sort]);
+  }, [mailboxId, view, prefs, activeQuery, cursor, toast, listParams]);
 
   useEffect(() => {
     setSelected(new Set());
@@ -503,7 +531,7 @@ function Workspace() {
     return out;
   }, [folders]);
 
-  if (!me || !prefs || !mailbox) return <div className="empty">{me && !mailbox ? "No mailbox is assigned to your account." : "Loading…"}</div>;
+  if (!me || !prefs || !mailbox) return me && !mailbox ? <div className="empty">No mailbox is assigned to your account.</div> : <div style={{ display: "grid", height: "100vh" }}><LoadingMail text="Opening your mailbox…" /></div>;
 
   const currentFolder = view?.kind === "folder" ? folders.find((f) => f.id === view.folderId) : undefined;
   const savedHere = activeQuery ? savedSearches.find((x) => x.query === activeQuery) : undefined;
@@ -761,7 +789,7 @@ function Workspace() {
             const n = f.kind === "drafts" || f.kind === "outbox" ? f.total : f.unread;
             return (
               <button key={f.id} className={`navitem${isView({ kind: "folder", folderId: f.id }) ? " active" : ""}${f.unread > 0 && f.kind !== "drafts" ? " unread" : ""}${dropTarget === f.id ? " drop" : ""}`} style={{ paddingLeft: 14 + depth * 16 }}
-                onClick={() => goView({ kind: "folder", folderId: f.id })} onContextMenu={(e) => menu.open(e, folderMenu(f))}
+                onClick={() => goView({ kind: "folder", folderId: f.id })} onMouseEnter={() => prefetchView({ kind: "folder", folderId: f.id })} onContextMenu={(e) => menu.open(e, folderMenu(f))}
                 {...(["drafts", "outbox", "templates", "snoozed"].includes(f.kind) || templateIdsMemo.has(f.id) ? {} : dropProps(f.id, (ids) => void act(ids, { op: "move", folderId: f.id }, `Moved to ${f.name}`)))}>
                 <span className="row" style={{ gap: 6, minWidth: 0 }}>{f.color && <span aria-hidden style={{ width: 8, height: 8, borderRadius: "50%", background: f.color, flex: "none" }} />}<span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{f.name}</span>{mySharedIds.has(f.id) && <Users size={13} strokeWidth={1.7} aria-label="Shared" style={{ flex: "none", opacity: .6 }} />}</span>
                 {n > 0 && <span className="count">{n}</span>}
@@ -785,7 +813,7 @@ function Workspace() {
             await loadFolders();
           } })}><SquarePlus size={16} strokeWidth={1.6} /></button></div>
           {tags.map((t) => (
-            <button key={t.id} className={`navitem${isView({ kind: "tag", tagId: t.id }) ? " active" : ""}${dropTarget === t.id ? " drop" : ""}`} onClick={() => goView({ kind: "tag", tagId: t.id })}
+            <button key={t.id} className={`navitem${isView({ kind: "tag", tagId: t.id }) ? " active" : ""}${dropTarget === t.id ? " drop" : ""}`} onClick={() => goView({ kind: "tag", tagId: t.id })} onMouseEnter={() => prefetchView({ kind: "tag", tagId: t.id })}
               onContextMenu={(e) => menu.open(e, [
                 { label: "Rename…", onClick: () => setPrompt({ title: "Rename tag", label: "Tag name", initial: t.name, onSubmit: async (name) => { await api(`mailboxes/${mailbox.id}/tags/${t.id}`, { method: "PATCH", body: { name } }); await loadFolders(); } }) },
                 { label: "Change colour…", onClick: () => setPrompt({ title: "Tag colour", label: "Hex colour, e.g. #2563eb", initial: t.color, onSubmit: async (color) => { await api(`mailboxes/${mailbox.id}/tags/${t.id}`, { method: "PATCH", body: { color } }); await loadFolders(); } }) },
@@ -807,7 +835,7 @@ function Workspace() {
             <button key={l} className={`navitem${isView(v) ? " active" : ""}`} onClick={() => goView(v)}><span>{l}</span></button>
           ))}
           {VIEWS.map(([v, l, unreadCount]) => (
-            <button key={l} className={`navitem${isView(v) ? " active" : ""}`} onClick={() => goView(v)}>
+            <button key={l} className={`navitem${isView(v) ? " active" : ""}`} onClick={() => goView(v)} onMouseEnter={() => prefetchView(v)}>
               <span className={l.startsWith("  ") ? "sub" : undefined} style={l.startsWith("  ") ? { paddingLeft: 14 } : undefined}>{l.trim()}</span>
               {unreadCount && totalUnread > 0 && <span className="count">{totalUnread}</span>}
             </button>
@@ -891,6 +919,7 @@ function Workspace() {
                 )}
               </div>
               {searchErrors.length > 0 && <div className="banner error" style={{ margin: "8px 24px" }}>{searchErrors.join("; ")}</div>}
+              <LoadingBar active={loading && items.length > 0} />
               <MessageList grouped={sort.startsWith("date")} items={items} loading={loading} hasMore={Boolean(cursor)} loadMore={() => void loadList(true)} selected={selected} openId={open?.id ?? null} tags={tags} prefs={prefs}
                 highlight={activeQuery ? hl : null}
                 emptyText={activeQuery ? "No messages match your search." : `No messages in ${title}.`}

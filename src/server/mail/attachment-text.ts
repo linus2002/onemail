@@ -156,7 +156,7 @@ export async function backfillDocumentText(limit = 200): Promise<number> {
   const { sql } = await import("drizzle-orm");
   const rows = (await getDb().execute(sql`select id, blob_key, content_type, filename from attachments
     where text_content is null and is_inline = false and scan_status <> 'infected' and size_bytes <= ${MAX_DOC_INPUT}
-      and (filename ~* '\.(pdf|docx|docm|dotx|xlsx|xlsm|xltx|pptx|pptm|potx|ppsx|odt|ods|odp)$' or content_type ilike 'application/pdf')
+      and (filename ~* '\\.(pdf|docx|docm|dotx|xlsx|xlsm|xltx|pptx|pptm|potx|ppsx|odt|ods|odp)$' or content_type ilike 'application/pdf')
     order by created_at desc limit ${limit}`)).rows as { id: string; blob_key: string; content_type: string; filename: string }[];
   let done = 0;
   for (const r of rows) {

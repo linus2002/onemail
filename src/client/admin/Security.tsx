@@ -2,7 +2,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { CheckCircle2, Plus, RefreshCw } from "lucide-react";
 import { api, ApiError } from "../api";
-import { useToast } from "../mail/ui";
+import { useToast, LoadingMail } from "../mail/ui";
 import { fmt as fmtDate } from "../time";
 
 const I = { size: 16, strokeWidth: 1.6 } as const;
@@ -57,7 +57,7 @@ export function SecuritySection() {
     void api<NonNullable<typeof data>>("admin/security").then((r) => { setData(r); setS(r.settings); setIpText(r.settings.ipRestriction.allowed.join("\n")); }, (e) => toast({ text: errText(e) }));
   }, [toast]);
   useEffect(load, [load]);
-  if (!data || !s) return <div className="empty">Loading…</div>;
+  if (!data || !s) return <LoadingMail />;
 
   const ipList = ipText.split(/[\s,;]+/).map((x) => x.trim()).filter(Boolean);
   const next: Settings = { ...s, ipRestriction: { ...s.ipRestriction, allowed: ipList } };
@@ -160,7 +160,7 @@ function VirusDetections() {
   return (
     <>
       <h3 style={{ marginTop: 24 }}>Virus detections</h3>
-      {!rows ? <div className="empty">Loading…</div> : rows.length === 0 ? <div className="muted">No viruses found. (Scanning runs when the ClamAV scanner is configured.)</div> : (
+      {!rows ? <LoadingMail /> : rows.length === 0 ? <div className="muted">No viruses found. (Scanning runs when the ClamAV scanner is configured.)</div> : (
         <table className="table" style={{ fontSize: 12 }}>
           <thead><tr><th>When</th><th>Where</th><th>Virus</th><th>File</th><th>Mailbox</th><th>Sender / subject</th></tr></thead>
           <tbody>
@@ -192,7 +192,7 @@ function SignInActivity() {
           <button className="btn" onClick={load}><RefreshCw {...I} />Refresh</button>
         </div>
       </div>
-      {!rows ? <div className="empty">Loading…</div> : rows.length === 0 ? <div className="muted">No sign-ins to show.</div> : (
+      {!rows ? <LoadingMail /> : rows.length === 0 ? <div className="muted">No sign-ins to show.</div> : (
         <table className="table">
           <thead><tr><th>When</th><th>Person</th><th>IP address</th><th>Result</th></tr></thead>
           <tbody>

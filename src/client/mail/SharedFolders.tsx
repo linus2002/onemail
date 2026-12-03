@@ -8,7 +8,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { CornerUpRight, Flag, Mail, MailOpen, RefreshCw, Trash2, X } from "lucide-react";
 import { api, ApiError } from "../api";
-import { Modal, useMenu, useToast, EmptyState, type MenuItem } from "./ui";
+import { Modal, useMenu, useToast, EmptyState, type MenuItem, LoadingMail } from "./ui";
 import { MessageList } from "./MessageList";
 import { MessageBody } from "./Reader";
 import { displayFrom, type Folder, type ListItem, type MessageDetail, type Preferences } from "./types";
@@ -75,7 +75,7 @@ export function ShareFolderDialog({ mailboxId, folder, onClose, onChanged }: { m
         </form>
         <div>
           <div style={{ fontWeight: 500, marginBottom: 6 }}>Shared with</div>
-          {rows === null ? <div className="muted">Loading…</div> : rows.length === 0 ? <div className="muted">Nobody yet.</div> : (
+          {rows === null ? <LoadingMail compact /> : rows.length === 0 ? <div className="muted">Nobody yet.</div> : (
             <div style={{ display: "grid", gap: 6 }}>
               {rows.map((r) => (
                 <div key={r.id} className="row" style={{ justifyContent: "space-between" }}>
@@ -222,7 +222,7 @@ export function SharedFolderView({ share, prefs, onLeave, onChanged }: { share: 
             <MessageBody mailboxId="" m={detail} prefs={prefs} attachmentBase={`/api/${base}/attachments`} />
           </article>
         </div>
-      ) : <div className="reader"><EmptyState kind="reader" text={openId ? "Loading…" : "Select a message to read it."} /></div>}
+      ) : <div className="reader">{openId ? <LoadingMail text="Opening message…" /> : <EmptyState kind="reader" text="Select a message to read it." />}</div>}
     </div>
   );
 }

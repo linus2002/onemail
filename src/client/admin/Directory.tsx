@@ -2,7 +2,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { FolderSync, Play, Plug, Search, Trash2 } from "lucide-react";
 import { api, ApiError } from "../api";
-import { useToast } from "../mail/ui";
+import { useToast, LoadingMail } from "../mail/ui";
 import { fmt as fmtDate } from "../time";
 
 const I = { size: 16, strokeWidth: 1.6 } as const;
@@ -56,7 +56,7 @@ export function DirectorySection() {
     }, (e) => toast({ text: errText(e) }));
   }, [toast]);
   useEffect(load, [load]);
-  if (!d || !f) return <div className="empty">Loading…</div>;
+  if (!d || !f) return <LoadingMail />;
   const c = d.config;
   const act = async (key: string, fn: () => Promise<unknown>, ok?: string) => { setBusy(key); try { await fn(); if (ok) toast({ text: ok }); } catch (e) { toast({ text: errText(e) }); } finally { setBusy(null); } };
   const save = (enabled = f.enabled) => act("save", async () => {
@@ -130,6 +130,63 @@ export function DirectorySection() {
       {report?.removalSkipped && !report.dryRun && <button className="btn btn-danger" style={{ justifySelf: "start" }} disabled={busy !== null} onClick={() => { if (confirm("Suspend everyone the directory no longer lists? Check the preview first.")) void act("force", async () => { setReport(await api<Report>("admin/directory/sync", { method: "POST", body: { force: true } })); load(); }); }}>Run anyway</button>}
       {!report && c?.lastReport && <ReportView r={c.lastReport} />}
       {c?.lastRunAt && <div className="muted" style={{ fontSize: 11.5 }}>Last run {fmtDate(c.lastRunAt)} · {d.managedUsers} people synced{c.lastStatus === "error" && c.lastError ? <span className="error"> · {c.lastError}</span> : ""}</div>}
+      <ScimSection />
+    </div>
+  );
+}
+
+type ScimToken = { id: string; name: string; createdAt: string; lastUsedAt: string | null };
+
+/** SCIM provisioning: tokens for Okta, Microsoft Entra ID and other identity providers. */
+function ScimSection() {
+  const toast = useToast();
+  const [tokens, setTokens] = useState<ScimToken[]>([]);
+  const [created, setCreated] = useState<{ token: string; baseUrl: string } | null>(null);
+  const load = useCallback(() => api<ScimToken[]>("admin/directory/scim-tokens").then(setTokens, () => undefined), []);
+  useEffect(() => { void load(); }, [load]);
+  const baseUrl = `${typeof window !== "undefined" ? window.location.origin : ""}/api/scim/v2`;
+  const copy = (v: string) => void navigator.clipboard?.writeText(v).then(() => toast({ text: "Copied" }), () => undefined);
+  const create = async () => {
+    const name = prompt("Name this token (for example, the identity provider it's for)", "Okta");
+    if (!name?.trim()) return;
+    try { setCreated(await api<{ token: string; baseUrl: string }>("admin/directory/scim-tokens", { body: { name: name.trim() } })); void load(); }
+    catch (e) { toast({ text: e instanceof ApiError ? e.message : String(e) }); }
+  };
+  const revoke = async (t: ScimToken) => {
+    if (!confirm(`Revoke “${t.name}”? The identity provider using it stops provisioning at once.`)) return;
+    try { await api(`admin/directory/scim-tokens/${t.id}`, { method: "DELETE" }); void load(); toast({ text: "Token revoked" }); }
+    catch (e) { toast({ text: e instanceof ApiError ? e.message : String(e) }); }
+  };
+  return (
+    <div style={{ display: "grid", gap: 10, marginTop: 24 }}>
+      <h3 style={{ margin: 0 }}>User provisioning (SCIM)</h3>
+      <p className="muted" style={{ margin: 0 }}>
+        Let Okta, Microsoft Entra ID, OneLogin or another identity provider create, update and suspend people here automatically.
+        People it creates get a mailbox on your domain and sign in with single sign-on. Deactivating someone suspends them (their mail is kept). Groups aren&apos;t provisioned.
+      </p>
+      <div className="row" style={{ flexWrap: "wrap" }}>
+        <span className="muted">SCIM base URL</span><code style={{ userSelect: "all" }}>{baseUrl}</code>
+        <button className="btn" onClick={() => copy(baseUrl)}>Copy</button>
+      </div>
+      {created && (
+        <div className="banner" style={{ display: "grid", gap: 6 }}>
+          <strong>Copy this token now: it won&apos;t be shown again.</strong>
+          <div className="row" style={{ flexWrap: "wrap" }}><code style={{ userSelect: "all", wordBreak: "break-all" }}>{created.token}</code><button className="btn" onClick={() => copy(created.token)}>Copy</button></div>
+          <div className="muted" style={{ fontSize: 11.5 }}>In your identity provider, use “HTTP header” / “Bearer token” authentication with this token, and userName = the person&apos;s email address.</div>
+          <div><button className="btn" onClick={() => setCreated(null)}>Done</button></div>
+        </div>
+      )}
+      <table className="table">
+        <thead><tr><th>Token</th><th>Created</th><th>Last used</th><th /></tr></thead>
+        <tbody>
+          {tokens.length === 0 && <tr><td colSpan={4} className="muted">No tokens yet.</td></tr>}
+          {tokens.map((t) => (
+            <tr key={t.id}><td>{t.name}</td><td className="muted">{fmtDate(t.createdAt)}</td><td className="muted">{t.lastUsedAt ? fmtDate(t.lastUsedAt) : "Never"}</td>
+              <td><button className="btn" onClick={() => void revoke(t)}><Trash2 size={15} strokeWidth={1.6} />Revoke</button></td></tr>
+          ))}
+        </tbody>
+      </table>
+      <div><button className="btn btn-primary" onClick={() => void create()}>Create token</button></div>
     </div>
   );
 }

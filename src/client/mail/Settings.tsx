@@ -4,7 +4,7 @@ import { deviceName, TwoFactorSettings } from "./TwoFactor";
 import { ArrowDown, ArrowUp, X } from "lucide-react";
 import { api, ApiError } from "../api";
 import type { Folder, Preferences, Tag } from "./types";
-import { useToast } from "./ui";
+import { useToast, LoadingMail } from "./ui";
 import { ExternalAccounts } from "./ExternalAccounts";
 import { Forwarding } from "./Forwarding";
 import { SendAs } from "./SendAs";
@@ -378,7 +378,7 @@ function Filters({ mailboxId, folders, tags }: { mailboxId: string; folders: Fol
 }
 
 // ---------------------------------------------------------------- vacation
-type Vac = { enabled: boolean; startsAt: string | null; endsAt: string | null; subject: string; body: string; externalBody: string | null; replyToOrg: boolean; replyToExternal: boolean; externalScope: "all" | "contacts" | "non_contacts"; intervalDays: number; directOnly: boolean; activeDays: number[] | null };
+type Vac = { enabled: boolean; startsAt: string | null; endsAt: string | null; subject: string; body: string; externalBody: string | null; replyToOrg: boolean; replyToExternal: boolean; externalScope: "all" | "contacts" | "non_contacts"; intervalDays: number; directOnly: boolean; activeDays: number[] | null; calendarLinked?: boolean };
 const toLocal = (iso: string | null) => (iso ? toInput(iso) : ""); // shown and read in the chosen time zone
 function Vacation({ mailboxId }: { mailboxId: string }) {
   const [v, setV] = useState<Vac | null>(null);
@@ -386,7 +386,7 @@ function Vacation({ mailboxId }: { mailboxId: string }) {
   useEffect(() => {
     api<Vac | null>(`mailboxes/${mailboxId}/vacation`).then((r) => setV(r ?? { enabled: false, startsAt: null, endsAt: null, subject: "Out of office", body: "", externalBody: null, replyToOrg: true, replyToExternal: true, externalScope: "all", intervalDays: 0, directOnly: false, activeDays: null }));
   }, [mailboxId]);
-  if (!v) return <div className="muted">Loading…</div>;
+  if (!v) return <LoadingMail compact />;
   const save = async () => {
     try { await api(`mailboxes/${mailboxId}/vacation`, { method: "PUT", body: v }); toast({ text: "Vacation reply saved" }); } catch (e) { toast({ text: (e as Error).message }); }
   };
@@ -396,6 +396,8 @@ function Vacation({ mailboxId }: { mailboxId: string }) {
       <Row label="Status"><label className="row"><input type="checkbox" checked={v.enabled} onChange={(e) => setV({ ...v, enabled: e.target.checked })} /> Send automatic replies</label></Row>
       <Row label="From"><input className="input" type="datetime-local" value={toLocal(v.startsAt)} onChange={(e) => setV({ ...v, startsAt: e.target.value ? fromInput(e.target.value)?.toISOString() ?? null : null })} /></Row>
       <Row label="Until"><input className="input" type="datetime-local" value={toLocal(v.endsAt)} onChange={(e) => setV({ ...v, endsAt: e.target.value ? fromInput(e.target.value)?.toISOString() ?? null : null })} /></Row>
+      <Row label="From my calendar"><label className="row"><input type="checkbox" checked={Boolean(v.calendarLinked)} onChange={(e) => setV({ ...v, calendarLinked: e.target.checked })} /> Also reply during calendar events marked “Out of office”</label>
+        <div className="muted" style={{ fontSize: 11.5, marginTop: 4 }}>Works even when automatic replies are off above: replies start when such an event starts and stop when it ends, with this message and these settings. In the event, choose “Out of office” next to the reminder.</div></Row>
       <Row label="Subject"><input className="input" value={v.subject} onChange={(e) => setV({ ...v, subject: e.target.value })} /></Row>
       <Row label="Message"><textarea className="input" rows={6} value={v.body} onChange={(e) => setV({ ...v, body: e.target.value })} /></Row>
       <Row label="Reply to">
@@ -662,7 +664,7 @@ function GroupModeration() {
     <>
       <h2>Group moderation</h2>
       <p className="muted">Mail to moderated groups you moderate waits here until you approve it.</p>
-      {!rows ? <div className="muted">Loading…</div> : rows.length === 0 ? <div className="muted">Nothing is waiting.</div> : (
+      {!rows ? <LoadingMail compact /> : rows.length === 0 ? <div className="muted">Nothing is waiting.</div> : (
         <table className="table"><tbody>
           {rows.map((r) => (
             <tr key={r.id}>

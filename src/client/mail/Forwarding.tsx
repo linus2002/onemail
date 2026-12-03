@@ -2,7 +2,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { Plus, Trash2 } from "lucide-react";
 import { api, ApiError } from "../api";
-import { useToast } from "./ui";
+import { useToast, LoadingMail } from "./ui";
 
 const I = { size: 16, strokeWidth: 1.6 } as const;
 const errText = (e: unknown) => (e instanceof ApiError ? e.message : String(e));
@@ -22,7 +22,7 @@ export function Forwarding({ mailboxId, canChange }: { mailboxId: string; canCha
   // Confirmation happens in another inbox; check back while something is waiting.
   useEffect(() => { if (!d?.addresses.some((a) => !a.verified)) return; const t = setInterval(load, 10_000); return () => clearInterval(t); }, [d, load]);
   const run = async (fn: () => Promise<unknown>, ok: string) => { setBusy(true); try { await fn(); toast({ text: ok }); load(); } catch (e) { toast({ text: errText(e) }); } finally { setBusy(false); } };
-  if (!d) return <div className="muted">Loading…</div>;
+  if (!d) return <LoadingMail compact />;
   const confirmed = d.addresses.filter((a) => a.verified && !a.blocked);
 
   return (

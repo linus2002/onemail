@@ -145,3 +145,49 @@ export function EmptyState({ kind, text }: { kind: "inbox" | "reader" | "search"
     </div>
   );
 }
+
+/** Placeholder rows that shimmer while a list loads (shaped like message rows). */
+export function LoadingList({ rows = 8, rowHeight = 74 }: { rows?: number; rowHeight?: number }) {
+  return (
+    <div className="skeleton-list" role="status" aria-live="polite" aria-label="Loading messages">
+      {Array.from({ length: rows }, (_, i) => (
+        <div key={i} className="skeleton-row" style={{ height: rowHeight, animationDelay: `${i * 60}ms` }}>
+          <span className="sk sk-dot" />
+          <span className="sk-lines">
+            <span className="sk" style={{ width: `${38 + ((i * 17) % 30)}%` }} />
+            {rowHeight > 50 && <span className="sk" style={{ width: `${62 + ((i * 23) % 30)}%` }} />}
+          </span>
+          <span className="sk sk-date" />
+        </div>
+      ))}
+    </div>
+  );
+}
+
+/** The logo's envelope in flight: for loads that fill a pane (opening Mail, a message, a settings page). */
+export function LoadingMail({ text = "Loading…", compact = false }: { text?: string; compact?: boolean }) {
+  return (
+    <div className={`loading-mail${compact ? " compact" : ""}`} role="status" aria-live="polite">
+      <svg viewBox="0 0 120 64" aria-hidden="true">
+        <defs>
+          <linearGradient id="lm-env" x1="0" y1="0" x2="0.35" y2="1"><stop offset="0" stopColor="#0aa6ff" /><stop offset="1" stopColor="#0566f2" /></linearGradient>
+        </defs>
+        <g className="lm-lines" fill="#1fe6c4">
+          <rect x="4" y="18" width="26" height="6" rx="3" />
+          <rect x="0" y="29" width="32" height="6" rx="3" />
+          <rect x="8" y="40" width="20" height="6" rx="3" />
+        </g>
+        <g className="lm-env">
+          <rect x="38" y="10" width="72" height="46" rx="8" fill="url(#lm-env)" />
+          <path d="M40 15 L74 37 L108 15" fill="none" stroke="#5cc4ff" strokeOpacity=".6" strokeWidth="3" strokeLinejoin="round" strokeLinecap="round" />
+        </g>
+      </svg>
+      {text && <div>{text}</div>}
+    </div>
+  );
+}
+
+/** A thin bar across the top of a pane while it refreshes, so what's shown stays visible. */
+export function LoadingBar({ active }: { active: boolean }) {
+  return <div className={`loading-bar${active ? " on" : ""}`} aria-hidden="true" />;
+}

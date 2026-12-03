@@ -7,7 +7,7 @@ import { useCallback, useEffect, useState } from "react";
 import { browserSupportsWebAuthn, startRegistration, WebAuthnError } from "@simplewebauthn/browser";
 import { Copy, Download, Fingerprint, KeyRound, Pencil, ShieldCheck, Smartphone, Trash2 } from "lucide-react";
 import { api, ApiError } from "../api";
-import { Modal, useToast } from "./ui";
+import { Modal, useToast, LoadingMail } from "./ui";
 import { fmt as fmtDate } from "../time";
 
 const I = { size: 16, strokeWidth: 1.6 } as const;
@@ -97,7 +97,7 @@ export function TwoFactorSettings() {
   const webauthn = typeof window !== "undefined" && browserSupportsWebAuthn();
   const load = useCallback(() => { void api<MfaStatus>("me/security").then(setSt, (e) => toast({ text: errText(e) })); }, [toast]);
   useEffect(load, [load]);
-  if (!st) return <div className="muted">Loading…</div>;
+  if (!st) return <LoadingMail compact />;
 
   const withCodes = (r: { recoveryCodes?: string[] }) => { if (r.recoveryCodes?.length) setCodes(r.recoveryCodes); };
   /** Asks for the password only when the account has one (accounts made by single sign-on don't). */

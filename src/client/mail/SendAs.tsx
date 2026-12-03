@@ -2,7 +2,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { Plus, Trash2 } from "lucide-react";
 import { api, ApiError } from "../api";
-import { Modal, useToast } from "./ui";
+import { Modal, useToast, LoadingMail } from "./ui";
 
 const I = { size: 16, strokeWidth: 1.6 } as const;
 const errText = (e: unknown) => (e instanceof ApiError ? e.message : String(e));
@@ -27,7 +27,7 @@ export function SendAs({ mailboxId, defaultName, canChange }: { mailboxId: strin
   const load = useCallback(() => { void api<List>(base).then(setD, (e) => toast({ text: errText(e) })); }, [base, toast]);
   useEffect(load, [load]);
   const run = async (fn: () => Promise<unknown>, ok: string) => { try { await fn(); toast({ text: ok }); load(); } catch (e) { toast({ text: errText(e) }); } };
-  if (!d) return <div className="muted">Loading…</div>;
+  if (!d) return <LoadingMail compact />;
 
   return (
     <>

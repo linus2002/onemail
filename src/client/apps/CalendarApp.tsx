@@ -8,7 +8,7 @@ import { fmt as fmtDate, fromInput, fromWallDate, hourLabel, overrideZone, toInp
 interface Calendar { id: string; name: string; color: string; isDefault: boolean; visible: boolean; access?: "owner" | "edit" | "view" | "free_busy"; owner?: { name: string; email: string } }
 interface Occ {
   id: string; calendarId: string; title: string; description: string; location: string; startsAt: string; endsAt: string; allDay: boolean;
-  rrule: string | null; reminderMinutes: number | null; attendees: { email: string; name?: string; status: string }[]; organizer?: string | null; occurrence: string; color: string; seriesStartsAt?: string; seriesEndsAt?: string;
+  rrule: string | null; reminderMinutes: number | null; showAs?: "busy" | "free" | "out_of_office"; attendees: { email: string; name?: string; status: string }[]; organizer?: string | null; occurrence: string; color: string; seriesStartsAt?: string; seriesEndsAt?: string;
   access?: "owner" | "edit" | "view" | "free_busy";
   proposals?: { email: string; name?: string; startsAt: string; endsAt: string; comment?: string }[];
 }
@@ -273,6 +273,7 @@ function EventEditor({ calendars, initial, onClose, onSaved }: { calendars: Cale
     allDay: Boolean(initial.allDay), start: new Date(initial.seriesStartsAt ?? initial.startsAt), end: new Date(initial.seriesEndsAt ?? initial.endsAt), rrule: initial.rrule ?? "",
     reminder: initial.reminderMinutes === null || initial.reminderMinutes === undefined ? "" : String(initial.reminderMinutes),
     attendees: (initial.attendees ?? []).map((a) => a.email).join(", "),
+    showAs: initial.showAs ?? "busy",
   });
   const [error, setError] = useState<string | null>(null);
 
@@ -286,7 +287,7 @@ function EventEditor({ calendars, initial, onClose, onSaved }: { calendars: Cale
       calendarId: f.calendarId, title: f.title, description: f.description, location: f.location, allDay: f.allDay,
       startsAt: start.toISOString(), endsAt: end.toISOString(),
       timezone: zone(), // repeats are expanded on this zone's clock
-      rrule: f.rrule || null, reminderMinutes: f.reminder === "" ? null : Number(f.reminder),
+      rrule: f.rrule || null, reminderMinutes: f.reminder === "" ? null : Number(f.reminder), showAs: f.showAs,
       attendees: f.attendees.split(/[,;\s]+/).filter(Boolean).map((email) => ({ email, status: "needs_action" })),
     };
     // A repeating event: change only this date, or the whole series?
@@ -332,6 +333,10 @@ function EventEditor({ calendars, initial, onClose, onSaved }: { calendars: Cale
             {f.rrule && !REPEAT.some(([v]) => v === f.rrule) && <option value={f.rrule}>Custom ({f.rrule})</option>}
           </select>
           <select className="input" value={f.reminder} onChange={(e) => setF({ ...f, reminder: e.target.value })}>{REMIND.map(([v, l]) => <option key={v} value={v}>{l}</option>)}</select>
+          <select className="input" disabled={viewOnly} value={f.showAs} title="How this time shows. Out of office can turn on your vacation reply (Settings → Vacation reply)." aria-label="Show as"
+            onChange={(e) => setF({ ...f, showAs: e.target.value as typeof f.showAs })}>
+            <option value="busy">Show as busy</option><option value="free">Show as free</option><option value="out_of_office">Out of office</option>
+          </select>
         </div>
         <select className="input" disabled={viewOnly} value={f.calendarId} onChange={(e) => setF({ ...f, calendarId: e.target.value })}>{(viewOnly ? calendars.filter((c) => c.id === f.calendarId) : writable).map((c) => <option key={c.id} value={c.id}>{c.owner ? `${c.owner.name}: ${c.name}` : c.name}</option>)}</select>
         <input className="input" disabled={ro} placeholder="Location" value={f.location} onChange={(e) => setF({ ...f, location: e.target.value })} />

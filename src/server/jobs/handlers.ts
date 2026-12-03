@@ -22,6 +22,7 @@ import { sendScheduledReports } from "../admin/report-schedule";
 import { failStuckImports, pstImportJob, PST_QUEUE } from "../mail/pst-import";
 import { backfillDocumentText } from "../mail/attachment-text";
 import { cleanupLargeFiles } from "../mail/large-files";
+import { outOfOfficeNow } from "../apps/calendar-service";
 import { runAutoArchive } from "../mail/auto-archive";
 import { queueNextOccurrence } from "../mail/send-repeat";
 import { mailToAppJob } from "../apps/mail-to-app";
@@ -179,7 +180,17 @@ const vacation: JobHandler = async (p) => {
   const mailboxId = str(p.mailboxId);
   const v = await db.query.vacationResponders.findFirst({ where: eq(schema.vacationResponders.mailboxId, mailboxId) });
   const now = new Date();
-  if (!v?.enabled || (v.startsAt && v.startsAt > now) || (v.endsAt && v.endsAt < now)) return;
+  if (!v) return;
+  // On by the vacation settings (dates), or by an "Out of office" calendar event happening now.
+  let periodStart: Date | null = v.startsAt;
+  const byDates = v.enabled && !(v.startsAt && v.startsAt > now) && !(v.endsAt && v.endsAt < now);
+  if (!byDates) {
+    if (!v.calendarLinked) return;
+    const owner = await db.query.mailboxAccess.findFirst({ where: and(eq(schema.mailboxAccess.mailboxId, mailboxId), eq(schema.mailboxAccess.permission, "owner")) });
+    const away = owner ? await outOfOfficeNow(owner.userId, now) : null;
+    if (!away) return;
+    periodStart = away.startsAt; // "once per sender" counts per out-of-office event
+  }
   const msg = await db.query.messages.findFirst({ where: and(eq(m.id, str(p.messageId)), eq(m.mailboxId, mailboxId)) });
   const mailbox = await db.query.mailboxes.findFirst({ where: eq(schema.mailboxes.id, mailboxId) });
   if (!msg || !mailbox || !shouldAutoReply(msg, mailbox.address)) return;
@@ -208,7 +219,7 @@ const vacation: JobHandler = async (p) => {
   }
   const last = await db.query.vacationLog.findFirst({ where: and(eq(schema.vacationLog.mailboxId, mailboxId), eq(schema.vacationLog.sender, sender)) });
   if (last) {
-    const sinceStart = !v.startsAt || last.lastSentAt >= v.startsAt;
+    const sinceStart = !periodStart || last.lastSentAt >= periodStart;
     if (v.intervalDays === 0 && sinceStart) return; // once per vacation period
     if (v.intervalDays > 0 && now.getTime() - last.lastSentAt.getTime() < v.intervalDays * 86400_000) return;
   }

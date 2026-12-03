@@ -135,10 +135,11 @@ export const ipBlockedError = (ip: string | null | undefined) =>
 // ================================================================ required account actions
 export type RequiredAction = "mfa_setup" | "password_change";
 
-export function requiredActions(s: SecuritySettings, u: { role: string | null; mfaEnabled: boolean; mustChangePassword: boolean; passwordChangedAt: Date }): RequiredAction[] {
+/** groupMfa: one of the person's groups requires two-factor (mail/group-policy.ts). */
+export function requiredActions(s: SecuritySettings, u: { role: string | null; mfaEnabled: boolean; mustChangePassword: boolean; passwordChangedAt: Date; groupMfa?: boolean }): RequiredAction[] {
   const out: RequiredAction[] = [];
   if (u.mustChangePassword || passwordExpired(s.password, u.passwordChangedAt)) out.push("password_change");
-  if (!u.mfaEnabled && mfaRequired(s, u.role)) out.push("mfa_setup");
+  if (!u.mfaEnabled && (mfaRequired(s, u.role) || u.groupMfa)) out.push("mfa_setup");
   return out;
 }
 

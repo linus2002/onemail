@@ -2,7 +2,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { ArrowLeft, Inbox, Plus, UserPlus, X } from "lucide-react";
 import { api, ApiError } from "../api";
-import { Modal, useToast } from "../mail/ui";
+import { Modal, useToast, LoadingMail } from "../mail/ui";
 import { formatSize } from "../mail/types";
 import { AddressInput, PeoplePicker, toggleIn, useDomains, usePeople } from "./GroupsAliases";
 
@@ -36,7 +36,7 @@ export function SharedMailboxesSection() {
     <div className="admin-page">
       <div className="row" style={{ justifyContent: "space-between" }}><h2>Shared mailboxes</h2><button className="btn btn-primary" onClick={() => setCreating(true)}><Plus {...I} />Create shared mailbox</button></div>
       <div className="muted">A shared mailbox, such as support@ or sales@, has its own address, folders and storage. No one signs in to it; members open it from their own Mail, under Mailboxes. Unlike a group, which sends a copy to each member, everyone works on the same messages.</div>
-      {!rows ? <div className="empty">Loading…</div> : rows.length === 0 ? <div className="muted">No shared mailboxes yet.</div> : (
+      {!rows ? <LoadingMail /> : rows.length === 0 ? <div className="muted">No shared mailboxes yet.</div> : (
         <table className="table">
           <thead><tr><th>Mailbox</th><th className="num">Members</th><th>Storage</th><th>Status</th></tr></thead>
           <tbody>{rows.map((r) => (
@@ -93,7 +93,7 @@ function SharedDetail({ id, onBack }: { id: string; onBack: () => void }) {
   useEffect(load, [load]);
   const run = async (fn: () => Promise<unknown>, ok: string) => { try { await fn(); toast({ text: ok }); load(); } catch (e) { toast({ text: errText(e) }); } };
   const memberIds = useMemo(() => new Set(d?.members.map((m) => m.userId) ?? []), [d]);
-  if (!d) return <div className="empty">Loading…</div>;
+  if (!d) return <LoadingMail />;
   return (
     <div className="admin-page">
       <div className="row" style={{ justifyContent: "space-between", flexWrap: "wrap" }}>

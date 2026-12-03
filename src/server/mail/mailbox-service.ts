@@ -251,10 +251,14 @@ export async function listMessages(mailboxId: string, q: ListQuery, viewerUserId
   const dir = ascending ? sql`asc` : sql`desc`;
   const whereSql = sql.join(where, sql` and `);
 
+  // Only what a list row shows: never bodies, headers or the search vector (they can be large, and
+  // conversation grouping reads every message in the folder, not just the page).
+  const cols = sql.raw(`id, conversation_id, folder_id, subject, from_address, from_name, to_list, snippet, received_at, is_read, flag, priority,
+    has_attachments, size_bytes, is_archived, snoozed_until, assigned_user_id, handled_at`);
   const base = grouped
-    ? sql`select distinct on (coalesce(conversation_id, id)) *, count(*) over (partition by coalesce(conversation_id, id))::int as thread_count
+    ? sql`select distinct on (coalesce(conversation_id, id)) ${cols}, count(*) over (partition by coalesce(conversation_id, id))::int as thread_count
           from messages where ${whereSql} order by coalesce(conversation_id, id), received_at desc`
-    : sql`select *, 1 as thread_count from messages where ${whereSql}`;
+    : sql`select ${cols}, 1 as thread_count from messages where ${whereSql}`;
 
   const rows = await db.execute<Record<string, unknown>>(sql`
     select * from (${base}) x where true ${cursorCond}

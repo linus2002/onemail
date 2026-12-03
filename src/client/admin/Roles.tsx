@@ -2,7 +2,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { Pencil, Plus, ShieldAlert, Trash2 } from "lucide-react";
 import { api, ApiError } from "../api";
-import { Modal, useToast } from "../mail/ui";
+import { Modal, useToast, LoadingMail } from "../mail/ui";
 
 const I = { size: 16, strokeWidth: 1.6 } as const;
 const errText = (e: unknown) => (e instanceof ApiError ? e.message : String(e));
@@ -23,7 +23,7 @@ export function RolesSection() {
   const [editing, setEditing] = useState<Role | "new" | null>(null);
   const load = useCallback(() => { void api<NonNullable<typeof d>>("admin/roles").then(setD, (e) => toast({ text: errText(e) })); }, [toast]);
   useEffect(load, [load]);
-  if (!d) return <div className="empty">Loading…</div>;
+  if (!d) return <LoadingMail />;
   const label = (k: string) => d.catalog.find((p) => p.key === k)?.label ?? k;
 
   return (
@@ -99,7 +99,7 @@ export function AssignRoleModal({ user, onClose, onSaved }: { user: { id: string
   useEffect(() => { void api<{ roles: Role[] }>("admin/roles").then((r) => setRoles(r.roles), (e) => setError(errText(e))); }, []);
   return (
     <Modal title={`Admin role for ${user.displayName}`} onClose={onClose}>
-      {!roles ? <div className="muted">Loading…</div> : roles.length === 0 ? <div className="muted">There are no custom roles yet. Create one under Admin roles.</div> : (
+      {!roles ? <LoadingMail compact /> : roles.length === 0 ? <div className="muted">There are no custom roles yet. Create one under Admin roles.</div> : (
         <select className="input" value={roleId} onChange={(e) => setRoleId(e.target.value)}>
           <option value="">No admin access</option>
           {roles.map((r) => <option key={r.id} value={r.id}>{r.name}</option>)}

@@ -7,6 +7,7 @@
  *   → thread → rules engine → persist message/attachments/tags → follow-up jobs → realtime event
  */
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
+import { groupSpamThreshold } from "./group-policy";
 import { simpleParser, type AddressObject, type ParsedMail } from "mailparser";
 import { getDb, schema, type Tx } from "../db";
 import type { AddressJson } from "../db/schema";
@@ -265,6 +266,12 @@ async function findConversation(tx: Tx, mailboxId: string, candidates: string[],
   return null;
 }
 
+/** The organization's spam settings; a threshold set on one of the recipient's groups replaces the organization's (the lowest, if several). */
+async function spamPolicyFor<T extends { threshold: number }>(mailboxId: string, settings: T): Promise<T> {
+  const t = await groupSpamThreshold(mailboxId);
+  return t === null ? settings : { ...settings, threshold: t };
+}
+
 export async function ingestRaw(raw: Buffer, envelope: Envelope, opts: IngestOptions = {}): Promise<RecipientResult[]> {
   const parsed = await simpleParser(raw, { skipImageLinks: true, skipTextToHtml: true });
   const auth: AuthResults = opts.trustedLocal || opts.importToFolderId
@@ -414,7 +421,7 @@ export async function ingestRaw(raw: Buffer, envelope: Envelope, opts: IngestOpt
           const lists = await loadSenderLists(tx, mailboxId);
           const verdict = await classifier.classify({
             from: sender, subject, text, html: parsed.html || null, headers: headerMap, auth,
-            recipientCount: to.length + cc.length, lists, policy: org.settings,
+            recipientCount: to.length + cc.length, lists, policy: await spamPolicyFor(mailboxId, org.settings),
             orgAllowed: Boolean(listMatch(org.allow, sender, envelope.remoteIp)),
           });
           if (importRules) {

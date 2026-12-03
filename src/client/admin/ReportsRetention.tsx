@@ -2,7 +2,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Download, Gavel, Mail, Pencil, Play, Plus, RefreshCw, Table2, UserPlus } from "lucide-react";
 import { api, ApiError } from "../api";
-import { Modal, useMenu, useToast } from "../mail/ui";
+import { Modal, useMenu, useToast, LoadingMail } from "../mail/ui";
 import { formatSize } from "../mail/types";
 import { PeoplePicker, toggleIn, usePeople } from "./GroupsAliases";
 import { fmt as fmtDate, num, regionNow } from "../time";
@@ -61,7 +61,7 @@ export function ReportsSection() {
         </div>
       </div>
       {scheduling && <ScheduleModal days={days} onClose={() => setScheduling(false)} />}
-      {!r ? <div className="empty">Loading…</div> : (
+      {!r ? <LoadingMail /> : (
         <>
           <div className="tiles">
             {([["Mail received", r.totals.received], ["Mail sent", r.totals.sent], ["Moved to spam", r.totals.spam], ["Held in quarantine", r.totals.quarantined], ["Refused", r.totals.rejected], ["Bounced", r.totals.bounced]] as const).map(([l, v]) => (
@@ -169,7 +169,7 @@ function ScheduleModal({ days, onClose }: { days: number; onClose: () => void })
   };
   return (
     <Modal title="Email this report" onClose={onClose}>
-      {!s ? <div className="muted">Loading…</div> : (
+      {!s ? <LoadingMail compact /> : (
         <div style={{ display: "grid", gap: 12, minWidth: "min(480px, 80vw)" }}>
           <label className="muted">Send automatically
             <select className="input" value={s.frequency} onChange={(e) => setS({ ...s, frequency: e.target.value as Schedule["frequency"] })}>
@@ -307,7 +307,7 @@ export function RetentionSection() {
   useEffect(load, [load]);
   const run = async (fn: () => Promise<unknown>, ok: string) => { try { await fn(); toast({ text: ok }); load(); } catch (e) { toast({ text: errText(e) }); } };
   const nameOf = (id: string) => people.find((p) => p.mailboxId === id)?.displayName ?? "1 person";
-  if (!data) return <div className="empty">Loading…</div>;
+  if (!data) return <LoadingMail />;
 
   return (
     <div className="admin-page">

@@ -40,6 +40,7 @@ import * as mailImport from "../mail/mail-import";
 import * as pstImport from "../mail/pst-import";
 import * as passkeyLogin from "../auth/passkey-login";
 import * as largeFiles from "../mail/large-files";
+import * as scim from "../directory/scim";
 import { orgLogo, publicBranding } from "../admin/branding";
 import { toVcf } from "../apps/formats";
 import * as assignment from "../mail/assignment";
@@ -328,6 +329,28 @@ const optionalViewer = async (req: NextRequest) => {
 };
 const sharePage = (status: number, text: string) => new NextResponse(`<!doctype html><meta charset="utf-8"><title>Relaymail</title><p style="font:15px system-ui;margin:40px">${text}</p>`,
   { status, headers: { "Content-Type": "text/html; charset=utf-8", "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'", "Cache-Control": "no-store", "Referrer-Policy": "no-referrer" } });
+// ---------------------------------------------------------------- SCIM 2.0 provisioning (directory/scim.ts)
+// Called by identity providers with a bearer token: no session cookie, no same-origin check.
+const scimRoute = (method: string, path: string, fn: (orgId: string, c: Ctx, body: unknown) => Promise<unknown>, status = 200) =>
+  route(method, `scim/v2/${path}`, async (c) => {
+    try {
+      const orgId = await scim.scimOrg(c.req.headers.get("authorization"));
+      const body = ["POST", "PUT", "PATCH"].includes(method) ? await c.req.json().catch(() => { throw new scim.ScimError(400, "Malformed JSON", "invalidSyntax"); }) : undefined;
+      const out = await fn(orgId, c, body);
+      return scim.scimResponse(out, status);
+    } catch (e) { return scim.scimErrorResponse(e); }
+  }, { public: true, crossSite: true, raw: true });
+scimRoute("GET", "ServiceProviderConfig", async () => scim.serviceProviderConfig());
+scimRoute("GET", "ResourceTypes", async () => scim.resourceTypes());
+scimRoute("GET", "Schemas", async () => ({ schemas: ["urn:ietf:params:scim:api:messages:2.0:ListResponse"], totalResults: 0, Resources: [] }));
+scimRoute("GET", "Users", async (orgId, c) => scim.listUsers(orgId, c.query));
+scimRoute("POST", "Users", async (orgId, _c, body) => scim.createUser(orgId, body), 201);
+scimRoute("GET", "Users/:id", async (orgId, c) => scim.getUser(orgId, c.params.id!));
+scimRoute("PUT", "Users/:id", async (orgId, c, body) => scim.replaceUser(orgId, c.params.id!, body));
+scimRoute("PATCH", "Users/:id", async (orgId, c, body) => scim.patchUser(orgId, c.params.id!, body));
+scimRoute("DELETE", "Users/:id", async (orgId, c) => { await scim.deleteUser(orgId, c.params.id!); return null; }, 204);
+scimRoute("GET", "Groups", async () => ({ schemas: ["urn:ietf:params:scim:api:messages:2.0:ListResponse"], totalResults: 0, startIndex: 1, itemsPerPage: 0, Resources: [] }));
+
 // ---------------------------------------------------------------- large attachments (mail/large-files.ts)
 route("GET", "mailboxes/:mb/large-files", async (c) => largeFiles.listLargeFiles(await mb(c, "send")));
 route("POST", "mailboxes/:mb/large-files", async (c) => largeFiles.createLargeFile(await mb(c, "send"), c.user.userId, c.body));
@@ -632,6 +655,7 @@ const vacationSchema = z.object({
   replyToOrg: z.boolean(), replyToExternal: z.boolean(), externalScope: z.enum(["all", "contacts", "non_contacts"]),
   intervalDays: z.number().int().min(0).max(30), directOnly: z.boolean(),
   activeDays: z.array(z.number().int().min(0).max(6)).min(1, "Choose at least one day").max(7).transform((d) => [...new Set(d)].sort()).nullable().default(null),
+  calendarLinked: z.boolean().default(false),
 }).refine((v) => !v.startsAt || !v.endsAt || v.startsAt < v.endsAt, "End must be after start");
 route("GET", "mailboxes/:mb/vacation", async (c) => {
   const x = await mb(c, "read");

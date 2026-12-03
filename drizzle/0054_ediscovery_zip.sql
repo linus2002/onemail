@@ -1,0 +1,1 @@
+ALTER TABLE "ediscovery_exports" ADD COLUMN "zip_blob_key" text;

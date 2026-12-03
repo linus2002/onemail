@@ -2,7 +2,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { Check, Copy, KeyRound, Trash2 } from "lucide-react";
 import { api, ApiError } from "../api";
-import { Modal, useToast } from "./ui";
+import { Modal, useToast, LoadingMail } from "./ui";
 import { fmt as fmtDate } from "../time";
 
 const I = { size: 16, strokeWidth: 1.6 } as const;
@@ -27,7 +27,7 @@ export function MailApps() {
   const load = useCallback(() => { void api<Data>("me/mail-apps").then(setD, (e) => toast({ text: errText(e) })); }, [toast]);
   useEffect(load, [load]);
   const save = (patch: Partial<Data>, ok: string) => void api("me/mail-apps", { method: "PATCH", body: patch }).then(() => { toast({ text: ok }); load(); }, (e) => toast({ text: errText(e) }));
-  if (!d) return <div className="muted">Loading…</div>;
+  if (!d) return <LoadingMail compact />;
   const row = (label: string, s: Server) => (
     <tr><td>{label}</td><td>{s.host} <CopyText value={s.host} /></td><td>{s.port}</td><td className="muted">{s.security}</td></tr>
   );

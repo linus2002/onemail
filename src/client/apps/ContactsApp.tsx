@@ -2,7 +2,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Download, Mail, Merge, Search, Star, Trash2, Upload, UserPlus, Users, X } from "lucide-react";
 import { api, ApiError } from "../api";
-import { Modal, useMenu, useToast } from "../mail/ui";
+import { Modal, useMenu, useToast, LoadingMail } from "../mail/ui";
 
 interface Contact {
   id: string; firstName: string; lastName: string; displayName: string; emails: string[]; phones: string[]; company: string | null; jobTitle: string | null;
@@ -199,7 +199,7 @@ export function ContactsApp({ onCompose }: { onCompose: (to: string) => void }) 
 function Directory({ q, onCompose, onAdd }: { q: string; onCompose: (to: string) => void; onAdd: (e: DirEntry) => Promise<void> }) {
   const [d, setD] = useState<{ people: DirEntry[]; groups: DirEntry[]; shared: DirEntry[] } | null>(null);
   useEffect(() => { void api<NonNullable<typeof d>>("contacts/directory").then(setD).catch(() => setD({ people: [], groups: [], shared: [] })); }, []);
-  if (!d) return <div className="app-body"><div className="muted" style={{ padding: 16 }}>Loading…</div></div>;
+  if (!d) return <div className="app-body"><LoadingMail compact /></div>;
   const match = (e: DirEntry) => !q || `${e.name} ${e.email}`.toLowerCase().includes(q.toLowerCase());
   const section = (title: string, list: DirEntry[], canAdd: boolean) => list.filter(match).length > 0 && (
     <>

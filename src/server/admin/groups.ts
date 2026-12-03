@@ -115,6 +115,37 @@ export async function groupDetail(ctx: AdminCtx, groupId: string) {
   return { ...g, members };
 }
 
+// ---------------------------------------------------------------- policies per group (mail/group-policy.ts)
+const groupPoliciesSchema = z.object({
+  policyId: uuid.nullable().optional(),
+  requireMfa: z.boolean().optional(),
+  spamThreshold: z.number().min(1).max(30).nullable().optional(),
+});
+
+/** Each setting needs the admin permission for that area (mail policies, security, spam control). */
+export async function updateGroupPolicies(ctx: AdminCtx, groupId: string, raw: unknown) {
+  const g = await orgGroup(ctx, groupId);
+  const v = groupPoliciesSchema.parse(raw);
+  const need = (perm: "policies" | "security" | "spam", what: string) => {
+    if (!ctx.full && !ctx.permissions.has(perm)) throw new AppError("forbidden", `Changing a group's ${what} needs the ${perm === "policies" ? "Mail policies" : perm === "security" ? "Security policies" : "Spam control"} admin permission`);
+  };
+  const patch: Partial<typeof schema.mailGroups.$inferInsert> = {};
+  if (v.policyId !== undefined && v.policyId !== g.policyId) {
+    need("policies", "mail policy");
+    if (v.policyId) {
+      const p = await getDb().query.mailPolicies.findFirst({ where: and(eq(schema.mailPolicies.id, v.policyId), eq(schema.mailPolicies.orgId, ctx.orgId)) });
+      if (!p) throw notFound("Mail policy");
+    }
+    patch.policyId = v.policyId;
+  }
+  if (v.requireMfa !== undefined && v.requireMfa !== g.requireMfa) { need("security", "two-factor requirement"); patch.requireMfa = v.requireMfa; }
+  if (v.spamThreshold !== undefined && v.spamThreshold !== g.spamThreshold) { need("spam", "spam threshold"); patch.spamThreshold = v.spamThreshold; }
+  if (!Object.keys(patch).length) return { ok: true };
+  await getDb().update(schema.mailGroups).set(patch).where(eq(schema.mailGroups.id, g.id));
+  await audit({ orgId: ctx.orgId, actorUserId: ctx.userId, action: "admin.group.policies", targetType: "group", targetId: g.id, meta: { group: g.address, ...patch } });
+  return { ok: true };
+}
+
 export function registerAliasAndGroupRoutes(route: RouteRegistrar) {
   const db = () => getDb();
 
@@ -146,6 +177,7 @@ export function registerAliasAndGroupRoutes(route: RouteRegistrar) {
   route("GET", "admin/groups/:id", async ({ user, params }) => groupDetail(await adminContext(user.userId), uuid.parse(params.id)));
   // Moderation, members outside the organization, groups inside this group.
   route("GET", "admin/groups/:id/extras", async ({ user, params }) => { const ctx = await adminContext(user.userId); await groupDetail(ctx, uuid.parse(params.id)); return groupExtras(params.id!); });
+  route("PUT", "admin/groups/:id/policies", async ({ user, params, body }) => updateGroupPolicies(await adminContext(user.userId), uuid.parse(params.id), body));
   route("PATCH", "admin/groups/:id/extras", async ({ user, params, body }) => updateGroupExtras(await adminContext(user.userId), uuid.parse(params.id), body));
   route("PATCH", "admin/groups/:id", async ({ user, params, body }) => {
     const ctx = await adminContext(user.userId);

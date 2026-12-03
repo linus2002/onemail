@@ -8,6 +8,7 @@
  * and give no access to mail content until reopened.
  */
 import { NextResponse } from "next/server";
+import { ZipWriter, zipSegment } from "../platform/zip";
 import MailComposer from "nodemailer/lib/mail-composer";
 import { and, asc, desc, eq, inArray, notInArray, sql, type SQL } from "drizzle-orm";
 import { z } from "zod";
@@ -313,6 +314,8 @@ export const exportJob: JobHandler = async (payload) => {
   try {
     const criteria = criteriaSchema.parse(e.criteria);
     const parts: Buffer[] = [];
+    // The same messages as .eml files, by mailbox and folder, for Outlook (drag and drop) and review tools.
+    const zip = new ZipWriter();
     const manifest = [["Number", "Mailbox", "Owner", "Folder", "Date", "From", "To", "Cc", "Subject", "Size (bytes)", "Attachments", "Message-ID", "SHA-256"].join(",")];
     let cursor: string | null = null, n = 0, size = 0;
     do {
@@ -324,14 +327,18 @@ export const exportJob: JobHandler = async (payload) => {
         n++; size += raw.length;
         if (n > MAX_EXPORT_MESSAGES || size > MAX_EXPORT_BYTES) throw new PermanentJobError("The search now matches more mail than an export can hold. Narrow it and export again.");
         parts.push(mboxEntry(raw, item.receivedAt));
+        zip.add(`${zipSegment(item.address)}/${item.folder.split("/").map((f) => zipSegment(f)).join("/")}/${String(n).padStart(5, "0")} ${zipSegment(item.subject || "(no subject)", 60)}.eml`, raw, item.receivedAt);
         const addrs = (l: { name?: string; address: string }[]) => l.map((a) => a.address).join("; ");
         manifest.push([n, item.address, item.owner, item.folder, item.receivedAt.toISOString(), item.fromAddress, addrs(item.toList), addrs(item.ccList), item.subject, raw.length, item.hasAttachments ? "yes" : "no", item.messageIdHeader, sha256Hex(raw)].map(csvCell).join(","));
       }
       cursor = page.nextCursor;
     } while (cursor);
     const mbox = await blobStore().put(Buffer.concat(parts));
-    const man = await blobStore().put(Buffer.from(`﻿${manifest.join("\r\n")}\r\n`, "utf8"));
-    await db.update(E).set({ status: "done", messageCount: n, sizeBytes: mbox.size, blobKey: mbox.key, manifestBlobKey: man.key, finishedAt: new Date(), error: null }).where(eq(E.id, e.id));
+    const manifestCsv = Buffer.from(`﻿${manifest.join("\r\n")}\r\n`, "utf8");
+    const man = await blobStore().put(manifestCsv);
+    zip.add("manifest.csv", manifestCsv);
+    const zipped = await blobStore().put(zip.finish());
+    await db.update(E).set({ status: "done", messageCount: n, sizeBytes: mbox.size, blobKey: mbox.key, manifestBlobKey: man.key, zipBlobKey: zipped.key, finishedAt: new Date(), error: null }).where(eq(E.id, e.id));
   } catch (err) {
     const message = (err as Error).message.slice(0, 500);
     if (err instanceof PermanentJobError) {
@@ -343,15 +350,17 @@ export const exportJob: JobHandler = async (payload) => {
   }
 };
 
-export async function exportFile(ctx: AdminCtx, caseId: string, exportId: string, kind: "mbox" | "manifest") {
+export async function exportFile(ctx: AdminCtx, caseId: string, exportId: string, kind: "mbox" | "manifest" | "zip") {
   const c = await orgCase(ctx, caseId, true);
   const e = await getDb().query.ediscoveryExports.findFirst({ where: and(eq(E.id, exportId), eq(E.caseId, c.id)) });
   if (!e) throw notFound("Export");
-  const key = kind === "mbox" ? e.blobKey : e.manifestBlobKey;
-  if (e.status !== "done" || !key) throw new AppError("conflict", "This export is not ready yet");
+  const key = kind === "mbox" ? e.blobKey : kind === "zip" ? e.zipBlobKey : e.manifestBlobKey;
+  if (e.status !== "done") throw new AppError("conflict", "This export is not ready yet");
+  if (!key) throw new AppError("not_found", "This export was made before ZIP files were available. Export the search again to get one.");
   await audit({ orgId: ctx.orgId, actorUserId: ctx.userId, action: "admin.ediscovery.export_download", targetType: "ediscovery_export", targetId: e.id, meta: { name: c.name, file: kind, messages: e.messageCount } });
   const base = `${c.name.replace(/[^\w.-]+/g, "-").slice(0, 60) || "case"}-${e.createdAt.toISOString().slice(0, 10)}`;
-  return { data: await blobStore().get(key), filename: kind === "mbox" ? `${base}.mbox` : `${base}-manifest.csv`, type: kind === "mbox" ? "application/mbox" : "text/csv; charset=utf-8" };
+  const file = { mbox: [`${base}.mbox`, "application/mbox"], zip: [`${base}-eml.zip`, "application/zip"], manifest: [`${base}-manifest.csv`, "text/csv; charset=utf-8"] }[kind];
+  return { data: await blobStore().get(key), filename: file[0]!, type: file[1]! };
 }
 
 export async function deleteExport(ctx: AdminCtx, caseId: string, exportId: string) {
@@ -423,7 +432,7 @@ export function registerEdiscoveryRoutes(route: RouteRegistrar) {
   }, { raw: true });
 
   route("GET", "admin/ediscovery/cases/:id/exports/:eid/:file", async ({ user, params }) => {
-    const file = z.enum(["mbox", "manifest"]).parse(params.file);
+    const file = z.enum(["mbox", "manifest", "zip"]).parse(params.file);
     const f = await exportFile(await c(user.userId), uuid.parse(params.id), uuid.parse(params.eid), file);
     return download(f.data, f.filename, f.type);
   }, { raw: true });

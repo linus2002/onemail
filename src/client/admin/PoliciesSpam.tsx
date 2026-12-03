@@ -2,7 +2,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { ArrowLeft, Ban, CheckCircle2, Inbox, Plus, RefreshCw, ShieldCheck, Star, Trash2, UserPlus } from "lucide-react";
 import { api, ApiError } from "../api";
-import { Modal, useMenu, useToast } from "../mail/ui";
+import { Modal, useMenu, useToast, LoadingMail } from "../mail/ui";
 import { formatSize } from "../mail/types";
 import { PeoplePicker, toggleIn, usePeople } from "./GroupsAliases";
 import { fmt as fmtDate } from "../time";
@@ -64,7 +64,7 @@ export function MailPoliciesSection() {
     <div className="admin-page">
       <div className="row" style={{ justifyContent: "space-between" }}><h2>Mail policies</h2><button className="btn btn-primary" onClick={() => setCreating(true)}><Plus {...I} />Create policy</button></div>
       <div className="muted">A mail policy controls who people can send mail to and receive it from, how much they can send, and which attachments are allowed. Everyone follows the default policy unless you assign them another one.</div>
-      {!policies ? <div className="empty">Loading…</div> : (
+      {!policies ? <LoadingMail /> : (
         <table className="table">
           <thead><tr><th>Policy</th><th>Rules</th><th>Users</th><th /></tr></thead>
           <tbody>
@@ -175,7 +175,7 @@ function PolicyDetail({ id, defaultId, onBack }: { id: string; defaultId: string
     void api<PolicyFull>(`admin/mail-policies/${id}`).then((r) => { setP(r); setEdit({ name: r.name, description: r.description, rules: r.rules }); setExtText(r.rules.blockedExtensions.join(", ")); }, (e) => toast({ text: errText(e) }));
   }, [id, toast]);
   useEffect(load, [load]);
-  if (!p || !edit) return <div className="empty">Loading…</div>;
+  if (!p || !edit) return <LoadingMail />;
   const r = edit.rules;
   const setRules = (patch: Partial<Rules>) => setEdit({ ...edit, rules: { ...r, ...patch } });
   const run = async (fn: () => Promise<unknown>, ok: string, after?: () => void) => { try { await fn(); toast({ text: ok }); after ? after() : load(); } catch (e) { toast({ text: errText(e) }); } };
@@ -292,7 +292,7 @@ export function SpamControlSection() {
   const [data, setData] = useState<{ settings: SpamSettings; lists: ListEntry[]; quarantined: number } | null>(null);
   const load = useCallback(() => { void api<NonNullable<typeof data>>("admin/spam").then(setData, (e) => toast({ text: errText(e) })); }, [toast]);
   useEffect(load, [load]);
-  if (!data) return <div className="empty">Loading…</div>;
+  if (!data) return <LoadingMail />;
   return (
     <div className="admin-page">
       <h2>Spam control</h2>
@@ -471,7 +471,7 @@ function QuarantineList({ onChanged }: { onChanged: () => void }) {
         <div className="muted" style={{ fontSize: 11.5 }}>Messages held by spam control wait here and are not shown to the recipient. Release a message to deliver it, or delete it.</div>
         <button className="btn" onClick={load}><RefreshCw {...I} />Refresh</button>
       </div>
-      {!rows ? <div className="empty">Loading…</div> : rows.length === 0 ? <div className="empty"><Inbox size={28} strokeWidth={1.3} /><div>No messages in quarantine.</div></div> : (
+      {!rows ? <LoadingMail /> : rows.length === 0 ? <div className="empty"><Inbox size={28} strokeWidth={1.3} /><div>No messages in quarantine.</div></div> : (
         <table className="table">
           <thead><tr><th>From</th><th>To</th><th>Subject</th><th>Reason</th><th>Received</th><th /></tr></thead>
           <tbody>

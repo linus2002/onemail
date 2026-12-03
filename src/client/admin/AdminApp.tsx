@@ -9,7 +9,7 @@ import { ReportsSection, RetentionSection, TrafficChart, type Counts } from "./R
 import { EdiscoverySection, MigrationSection } from "./MigrationDiscovery";
 import { SharedMailboxesSection } from "./SharedMailboxes";
 import { api, ApiError } from "../api";
-import { Modal, ToastProvider, useMenu, useToast } from "../mail/ui";
+import { Modal, ToastProvider, useMenu, useToast, LoadingMail } from "../mail/ui";
 import { formatSize } from "../mail/types";
 import { configureRegion, fmt as fmtDate, fromInput } from "../time";
 import { AssignRoleModal, accessNow, can, RolesSection, setAccess } from "./Roles";
@@ -84,7 +84,7 @@ export default function AdminApp() {
       api<{ role: string; access: { full: boolean; permissions: string[]; roleName: string | null } }>("admin/overview").then((r) => setAccess({ ...r.access, isSuper: r.role === "super_admin" }), () => undefined),
     ]).finally(() => setReady(true));
   }, []);
-  if (!ready) return <div className="empty">Loading…</div>;
+  if (!ready) return <LoadingMail />;
   return <ToastProvider><Console /></ToastProvider>;
 }
 
@@ -134,7 +134,7 @@ function Console() {
 function Dashboard({ onName, go }: { onName: (n: string) => void; go: (s: Section) => void }) {
   const [d, setD] = useState<{ org: { name: string }; users: { active: number; suspended: number; admins: number; invited: number }; storage: { used: number; quota: number; n: number }; domains: { id: string; name: string; verified: boolean; dkim: "none" | "waiting" | "signing"; isPrimary: boolean }[]; recent: AuditRow[] } | null>(null);
   useEffect(() => { api<NonNullable<typeof d>>("admin/overview").then((r) => { setD(r); onName(r.org.name); }); }, [onName]);
-  if (!d) return <div className="empty">Loading…</div>;
+  if (!d) return <LoadingMail />;
   const tiles: [string, string | number, Section][] = [["Active users", d.users.active, "users"], ["Pending invitations", d.users.invited, "users"], ["Administrators", d.users.admins, "users"], ["Suspended", d.users.suspended, "users"]];
   return (
     <div className="admin-page">

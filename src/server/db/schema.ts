@@ -23,6 +23,7 @@ import {
   timestamp,
   uniqueIndex,
   uuid,
+  doublePrecision,
 } from "drizzle-orm/pg-core";
 
 const tsvector = customType<{ data: string }>({ dataType: () => "tsvector" });
@@ -80,6 +81,9 @@ export const users = pgTable("users", {
   directoryId: text("directory_id"),
   /** Suspended by a sync (disabled or removed in the directory), so a later sync may restore it. */
   directorySuspended: boolean("directory_suspended").notNull().default(false),
+  /** SCIM: the identity provider manages this account (its id there is scimExternalId). */
+  scimManaged: boolean("scim_managed").notNull().default(false),
+  scimExternalId: text("scim_external_id"),
   /** Address outside this account (personal email) used for password reset once verified. */
   recoveryEmail: citext("recovery_email"),
   recoveryEmailVerifiedAt: ts("recovery_email_verified_at"),
@@ -194,6 +198,18 @@ export const adminRoles = pgTable("admin_roles", {
 }, (t) => [uniqueIndex("admin_roles_unique_name").on(t.orgId, sql`lower(${t.name})`)]);
 
 /** LDAP / Active Directory sync settings: one per organization. */
+/** SCIM provisioning tokens (Admin → Directory sync). Shown once; stored as a hash. */
+export const scimTokens = pgTable("scim_tokens", {
+  id: id(),
+  orgId: uuid("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+  name: text("name").notNull(),
+  tokenHash: text("token_hash").notNull(),
+  createdBy: uuid("created_by").references(() => users.id, { onDelete: "set null" }),
+  createdAt: createdAt(),
+  lastUsedAt: ts("last_used_at"),
+  revokedAt: ts("revoked_at"),
+}, (t) => [uniqueIndex("scim_tokens_hash").on(t.tokenHash), index("scim_tokens_org_idx").on(t.orgId)]);
+
 export const directoryConfigs = pgTable("directory_configs", {
   id: id(),
   orgId: uuid("org_id").notNull().unique().references(() => organizations.id, { onDelete: "cascade" }),
@@ -481,6 +497,12 @@ export const mailGroups = pgTable("mail_groups", {
   access: groupAccess("access").notNull().default("org"),
   /** Mail from anyone but a moderator waits for a moderator's approval. */
   moderated: boolean("moderated").notNull().default(false),
+  /** Policies for the group's members (see mail/group-policy.ts): a mail policy for members without their own, */
+  policyId: uuid("policy_id").references((): AnyPgColumn => mailPolicies.id, { onDelete: "set null" }),
+  /** two-factor required for members, */
+  requireMfa: boolean("require_mfa").notNull().default(false),
+  /** and a spam threshold for members' incoming mail (null = the organization's). */
+  spamThreshold: doublePrecision("spam_threshold"),
   createdAt: createdAt(),
 }, (t) => [index("mail_groups_org_idx").on(t.orgId)]);
 
@@ -812,6 +834,8 @@ export const vacationResponders = pgTable("vacation_responders", {
   directOnly: boolean("direct_only").notNull().default(false),
   /** Days of the week (0 = Sunday … 6, in the owner's time zone) on which it replies; null = every day. */
   activeDays: integer("active_days").array(),
+  /** Also reply while the owner has a calendar event marked "Out of office" (in a calendar they own). */
+  calendarLinked: boolean("calendar_linked").notNull().default(false),
   updatedAt: updatedAt(),
 });
 
@@ -1009,6 +1033,8 @@ export const events = pgTable("events", {
   rrule: text("rrule"), // RFC 5545 subset: FREQ, INTERVAL, COUNT, UNTIL, BYDAY
   exdates: jsonb("exdates").$type<string[]>().notNull().default([]),
   reminderMinutes: integer("reminder_minutes"),
+  /** busy | free | out_of_office (out of office can turn on the vacation reply). */
+  showAs: text("show_as").notNull().default("busy"),
   attendees: jsonb("attendees").$type<Attendee[]>().notNull().default([]),
   organizer: citext("organizer"), // null = owned by this user; otherwise an invitation copy from this organizer
   sequence: integer("sequence").notNull().default(0), // iTIP SEQUENCE, bumped on every organizer update
@@ -1270,6 +1296,8 @@ export const ediscoveryExports = pgTable("ediscovery_exports", {
   sizeBytes: bigint("size_bytes", { mode: "number" }).notNull().default(0),
   blobKey: text("blob_key"),
   manifestBlobKey: text("manifest_blob_key"),
+  /** The same mail as one .eml per message (mailbox/folder/…), with the manifest, in a ZIP. */
+  zipBlobKey: text("zip_blob_key"),
   error: text("error"),
   createdBy: uuid("created_by").references(() => users.id, { onDelete: "set null" }),
   createdAt: createdAt(),

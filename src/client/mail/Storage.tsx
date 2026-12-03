@@ -2,7 +2,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { Paperclip, RefreshCw, Trash2 } from "lucide-react";
 import { api, ApiError } from "../api";
-import { useToast } from "./ui";
+import { useToast, LoadingMail } from "./ui";
 import { formatSize } from "./types";
 import { fmt as fmtDate, num } from "../time";
 
@@ -31,7 +31,7 @@ export function StorageView({ mailboxId, canChange, onShowFolder }: { mailboxId:
   const load = useCallback(() => { setPicked(new Set()); void api<Overview>(`mailboxes/${mailboxId}/storage`).then(setD, (e) => toast({ text: errText(e) })); }, [mailboxId, toast]);
   useEffect(load, [load]);
   const run = async (fn: () => Promise<unknown>, ok: string) => { setBusy(true); try { await fn(); toast({ text: ok }); load(); } catch (e) { toast({ text: errText(e) }); } finally { setBusy(false); } };
-  if (!d) return <div className="muted">Loading…</div>;
+  if (!d) return <LoadingMail compact />;
 
   const pct = d.quotaBytes ? Math.round((d.usedBytes / d.quotaBytes) * 100) : 0;
   const trash = d.folders.find((f) => f.kind === "trash"), spam = d.folders.find((f) => f.kind === "spam");

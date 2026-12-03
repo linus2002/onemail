@@ -12,7 +12,7 @@
  *  - incoming REPLY/CANCEL/updated REQUEST are applied automatically (job calendar.itip),
  *    only when the sender is the matching attendee/organizer.
  */
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import { getDb, schema } from "../db";
 import type { Attendee } from "../db/schema";
 import { AppError, notFound } from "../platform/errors";
@@ -31,6 +31,8 @@ type EventRow = typeof schema.events.$inferSelect;
 export interface EventInput {
   calendarId: string; title: string; description: string; location: string; startsAt: Date; endsAt: Date; allDay: boolean;
   timezone: string; rrule: string | null; reminderMinutes: number | null; attendees: Attendee[];
+  /** busy (default) | free | out_of_office */
+  showAs?: "busy" | "free" | "out_of_office";
 }
 
 const STATUS_TO_PARTSTAT: Record<Attendee["status"], PartStat> = { needs_action: "NEEDS-ACTION", accepted: "ACCEPTED", declined: "DECLINED", tentative: "TENTATIVE" };
@@ -100,8 +102,8 @@ export async function updateEvent(userId: string, id: string, input: EventInput)
   if ((level !== "owner" || target.level !== "owner") && (event.attendees.length || input.attendees.length)) throw guestsNeedOwner();
   const db = getDb();
   if (event.organizer) {
-    // Invitation copy: the organizer owns the details; the attendee may only move it or change their reminder.
-    const [row] = await db.update(schema.events).set({ calendarId: input.calendarId, reminderMinutes: input.reminderMinutes, updatedAt: new Date() }).where(eq(schema.events.id, id)).returning();
+    // Invitation copy: the organizer owns the details; the attendee may only move it, change their reminder, or how it shows (e.g. out of office).
+    const [row] = await db.update(schema.events).set({ calendarId: input.calendarId, reminderMinutes: input.reminderMinutes, ...(input.showAs ? { showAs: input.showAs } : {}), updatedAt: new Date() }).where(eq(schema.events.id, id)).returning();
     await scheduleReminder(row!);
     return row!;
   }
@@ -439,3 +441,32 @@ export const itipJob: JobHandler = async (p) => {
     }
   }
 };
+
+// ================================================================ out of office
+/**
+ * The out-of-office event happening now in one of the user's own calendars (invitation copies included,
+ * calendars shared with them excluded), as the occurrence's start and end; null when there is none.
+ * Repeating events count by occurrence.
+ */
+export async function outOfOfficeNow(userId: string, now = new Date()): Promise<{ startsAt: Date; endsAt: Date; title: string } | null> {
+  const rows = await getDb().select({ e: schema.events }).from(schema.events)
+    .innerJoin(schema.calendars, eq(schema.calendars.id, schema.events.calendarId))
+    .where(and(eq(schema.calendars.userId, userId), eq(schema.events.showAs, "out_of_office"), sql`(${schema.events.rrule} is not null or (${schema.events.startsAt} <= ${now} and ${schema.events.endsAt} > ${now}))`));
+  let best: { startsAt: Date; endsAt: Date; title: string } | null = null;
+  for (const { e } of rows) {
+    const dur = e.endsAt.getTime() - e.startsAt.getTime();
+    let start: Date | null = null;
+    if (!e.rrule) start = e.startsAt;
+    else {
+      try {
+        const occ = expand(e.startsAt, parseRRule(e.rrule), new Date(now.getTime() - dur), new Date(now.getTime() + 1), dur, e.exdates, 50, e.timezone);
+        start = occ.filter((o) => o.getTime() <= now.getTime() && o.getTime() + dur > now.getTime()).at(-1) ?? null;
+      } catch { start = null; }
+    }
+    if (!start || start.getTime() > now.getTime() || start.getTime() + dur <= now.getTime()) continue;
+    const end = new Date(start.getTime() + dur);
+    // When several overlap, the one that ends last decides (the person is away until then).
+    if (!best || end > best.endsAt) best = { startsAt: start, endsAt: end, title: e.title };
+  }
+  return best;
+}

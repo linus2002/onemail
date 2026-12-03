@@ -2,7 +2,7 @@
 /** Settings → Large files: download links sent from this mailbox (files over 25 MB), with downloads and revoke. */
 import { useCallback, useEffect, useState } from "react";
 import { api } from "../api";
-import { useToast } from "./ui";
+import { useToast, LoadingMail } from "./ui";
 import { formatSize } from "./types";
 import { fmt as fmtDate } from "../time";
 
@@ -24,7 +24,7 @@ export function LargeFiles({ mailboxId }: { mailboxId: string }) {
         Files over 25 MB that you attach are sent as a download link (up to 2 GB each, 20 GB of active links). Links work for 14 days; anyone with the link can download.
         Files are deleted when the link expires or you revoke it.
       </p>
-      {rows === null ? <div className="muted">Loading…</div> : rows.length === 0 ? <div className="muted">No large files sent yet.</div> : (
+      {rows === null ? <LoadingMail compact /> : rows.length === 0 ? <div className="muted">No large files sent yet.</div> : (
         <table className="table">
           <thead><tr><th>File</th><th>Status</th><th className="num">Downloads</th><th>Available until</th><th /></tr></thead>
           <tbody>

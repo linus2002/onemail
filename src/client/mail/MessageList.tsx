@@ -1,7 +1,7 @@
 "use client";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Archive, Clock, Flag, Mail, MailOpen, Paperclip, Trash2 } from "lucide-react";
-import { EmptyState } from "./ui";
+import { EmptyState, LoadingList } from "./ui";
 import { displayFrom, formatSize, type ListItem, type Preferences, type Tag } from "./types";
 import { highlight, type Matchers } from "./highlight";
 import { dayDiff, dayKey, fmt as fmtDate } from "../time";
@@ -129,6 +129,7 @@ export function MessageList(p: ListProps) {
     e.dataTransfer.effectAllowed = "move";
   }
 
+  if (p.loading && p.items.length === 0) return <div className="list"><LoadingList rowHeight={rowH} rows={Math.min(10, Math.max(4, Math.round(scroll.height / rowH)))} /></div>;
   if (!p.loading && p.items.length === 0) return <div className="list"><EmptyState kind={p.emptyText.includes("search") ? "search" : "inbox"} text={p.emptyText} /></div>;
 
   return (
@@ -178,7 +179,7 @@ export function MessageList(p: ListProps) {
           );
         })}
       </div>
-      {p.loading && <div className="empty" style={{ padding: 14 }}>Loading…</div>}
+      {p.loading && <LoadingList rowHeight={rowH} rows={2} />}
     </div>
   );
 }

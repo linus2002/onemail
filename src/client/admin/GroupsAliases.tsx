@@ -2,13 +2,13 @@
 import { useCallback, useEffect, useState } from "react";
 import { ArrowLeft, AtSign, Plus, Trash2, UserPlus, UsersRound, X } from "lucide-react";
 import { api, ApiError } from "../api";
-import { Modal, useMenu, useToast } from "../mail/ui";
+import { Modal, useMenu, useToast, LoadingMail } from "../mail/ui";
 
 const I = { size: 16, strokeWidth: 1.6 } as const;
 interface DomainOpt { id: string; name: string; isPrimary: boolean; verifiedAt: string | null }
 export interface AliasUser { id: string; email: string; displayName: string; status: "active" | "suspended" | "deleted"; mailboxId: string | null; aliases: string[] }
 type Access = "public" | "org" | "members" | "moderators";
-interface Group { id: string; name: string; address: string; description: string; access: Access; members: number; moderators: number; createdAt: string }
+interface Group { id: string; name: string; address: string; description: string; access: Access; members: number; moderators: number; createdAt: string; policyId?: string | null; requireMfa?: boolean; spamThreshold?: number | null }
 interface Member { mailboxId: string; address: string; displayName: string; disabled: boolean; role: "moderator" | "member"; addedAt: string }
 
 export const ACCESS: Record<Access, string> = {
@@ -120,7 +120,7 @@ export function GroupsSection() {
     <div className="admin-page">
       <div className="row" style={{ justifyContent: "space-between" }}><h2>Groups</h2><button className="btn btn-primary" onClick={() => setCreating(true)}><Plus {...I} />Create group</button></div>
       <div className="muted">A group has one email address, such as team@, that delivers each message to every member.</div>
-      {!groups ? <div className="empty">Loading…</div> : groups.length === 0 ? <div className="empty">No groups yet.</div> : (
+      {!groups ? <LoadingMail /> : groups.length === 0 ? <div className="empty">No groups yet.</div> : (
         <table className="table">
           <thead><tr><th>Group</th><th>Who can send</th><th>Members</th><th /></tr></thead>
           <tbody>
@@ -200,6 +200,41 @@ function CreateGroupModal({ onClose, onCreated }: { onClose: () => void; onCreat
   );
 }
 
+/** Policies for the group's members (server: mail/group-policy.ts). Each part needs that area's admin permission. */
+function GroupPolicies({ g, onSaved }: { g: Group; onSaved: () => void }) {
+  const toast = useToast();
+  const [policies, setPolicies] = useState<{ id: string; name: string; isDefault: boolean }[]>([]);
+  const [f, setF] = useState({ policyId: g.policyId ?? "", requireMfa: Boolean(g.requireMfa), spam: g.spamThreshold === null || g.spamThreshold === undefined ? "" : String(g.spamThreshold) });
+  useEffect(() => { void api<{ id: string; name: string; isDefault: boolean }[]>("admin/mail-policies").then(setPolicies, () => undefined); }, []);
+  const dirty = f.policyId !== (g.policyId ?? "") || f.requireMfa !== Boolean(g.requireMfa) || f.spam !== (g.spamThreshold === null || g.spamThreshold === undefined ? "" : String(g.spamThreshold));
+  const save = async () => {
+    try {
+      await api(`admin/groups/${g.id}/policies`, { method: "PUT", body: { policyId: f.policyId || null, requireMfa: f.requireMfa, spamThreshold: f.spam === "" ? null : Number(f.spam) } });
+      toast({ text: "Group policies saved" }); onSaved();
+    } catch (e) { toast({ text: errText(e) }); }
+  };
+  return (
+    <div className="admin-card">
+      <strong>Policies for members</strong>
+      <label className="muted">Mail policy
+        <select className="input" value={f.policyId} onChange={(e) => setF({ ...f, policyId: e.target.value })}>
+          <option value="">No group policy (members keep their own, or the default)</option>
+          {policies.filter((p) => !p.isDefault).map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+        </select>
+        <span style={{ fontSize: 11.5 }}>Applies to members who have no policy assigned to them personally. Someone in several groups gets the policy listed first under Mail policies.</span>
+      </label>
+      <label className="row" style={{ display: "flex" }}><input type="checkbox" className="check" checked={f.requireMfa} onChange={(e) => setF({ ...f, requireMfa: e.target.checked })} />Require two-factor authentication for members
+      </label>
+      <span className="muted" style={{ fontSize: 11.5, marginTop: -6 }}>Members without it are asked to set it up the next time they open Mail, even if the organization doesn&apos;t require it for everyone.</span>
+      <label className="muted">Spam threshold for members&apos; incoming mail
+        <input className="input" type="number" min={1} max={30} step={0.5} style={{ width: 120 }} placeholder="Organization's" value={f.spam} onChange={(e) => setF({ ...f, spam: e.target.value })} />
+        <span style={{ fontSize: 11.5 }}>Lower catches more as spam. Empty uses the organization&apos;s (Spam control). In several groups, the lowest applies.</span>
+      </label>
+      <div className="row" style={{ justifyContent: "flex-end" }}><button className="btn btn-primary" disabled={!dirty} onClick={() => void save()}>Save policies</button></div>
+    </div>
+  );
+}
+
 function GroupDetail({ id, onBack }: { id: string; onBack: () => void }) {
   const toast = useToast();
   const menu = useMenu();
@@ -212,7 +247,7 @@ function GroupDetail({ id, onBack }: { id: string; onBack: () => void }) {
   }, [id, toast]);
   useEffect(load, [load]);
   const run = async (fn: () => Promise<unknown>, ok: string) => { try { await fn(); toast({ text: ok }); load(); } catch (e) { toast({ text: errText(e) }); } };
-  if (!g) return <div className="empty">Loading…</div>;
+  if (!g) return <LoadingMail />;
   const dirty = edit.name !== g.name || edit.description !== g.description || edit.access !== g.access;
 
   return (
@@ -231,6 +266,8 @@ function GroupDetail({ id, onBack }: { id: string; onBack: () => void }) {
         <div className="muted" style={{ fontSize: 11.5 }}>Senders who are not allowed get their message returned with an explanation. Settings other than the first option only accept mail sent from this organization's accounts.</div>
         <div className="row" style={{ justifyContent: "flex-end" }}><button className="btn btn-primary" disabled={!dirty}>Save changes</button></div>
       </form>
+
+      <GroupPolicies g={g} onSaved={load} />
 
       <div className="row" style={{ justifyContent: "space-between" }}><h3>Members ({g.members.length})</h3><button className="btn" onClick={() => setAdding(true)}><UserPlus {...I} />Add members</button></div>
       {g.members.length === 0 ? <div className="muted">This group has no members, so mail sent to it is not delivered to anyone yet.</div> : (

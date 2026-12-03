@@ -15,6 +15,7 @@ import { isIP } from "node:net";
 import { and, eq, sql } from "drizzle-orm";
 import { z } from "zod";
 import { getDb, schema } from "../db";
+import { groupPolicyId } from "./group-policy";
 import { AppError } from "../platform/errors";
 import { domainOf, isValidEmail, normalizeEmail } from "./address";
 import { isSealerDomain } from "./arc";
@@ -61,13 +62,15 @@ export function parseRules(raw: unknown): PolicyRules {
   return r.success ? r.data : DEFAULT_RULES;
 }
 
-/** The policy in force for a mailbox: its assigned policy, else the org default, else no restrictions. */
+/** The policy in force for a mailbox: its assigned policy, else its group's (group-policy.ts), else the org default, else no restrictions. */
 export async function policyForMailbox(mailboxId: string): Promise<{ orgId: string; rules: PolicyRules; policyId: string | null }> {
   const db = getDb();
   const mb = await db.query.mailboxes.findFirst({ where: eq(schema.mailboxes.id, mailboxId) });
   if (!mb) return { orgId: "", rules: DEFAULT_RULES, policyId: null };
-  const policy = mb.policyId
-    ? await db.query.mailPolicies.findFirst({ where: eq(schema.mailPolicies.id, mb.policyId) })
+  // Assigned to the person > from one of their groups > the organization's default.
+  const assigned = mb.policyId ?? (await groupPolicyId(mb.id));
+  const policy = assigned
+    ? await db.query.mailPolicies.findFirst({ where: eq(schema.mailPolicies.id, assigned) })
     : await db.query.mailPolicies.findFirst({ where: and(eq(schema.mailPolicies.orgId, mb.orgId), eq(schema.mailPolicies.isDefault, true)) });
   return { orgId: mb.orgId, rules: parseRules(policy?.rules), policyId: policy?.id ?? null };
 }

@@ -4,6 +4,7 @@
  * Framework-agnostic (no Next.js imports) so it is unit/integration testable.
  */
 import { and, count, desc, eq, gt, isNull, ne, sql } from "drizzle-orm";
+import { groupRequiresMfaSql } from "../mail/group-policy";
 import { z } from "zod";
 import { getDb, schema } from "../db";
 import { AppError } from "../platform/errors";
@@ -131,7 +132,7 @@ export async function resolveSession(token: string | undefined, opts: { touch?: 
     expiresAt: schema.sessions.expiresAt, mfaPending: schema.sessions.mfaPending, lastSeenAt: schema.sessions.lastSeenAt, status: schema.users.status,
     sessionCreatedAt: schema.sessions.createdAt, totpEnabledAt: schema.users.totpEnabledAt, passwordChangedAt: schema.users.passwordChangedAt,
     userCreatedAt: schema.users.createdAt, mustChangePassword: schema.users.mustChangePassword, directoryManaged: schema.users.directoryManaged,
-    orgId: schema.orgMembers.orgId, role: schema.orgMembers.role, policies: schema.organizations.policies, mfaEnabled: secondFactorSql,
+    orgId: schema.orgMembers.orgId, role: schema.orgMembers.role, policies: schema.organizations.policies, mfaEnabled: secondFactorSql, groupMfa: groupRequiresMfaSql(schema.users.id),
   }).from(schema.sessions).innerJoin(schema.users, eq(schema.users.id, schema.sessions.userId))
     .leftJoin(schema.orgMembers, eq(schema.orgMembers.userId, schema.users.id))
     .leftJoin(schema.organizations, eq(schema.organizations.id, schema.orgMembers.orgId))
@@ -155,7 +156,7 @@ export async function resolveSession(token: string | undefined, opts: { touch?: 
     sessionId: r.sessionId, userId: r.userId, email: r.email, displayName: r.displayName, orgId: r.orgId, security,
     requiredActions: requiredActions(security, {
       // The directory owns the password of directory-managed accounts: no Relaymail expiry or forced change.
-      role: r.role, mfaEnabled: Boolean(r.mfaEnabled), mustChangePassword: r.directoryManaged ? false : r.mustChangePassword, passwordChangedAt: r.directoryManaged ? new Date() : r.passwordChangedAt ?? r.userCreatedAt,
+      role: r.role, mfaEnabled: Boolean(r.mfaEnabled), groupMfa: Boolean(r.groupMfa), mustChangePassword: r.directoryManaged ? false : r.mustChangePassword, passwordChangedAt: r.directoryManaged ? new Date() : r.passwordChangedAt ?? r.userCreatedAt,
     }),
   };
 }

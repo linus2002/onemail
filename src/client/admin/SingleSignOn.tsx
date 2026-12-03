@@ -2,7 +2,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { Copy, FileUp, Trash2 } from "lucide-react";
 import { api, ApiError } from "../api";
-import { useToast } from "../mail/ui";
+import { useToast, LoadingMail } from "../mail/ui";
 import { fmt as fmtDate } from "../time";
 
 const I = { size: 16, strokeWidth: 1.6 } as const;
@@ -43,7 +43,7 @@ export function SingleSignOnSection() {
     }, (e) => toast({ text: errText(e) }));
   }, [toast]);
   useEffect(load, [load]);
-  if (!d || !f) return <div className="empty">Loading…</div>;
+  if (!d || !f) return <LoadingMail />;
   const c = d.config;
   const ro = !d.canEdit;
   const set = <K extends keyof Form>(k: K, v: Form[K]) => setF({ ...f, [k]: v });

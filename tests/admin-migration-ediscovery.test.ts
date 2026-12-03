@@ -172,6 +172,15 @@ describe("ediscovery", () => {
     expect(mbox).toContain("\n>From here on, terms apply.");
     const manifest = (await exportFile(ctx, c.id, ex.id, "manifest")).data.toString("utf8");
     expect(manifest.trim().split("\r\n")).toHaveLength(3);
+    // The same mail as .eml files in a ZIP, by mailbox and folder, with the manifest.
+    const { readZip } = await import("@/server/mail/attachment-text");
+    const zip = await exportFile(ctx, c.id, ex.id, "zip");
+    expect(zip.filename).toMatch(/-eml\.zip$/);
+    const entries = readZip(zip.data, () => true);
+    const emls = [...entries.keys()].filter((k) => k.endsWith(".eml"));
+    expect(emls).toHaveLength(2);
+    expect(emls.every((k) => /^[^/]+@[^/]+\/.+\/\d{5} .+\.eml$/.test(k))).toBe(true);
+    expect(entries.get("manifest.csv")!.toString("utf8")).toBe(manifest);
 
     await holdCustodians(ctx, c.id, [benMb]);
     const ben = await getDb().query.mailboxes.findFirst({ where: eq(schema.mailboxes.id, benMb) });
