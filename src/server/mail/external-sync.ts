@@ -1,12 +1,15 @@
 /**
- * External account sync: people connect an outside IMAP account and new mail
- * is copied into Relaymail on a schedule.
+ * External account sync: people connect an outside IMAP or POP3 account and new
+ * mail is copied into Relaymail on a schedule.
  *
  * - Read-only on the source (folders are opened read-only; nothing is deleted
  *   or marked), so the other provider keeps working as before.
  * - Incremental: per source folder we keep UIDVALIDITY + the highest UID
  *   fetched. A changed UIDVALIDITY re-reads the last 30 days; per-folder
  *   Message-ID dedupe in ingest prevents copies.
+ * - POP3 (Inbox only): we keep the UIDLs already fetched that are still on the
+ *   server; anything else is new. Nothing is ever deleted on the server (no DELE).
+ *   "Last 30 days" on the first sync reads each message's Date header (TOP n 0).
  * - Scheduling: each `external.sync` job returns { requeueAt } for the next
  *   run (dedupe key `ext:<id>`, so there is never more than one waiting).
  *   Maintenance re-creates a missing schedule; "Sync now" pulls it forward.
@@ -28,6 +31,7 @@ import { normalizeEmail } from "./address";
 import { HOST_RE, SourceAuthError, sourceFactory, vetHost, type MailSource } from "../migration/source";
 import { ensureFolderPath, planFolders } from "../migration/engine";
 import type { MailboxContext } from "../auth/authz";
+import { Pop3Client } from "./pop3-client";
 
 export const SYNC_QUEUE = "external.sync";
 export const MAX_ACCOUNTS = 5;
@@ -44,8 +48,9 @@ const dedupe = (id: string) => `ext:${id}`;
 
 const interval = z.number().int().refine((n) => (INTERVALS as readonly number[]).includes(n), `Check every ${INTERVALS.join(", ")} minutes`);
 export const accountInput = z.object({
+  protocol: z.enum(["imap", "pop3"]).default("imap"),
   email: z.string().trim().toLowerCase().email("Enter the email address of the account").max(320),
-  host: z.string().trim().toLowerCase().max(253).regex(HOST_RE, "Enter a server name such as imap.gmail.com"),
+  host: z.string().trim().toLowerCase().max(253).regex(HOST_RE, "Enter a server name such as imap.gmail.com or pop.gmail.com"),
   port: z.number().int().min(1).max(65535).default(993),
   secure: z.boolean().default(true),
   username: z.string().trim().min(1).max(320),
@@ -69,7 +74,7 @@ async function assertAllowed(mailboxId: string) {
 }
 
 const publicAccount = (a: typeof X.$inferSelect, folderName: string | null) => ({
-  id: a.id, email: a.email, host: a.host, port: a.port, secure: a.secure, username: a.username, status: a.status,
+  id: a.id, protocol: a.protocol, email: a.email, host: a.host, port: a.port, secure: a.secure, username: a.username, status: a.status,
   folderScope: a.folderScope, intervalMinutes: a.intervalMinutes, initialSync: a.initialSync, targetFolderId: a.targetFolderId, targetFolderName: folderName ?? "Inbox",
   messagesImported: a.messagesImported, lastSyncAt: a.lastSyncAt, lastSuccessAt: a.lastSuccessAt, lastError: a.lastError, createdAt: a.createdAt,
 });
@@ -80,8 +85,22 @@ async function orgAccount(mailboxId: string, id: string) {
   return a;
 }
 
-/** Sign in and close; throws a friendly error on failure. */
-async function trySignIn(cfg: { host: string; port: number; secure: boolean; username: string; password: string }) {
+type SignIn = { protocol?: string; host: string; port: number; secure: boolean; username: string; password: string };
+
+/** Sign in and close; throws a friendly error on failure. Returns the folder count (IMAP) or message count (POP3). */
+async function trySignIn(cfg: SignIn) {
+  if (cfg.protocol === "pop3") {
+    let pop: Pop3Client;
+    try {
+      pop = await Pop3Client.connect(cfg);
+    } catch (e) {
+      if (e instanceof AppError) throw e;
+      throw new AppError("invalid_input", e instanceof SourceAuthError
+        ? "The server rejected the username or password. Gmail, Outlook and Yahoo need POP turned on in their settings, and an app password when two-step verification is on."
+        : (e as Error).message);
+    }
+    try { await pop.uidl(); return await pop.count(); } catch (e) { throw new AppError("invalid_input", (e as Error).message); } finally { await pop.quit(); }
+  }
   let src: MailSource;
   try {
     src = await sourceFactory()(cfg);
@@ -102,9 +121,9 @@ export async function listAccounts(mailboxId: string) {
 
 export async function testAccount(mailboxId: string, raw: unknown) {
   await assertAllowed(mailboxId);
-  const v = accountInput.pick({ host: true, port: true, secure: true, username: true, password: true }).parse(raw);
-  const folders = await trySignIn(v);
-  return { ok: true, folders };
+  const v = accountInput.pick({ protocol: true, host: true, port: true, secure: true, username: true, password: true }).parse(raw);
+  const n = await trySignIn(v);
+  return v.protocol === "pop3" ? { ok: true, folders: 1, messages: n } : { ok: true, folders: n };
 }
 
 export async function addAccount(ctx: MailboxContext, userId: string, raw: unknown) {
@@ -119,8 +138,8 @@ export async function addAccount(ctx: MailboxContext, userId: string, raw: unkno
   await trySignIn(v); // only save details that work
   const targetFolderId = v.deliverTo === "folder" ? await ensureFolderPath(ctx.mailboxId, null, [v.email.replace(/[/\\]/g, "-").slice(0, 100)]) : null;
   const [a] = await db.insert(X).values({
-    mailboxId: ctx.mailboxId, email: v.email, host: v.host, port: v.port, secure: v.secure, username: v.username, passwordEnc: encryptSecret(v.password),
-    targetFolderId, folderScope: v.folderScope, intervalMinutes: v.intervalMinutes, initialSync: v.initialSync,
+    mailboxId: ctx.mailboxId, protocol: v.protocol, email: v.email, host: v.host, port: v.port, secure: v.secure, username: v.username, passwordEnc: encryptSecret(v.password),
+    targetFolderId, folderScope: v.protocol === "pop3" ? "inbox" : v.folderScope, intervalMinutes: v.intervalMinutes, initialSync: v.initialSync,
   }).returning();
   await enqueue(SYNC_QUEUE, { accountId: a!.id }, { dedupeKey: dedupe(a!.id), maxAttempts: 3 });
   await audit({ orgId: ctx.orgId, actorUserId: userId, action: "user.external_account_add", targetType: "external_account", targetId: a!.id, meta: { email: v.email, host: v.host } });
@@ -132,11 +151,11 @@ export async function updateAccount(ctx: MailboxContext, userId: string, id: str
   const v = patchInput.parse(raw);
   const set: Partial<typeof X.$inferInsert> = { updatedAt: new Date() };
   if (v.password) {
-    await trySignIn({ host: a.host, port: a.port, secure: a.secure, username: a.username, password: v.password });
+    await trySignIn({ protocol: a.protocol, host: a.host, port: a.port, secure: a.secure, username: a.username, password: v.password });
     Object.assign(set, { passwordEnc: encryptSecret(v.password), status: "active", lastError: null });
   }
   if (v.intervalMinutes) set.intervalMinutes = v.intervalMinutes;
-  if (v.folderScope) set.folderScope = v.folderScope;
+  if (v.folderScope && a.protocol !== "pop3") set.folderScope = v.folderScope;
   if (v.paused !== undefined) set.status = v.paused ? "paused" : "active";
   if (set.status === "active") await assertAllowed(ctx.mailboxId);
   await getDb().update(X).set(set).where(eq(X.id, a.id));
@@ -186,6 +205,17 @@ export const syncJob: JobHandler = async (payload) => {
   const save = (extra: Partial<typeof X.$inferInsert> = {}) => db.update(X).set({ syncState: state, messagesImported: imported, lastSyncAt: new Date(), updatedAt: new Date(), ...extra }).where(eq(X.id, a.id));
 
   try {
+    if (a.protocol === "pop3") {
+      const r = await syncPop3(a, state, started, save, (fresh) => { imported++; if (!fresh) newMail++; });
+      if (r === "over_quota") {
+        await save({ lastError: "Your mailbox is full, so new mail from this account can't be copied. Free up space and it will continue." });
+        return next();
+      }
+      if (r === "more") { await save(); return { requeueAt: new Date() }; }
+      await save({ lastError: null, lastSuccessAt: new Date() });
+      if (newMail) await publish({ type: "folders.changed", mailboxId: a.mailboxId });
+      return next();
+    }
     source = await sourceFactory()({ host: a.host, port: a.port, secure: a.secure, username: a.username, password: decryptSecret(a.passwordEnc) });
     const plans = planFolders(await source.listFolders(), { skipSpamTrash: true, since: null, excludeFolders: [] });
     const root = async () => {
@@ -258,3 +288,61 @@ export const syncJob: JobHandler = async (payload) => {
     await source?.close().catch(() => undefined);
   }
 };
+
+/** The Date header of a message head, if it parses. */
+function headerDate(head: Buffer): Date | null {
+  const text = head.toString("latin1");
+  const end = text.search(/\r?\n\r?\n/);
+  const m = /^Date:[ \t]*(.+(?:\r?\n[ \t].+)*)/im.exec(end < 0 ? text : text.slice(0, end));
+  const d = m ? new Date(m[1]!.replace(/\r?\n[ \t]+/g, " ").replace(/\s*\([^)]*\)\s*$/, "").trim()) : null;
+  return d && !Number.isNaN(d.getTime()) ? d : null;
+}
+
+/**
+ * One POP3 run: fetch every message whose UIDL we haven't seen, oldest first. The state
+ * keeps only UIDLs still on the server, so it doesn't grow forever.
+ */
+async function syncPop3(
+  a: typeof X.$inferSelect, state: (typeof X.$inferSelect)["syncState"], started: number,
+  save: () => Promise<unknown>, counted: (fresh: boolean) => void,
+): Promise<"done" | "more" | "over_quota"> {
+  const db = getDb();
+  const pop = await Pop3Client.connect({ host: a.host, port: a.port, secure: a.secure, username: a.username, password: decryptSecret(a.passwordEnc) });
+  try {
+    const prev = state.pop3;
+    const fresh = !prev;
+    const list = await pop.uidl();
+    const onServer = new Set(list.map((m) => m.uid));
+    const seen = new Set((prev?.uidls ?? []).filter((u) => onServer.has(u)));
+    const keep = () => { state.pop3 = { uidValidity: "pop3", lastUid: 0, uidls: [...seen] }; };
+    if (fresh && a.initialSync === "new") { list.forEach((m) => seen.add(m.uid)); keep(); return "done"; }
+    keep();
+    const todo = list.filter((m) => !seen.has(m.uid));
+    if (!todo.length) return "done";
+    const sizes = await pop.list();
+    const since = fresh && a.initialSync === "recent" ? Date.now() - RECENT_DAYS * 86400_000 : null;
+    const folderId = a.targetFolderId && (await db.query.folders.findFirst({ where: and(eq(schema.folders.id, a.targetFolderId), eq(schema.folders.mailboxId, a.mailboxId)) }))
+      ? a.targetFolderId : (await folderByKind(db, a.mailboxId, "inbox")).id;
+    for (const [i, m] of todo.entries()) {
+      if (i > 0 && i % CHUNK === 0) { await save(); if (Date.now() - started > BUDGET_MS) return "more"; }
+      if ((sizes.get(m.n) ?? 0) > MAX_MESSAGE_BYTES) { seen.add(m.uid); keep(); continue; }
+      if (since) {
+        const head = await pop.headers(m.n);
+        const date = head && headerDate(head);
+        if (date && date.getTime() < since) { seen.add(m.uid); keep(); continue; }
+      }
+      const raw = await pop.retrieve(m.n);
+      const r = await ingestRaw(raw, { mailFrom: "", rcptTo: [] }, {
+        importToFolderId: folderId, importMailboxId: a.mailboxId, importRules: true,
+        importMeta: { receivedAt: headerDate(raw) ?? undefined, isRead: false, direction: "inbound", silent: fresh },
+      }).catch(() => []);
+      const status = r[0]?.status;
+      if (status === "over_quota") return "over_quota";
+      if (status === "delivered" || status === "spam") counted(fresh);
+      seen.add(m.uid); keep();
+    }
+    return "done";
+  } finally {
+    await pop.quit();
+  }
+}

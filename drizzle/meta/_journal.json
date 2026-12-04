@@ -421,6 +421,20 @@
       "when": 1796351255735,
       "tag": "0059_imap_qresync",
       "breakpoints": true
+    },
+    {
+      "idx": 60,
+      "version": "7",
+      "when": 1796364157577,
+      "tag": "0060_bimi",
+      "breakpoints": true
+    },
+    {
+      "idx": 61,
+      "version": "7",
+      "when": 1796365557204,
+      "tag": "0061_group_archive",
+      "breakpoints": true
     }
   ]
 }

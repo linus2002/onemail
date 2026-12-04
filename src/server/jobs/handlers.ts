@@ -44,6 +44,7 @@ import { purgeSamlCache } from "../sso/saml";
 import { recheckDomains } from "../admin/domain-dns";
 import { regionFor } from "../settings/preferences";
 import { wallOf } from "../../lib/time";
+import { BIMI_QUEUE, pruneBimiLogos, refreshBimiLogo } from "../mail/bimi";
 
 const m = schema.messages;
 const str = (v: unknown) => (typeof v === "string" ? v : "");
@@ -263,6 +264,7 @@ const maintenance: JobHandler = async () => {
   await failStuckImports().catch((e: unknown) => console.error("[maintenance] import cleanup failed", e));
   await backfillDocumentText().catch((e: unknown) => console.error("[maintenance] document text backfill failed", e));
   await cleanupLargeFiles().catch((e: unknown) => console.error("[maintenance] large file cleanup failed", e));
+  await pruneBimiLogos().catch((e: unknown) => console.error("[maintenance] BIMI logo cache prune failed", e));
   await pruneVanished().catch((e: unknown) => console.error("[maintenance] IMAP vanished log prune failed", e));
   return { requeueAt: new Date(Date.now() + 3600_000) };
 };
@@ -274,6 +276,7 @@ export const handlers: Record<string, JobHandler> = {
   "mail.forward": forward,
   "mail.auto_reply": autoReply,
   "mail.vacation": vacation,
+  [BIMI_QUEUE]: async (p) => { await refreshBimiLogo(str(p.domain)); },
   "mail.expire": expire,
   "mail.to_app": mailToAppJob,
   "note.reminder": noteReminderJob,

@@ -36,15 +36,39 @@ export async function requireMailbox(userId: string, mailboxId: string, cap: Cap
     .innerJoin(schema.mailboxes, eq(schema.mailboxes.id, schema.mailboxAccess.mailboxId))
     .where(and(eq(schema.mailboxAccess.userId, userId), eq(schema.mailboxAccess.mailboxId, mailboxId)))
     .limit(1);
-  const r = rows[0];
+  const r = rows[0] ?? await groupArchiveAccess(userId, mailboxId);
   // Same response for "doesn't exist" and "not yours" so mailbox ids cannot be probed.
   if (!r || r.disabledAt) throw new AppError("not_found", "Mailbox not found");
   if (!permits(r.permission, cap)) throw new AppError("forbidden", "You do not have permission for this action on this mailbox");
   return { mailboxId: r.mailboxId, orgId: r.orgId, address: r.address, displayName: r.displayName, permission: r.permission };
 }
 
+/** Group archives (mail/group-archive.ts): read access for the group's members, computed from membership. */
+async function groupArchiveAccess(userId: string, mailboxId: string) {
+  const mb = await getDb().query.mailboxes.findFirst({ where: and(eq(schema.mailboxes.id, mailboxId), eq(schema.mailboxes.kind, "group")) });
+  if (!mb || mb.disabledAt) return undefined;
+  const { canReadArchive } = await import("../mail/group-archive");
+  if (!(await canReadArchive(userId, mailboxId))) return undefined;
+  return { mailboxId: mb.id, orgId: mb.orgId, address: mb.address, displayName: mb.displayName, permission: "read" as const, disabledAt: mb.disabledAt };
+}
+
+const mailboxColumns = {
+  id: schema.mailboxes.id, address: schema.mailboxes.address, displayName: schema.mailboxes.displayName,
+  kind: schema.mailboxes.kind, orgId: schema.mailboxes.orgId,
+  quotaBytes: schema.mailboxes.quotaBytes, usedBytes: schema.mailboxes.usedBytes,
+  // Qualified by hand: drizzle leaves single-table selects unqualified, and "id" would be ambiguous in the subqueries.
+  unread: sql<number>`(select count(*)::int from messages m join folders f on f.id = m.folder_id where m.mailbox_id = "mailboxes"."id" and f.kind = 'inbox' and m.is_read = false)`,
+  aliases: sql<string[]>`coalesce((select array_agg(al.address::text order by al.address) from mailbox_aliases al where al.mailbox_id = "mailboxes"."id"), '{}')`,
+};
+
 export async function listAccessibleMailboxes(userId: string) {
-  return getDb().select({
+  const { archiveMailboxIdsFor } = await import("../mail/group-archive");
+  const archiveIds = await archiveMailboxIdsFor(userId);
+  const archives = archiveIds.length
+    ? (await getDb().select(mailboxColumns).from(schema.mailboxes).where(and(inArray(schema.mailboxes.id, archiveIds), sql`${schema.mailboxes.disabledAt} is null`)).orderBy(schema.mailboxes.displayName))
+      .map((m) => ({ ...m, permission: "read" as MailboxPermission }))
+    : [];
+  const own = await getDb().select({
     id: schema.mailboxes.id, address: schema.mailboxes.address, displayName: schema.mailboxes.displayName,
     kind: schema.mailboxes.kind, permission: schema.mailboxAccess.permission, orgId: schema.mailboxes.orgId,
     quotaBytes: schema.mailboxes.quotaBytes, usedBytes: schema.mailboxes.usedBytes,
@@ -53,8 +77,9 @@ export async function listAccessibleMailboxes(userId: string) {
   }).from(schema.mailboxAccess)
     .innerJoin(schema.mailboxes, eq(schema.mailboxes.id, schema.mailboxAccess.mailboxId))
     .where(and(eq(schema.mailboxAccess.userId, userId), sql`${schema.mailboxes.disabledAt} is null`))
-    // Own mailbox first, then shared ones by name.
+    // Own mailbox first, then shared ones by name, then group archives.
     .orderBy(sql`${schema.mailboxAccess.permission} <> 'owner'`, schema.mailboxes.displayName);
+  return [...own, ...archives.filter((a) => !own.some((o) => o.id === a.id))];
 }
 
 export type OrgRole = "super_admin" | "admin" | "user";

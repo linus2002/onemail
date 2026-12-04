@@ -41,6 +41,7 @@
     "reflect-metadata": "0.2.2",
     "sanitize-html": "2.18.2",
     "smtp-server": "3.21.7",
+    "tldts": "7.4.19",
     "unpdf": "2.2.3",
     "zod": "4.6.7"
   },

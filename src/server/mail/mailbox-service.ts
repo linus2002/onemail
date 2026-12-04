@@ -14,6 +14,7 @@ import { audit } from "../platform/audit";
 import { folderByKind, templateFolderIds } from "../org/provisioning";
 import { highlightTerms, parseSearchQuery, type SearchHighlight, type SearchTerm } from "./search-query";
 import { assertDeletable, notProtectedSql, protectionFor } from "./retention";
+import { brandLogoFor } from "./bimi";
 
 const m = schema.messages;
 
@@ -309,7 +310,7 @@ export async function getMessage(mailboxId: string, messageId: string) {
     db.select({ recipient: schema.deliveries.recipient, state: schema.deliveries.state, lastError: schema.deliveries.lastError }).from(schema.deliveries).where(eq(schema.deliveries.messageId, messageId)),
   ]);
   const { searchVector: _sv, rawBlobKey: _rb, ...rest } = msg;
-  return { ...rest, attachments: atts, tagIds: tagRows.map((t) => t.tagId), deliveries };
+  return { ...rest, attachments: atts, tagIds: tagRows.map((t) => t.tagId), deliveries, brandLogo: await brandLogoFor(mailboxId, msg) };
 }
 
 export async function getConversation(mailboxId: string, conversationId: string) {

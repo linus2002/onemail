@@ -29,6 +29,8 @@ import { mailboxAddressSet } from "./domain-alias";
 import { attachmentText } from "./attachment-text";
 import { expandGroup, holdForGroup, queueRelay } from "./group-delivery";
 import { regionFor } from "../settings/preferences";
+import { logoEligible, queueBimiLookup } from "./bimi";
+import { activeArchiveOf } from "./group-archive";
 
 export interface Envelope {
   mailFrom: string;
@@ -87,7 +89,7 @@ export interface ImportMeta {
 
 export type RecipientResult = { address: string; mailboxId?: string; status: "delivered" | "duplicate" | "spam" | "quarantined" | "rejected" | "unknown" | "over_quota"; messageId?: string; reason?: string };
 
-export type GroupTarget = { id: string; orgId: string; access: "public" | "org" | "members" | "moderators"; address: string; moderated: boolean };
+export type GroupTarget = { id: string; orgId: string; access: "public" | "org" | "members" | "moderators"; address: string; moderated: boolean; archiveMailboxId?: string | null };
 export type ResolvedRecipient = { mailboxIds: string[]; group?: GroupTarget; /** Group members outside the organization. */ external?: string[] };
 
 /**
@@ -119,7 +121,8 @@ async function locallyDeliverable(addr: string, senderOrgId: string | null): Pro
 async function resolveAddress(addr: string, viaDomainAlias: boolean): Promise<ResolvedRecipient | null> {
   const db = getDb();
   const mb = await db.query.mailboxes.findFirst({ where: eq(schema.mailboxes.address, addr) });
-  if (mb) return mb.disabledAt ? null : { mailboxIds: [mb.id] };
+  // Group archives are filled only by their group's delivery, never addressed directly.
+  if (mb) return mb.disabledAt || mb.kind === "group" ? null : { mailboxIds: [mb.id] };
   const alias = await db.query.mailboxAliases.findFirst({ where: eq(schema.mailboxAliases.address, addr) });
   if (alias) {
     const owner = await db.query.mailboxes.findFirst({ where: eq(schema.mailboxes.id, alias.mailboxId) });
@@ -129,7 +132,8 @@ async function resolveAddress(addr: string, viaDomainAlias: boolean): Promise<Re
   if (group) {
     // Members, members of groups inside it, and outside members.
     const { mailboxIds, external } = await expandGroup(group.id);
-    return { mailboxIds, external, group: { id: group.id, orgId: group.orgId, access: group.access, address: group.address, moderated: group.moderated } };
+    const archiveMailboxId = group.archiveMailboxId ? await activeArchiveOf(group.id) : null;
+    return { mailboxIds, external, group: { id: group.id, orgId: group.orgId, access: group.access, address: group.address, moderated: group.moderated, archiveMailboxId } };
   }
   const domain = await db.query.domains.findFirst({ where: eq(schema.domains.name, domainOf(addr)) });
   if (!domain?.verifiedAt) return null;
@@ -347,6 +351,13 @@ export async function ingestRaw(raw: Buffer, envelope: Envelope, opts: IngestOpt
       results.push(r);
       if (!opts.importToFolderId) await countResult(mailboxId, r.status);
     }
+    // The group's archive keeps a copy (marked read; not counted, not part of the SMTP answer).
+    const archiveId = target.group?.archiveMailboxId;
+    if (archiveId && !opts.importToFolderId && !seen.has(archiveId)) {
+      seen.add(archiveId);
+      const r = await deliverToMailbox(archiveId, rcpt).catch((e: unknown) => { console.error("[group archive] copy failed", e); return null; });
+      if (r?.messageId) await getDb().update(schema.messages).set({ isRead: true }).where(eq(schema.messages.id, r.messageId));
+    }
   }
   return results;
 
@@ -531,6 +542,7 @@ export async function ingestRaw(raw: Buffer, envelope: Envelope, opts: IngestOpt
           await enqueue("mail.to_app", { mailboxId, messageId, tasks: plan.tasks, note: Boolean(plan.note) }, { tx });
         }
         await enqueue("mail.vacation", { mailboxId, messageId }, { tx });
+        if (logoEligible(auth) && (await spamFor(mailbox.orgId)).settings.senderLogos) await queueBimiLookup(domainOf(from.address), tx);
       }
       // Calendar invitations / replies / cancellations (iTIP) are applied by a follow-up job.
       if (!isSpam && !opts.importToFolderId && storedAttachments.some((a) => /^(text\/calendar|application\/ics)/i.test(a.contentType) || /\.ics$/i.test(a.filename))) {

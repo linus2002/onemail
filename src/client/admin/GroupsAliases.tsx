@@ -317,17 +317,25 @@ function AddMembersModal({ people, existing, onClose, onAdd }: { people: AliasUs
 function GroupExtras({ groupId }: { groupId: string }) {
   const toast = useToast();
   const [x, setX] = useState<{ moderated: boolean; external: string[]; groups: { id: string; name: string; address: string }[] } | null>(null);
-  const [all, setAll] = useState<{ id: string; name: string; address: string }[]>([]);
+  const [all, setAll] = useState<{ id: string; name: string; address: string; archive?: boolean; archived?: number }[]>([]);
   const [email, setEmail] = useState("");
   const [pick, setPick] = useState("");
   const load = () => api<NonNullable<typeof x>>(`admin/groups/${groupId}/extras`).then(setX, (e) => toast({ text: errText(e) }));
-  useEffect(() => { void load(); void api<{ id: string; name: string; address: string }[]>("admin/groups").then(setAll).catch(() => undefined); }, [groupId]); // eslint-disable-line react-hooks/exhaustive-deps
+  const loadAll = () => api<typeof all>("admin/groups").then(setAll).catch(() => undefined);
+  useEffect(() => { void load(); void loadAll(); }, [groupId]); // eslint-disable-line react-hooks/exhaustive-deps
+  const me = all.find((c) => c.id === groupId);
+  const setArchive = async (enabled: boolean) => {
+    if (!enabled && !confirm("Stop keeping the archive? Members lose access to it; the mail already kept isn't deleted, and turning the archive on again brings it back.")) return;
+    try { await api(`admin/groups/${groupId}/archive`, { method: "PUT", body: { enabled } }); toast({ text: enabled ? "The group now keeps an archive" : "Archive turned off" }); await loadAll(); } catch (e) { toast({ text: errText(e) }); }
+  };
   const patch = async (body: Record<string, unknown>, ok: string) => { try { setX(await api(`admin/groups/${groupId}/extras`, { method: "PATCH", body })); toast({ text: ok }); } catch (e) { toast({ text: errText(e) }); } };
   if (!x) return null;
   return (
     <div className="admin-card" style={{ marginTop: 16 }}>
       <label className="row"><input type="checkbox" checked={x.moderated} onChange={(e) => void patch({ moderated: e.target.checked }, e.target.checked ? "Mail now needs a moderator's approval" : "Moderation turned off")} />
         Moderated: mail from anyone but a moderator waits for approval (moderators approve it in Settings → Group moderation)</label>
+      {me && <label className="row"><input type="checkbox" checked={Boolean(me.archive)} onChange={(e) => void setArchive(e.target.checked)} />
+        Keep an archive: every message sent to the group is kept, and members (also those who join later) can read it in Mail under Mailboxes{me.archive ? ` · ${me.archived ?? 0} messages kept` : ""}</label>}
       <h4 style={{ margin: "12px 0 4px" }}>Members outside the organization</h4>
       {x.external.length === 0 && <div className="muted">None.</div>}
       {x.external.map((e) => <div key={e} className="row" style={{ justifyContent: "space-between" }}><span>{e}</span><button className="btn btn-ghost" onClick={() => void patch({ removeExternal: [e] }, "Removed")}>Remove</button></div>)}

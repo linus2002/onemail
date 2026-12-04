@@ -96,7 +96,9 @@ export async function removeProvisionedMembers(orgId: string, groupId: string, m
 }
 
 export async function deleteProvisionedGroup(orgId: string, source: GroupSource, groupId: string) {
-  const res = await getDb().delete(G).where(and(eq(G.id, groupId), eq(G.orgId, orgId), eq(G.provisionedBy, source))).returning({ address: G.address });
+  const res = await getDb().delete(G).where(and(eq(G.id, groupId), eq(G.orgId, orgId), eq(G.provisionedBy, source))).returning({ address: G.address, archive: G.archiveMailboxId });
+  // Its archive stops but is kept (retention, eDiscovery), as when an admin deletes a group.
+  if (res[0]?.archive) await getDb().update(schema.mailboxes).set({ disabledAt: new Date() }).where(eq(schema.mailboxes.id, res[0].archive));
   if (res.length) await audit({ orgId, action: `${source}.group_delete`, targetType: "group", targetId: groupId, meta: { address: res[0]!.address } });
   return res.length > 0;
 }

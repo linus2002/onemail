@@ -334,6 +334,8 @@ export const domains = pgTable("domains", {
   aliasOfDomainId: uuid("alias_of_domain_id").references((): AnyPgColumn => domains.id, { onDelete: "restrict" }),
   /** Footer added to mail sent from this domain (always, or only when someone outside the organization receives it). */
   disclaimer: jsonb("disclaimer").$type<{ text: string; externalOnly: boolean }>(),
+  /** BIMI: the brand logo (SVG Tiny PS, served publicly for the BIMI record) and an optional mark certificate URL. */
+  bimi: jsonb("bimi").$type<{ logoKey: string; sha256: string; certUrl: string | null; updatedAt: string }>(),
   lastDnsCheck: jsonb("last_dns_check").$type<Record<string, unknown>>(),
   createdAt: createdAt(),
 });
@@ -529,6 +531,11 @@ export const mailGroups = pgTable("mail_groups", {
   /** Group provisioning (admin/group-provisioning.ts): "scim" or "directory" when an outside source manages the group, with its id there. */
   provisionedBy: text("provisioned_by"),
   externalId: text("external_id"),
+  /**
+   * Group archive (mail/group-archive.ts): a mailbox of kind "group" that keeps a copy of
+   * every message sent to the group, readable by its members. Turned off = mailbox disabled.
+   */
+  archiveMailboxId: uuid("archive_mailbox_id").references((): AnyPgColumn => mailboxes.id, { onDelete: "set null" }),
   createdAt: createdAt(),
 }, (t) => [index("mail_groups_org_idx").on(t.orgId), uniqueIndex("mail_groups_provisioned").on(t.orgId, t.provisionedBy, t.externalId).where(sql`${t.provisionedBy} is not null`)]);
 
@@ -610,6 +617,22 @@ export const imapVanished = pgTable("imap_vanished", {
   modseq: bigint("modseq", { mode: "number" }).notNull(),
   createdAt: createdAt(),
 }, (t) => [primaryKey({ columns: [t.folderId, t.uid] }), index("imap_vanished_folder_modseq_idx").on(t.folderId, t.modseq)]);
+
+/**
+ * BIMI logos of outside senders, by the domain whose BIMI record was looked up
+ * (mail/bimi.ts). Fetched in the background after authenticated mail arrives;
+ * status "ok" rows have a validated SVG in the blob store, the others remember
+ * why there is no logo so the lookup isn't repeated for every message.
+ */
+export const bimiLogos = pgTable("bimi_logos", {
+  domain: citext("domain").primaryKey(),
+  status: text("status").$type<"ok" | "none" | "invalid" | "error">().notNull(),
+  blobKey: text("blob_key"),
+  /** The record's l= URL (what was fetched). */
+  url: text("url"),
+  note: text("note"),
+  fetchedAt: ts("fetched_at").notNull().defaultNow(),
+});
 
 /**
  * Folder sharing: one folder of a mailbox shown to a colleague in the same organization.
@@ -919,6 +942,7 @@ export const externalAccounts = pgTable("external_accounts", {
   mailboxId: uuid("mailbox_id").notNull().references(() => mailboxes.id, { onDelete: "cascade" }),
   /** The external address, shown in the UI ("ann@gmail.com"). */
   email: text("email").notNull().default(""),
+  /** imap, or pop3 (Inbox only; read-only, nothing is deleted on the server). */
   protocol: text("protocol").notNull().default("imap"),
   host: text("host").notNull(),
   port: integer("port").notNull(),
@@ -926,7 +950,7 @@ export const externalAccounts = pgTable("external_accounts", {
   username: text("username").notNull(),
   passwordEnc: text("password_enc").notNull(),
   targetFolderId: uuid("target_folder_id").references(() => folders.id, { onDelete: "set null" }),
-  syncState: jsonb("sync_state").$type<Record<string, { uidValidity: string; lastUid: number }>>().notNull().default({}),
+  syncState: jsonb("sync_state").$type<Record<string, { uidValidity: string; lastUid: number; /** POP3: unique ids already fetched (or skipped) that are still on the server. */ uidls?: string[] }>>().notNull().default({}),
   /** active | paused | error (needs the person's attention, e.g. a changed password) */
   status: text("status").notNull().default("active"),
   /** inbox: only the source Inbox; all: every folder, as subfolders of the target folder. */

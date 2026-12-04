@@ -42,6 +42,7 @@ import * as passkeyLogin from "../auth/passkey-login";
 import * as largeFiles from "../mail/large-files";
 import * as scim from "../directory/scim";
 import * as scimGroups from "../directory/scim-groups";
+import * as bimiLogos from "../mail/bimi";
 import { orgLogo, publicBranding } from "../admin/branding";
 import { toVcf } from "../apps/formats";
 import * as assignment from "../mail/assignment";
@@ -446,6 +447,18 @@ route("GET", "share/:token/attachments/:id", async ({ req, params }) => {
     throw e;
   }
 }, { public: true, raw: true });
+
+/** A domain's BIMI logo: public, because receivers fetch it from the address in the domain's BIMI record. */
+route("GET", "bimi/:id/logo.svg", async ({ params }) => {
+  const logo = await bimiLogos.publicBimiLogo(uuid.parse(params.id));
+  return new NextResponse(new Uint8Array(logo.bytes), { headers: { ...bimiLogos.svgHeaders("public, max-age=3600"), ETag: `"${logo.sha256.slice(0, 32)}"` } });
+}, { public: true, raw: true });
+
+/** An outside sender's cached BIMI logo, for the reader. */
+route("GET", "bimi-logos/:domain", async ({ params }) => {
+  const bytes = await bimiLogos.cachedBimiLogo(z.string().min(1).max(253).parse(params.domain));
+  return new NextResponse(new Uint8Array(bytes), { headers: bimiLogos.svgHeaders("private, max-age=86400") });
+}, { raw: true });
 
 /** The organization's logo, for its signed-in members. */
 route("GET", "org/logo", async ({ user }) => {

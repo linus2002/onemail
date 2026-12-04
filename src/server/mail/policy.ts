@@ -161,6 +161,8 @@ export const spamSettingsSchema = z.object({
     .transform((list) => [...new Set(list)]).default([]),
   /** Once a day, tell people about mail quarantined for them (sender, subject, time). */
   quarantineDigest: z.boolean().default(false),
+  /** Show senders' BIMI brand logos on mail that passed DMARC under an enforced policy (mail/bimi.ts). */
+  senderLogos: z.boolean().default(true),
 });
 export type SpamSettings = z.output<typeof spamSettingsSchema>;
 export const DEFAULT_SPAM: SpamSettings = spamSettingsSchema.parse({});

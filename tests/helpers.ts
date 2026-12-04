@@ -10,7 +10,7 @@ process.env.SMTP_HOSTNAME = "mx.test";
 export async function resetDb() {
   const { getPool } = await import("@/server/db");
   await getPool().query(`
-    truncate table organizations, users, jobs, audit_logs, login_events, auth_tokens restart identity cascade`);
+    truncate table organizations, users, jobs, audit_logs, login_events, auth_tokens, bimi_logos restart identity cascade`);
 }
 
 /** Runs all due jobs until the queue is drained (deterministic stand-in for the worker process). */

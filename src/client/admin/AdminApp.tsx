@@ -20,7 +20,7 @@ import { SingleSignOnSection } from "./SingleSignOn";
 type Section = "directory" | "sso" | "roles" | "dashboard" | "users" | "groups" | "shared" | "aliases" | "policies" | "spam" | "security" | "reports" | "retention" | "ediscovery" | "migration" | "domains" | "audit" | "org";
 interface UserRow { id: string; email: string; displayName: string; role: "super_admin" | "admin" | "user"; customRoleId: string | null; customRoleName: string | null; status: "active" | "suspended" | "deleted"; mfa: boolean; lastLogin: string | null; usedBytes: number; quotaBytes: number; isSelf: boolean; mailboxId: string | null; aliases: string[]; recovery: boolean; forwarding: boolean; directory: boolean }
 interface Invite { id: string; address: string; displayName: string; role: string; notifyEmail: string | null; createdAt: string; expiresAt: string; expired: boolean }
-type RecordKey = "ownership" | "mx" | "spf" | "dkim" | "dkimNext" | "dmarc";
+type RecordKey = "ownership" | "mx" | "spf" | "dkim" | "dkimNext" | "dmarc" | "bimi";
 interface DnsCheck { checkedAt?: string; details?: Partial<Record<RecordKey, { status: RecordStatus; note?: string }>>; [k: string]: unknown }
 interface Domain {
   id: string; name: string; isPrimary: boolean; verifiedAt: string | null; mailboxes: number; lastDnsCheck: DnsCheck | null;
@@ -29,6 +29,7 @@ interface Domain {
   aliasOf: { id: string; name: string } | null; aliases: string[];
   catchAll: { mailboxId: string; address: string; disabled: boolean } | null;
   disclaimer: { text: string; externalOnly: boolean } | null;
+  bimi: { url: string; certUrl: string | null; sha256: string; updatedAt: string } | null;
 }
 interface MailboxTarget { id: string; address: string; displayName: string; kind: string }
 interface AuditRow { id: string; action: string; targetType: string | null; targetId: string | null; meta: Record<string, unknown> | null; createdAt: string; actor: string | null; actorEmail: string | null }
@@ -39,7 +40,7 @@ const ACTION: Record<string, string> = {
   "admin.user.delete": "Deleted a user", "admin.user.sign_out": "Signed a user out", "admin.user.invite_resend": "Resent an invitation", "admin.user.invite_revoke": "Revoked an invitation",
   "admin.domain.add": "Added a domain", "admin.domain.verify": "Checked domain DNS", "admin.domain.dkim_generate": "Generated a DKIM key", "admin.domain.dkim_rotate": "Started a DKIM key rotation", "admin.domain.dkim_rotate_cancel": "Cancelled a DKIM key rotation", "admin.domain.dkim_active": "DKIM signing started", "admin.domain.verified": "Domain verified", "admin.domain.primary": "Changed the primary domain",
   "admin.domain.remove": "Removed a domain", "admin.audit.retention": "Changed audit log retention", "admin.org.logo": "Changed the logo", "admin.org.logo_remove": "Removed the logo", "admin.org.announce": "Posted an announcement", "admin.org.announce_end": "Ended an announcement", "admin.audit.export": "Exported the audit log", "mail.share_link": "Created a message link", "mail.share_revoke": "Turned off a message link", "admin.domain.alias_set": "Made a domain an alias", "admin.domain.alias_remove": "Removed a domain alias",
-  "admin.domain.catch_all_set": "Set a catch-all address", "admin.domain.catch_all_remove": "Turned off a catch-all address", "admin.org.update": "Updated the organization", "user.password_change": "Changed their password", "user.mfa_enable": "Turned on two-factor",
+  "admin.domain.bimi": "Set a brand logo (BIMI)", "admin.domain.bimi_remove": "Removed a brand logo (BIMI)", "admin.domain.catch_all_set": "Set a catch-all address", "admin.domain.catch_all_remove": "Turned off a catch-all address", "admin.org.update": "Updated the organization", "user.password_change": "Changed their password", "user.mfa_enable": "Turned on two-factor",
   "user.mfa_disable": "Turned off two-factor", "admin.alias.add": "Added an email alias", "admin.alias.remove": "Removed an email alias",
   "admin.group.create": "Created a group", "admin.group.update": "Updated a group", "admin.group.delete": "Deleted a group", "admin.group.members_add": "Added group members",
   "admin.group.member_role": "Changed a group member role", "admin.group.member_remove": "Removed a group member", "mail.delete_forever": "Permanently deleted mail",
@@ -354,7 +355,47 @@ function Disclaimer({ d, busy, run }: { d: Domain; busy: boolean; run: (fn: () =
         {d.disclaimer && <button className="btn" disabled={busy} onClick={() => { run(() => api(`admin/domains/${d.id}/disclaimer`, { method: "PUT", body: { disclaimer: null } }), "Disclaimer removed"); setText(""); setOpen(false); }}>Remove</button>}
         <button className="btn btn-ghost" onClick={() => setOpen(false)}>Cancel</button>
       </div>
-      <span className="muted" style={{ fontSize: 11.5 }}>Added below the message when it's sent from Relaymail on the web. Mail sent from desktop or phone apps isn't changed.</span>
+      <span className="muted" style={{ fontSize: 11.5 }}>Added below the message, whether it's sent from Relaymail on the web or from a desktop or phone app. Signed or encrypted mail from apps is left unchanged.</span>
+    </div>
+  );
+}
+
+/** BIMI: the brand logo receivers show next to mail from this domain. */
+function BrandLogo({ d, busy, run }: { d: Domain; busy: boolean; run: (fn: () => Promise<unknown>, ok: (r: unknown) => string) => void }) {
+  const [open, setOpen] = useState(false);
+  const [svg, setSvg] = useState<string | null>(null);
+  const [certUrl, setCertUrl] = useState(d.bimi?.certUrl ?? "");
+  const saved = (r: unknown) => { const w = (r as { warnings?: string[] }).warnings ?? []; return `Brand logo saved — publish the BIMI record below${w.length ? `. ${w.join(" ")}` : ""}`; };
+  if (!open) return (
+    <div className="row muted" style={{ fontSize: 12.5, margin: "6px 0", flexWrap: "wrap" }}>
+      <span style={{ minWidth: 92 }}>Brand logo</span>
+      {d.bimi
+        ? <><img src={`${d.bimi.url}?v=${d.bimi.sha256.slice(0, 12)}`} alt="" width={28} height={28} style={{ borderRadius: "50%", border: "1px solid var(--border)", background: "#fff" }} /><span>BIMI logo{d.bimi.certUrl ? " with a mark certificate" : ""}</span></>
+        : <span>None — receivers such as Gmail, Yahoo and Apple Mail can show your logo next to your mail (BIMI)</span>}
+      <button className="btn" onClick={() => { setSvg(null); setCertUrl(d.bimi?.certUrl ?? ""); setOpen(true); }}>{d.bimi ? "Change" : "Add"}</button>
+    </div>
+  );
+  const pick = async (f: File | undefined) => {
+    if (!f) return;
+    if (f.size > 32 * 1024) { alert("BIMI logos can be at most 32 KB."); return; }
+    setSvg(await f.text());
+  };
+  return (
+    <div style={{ display: "grid", gap: 6, margin: "8px 0", fontSize: 12.5 }}>
+      <div className="muted">Brand logo for @{d.name}: a square SVG in the SVG Tiny PS profile (baseProfile=&quot;tiny-ps&quot;, a &lt;title&gt;, no scripts, links or embedded images), up to 32 KB. Most design tools can export it; the file is checked when you save.</div>
+      <div className="row" style={{ flexWrap: "wrap" }}>
+        <label className="btn"><Upload {...I} />{svg ? "Choose another file" : d.bimi ? "Replace logo" : "Choose SVG file"}<input type="file" accept=".svg,image/svg+xml" hidden onChange={(e) => void pick(e.target.files?.[0])} /></label>
+        {svg && <img src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`} alt="Preview" width={48} height={48} style={{ borderRadius: "50%", border: "1px solid var(--border)", background: "#fff" }} />}
+      </div>
+      <label className="muted">Mark certificate address (optional: a VMC or CMC .pem from a certificate authority; Gmail and Apple Mail need one)
+        <input className="input" type="url" placeholder="https://example.com/bimi/vmc.pem" value={certUrl} onChange={(e) => setCertUrl(e.target.value)} />
+      </label>
+      <div className="row">
+        <button className="btn btn-primary" disabled={busy || (!svg && !d.bimi)} onClick={() => { run(() => api(`admin/domains/${d.id}/bimi`, { method: "PUT", body: { ...(svg ? { svg } : {}), certUrl: certUrl.trim() } }), saved); setOpen(false); }}>Save</button>
+        {d.bimi && <button className="btn" disabled={busy} onClick={() => { if (confirm("Remove the brand logo? Delete the BIMI record from DNS too, or receivers will keep looking for it.")) { run(() => api(`admin/domains/${d.id}/bimi`, { method: "PUT", body: { svg: null } }), () => "Brand logo removed"); setOpen(false); } }}>Remove</button>}
+        <button className="btn btn-ghost" onClick={() => setOpen(false)}>Cancel</button>
+      </div>
+      <span className="muted" style={{ fontSize: 11.5 }}>Receivers show the logo only when DMARC for the domain is enforced (p=quarantine or p=reject). The logo is published at a public address so receivers can fetch it.</span>
     </div>
   );
 }
@@ -451,6 +492,7 @@ function DomainsSection() {
             </div>
             <DomainRouting d={d} domains={domains} targets={targets} busy={busy === d.id} run={(fn, ok) => void run(d.id, fn, () => ok)} />
             {!d.aliasOf && <Disclaimer d={d} busy={busy === d.id} run={(fn, ok) => void run(d.id, fn, () => ok)} />}
+            {!d.aliasOf && <BrandLogo d={d} busy={busy === d.id} run={(fn, ok) => void run(d.id, fn, ok)} />}
             <DkimSummary d={d} chk={chk} />
             <table className="table" style={{ fontSize: 11.5 }}>
               <thead><tr><th>Purpose</th><th>Type</th><th>Name</th><th>Value</th><th>Status</th></tr></thead>

@@ -20,6 +20,8 @@ export interface MessageDetail extends Omit<ListItem, "threadCount" | "tagIds"> 
   ccList: Address[]; bccList: Address[]; replyTo: Address[]; htmlBody: string | null; textBody: string | null; sentAt: string | null;
   messageIdHeader: string | null; direction: "inbound" | "outbound" | "local"; isAnswered: boolean; isForwarded: boolean;
   readReceiptRequested: boolean; spamScore: number | null; authResults: Record<string, string> | null; headers: [string, string][] | null;
+  /** Sender's BIMI logo (authenticated mail only), or null. */
+  brandLogo?: string | null;
   attachments: Attachment[]; tagIds: string[]; deliveries: { recipient: string; state: string; lastError: string | null }[]; scheduledSendAt: string | null;
   sendRepeat?: { freq: "daily" | "weekdays" | "weekly" | "monthly"; endsOn?: string; remaining?: number } | null;
   recalledAt?: string | null; recallResult?: RecallResult | null;

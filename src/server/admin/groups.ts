@@ -11,6 +11,7 @@ import { audit } from "../platform/audit";
 import { adminContext, assertAddressFree, memberOf, type AdminCtx } from "./admin";
 import type { RouteRegistrar } from "../api/router";
 import { groupExtras, updateGroupExtras } from "../mail/group-delivery";
+import { closeArchive, setGroupArchive } from "../mail/group-archive";
 
 const uuid = z.string().uuid();
 const localPart = z.string().trim().toLowerCase().regex(/^[a-z0-9._+-]{1,64}$/, "Use letters, numbers, dots, dashes or underscores")
@@ -165,8 +166,10 @@ export function registerAliasAndGroupRoutes(route: RouteRegistrar) {
       g: schema.mailGroups,
       members: sql<number>`(select count(*)::int from mail_group_members gm where gm.group_id = ${schema.mailGroups.id})`,
       moderators: sql<number>`(select count(*)::int from mail_group_members gm where gm.group_id = ${schema.mailGroups.id} and gm.role = 'moderator')`,
+      archive: sql<boolean>`exists (select 1 from mailboxes a where a.id = ${schema.mailGroups.archiveMailboxId} and a.disabled_at is null)`,
+      archived: sql<number>`(select count(*)::int from messages m where m.mailbox_id = ${schema.mailGroups.archiveMailboxId})`,
     }).from(schema.mailGroups).where(eq(schema.mailGroups.orgId, ctx.orgId)).orderBy(asc(schema.mailGroups.name));
-    return rows.map((r) => ({ ...r.g, members: r.members, moderators: r.moderators }));
+    return rows.map((r) => ({ ...r.g, members: r.members, moderators: r.moderators, archive: r.archive, archived: r.archived }));
   });
   route("POST", "admin/groups", async ({ user, body }) => {
     const ctx = await adminContext(user.userId);
@@ -177,6 +180,7 @@ export function registerAliasAndGroupRoutes(route: RouteRegistrar) {
   route("GET", "admin/groups/:id", async ({ user, params }) => groupDetail(await adminContext(user.userId), uuid.parse(params.id)));
   // Moderation, members outside the organization, groups inside this group.
   route("GET", "admin/groups/:id/extras", async ({ user, params }) => { const ctx = await adminContext(user.userId); await groupDetail(ctx, uuid.parse(params.id)); return groupExtras(params.id!); });
+  route("PUT", "admin/groups/:id/archive", async ({ user, params, body }) => setGroupArchive(await adminContext(user.userId), uuid.parse(params.id), z.object({ enabled: z.boolean() }).parse(body).enabled));
   route("PUT", "admin/groups/:id/policies", async ({ user, params, body }) => updateGroupPolicies(await adminContext(user.userId), uuid.parse(params.id), body));
   route("PATCH", "admin/groups/:id/extras", async ({ user, params, body }) => updateGroupExtras(await adminContext(user.userId), uuid.parse(params.id), body));
   route("PATCH", "admin/groups/:id", async ({ user, params, body }) => {
@@ -190,6 +194,7 @@ export function registerAliasAndGroupRoutes(route: RouteRegistrar) {
   route("DELETE", "admin/groups/:id", async ({ user, params }) => {
     const ctx = await adminContext(user.userId);
     const g = await orgGroup(ctx, uuid.parse(params.id));
+    await closeArchive(g.id);
     await db().delete(schema.mailGroups).where(eq(schema.mailGroups.id, g.id));
     await audit({ orgId: ctx.orgId, actorUserId: ctx.userId, action: "admin.group.delete", targetType: "group", targetId: g.id, meta: { address: g.address } });
     return { ok: true };

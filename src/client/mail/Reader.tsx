@@ -301,7 +301,7 @@ export function Reader(p: Props) {
         return (
           <article className="msg" key={m.id}>
             <div className="hdr" onClick={() => messages.length > 1 && setExpanded((s) => { const n = new Set(s); if (n.has(m.id)) n.delete(m.id); else n.add(m.id); return n; })} style={{ cursor: messages.length > 1 ? "pointer" : "default" }}>
-              <div className="avatar" aria-hidden style={{ width: 40, height: 40 }}>{displayFrom(m).slice(0, 1).toUpperCase()}</div>
+              <SenderAvatar m={m} />
               <div style={{ flex: 1, minWidth: 0 }}>
                 <div><strong>{displayFrom(m)}</strong> {m.fromName && <span className="muted">&lt;{m.fromAddress}&gt;</span>}</div>
                 {open ? (
@@ -352,4 +352,14 @@ async function printPage(url: string) {
   frame.srcdoc = await res.text();
   frame.onload = () => { frame.contentWindow?.print(); setTimeout(() => frame.remove(), 60_000); };
   document.body.appendChild(frame);
+}
+
+/** The sender's initial, or their brand logo (BIMI) when the server vouches for it. */
+function SenderAvatar({ m }: { m: MessageDetail }) {
+  const [failed, setFailed] = useState(false);
+  const domain = m.fromAddress?.slice(m.fromAddress.lastIndexOf("@") + 1);
+  if (m.brandLogo && !failed) {
+    return <img className="avatar" src={m.brandLogo} alt="" title={`Brand logo of ${domain}, verified sender`} width={40} height={40} referrerPolicy="no-referrer" onError={() => setFailed(true)} style={{ width: 40, height: 40, padding: 0, objectFit: "cover", background: "#fff" }} />;
+  }
+  return <div className="avatar" aria-hidden style={{ width: 40, height: 40 }}>{displayFrom(m).slice(0, 1).toUpperCase()}</div>;
 }

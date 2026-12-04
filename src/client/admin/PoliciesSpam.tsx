@@ -23,7 +23,7 @@ interface PolicyFull extends Omit<Policy, "users"> { users: { mailboxId: string;
 
 type AuthAction = "score" | "spam" | "quarantine" | "reject";
 type DmarcAction = AuthAction | "policy";
-interface SpamSettings { threshold: number; highScore: number; highScoreAction: "spam" | "quarantine" | "reject"; spfFail: AuthAction; dkimFail: AuthAction; dmarcFail: DmarcAction; trustedArcSealers: string[]; quarantineDigest: boolean }
+interface SpamSettings { threshold: number; highScore: number; highScoreAction: "spam" | "quarantine" | "reject"; spfFail: AuthAction; dkimFail: AuthAction; dmarcFail: DmarcAction; trustedArcSealers: string[]; quarantineDigest: boolean; senderLogos: boolean }
 interface ListEntry { id: string; list: "allow" | "block"; kind: "email" | "domain" | "ip"; value: string; note: string; createdAt: string }
 interface Quarantined { id: string; fromAddress: string | null; fromName: string | null; subject: string; snippet: string; reason: string; score: number | null; remoteIp: string | null; sizeBytes: number; createdAt: string; recipient: string; recipientName: string }
 
@@ -375,6 +375,8 @@ function SpamSettingsForm({ settings, onSaved }: { settings: SpamSettings; onSav
         </div>
         <label className="row" style={{ fontSize: 12.5 }}><input type="checkbox" checked={Boolean(s.quarantineDigest)} onChange={(e) => setS({ ...s, quarantineDigest: e.target.checked })} />
           Send people a daily digest of mail held in quarantine for them (sender, subject and time, at most once a day)</label>
+        <label className="row" style={{ fontSize: 12.5 }}><input type="checkbox" checked={s.senderLogos !== false} onChange={(e) => setS({ ...s, senderLogos: e.target.checked })} />
+          Show senders&apos; brand logos (BIMI) on mail that passed DMARC for a domain that enforces it (never in Spam; mark certificates aren&apos;t checked)</label>
       </div>
 
       <div className="admin-card">

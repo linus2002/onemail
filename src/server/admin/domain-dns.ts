@@ -20,6 +20,7 @@ import { AppError, notFound } from "../platform/errors";
 import { audit } from "../platform/audit";
 import { env } from "../env";
 import { encryptSecret } from "../security/crypto";
+import { bimiLogoUrl, bimiRecordFor, isBimiRecord, parseBimiRecord } from "../mail/bimi";
 
 type Domain = typeof schema.domains.$inferSelect;
 export type TxtResolver = (name: string) => Promise<string[][]>;
@@ -27,7 +28,7 @@ export type MxResolver = (name: string) => Promise<{ exchange: string; priority:
 export type Resolvers = { txt: TxtResolver; mx: MxResolver };
 const systemResolvers: Resolvers = { txt: resolveTxt, mx: resolveMx };
 
-export type RecordKey = "ownership" | "mx" | "spf" | "dkim" | "dkimNext" | "dmarc";
+export type RecordKey = "ownership" | "mx" | "spf" | "dkim" | "dkimNext" | "dmarc" | "bimi";
 /** ok: as recommended · warning: works, worth improving · missing · wrong: present but broken · error: lookup failed */
 export type RecordStatus = "ok" | "warning" | "missing" | "wrong" | "error";
 export type RecordCheck = { status: RecordStatus; note?: string };
@@ -49,6 +50,7 @@ export function recordsFor(d: Domain) {
     ...(d.dkimPublicKey ? [{ key: "dkim" as const, purpose: "Signing key (DKIM)", ...dkim(d.dkimSelector, d.dkimPublicKey) }] : []),
     ...(d.dkimNextSelector && d.dkimNextPublicKey ? [{ key: "dkimNext" as const, purpose: "New signing key (DKIM)", ...dkim(d.dkimNextSelector, d.dkimNextPublicKey) }] : []),
     { key: "dmarc" as const, purpose: "Reporting policy (DMARC)", type: "TXT", name: `_dmarc.${d.name}`, value: `v=DMARC1; p=quarantine; rua=mailto:postmaster@${d.name}` },
+    ...(bimiRecordFor(d) ? [{ key: "bimi" as const, purpose: "Brand logo (BIMI)", ...bimiRecordFor(d)! }] : []),
   ];
 }
 
@@ -95,16 +97,44 @@ function checkDkimRecord(found: Lookup<string>, key: string): RecordCheck {
   return { status: "wrong", note: "The record holds a different key. Replace its value with the one above." };
 }
 
+/**
+ * BIMI: one record pointing at the uploaded logo (and certificate, if given), served over
+ * https, with DMARC enforced (p=quarantine or reject, pct 100, subdomains not exempt):
+ * receivers show no logo otherwise.
+ */
+function checkBimiRecord(found: Lookup<string>, d: Domain, dmarc: Map<string, string> | null): RecordCheck {
+  if (found.error) return failed(found.error);
+  const records = found.records.filter(isBimiRecord);
+  if (!records.length) return { status: "missing" };
+  if (records.length > 1) return { status: "wrong", note: "There is more than one BIMI record, so receivers ignore them. Keep one." };
+  const tags = parseBimiRecord(records[0]!);
+  const l = (tags.get("l") ?? "").trim();
+  const want = bimiLogoUrl(d.id);
+  if (!l) return { status: "wrong", note: "The record's l= is empty, which tells receivers not to show a logo. Use the value above." };
+  const notes: string[] = [];
+  if (l !== want) notes.push(`The record points at ${l}, not the logo uploaded here, so receivers show that one.`);
+  if (!want.startsWith("https://")) notes.push("Receivers fetch logos only over https, but this server's address (APP_ORIGIN) is http.");
+  const a = (tags.get("a") ?? "").trim();
+  if (d.bimi?.certUrl && a !== d.bimi.certUrl) notes.push("The record doesn't list the certificate address entered here (a=).");
+  const p = dmarc?.get("p")?.toLowerCase(), sp = dmarc?.get("sp")?.toLowerCase(), pct = dmarc?.get("pct");
+  if (!dmarc || (p !== "quarantine" && p !== "reject")) notes.push("Receivers show the logo only once DMARC is p=quarantine or p=reject.");
+  else if (pct !== undefined && pct.trim() !== "100") notes.push(`DMARC applies to ${pct}% of mail (pct=${pct}); receivers need 100% before showing the logo.`);
+  else if (sp === "none") notes.push("DMARC exempts subdomains (sp=none); receivers need it enforced for them too.");
+  if (notes.length) return { status: "warning", note: notes.join(" ") };
+  return a ? { status: "ok" } : { status: "ok", note: "Yahoo and others show the logo now. Gmail and Apple Mail also need a mark certificate (VMC or CMC)." };
+}
+
 export async function checkDomainDns(d: Domain, resolvers: Resolvers = systemResolvers): Promise<DnsCheck> {
   const host = env().SMTP_HOSTNAME.toLowerCase().replace(/\.$/, "");
   const relay = env().SMTP_RELAY_HOST;
   const txt = (name: string) => lookup(async () => (await resolvers.txt(name)).map((parts) => parts.join("")));
-  const [root, mx, dkim, next, dmarc] = await Promise.all([
+  const [root, mx, dkim, next, dmarc, bimi] = await Promise.all([
     txt(d.name),
     lookup(() => resolvers.mx(d.name)),
     d.dkimPublicKey ? txt(`${d.dkimSelector}._domainkey.${d.name}`) : Promise.resolve(null),
     d.dkimNextSelector && d.dkimNextPublicKey ? txt(`${d.dkimNextSelector}._domainkey.${d.name}`) : Promise.resolve(null),
     txt(`_dmarc.${d.name}`),
+    d.bimi ? txt(`default._bimi.${d.name}`) : Promise.resolve(null),
   ]);
   const details: DnsCheck["details"] = {};
 
@@ -149,16 +179,20 @@ export async function checkDomainDns(d: Domain, resolvers: Resolvers = systemRes
   if (next && d.dkimNextPublicKey) details.dkimNext = checkDkimRecord(next, d.dkimNextPublicKey);
 
   // DMARC: one record with a policy; p=none only monitors.
+  let dmarcTags: Map<string, string> | null = null;
   const dmarcs = dmarc.records.filter((r) => /^v=DMARC1\s*(;|$)/i.test(r.trim()));
   if (dmarc.error) details.dmarc = failed(dmarc.error);
   else if (!dmarcs.length) details.dmarc = { status: "missing" };
   else if (dmarcs.length > 1) details.dmarc = { status: "wrong", note: "There is more than one DMARC record, so receivers ignore DMARC for this domain. Keep one." };
   else {
+    dmarcTags = parseBimiRecord(dmarcs[0]!); // same tag=value; syntax
     const p = /(?:^|;)\s*p\s*=\s*([a-z]+)/i.exec(dmarcs[0]!)?.[1]?.toLowerCase();
     details.dmarc = !p ? { status: "wrong", note: "The record has no p= policy, so receivers ignore it." }
       : p === "none" ? { status: "warning", note: "p=none only collects reports: forged mail is still delivered. Move to p=quarantine once the reports look clean." }
         : p === "quarantine" || p === "reject" ? { status: "ok" } : { status: "wrong", note: `p=${p} isn't a valid policy (none, quarantine or reject).` };
   }
+
+  if (bimi && d.bimi) details.bimi = checkBimiRecord(bimi, d, dmarc.error ? null : dmarcTags);
 
   const check: DnsCheck = { checkedAt: new Date().toISOString(), details };
   for (const [k, v] of Object.entries(details) as [RecordKey, RecordCheck][]) check[k] = v.status === "ok" || v.status === "warning";

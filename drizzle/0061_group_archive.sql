@@ -1,0 +1,2 @@
+ALTER TABLE "mail_groups" ADD COLUMN "archive_mailbox_id" uuid;--> statement-breakpoint
+ALTER TABLE "mail_groups" ADD CONSTRAINT "mail_groups_archive_mailbox_id_mailboxes_id_fk" FOREIGN KEY ("archive_mailbox_id") REFERENCES "public"."mailboxes"("id") ON DELETE set null ON UPDATE no action;

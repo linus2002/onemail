@@ -36,6 +36,7 @@ import { previewImport, runImport } from "./user-import";
 import { exportUsers } from "./user-export";
 import { cancelDkimRotation, dkimState, generateDkim, recordsFor, verifyDomain } from "./domain-dns";
 import { registerDirectoryRoutes } from "../directory/routes";
+import { bimiLogoUrl } from "../mail/bimi";
 import { registerSsoRoutes } from "../sso/routes";
 
 const uuid = z.string().uuid();
@@ -355,6 +356,7 @@ export function registerAdminRoutes(baseRoute: RouteRegistrar) {
       aliases: rows.filter((a) => a.aliasOfDomainId === d.id).map((a) => a.name),
       catchAll: d.catchAllMailboxId ? catchAllOf(d.catchAllMailboxId) : null,
       disclaimer: d.disclaimer ?? null,
+      bimi: d.bimi ? { url: bimiLogoUrl(d.id), certUrl: d.bimi.certUrl, sha256: d.bimi.sha256, updatedAt: d.bimi.updatedAt } : null,
       lastDnsCheck: d.lastDnsCheck, mailboxes: counts.find((c) => c.domainId === d.id)?.n ?? 0, records: recordsFor(d),
     }));
   });

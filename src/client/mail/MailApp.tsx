@@ -793,7 +793,7 @@ function Workspace() {
             <>
               <div className="section-title">Mailboxes</div>
               {me.mailboxes.map((m) => (
-                <button key={m.id} className={`navitem${m.id === mailbox.id ? " active" : ""}${(m.unread ?? 0) > 0 ? " unread" : ""}`} title={m.address} onClick={() => switchMailbox(m.id)}>
+                <button key={m.id} className={`navitem${m.id === mailbox.id ? " active" : ""}${(m.unread ?? 0) > 0 ? " unread" : ""}`} title={m.kind === "group" ? `${m.displayName}: mail sent to the group (read only)` : m.address} onClick={() => switchMailbox(m.id)}>
                   <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{m.permission === "owner" ? "My mailbox" : m.displayName}</span>
                   {m.id !== mailbox.id && (m.unread ?? 0) > 0 && <span className="count-badge">{m.unread}</span>}
                 </button>

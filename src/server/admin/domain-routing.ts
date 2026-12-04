@@ -16,6 +16,7 @@ import { AppError, notFound } from "../platform/errors";
 import { audit } from "../platform/audit";
 import { adminContext, type AdminCtx } from "./admin";
 import type { RouteRegistrar } from "../api/router";
+import { setDomainBimi } from "../mail/bimi";
 
 const uuid = z.string().uuid();
 
@@ -102,6 +103,7 @@ export async function setDisclaimer(ctx: AdminCtx, domainId: string, raw: unknow
 
 export function registerDomainRoutingRoutes(route: RouteRegistrar) {
   route("PUT", "admin/domains/:id/disclaimer", async ({ user, params, body }) => setDisclaimer(await adminContext(user.userId), uuid.parse(params.id!), (body as { disclaimer?: unknown } | null)?.disclaimer ?? null));
+  route("PUT", "admin/domains/:id/bimi", async ({ user, params, body }) => setDomainBimi(await adminContext(user.userId), uuid.parse(params.id!), body));
   route("GET", "admin/domains/catch-all-targets", async ({ user }) => catchAllTargets(await adminContext(user.userId)));
   route("PUT", "admin/domains/:id/alias", async ({ user, params, body }) => {
     const { targetId } = z.object({ targetId: uuid.nullable() }).parse(body);
