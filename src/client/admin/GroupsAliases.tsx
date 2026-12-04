@@ -317,13 +317,17 @@ function AddMembersModal({ people, existing, onClose, onAdd }: { people: AliasUs
 function GroupExtras({ groupId }: { groupId: string }) {
   const toast = useToast();
   const [x, setX] = useState<{ moderated: boolean; external: string[]; groups: { id: string; name: string; address: string }[] } | null>(null);
-  const [all, setAll] = useState<{ id: string; name: string; address: string; archive?: boolean; archived?: number }[]>([]);
+  const [all, setAll] = useState<{ id: string; name: string; address: string; archive?: boolean; archived?: number; calendarAccess?: "view" | "edit" | null }[]>([]);
   const [email, setEmail] = useState("");
   const [pick, setPick] = useState("");
   const load = () => api<NonNullable<typeof x>>(`admin/groups/${groupId}/extras`).then(setX, (e) => toast({ text: errText(e) }));
   const loadAll = () => api<typeof all>("admin/groups").then(setAll).catch(() => undefined);
   useEffect(() => { void load(); void loadAll(); }, [groupId]); // eslint-disable-line react-hooks/exhaustive-deps
   const me = all.find((c) => c.id === groupId);
+  const setCalendar = async (access: "off" | "view" | "edit") => {
+    if (access === "off" && !confirm("Turn the group calendar off? Members stop seeing it; its events are kept and come back if you turn it on again.")) return;
+    try { await api(`admin/groups/${groupId}/calendar`, { method: "PUT", body: { access } }); toast({ text: access === "off" ? "Group calendar turned off" : "Group calendar saved" }); await loadAll(); } catch (e) { toast({ text: errText(e) }); }
+  };
   const setArchive = async (enabled: boolean) => {
     if (!enabled && !confirm("Stop keeping the archive? Members lose access to it; the mail already kept isn't deleted, and turning the archive on again brings it back.")) return;
     try { await api(`admin/groups/${groupId}/archive`, { method: "PUT", body: { enabled } }); toast({ text: enabled ? "The group now keeps an archive" : "Archive turned off" }); await loadAll(); } catch (e) { toast({ text: errText(e) }); }
@@ -336,6 +340,11 @@ function GroupExtras({ groupId }: { groupId: string }) {
         Moderated: mail from anyone but a moderator waits for approval (moderators approve it in Settings → Group moderation)</label>
       {me && <label className="row"><input type="checkbox" checked={Boolean(me.archive)} onChange={(e) => void setArchive(e.target.checked)} />
         Keep an archive: every message sent to the group is kept, and members (also those who join later) can read it in Mail under Mailboxes{me.archive ? ` · ${me.archived ?? 0} messages kept` : ""}</label>}
+      {me && <label className="row" style={{ alignItems: "center", flexWrap: "wrap" }}>Group calendar
+        <select className="input" style={{ width: "auto" }} value={me.calendarAccess ?? "off"} onChange={(e) => void setCalendar(e.target.value as "off" | "view" | "edit")}>
+          <option value="off">Off</option><option value="edit">Members add and change events</option><option value="view">Members view; moderators change events</option>
+        </select>
+        <span className="muted" style={{ fontSize: 11.5 }}>Shown in every member&apos;s Calendar (also members of groups inside this one).</span></label>}
       <h4 style={{ margin: "12px 0 4px" }}>Members outside the organization</h4>
       {x.external.length === 0 && <div className="muted">None.</div>}
       {x.external.map((e) => <div key={e} className="row" style={{ justifyContent: "space-between" }}><span>{e}</span><button className="btn btn-ghost" onClick={() => void patch({ removeExternal: [e] }, "Removed")}>Remove</button></div>)}

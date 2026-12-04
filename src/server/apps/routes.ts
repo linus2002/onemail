@@ -19,6 +19,8 @@ import { scheduleTaskReminder, scheduleNoteReminder } from "./task-service";
 import { createEvent, deleteEvent, getInvitation, rsvp, updateEvent, detachOccurrence, proposeTime, acceptProposal, declineProposal } from "./calendar-service";
 import { messageToNote, messageToTask } from "./mail-to-app";
 import { parseBookmarkHtml, segment, toBookmarkHtml } from "./bookmark-html";
+import { bookmarkInput, registerBookmarkSharingRoutes, renameShares } from "./bookmark-sharing";
+import { createFeed, feedResponse, removeFeed } from "./calendar-feed";
 import { calendarSharesOf, freeBusy, setSharedVisible, shareCalendar, sharedWithMe, unshareCalendar } from "./calendar-sharing";
 import { noteFor, noteShares, notesSharedWith, shareNote, unshareNote } from "./note-sharing";
 import { MAX_APP_FILE_BYTES, addFile, deleteFile, deleteFilesOf, downloadFile, listFiles, type FileOwner } from "./app-files";
@@ -141,8 +143,9 @@ export function registerAppRoutes(route: RouteRegistrar) {
 
   // ---------------- calendar
   route("GET", "calendars", async ({ user }) => [
-    ...(await ensureDefaultCalendar(user.userId)).map((c) => ({ ...c, access: "owner" })),
-    ...(await sharedWithMe(user.userId)).map((s) => ({ ...s.calendar, visible: s.visible, isDefault: false, access: s.permission, owner: { name: s.ownerName, email: s.ownerEmail } })),
+    // The feed token's hash never leaves the server; only whether a link exists and what it shows.
+    ...(await ensureDefaultCalendar(user.userId)).map(({ feedTokenHash, ...c }) => ({ ...c, access: "owner", feed: feedTokenHash ? { detail: c.feedDetail ?? "full" } : null })),
+    ...(await sharedWithMe(user.userId)).map(({ calendar: { feedTokenHash: _f, feedDetail: _d, ...calendar }, ...s }) => ({ ...calendar, visible: s.visible, isDefault: false, access: s.permission, owner: { name: s.ownerName, email: s.ownerEmail }, group: "group" in s })),
   ]);
   route("GET", "calendars/:id/shares", async ({ user, params }) => calendarSharesOf(user.userId, uuid.parse(params.id)));
   route("POST", "calendars/:id/shares", async ({ user, params, body }) => shareCalendar(user.userId, uuid.parse(params.id), body));
@@ -229,6 +232,9 @@ export function registerAppRoutes(route: RouteRegistrar) {
     await db().update(schema.notifications).set({ readAt: new Date() }).where(and(eq(schema.notifications.userId, user.userId), isNull(schema.notifications.readAt)));
     return { ok: true };
   });
+  route("POST", "calendars/:id/feed", async ({ user, params, body }) => createFeed(user.userId, uuid.parse(params.id), z.object({ detail: z.enum(["full", "busy"]).default("full") }).parse(body ?? {}).detail));
+  route("DELETE", "calendars/:id/feed", async ({ user, params }) => removeFeed(user.userId, uuid.parse(params.id)));
+  route("GET", "calendar-feed/:file", async ({ params }) => feedResponse(params.file ?? ""), { public: true, raw: true });
   route("GET", "calendars/:id/export", async ({ user, params }) => {
     const c = await ownCalendar(user.userId, uuid.parse(params.id));
     const rows = await db().select().from(schema.events).where(eq(schema.events.calendarId, c.id));
@@ -362,8 +368,8 @@ export function registerAppRoutes(route: RouteRegistrar) {
   });
 
   // ---------------- files on notes and tasks
-  const fileKind = (k: string | undefined) => (k === "notes" ? "note" : "task") as FileOwner;
-  for (const k of ["notes", "tasks"] as const) {
+  const fileKind = (k: string | undefined) => (k === "notes" ? "note" : k === "streams/posts" ? "post" : "task") as FileOwner;
+  for (const k of ["notes", "tasks", "streams/posts"] as const) {
     route("GET", `${k}/:id/files`, ({ user, params }) => listFiles(user.userId, fileKind(k), uuid.parse(params.id)));
     route("POST", `${k}/:id/files`, async ({ user, params, req }) => {
       const file = (await req.formData()).get("file");
@@ -507,15 +513,8 @@ export function registerAppRoutes(route: RouteRegistrar) {
   });
 
   // ---------------- Bookmarks
-  const bookmarkSchema = z.object({
-    url: z.string().trim().max(2000).url().refine((u) => /^https?:\/\//i.test(u), "Only http and https links are allowed"),
-    title: z.string().trim().max(500).default(""),
-    description: z.string().max(5000).default(""),
-    // Nested collections are paths: "Work/Clients".
-    collection: z.string().trim().max(200).default("Unsorted").transform((c) => c.split("/").map(segment).filter(Boolean).slice(0, 6).join("/") || "Unsorted"),
-    tags: z.array(z.string().trim().min(1).max(40)).max(30).default([]),
-    favorite: z.boolean().default(false),
-  }).transform((b) => ({ ...b, title: b.title || new URL(b.url).hostname }));
+  const bookmarkSchema = bookmarkInput;
+  registerBookmarkSharingRoutes(route);
   route("GET", "bookmarks", async ({ user, query }) => {
     const q = query.get("q")?.trim();
     return db().select().from(schema.bookmarks).where(and(eq(schema.bookmarks.userId, user.userId),
@@ -545,6 +544,7 @@ export function registerAppRoutes(route: RouteRegistrar) {
     const esc = from.replace(/[\\%_]/g, (c) => "\\" + c);
     await db().update(schema.bookmarks).set({ collection: sql`${to} || substr(${schema.bookmarks.collection}, ${from.length + 1})` })
       .where(and(eq(schema.bookmarks.userId, user.userId), or(eq(schema.bookmarks.collection, from), sql`${schema.bookmarks.collection} like ${esc + "/%"}`)));
+    await renameShares(user.userId, from, to);
     return { ok: true };
   });
   route("GET", "bookmarks/export", async ({ user }) => {

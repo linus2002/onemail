@@ -195,9 +195,9 @@ function TaskDetail({ task, subs, lists, onPatch, onAddSub, onToggle, onDelete, 
             <span className={s.status === "completed" ? "done" : undefined}>{s.title}</span>
           </div>
         ))}
-        <form className="row" onSubmit={(e) => { e.preventDefault(); void onAddSub(sub); setSub(""); }}>
+        {!ro ? <form className="row" onSubmit={(e) => { e.preventDefault(); void onAddSub(sub); setSub(""); }}>
           <input className="input" placeholder="Add a subtask" value={sub} onChange={(e) => setSub(e.target.value)} />
-        </form>
+        </form> : subs.length === 0 && <div className="muted" style={{ fontSize: 11.5 }}>None.</div>}
       </div>
       <div className="muted" style={{ fontSize: 11 }}>Created {fmtDate(task.createdAt)}{task.completedAt && ` · completed ${fmtDate(task.completedAt)}`}</div>
       {!ro && <button className="btn btn-danger" style={{ justifySelf: "start" }} onClick={() => { if (confirm("Delete this task and its subtasks?")) onDelete(); }}><Trash2 size={17} strokeWidth={1.6} />Delete task</button>}

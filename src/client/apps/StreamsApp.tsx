@@ -1,6 +1,6 @@
 "use client";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Heart, Mail, MessageCircle, MoreHorizontal, Pin, Plus, Send, Settings2, UserPlus, Users, X } from "lucide-react";
+import { Heart, Mail, MessageCircle, MoreHorizontal, Paperclip, Pin, Plus, Send, Settings2, UserPlus, Users, X } from "lucide-react";
 import { api, ApiError } from "../api";
 import { Modal, useMenu, useToast } from "../mail/ui";
 import { dayKey, fmt as fmtDate } from "../time";
@@ -12,7 +12,11 @@ interface Post {
   id: string; groupId: string; text: string; html: string; pinned: boolean; createdAt: string; editedAt: string | null; authorName: string | null; authorEmail: string | null;
   groupName: string; groupColor: string; canModerate: boolean; mine: boolean; likes: string[]; likedByMe: boolean; comments: Comment[];
   sharedEmail: { subject: string; from: string; date: string; html: string; snippet: string } | null;
+  files?: PostFile[];
 }
+interface PostFile { id: string; filename: string; contentType: string; sizeBytes: number; scanStatus?: string }
+const MAX_FILE = 25 * 1024 * 1024;
+const fileSize = (n: number) => (n < 1024 ? `${n} B` : n < 1048576 ? `${Math.round(n / 1024)} KB` : `${(n / 1048576).toFixed(1)} MB`);
 const I = { size: 18, strokeWidth: 1.6 } as const;
 const initials = (n: string | null) => (n ?? "?").split(/\s+/).map((w) => w[0]).join("").slice(0, 2).toUpperCase();
 const ago = (iso: string) => {
@@ -96,6 +100,7 @@ export function StreamsApp({ tick, focusGroupId }: { tick: number; focusGroupId:
   const [posts, setPosts] = useState<Post[]>([]);
   const [nextBefore, setNextBefore] = useState<string | null>(null);
   const [draft, setDraft] = useState("");
+  const [pending, setPending] = useState<File[]>([]);
   const [mentions, setMentions] = useState<string[]>([]);
   const [postGroup, setPostGroup] = useState<string>("");
   const [creating, setCreating] = useState(false);
@@ -129,13 +134,27 @@ export function StreamsApp({ tick, focusGroupId }: { tick: number; focusGroupId:
   useEffect(() => { if (!postGroup && groups[0]) setPostGroup(groups[0].id); }, [groups, postGroup]);
 
   async function publishPost() {
-    if (!draft.trim() || !target) return;
+    if ((!draft.trim() && !pending.length) || !target) return;
     try {
-      await api("streams/posts", { body: { groupId: target, text: draft, mentions } });
-      setDraft(""); setMentions([]);
+      const post = await api<{ id: string }>("streams/posts", { body: { groupId: target, text: draft, mentions, withFiles: pending.length > 0 } });
+      const failed: string[] = [];
+      for (const f of pending) {
+        const form = new FormData(); form.append("file", f);
+        await api(`streams/posts/${post.id}/files`, { form }).catch((e: unknown) => { failed.push(`${f.name}: ${e instanceof ApiError ? e.message : String(e)}`); });
+      }
+      if (failed.length) toast({ text: `Not attached: ${failed.join("; ")}` });
+      // Nothing to show: no text and no file made it.
+      if (!draft.trim() && failed.length === pending.length) await api(`streams/posts/${post.id}`, { method: "DELETE" }).catch(() => undefined);
+      setDraft(""); setMentions([]); setPending([]);
       await loadFeed(false);
     } catch (e) { toast({ text: e instanceof ApiError ? e.message : String(e) }); }
   }
+  const pickFiles = (list: FileList | null) => {
+    const files = [...(list ?? [])];
+    const big = files.filter((f) => f.size > MAX_FILE);
+    if (big.length) toast({ text: `Files are limited to 25 MB: ${big.map((f) => f.name).join(", ")}` });
+    setPending((p) => [...p, ...files.filter((f) => f.size <= MAX_FILE)].slice(0, 20));
+  };
 
   return (
     <div className="app-layout">
@@ -183,9 +202,13 @@ export function StreamsApp({ tick, focusGroupId }: { tick: number; focusGroupId:
                   </select>
                 )}
                 <MentionInput value={draft} onChange={setDraft} members={members} onMentions={setMentions} placeholder="Share an update with your team — type @ to mention someone" onSubmit={() => void publishPost()} />
+                {pending.length > 0 && <div className="row" style={{ flexWrap: "wrap", gap: 6 }}>{pending.map((f, i) => (
+                  <span key={`${f.name}-${i}`} className="tag-pill">{f.name} · {fileSize(f.size)} <button className="icon-btn sm" title="Remove" onClick={() => setPending((p) => p.filter((_, k) => k !== i))}><X size={12} /></button></span>
+                ))}</div>}
                 <div className="row" style={{ justifyContent: "space-between" }}>
-                  <span className="muted" style={{ fontSize: 11 }}>Ctrl+Enter to post</span>
-                  <button className="btn btn-primary" disabled={!draft.trim()} onClick={() => void publishPost()}><Send size={16} strokeWidth={1.6} />Post</button>
+                  <label className="icon-btn sm" title="Attach files (up to 25 MB each)"><Paperclip size={16} strokeWidth={1.6} /><input type="file" multiple hidden onChange={(e) => { pickFiles(e.target.files); e.target.value = ""; }} /></label>
+                  <span className="muted" style={{ fontSize: 11 }} title={"**bold**  *italic*  ~~strike~~  `code`\n- list   1. numbered   > quote   # heading\n``` code block ```\n[text](https://link)"}>Ctrl+Enter to post · **bold**, *italic*, `code`, - lists, &gt; quotes</span>
+                  <button className="btn btn-primary" disabled={!draft.trim() && !pending.length} onClick={() => void publishPost()}><Send size={16} strokeWidth={1.6} />Post</button>
                 </div>
               </div>
             )}
@@ -232,6 +255,15 @@ function PostCard({ post, showGroup, members, onChanged, onEdit, openMenu }: {
       </div>
       {post.text && <div className="post-body" dangerouslySetInnerHTML={{ __html: post.html }} />}
       {post.sharedEmail && <SharedEmailCard email={post.sharedEmail} />}
+      {(post.files ?? []).length > 0 && <div className="post-files">{post.files!.map((f) => {
+        const href = `/api/streams/posts/${post.id}/files/${f.id}`;
+        const image = /^image\/(png|jpe?g|gif|webp)$/i.test(f.contentType) && f.scanStatus !== "infected";
+        return f.scanStatus === "infected"
+          ? <span key={f.id} className="tag-pill" title="A virus was found in this file">{f.filename} · virus detected</span>
+          : image
+            ? <a key={f.id} href={href} target="_blank" rel="noopener noreferrer" title={f.filename}><img src={href} alt={f.filename} className="post-image" /></a>
+            : <a key={f.id} className="tag-pill" href={`${href}?download=1`} title="Download"><Paperclip size={12} strokeWidth={1.6} /> {f.filename} · {fileSize(f.sizeBytes)}</a>;
+      })}</div>}
       <div className="row post-actions">
         <button className={`btn btn-ghost${post.likedByMe ? " liked" : ""}`} title={post.likes.join(", ") || "Like"} onClick={() => void api(`streams/posts/${post.id}/like`, { method: "POST" }).then(onChanged)}>
           <Heart size={17} strokeWidth={1.6} fill={post.likedByMe ? "currentColor" : "none"} />{post.likes.length || ""} Like

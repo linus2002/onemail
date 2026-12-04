@@ -10,6 +10,7 @@ import { z } from "zod";
 import { getDb, schema } from "../db";
 import { AppError, notFound } from "../platform/errors";
 import { expand, parseRRule } from "./recurrence";
+import { groupCalendarLevel, groupCalendarsFor, setGroupCalendarHidden } from "./group-calendar";
 
 export type CalendarLevel = "owner" | "edit" | "view" | "free_busy";
 const S = schema.calendarShares;
@@ -19,6 +20,11 @@ export async function calendarAccess(userId: string, calendarId: string): Promis
   const db = getDb();
   const calendar = await db.query.calendars.findFirst({ where: eq(schema.calendars.id, calendarId) });
   if (!calendar) throw notFound("Calendar");
+  if (calendar.groupId) {
+    const level = await groupCalendarLevel(userId, calendar.id);
+    if (!level) throw notFound("Calendar");
+    return { calendar, level };
+  }
   if (calendar.userId === userId) return { calendar, level: "owner" };
   const share = await db.query.calendarShares.findFirst({ where: and(eq(S.calendarId, calendarId), eq(S.userId, userId)) });
   if (!share) throw notFound("Calendar");
@@ -66,14 +72,17 @@ export async function calendarSharesOf(ownerId: string, calendarId: string) {
     .from(S).innerJoin(schema.users, eq(schema.users.id, S.userId)).where(eq(S.calendarId, calendarId));
 }
 
-/** Calendars others shared with me, for the calendar list. */
+/** Calendars others shared with me, and my groups' calendars, for the calendar list. */
 export async function sharedWithMe(userId: string) {
-  return getDb().select({ calendar: schema.calendars, permission: S.permission, visible: S.visible, ownerName: schema.users.displayName, ownerEmail: schema.users.email })
+  const shared = await getDb().select({ calendar: schema.calendars, permission: S.permission, visible: S.visible, ownerName: schema.users.displayName, ownerEmail: schema.users.email })
     .from(S).innerJoin(schema.calendars, eq(schema.calendars.id, S.calendarId)).innerJoin(schema.users, eq(schema.users.id, schema.calendars.userId))
     .where(eq(S.userId, userId));
+  return [...shared, ...(await groupCalendarsFor(userId)).map((g) => ({ ...g, group: true }))];
 }
 
 export async function setSharedVisible(userId: string, calendarId: string, visible: boolean) {
+  const cal = await getDb().query.calendars.findFirst({ where: eq(schema.calendars.id, calendarId), columns: { groupId: true } });
+  if (cal?.groupId) return setGroupCalendarHidden(userId, calendarId, !visible);
   const res = await getDb().update(S).set({ visible }).where(and(eq(S.calendarId, calendarId), eq(S.userId, userId))).returning();
   if (!res.length) throw notFound("Calendar");
   return { ok: true };

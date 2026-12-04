@@ -22,7 +22,7 @@ import type { AdminCtx } from "../admin/admin";
 export const archiveAddress = (groupId: string) => `archive+${groupId}@groups.invalid`;
 
 /** Groups the person belongs to through their own mailbox, directly or via nested groups. */
-const memberGroupsSql = (userId: string) => sql`
+export const memberGroupsSql = (userId: string) => sql`
   with recursive mine(group_id) as (
     select gm.group_id from mail_group_members gm
       join mailbox_access ma on ma.mailbox_id = gm.mailbox_id and ma.permission = 'owner'

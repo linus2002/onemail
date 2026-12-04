@@ -177,7 +177,7 @@ export const reminderJob: JobHandler = async (p) => {
   const occurrence = new Date(String(p.occurrence));
   if (e.exdates.includes(occurrence.toISOString())) { await scheduleReminder(e, occurrence); return; }
   const cal = await db.query.calendars.findFirst({ where: eq(schema.calendars.id, e.calendarId) });
-  if (!cal) return;
+  if (!cal?.userId) return; // gone, or a group calendar (reminders are personal)
   const end = new Date(occurrence.getTime() + (e.endsAt.getTime() - e.startsAt.getTime()));
   const when = fmtWhen(occurrence, end, e.allDay, e.timezone);
   await db.insert(schema.notifications).values({ userId: cal.userId, kind: "calendar.reminder", title: `Reminder: ${e.title}`, body: `${when}${e.location ? ` · ${e.location}` : ""}`, link: `calendar:${e.id}` });
@@ -206,7 +206,7 @@ export const inviteJob: JobHandler = async (p) => {
   if (p.eventId) {
     event = await db.query.events.findFirst({ where: eq(schema.events.id, String(p.eventId)) });
     if (!event) return;
-    ownerId = (await db.query.calendars.findFirst({ where: eq(schema.calendars.id, event.calendarId) }))?.userId;
+    ownerId = (await db.query.calendars.findFirst({ where: eq(schema.calendars.id, event.calendarId) }))?.userId ?? undefined;
   } else if (p.snapshot) {
     const s = p.snapshot as Record<string, unknown>;
     event = { ...(s as unknown as EventRow), startsAt: new Date(String(s.startsAt)), endsAt: new Date(String(s.endsAt)), createdAt: new Date(String(s.createdAt)), updatedAt: new Date(String(s.updatedAt)) };

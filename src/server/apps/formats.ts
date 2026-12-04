@@ -31,6 +31,10 @@ export interface IcsEvent {
   uid: string; title: string; description: string; location: string; startsAt: Date; endsAt: Date; allDay: boolean; rrule: string | null;
   /** iTIP for one occurrence of a repeating event (e.g. cancelling a single date). */
   recurrenceId?: Date | null;
+  /** Cancelled dates of a repeating event (ISO times). */
+  exdates?: string[];
+  /** "free" events don't block time in other calendar apps (TRANSP:TRANSPARENT). */
+  showAs?: string;
 }
 
 export function toIcs(events: IcsEvent[], calName = "Relaymail"): string {
@@ -43,6 +47,8 @@ export function toIcs(events: IcsEvent[], calName = "Relaymail"): string {
     if (e.description) lines.push(`DESCRIPTION:${esc(e.description)}`);
     if (e.location) lines.push(`LOCATION:${esc(e.location)}`);
     if (e.rrule) lines.push(`RRULE:${e.rrule}`);
+    if (e.rrule) for (const x of e.exdates ?? []) { const d = new Date(x); if (!Number.isNaN(d.getTime())) lines.push(e.allDay ? `EXDATE;VALUE=DATE:${formatIcsDate(d, true)}` : `EXDATE:${formatIcsDate(d)}`); }
+    if (e.showAs === "free") lines.push("TRANSP:TRANSPARENT");
     lines.push("END:VEVENT");
   }
   lines.push("END:VCALENDAR");

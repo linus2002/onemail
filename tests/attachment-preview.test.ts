@@ -22,12 +22,17 @@ describe("which attachments can be previewed", () => {
     expect(previewOf("application/vnd.api+json", "x")?.kind).toBe("text");
     expect(previewOf("message/rfc822", "Fwd.eml")?.kind).toBe("text");
     expect(previewOf("", "notes.txt")?.kind).toBe("text");
-    // A specific type wins over the extension; SVG and executables never preview.
+    // A specific type wins over the extension; executables never preview.
     expect(previewOf("application/zip", "photo.png")).toBeNull();
-    expect(previewOf("image/svg+xml", "logo.svg")).toBeNull();
-    expect(previewOf("application/octet-stream", "logo.svg")).toBeNull();
     expect(previewOf("application/octet-stream", "setup.exe")).toBeNull();
-    expect(previewOf("application/vnd.openxmlformats-officedocument.wordprocessingml.document", "a.docx")).toBeNull();
+    // SVG as an image (an <img> never runs its script); Office files as documents.
+    expect(previewOf("image/svg+xml", "logo.svg")).toEqual({ kind: "image", mime: "image/svg+xml" });
+    expect(previewOf("application/octet-stream", "logo.svg")).toEqual({ kind: "image", mime: "image/svg+xml" });
+    expect(previewOf("application/vnd.openxmlformats-officedocument.wordprocessingml.document", "a.docx")?.kind).toBe("document");
+    expect(previewOf("application/vnd.ms-excel.sheet.macroEnabled.12", "a.xlsm")?.kind).toBe("document");
+    expect(previewOf("application/zip", "Deck.pptx")?.kind).toBe("document");
+    expect(previewOf("application/octet-stream", "minutes.odt")?.kind).toBe("document");
+    expect(previewOf("application/msword", "old.doc")).toBeNull(); // old binary formats aren't read
   });
 
   it("decodes text of unknown encoding", () => {

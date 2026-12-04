@@ -4,6 +4,8 @@
  * (non-members get 404 so groups cannot be probed). Shared emails are stored
  * as sanitized snapshots so the sharer's mailbox stays private.
  */
+import { renderMarkdown } from "./markdown";
+import { deleteFilesOf, filesOfPosts } from "./app-files";
 import { and, desc, eq, inArray, lt, sql } from "drizzle-orm";
 import { z } from "zod";
 import { getDb, schema, type DBOrTx } from "../db";
@@ -43,9 +45,9 @@ async function resolveOrgUsers(orgId: string, emails: string[]) {
   return { found: rows, missing: clean.filter((e) => !rows.some((r) => r.email.toLowerCase() === e)) };
 }
 
-/** Escapes and linkifies text, then highlights @mentions of the given members. */
+/** Renders the Markdown subset (escaped, links only http/https; see markdown.ts), then highlights @mentions of the given members. */
 export function renderPostHtml(text: string, mentioned: { displayName: string }[]): string {
-  let html = textToHtml(text);
+  let html = renderMarkdown(text);
   for (const m of [...mentioned].sort((a, b) => b.displayName.length - a.displayName.length)) {
     const escaped = m.displayName.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
     html = html.split(`@${escaped}`).join(`<span class="mention">@${escaped}</span>`);
@@ -85,7 +87,7 @@ export async function createGroup(userId: string, input: { name: string; descrip
   return { group, missing };
 }
 
-export async function createPost(userId: string, input: { groupId: string; text: string; mentions: string[]; share?: { mailboxId: string; messageId: string } }) {
+export async function createPost(userId: string, input: { groupId: string; text: string; mentions: string[]; share?: { mailboxId: string; messageId: string }; withFiles?: boolean }) {
   await membership(userId, input.groupId);
   let sharedEmail: typeof schema.streamPosts.$inferInsert["sharedEmail"] = null;
   if (input.share) {
@@ -95,7 +97,8 @@ export async function createPost(userId: string, input: { groupId: string; text:
     const html = msg.htmlBody ? sanitizeEmailHtml(msg.htmlBody, { allowRemoteImages: false }).html : textToHtml(msg.textBody ?? "");
     sharedEmail = { subject: msg.subject, from: msg.fromName ? `${msg.fromName} <${msg.fromAddress}>` : msg.fromAddress ?? "", date: (msg.sentAt ?? msg.receivedAt).toISOString(), html: html.slice(0, 500_000), snippet: msg.snippet };
   }
-  if (!input.text.trim() && !sharedEmail) throw new AppError("invalid_input", "Write something to post");
+  // A post may be only files: the client uploads them right after creating it.
+  if (!input.text.trim() && !sharedEmail && !input.withFiles) throw new AppError("invalid_input", "Write something to post");
   const mentioned = await validMentions(input.groupId, input.mentions);
   return getDb().transaction(async (tx) => {
     const [post] = await tx.insert(schema.streamPosts).values({ groupId: input.groupId, authorId: userId, text: input.text, html: renderPostHtml(input.text, mentioned), sharedEmail }).returning();
@@ -139,21 +142,29 @@ export async function feed(userId: string, opts: { groupId?: string; before?: Da
     .orderBy(...(opts.groupId && !opts.before ? [desc(schema.streamPosts.pinned)] : []), desc(schema.streamPosts.createdAt)).limit(limit + 1);
   const page = posts.slice(0, limit);
   const postIds = page.map((p) => p.post.id);
-  const [comments, likes] = postIds.length ? await Promise.all([
+  const [comments, likes, files] = postIds.length ? await Promise.all([
     db.select({ c: schema.streamComments, authorName: schema.users.displayName }).from(schema.streamComments)
       .leftJoin(schema.users, eq(schema.users.id, schema.streamComments.authorId)).where(inArray(schema.streamComments.postId, postIds)).orderBy(schema.streamComments.createdAt),
     db.select({ postId: schema.streamLikes.postId, userId: schema.streamLikes.userId, name: schema.users.displayName }).from(schema.streamLikes)
       .innerJoin(schema.users, eq(schema.users.id, schema.streamLikes.userId)).where(inArray(schema.streamLikes.postId, postIds)),
-  ]) : [[], []];
+    filesOfPosts(postIds),
+  ]) : [[], [], []];
   const roleIn = new Map(myGroups.map((g) => [g.groupId, g.role]));
   return {
     posts: page.map(({ post, ...rest }) => ({
       ...post, ...rest, canModerate: roleIn.get(post.groupId) === "moderator", mine: post.authorId === userId,
       likes: likes.filter((l) => l.postId === post.id).map((l) => l.name), likedByMe: likes.some((l) => l.postId === post.id && l.userId === userId),
+      files: files.filter((f) => f.ownerId === post.id).map(({ ownerId: _o, ...f }) => f),
       comments: comments.filter((c) => c.c.postId === post.id).map((c) => ({ ...c.c, authorName: c.authorName, mine: c.c.authorId === userId })),
     })),
     nextBefore: posts.length > limit ? page[page.length - 1]!.post.createdAt.toISOString() : null,
   };
+}
+
+/** Before a group goes (its posts are deleted with it): the posts' files. */
+async function deleteGroupFiles(groupId: string) {
+  const ids = (await getDb().select({ id: schema.streamPosts.id }).from(schema.streamPosts).where(eq(schema.streamPosts.groupId, groupId))).map((p) => p.id);
+  await deleteFilesOf("post", ids);
 }
 
 // ================================================================ routes
@@ -198,6 +209,7 @@ export function registerStreamRoutes(route: RouteRegistrar) {
   route("DELETE", "streams/groups/:id", async ({ user, params }) => {
     const id = uuid.parse(params.id);
     await requireModerator(user.userId, id);
+    await deleteGroupFiles(id);
     await db().delete(schema.streamGroups).where(eq(schema.streamGroups.id, id));
     return { ok: true };
   });
@@ -222,7 +234,7 @@ export function registerStreamRoutes(route: RouteRegistrar) {
     }
     await db().delete(schema.streamMembers).where(and(eq(schema.streamMembers.groupId, id), eq(schema.streamMembers.userId, target)));
     const remaining = await db().select().from(schema.streamMembers).where(eq(schema.streamMembers.groupId, id));
-    if (!remaining.length) await db().delete(schema.streamGroups).where(eq(schema.streamGroups.id, id));
+    if (!remaining.length) { await deleteGroupFiles(id); await db().delete(schema.streamGroups).where(eq(schema.streamGroups.id, id)); }
     await changed(id);
     return { ok: true };
   });
@@ -246,7 +258,7 @@ export function registerStreamRoutes(route: RouteRegistrar) {
     before: query.get("before") ? z.coerce.date().parse(query.get("before")) : undefined,
   }));
   route("POST", "streams/posts", async ({ user, body }) => {
-    const v = z.object({ groupId: uuid, text: textSchema.default(""), mentions: mentionsSchema, share: z.object({ mailboxId: uuid, messageId: uuid }).optional() }).parse(body);
+    const v = z.object({ groupId: uuid, text: textSchema.default(""), mentions: mentionsSchema, share: z.object({ mailboxId: uuid, messageId: uuid }).optional(), withFiles: z.boolean().default(false) }).parse(body);
     return createPost(user.userId, v);
   });
   route("PATCH", "streams/posts/:id", async ({ user, params, body }) => {
@@ -265,6 +277,7 @@ export function registerStreamRoutes(route: RouteRegistrar) {
     const m = await membership(user.userId, post.groupId);
     if (post.authorId !== user.userId && m.role !== "moderator") throw new AppError("forbidden", "Only the author or a moderator can delete this post");
     await db().delete(schema.streamPosts).where(eq(schema.streamPosts.id, post.id));
+    await deleteFilesOf("post", [post.id]);
     await changed(post.groupId);
     return { ok: true };
   });

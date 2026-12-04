@@ -5,7 +5,7 @@ import { api, ApiError } from "../api";
 import { Modal, useMenu, useToast } from "../mail/ui";
 import { fmt as fmtDate, fromInput, fromWallDate, hourLabel, overrideZone, toInput, toWallDate, weekStart, zone } from "../time";
 
-interface Calendar { id: string; name: string; color: string; isDefault: boolean; visible: boolean; access?: "owner" | "edit" | "view" | "free_busy"; owner?: { name: string; email: string } }
+interface Calendar { id: string; name: string; color: string; isDefault: boolean; visible: boolean; access?: "owner" | "edit" | "view" | "free_busy"; owner?: { name: string; email: string }; group?: boolean; feed?: { detail: "full" | "busy" } | null }
 interface Occ {
   id: string; calendarId: string; title: string; description: string; location: string; startsAt: string; endsAt: string; allDay: boolean;
   rrule: string | null; reminderMinutes: number | null; showAs?: "busy" | "free" | "out_of_office"; attendees: { email: string; name?: string; status: string }[]; organizer?: string | null; occurrence: string; color: string; seriesStartsAt?: string; seriesEndsAt?: string;
@@ -61,6 +61,7 @@ export function CalendarApp() {
   const [events, setEvents] = useState<WOcc[]>([]);
   const [edit, setEditRaw] = useState<Partial<Occ> & { startsAt: string; endsAt: string } | null>(null);
   const [sharing, setSharing] = useState<Calendar | null>(null);
+  const [feedFor, setFeedFor] = useState<Calendar | null>(null);
   const setEdit = (e: (Partial<Occ> & { startsAt: string; endsAt: string }) | null) => {
     if (e?.access === "free_busy") { toast({ text: `Busy ${fmtDate(e.startsAt, "time")}–${fmtDate(e.endsAt, "time")}` }); return; }
     setEditRaw(e);
@@ -126,14 +127,24 @@ export function CalendarApp() {
                 { label: "Import .ics file…", onClick: () => { importTarget.current = c.id; fileRef.current?.click(); } },
                 { label: "Rename…", onClick: async () => { const name = prompt("Calendar name", c.name); if (name) { await api(`calendars/${c.id}`, { method: "PATCH", body: { name } }); await loadCalendars(); } } },
                 { label: "Share…", onClick: () => setSharing(c) },
+                { label: c.feed ? "Subscription link (on)…" : "Subscription link…", onClick: () => setFeedFor(c) },
                 ...(c.isDefault ? [] : [{ label: "Delete calendar", danger: true, onClick: async () => { if (confirm(`Delete "${c.name}" and all its events?`)) { await api(`calendars/${c.id}`, { method: "DELETE" }); await loadCalendars(); } } }]),
               ]); }}><MoreVertical size={17} strokeWidth={1.6} /></button>
             </label>
           ))}
         </div>
-        {calendars.some((c) => c.access && c.access !== "owner") && <div className="section-title">Shared with me</div>}
+        {calendars.some((c) => c.group) && <div className="section-title">Group calendars</div>}
         <div className="cal-list">
-          {calendars.filter((c) => c.access && c.access !== "owner").map((c) => (
+          {calendars.filter((c) => c.group).map((c) => (
+            <label key={c.id} title={`Calendar of the group ${c.owner?.email ?? ""} · ${c.access === "edit" ? "you can add and change events" : "you can view it"}`}>
+              <input type="checkbox" className="check" checked={c.visible} style={{ accentColor: c.color }} onChange={async (e) => { await api(`calendars/${c.id}/shared-visibility`, { method: "PATCH", body: { visible: e.target.checked } }); await loadCalendars(); load(); }} />
+              <span className="grow ellipsis" style={{ flex: 1 }}>{c.name}</span>
+            </label>
+          ))}
+        </div>
+        {calendars.some((c) => c.access && c.access !== "owner" && !c.group) && <div className="section-title">Shared with me</div>}
+        <div className="cal-list">
+          {calendars.filter((c) => c.access && c.access !== "owner" && !c.group).map((c) => (
             <label key={c.id} title={`${c.owner?.name ?? ""} <${c.owner?.email ?? ""}> · ${c.access === "free_busy" ? "busy times only" : c.access === "edit" ? "can edit" : "can view"}`}>
               <input type="checkbox" className="check" checked={c.visible} style={{ accentColor: c.color }} onChange={async (e) => { await api(`calendars/${c.id}/shared-visibility`, { method: "PATCH", body: { visible: e.target.checked } }); await loadCalendars(); }} />
               <span className="grow ellipsis" style={{ flex: 1 }}>{c.owner?.name}: {c.name}</span>
@@ -144,6 +155,7 @@ export function CalendarApp() {
           ))}
         </div>
         {sharing && <ShareCalendar calendar={sharing} onClose={() => setSharing(null)} />}
+        {feedFor && <FeedLink calendar={feedFor} onClose={() => { setFeedFor(null); void loadCalendars(); }} />}
         <input ref={fileRef} type="file" accept=".ics,text/calendar" hidden onChange={(e) => { const f = e.target.files?.[0]; if (f) void onImport(f); e.target.value = ""; }} />
       </aside>
 
@@ -338,9 +350,11 @@ function EventEditor({ calendars, initial, onClose, onSaved }: { calendars: Cale
             <option value="busy">Show as busy</option><option value="free">Show as free</option><option value="out_of_office">Out of office</option>
           </select>
         </div>
-        <select className="input" disabled={viewOnly} value={f.calendarId} onChange={(e) => setF({ ...f, calendarId: e.target.value })}>{(viewOnly ? calendars.filter((c) => c.id === f.calendarId) : writable).map((c) => <option key={c.id} value={c.id}>{c.owner ? `${c.owner.name}: ${c.name}` : c.name}</option>)}</select>
+        <select className="input" disabled={viewOnly} value={f.calendarId} onChange={(e) => setF({ ...f, calendarId: e.target.value })}>{(viewOnly ? calendars.filter((c) => c.id === f.calendarId) : writable).map((c) => <option key={c.id} value={c.id}>{c.group ? `${c.name} (group)` : c.owner ? `${c.owner.name}: ${c.name}` : c.name}</option>)}</select>
         <input className="input" disabled={ro} placeholder="Location" value={f.location} onChange={(e) => setF({ ...f, location: e.target.value })} />
-        {calendars.find((c) => c.id === f.calendarId)?.access === "edit"
+        {calendars.find((c) => c.id === f.calendarId)?.group
+          ? <div className="muted" style={{ fontSize: 11.5 }}>Every member of the group sees this event. Group calendars don&apos;t invite guests or send reminders.</div>
+          : calendars.find((c) => c.id === f.calendarId)?.access === "edit"
           ? <div className="muted" style={{ fontSize: 11.5 }}>Guests can only be invited by the calendar&apos;s owner.</div>
           : <input className="input" disabled={ro} placeholder="Invite guests (email addresses) — they receive an email invitation" value={f.attendees} onChange={(e) => setF({ ...f, attendees: e.target.value })} />}
         {!ro && f.attendees.trim() && <Availability emails={f.attendees.split(/[,;\s]+/).filter(Boolean)} start={f.start} end={f.end} />}
@@ -492,4 +506,36 @@ function Availability({ emails, start, end }: { emails: string[]; start: Date; e
 function zoneList(): string[] {
   try { return (Intl as unknown as { supportedValuesOf: (k: string) => string[] }).supportedValuesOf("timeZone"); }
   catch { return ["UTC", "Europe/London", "Europe/Berlin", "America/New_York", "America/Chicago", "America/Los_Angeles", "Asia/Manila", "Asia/Singapore", "Asia/Tokyo", "Australia/Sydney"]; }
+}
+
+/** A secret .ics address other calendar apps can subscribe to. */
+function FeedLink({ calendar, onClose }: { calendar: Calendar; onClose: () => void }) {
+  const toast = useToast();
+  const [detail, setDetail] = useState<"full" | "busy">(calendar.feed?.detail ?? "full");
+  const [url, setUrl] = useState<string | null>(null);
+  const [on, setOn] = useState(Boolean(calendar.feed));
+  const make = async () => {
+    if (on && !confirm("Make a new link? The current link stops working, and apps subscribed to it need the new one.")) return;
+    try { const r = await api<{ url: string }>(`calendars/${calendar.id}/feed`, { body: { detail } }); setUrl(r.url); setOn(true); } catch (e) { toast({ text: (e as Error).message }); }
+  };
+  const off = async () => {
+    if (!confirm("Turn the link off? Apps subscribed to it stop getting updates.")) return;
+    await api(`calendars/${calendar.id}/feed`, { method: "DELETE" }); setOn(false); setUrl(null); toast({ text: "Subscription link turned off" });
+  };
+  return (
+    <Modal title={`Subscription link: ${calendar.name}`} onClose={onClose}>
+      <div style={{ display: "grid", gap: 10, fontSize: 13 }}>
+        <div className="muted">Add this calendar to Google Calendar, Outlook or Apple Calendar (&quot;Add calendar from URL&quot; / &quot;Subscribe&quot;). They check it for changes every few hours. Anyone with the link can see what it shows, so keep it private.</div>
+        <label className="muted">The link shows<select className="input" value={detail} onChange={(e) => setDetail(e.target.value as "full" | "busy")}><option value="full">All event details</option><option value="busy">Busy times only</option></select></label>
+        {url && <div className="row"><input className="input" readOnly value={url} onFocus={(e) => e.target.select()} style={{ flex: 1 }} /><button className="btn" onClick={() => void navigator.clipboard.writeText(url).then(() => toast({ text: "Link copied" }))}>Copy</button></div>}
+        {url && <div className="muted" style={{ fontSize: 11.5 }}>Copy it now: for safety it isn&apos;t shown again. You can always make a new one.</div>}
+        {on && !url && <div className="muted" style={{ fontSize: 11.5 }}>A link is on ({calendar.feed?.detail === "busy" ? "busy times only" : "all details"}). Make a new one to see a link again; the old one then stops working.</div>}
+        <div className="row">
+          <button className="btn btn-primary" onClick={() => void make()}>{on ? "Make a new link" : "Make a link"}</button>
+          {on && <button className="btn" onClick={() => void off()}>Turn off</button>}
+          <button className="btn btn-ghost" onClick={onClose} style={{ marginLeft: "auto" }}>Done</button>
+        </div>
+      </div>
+    </Modal>
+  );
 }

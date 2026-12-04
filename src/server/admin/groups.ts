@@ -12,6 +12,7 @@ import { adminContext, assertAddressFree, memberOf, type AdminCtx } from "./admi
 import type { RouteRegistrar } from "../api/router";
 import { groupExtras, updateGroupExtras } from "../mail/group-delivery";
 import { closeArchive, setGroupArchive } from "../mail/group-archive";
+import { renameGroupCalendar, setGroupCalendar } from "../apps/group-calendar";
 
 const uuid = z.string().uuid();
 const localPart = z.string().trim().toLowerCase().regex(/^[a-z0-9._+-]{1,64}$/, "Use letters, numbers, dots, dashes or underscores")
@@ -181,6 +182,7 @@ export function registerAliasAndGroupRoutes(route: RouteRegistrar) {
   // Moderation, members outside the organization, groups inside this group.
   route("GET", "admin/groups/:id/extras", async ({ user, params }) => { const ctx = await adminContext(user.userId); await groupDetail(ctx, uuid.parse(params.id)); return groupExtras(params.id!); });
   route("PUT", "admin/groups/:id/archive", async ({ user, params, body }) => setGroupArchive(await adminContext(user.userId), uuid.parse(params.id), z.object({ enabled: z.boolean() }).parse(body).enabled));
+  route("PUT", "admin/groups/:id/calendar", async ({ user, params, body }) => setGroupCalendar(await adminContext(user.userId), uuid.parse(params.id), z.object({ access: z.enum(["off", "view", "edit"]) }).parse(body).access));
   route("PUT", "admin/groups/:id/policies", async ({ user, params, body }) => updateGroupPolicies(await adminContext(user.userId), uuid.parse(params.id), body));
   route("PATCH", "admin/groups/:id/extras", async ({ user, params, body }) => updateGroupExtras(await adminContext(user.userId), uuid.parse(params.id), body));
   route("PATCH", "admin/groups/:id", async ({ user, params, body }) => {
@@ -188,6 +190,7 @@ export function registerAliasAndGroupRoutes(route: RouteRegistrar) {
     const g = await orgGroup(ctx, uuid.parse(params.id));
     const patch = groupPatch.parse(body);
     await db().update(schema.mailGroups).set(patch).where(eq(schema.mailGroups.id, g.id));
+    if (patch.name) await renameGroupCalendar(g.id, patch.name);
     await audit({ orgId: ctx.orgId, actorUserId: ctx.userId, action: "admin.group.update", targetType: "group", targetId: g.id, meta: patch });
     return { ok: true };
   });

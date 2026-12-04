@@ -1,10 +1,11 @@
 /**
  * ToDo: assigning tasks to colleagues and repeating tasks.
- *  - The creator owns the task; an assignee (same organization) sees it in their list and can
- *    change its status. Only the creator edits the rest or deletes it.
+ *  - The creator owns the task; an assignee (same organization) sees it, with its subtasks, in
+ *    their list and can change the status of the task and of each subtask. Only the creator
+ *    edits the rest, adds subtasks or deletes.
  *  - Completing a repeating task creates the next one, due one period later (reminder moved too).
  */
-import { and, eq, isNull, or } from "drizzle-orm";
+import { and, eq, isNull, or, sql } from "drizzle-orm";
 import { getDb, schema } from "../db";
 import { AppError, notFound } from "../platform/errors";
 import { publish } from "../platform/realtime";
@@ -34,9 +35,12 @@ export async function notifyAssignee(t: Task, actorId: string) {
   await publish({ type: "notification", userId: t.assigneeUserId, title });
 }
 
-/** The task with the viewer's role on it: owner (creator) or assignee. */
+/** Subtasks of a task assigned to this person. */
+const subtaskOfAssigned = (userId: string) => sql`${schema.tasks.parentId} in (select p.id from tasks p where p.assignee_user_id = ${userId})`;
+
+/** The task with the viewer's role on it: owner (creator) or assignee (of it, or of the task it belongs to). */
 export async function taskFor(userId: string, id: string): Promise<{ task: Task; role: "owner" | "assignee" }> {
-  const t = await getDb().query.tasks.findFirst({ where: and(eq(schema.tasks.id, id), or(eq(schema.tasks.userId, userId), eq(schema.tasks.assigneeUserId, userId))) });
+  const t = await getDb().query.tasks.findFirst({ where: and(eq(schema.tasks.id, id), or(eq(schema.tasks.userId, userId), eq(schema.tasks.assigneeUserId, userId), subtaskOfAssigned(userId))) });
   if (!t) throw notFound("Task");
   return { task: t, role: t.userId === userId ? "owner" : "assignee" };
 }
@@ -66,7 +70,7 @@ export async function spawnNext(t: Task): Promise<Task | null> {
   return row!;
 }
 
-/** Tasks I created or that are assigned to me. */
+/** Tasks I created, tasks assigned to me, and their subtasks. */
 export function visibleTasks(userId: string) {
-  return or(eq(schema.tasks.userId, userId), and(eq(schema.tasks.assigneeUserId, userId), isNull(schema.tasks.parentId)));
+  return or(eq(schema.tasks.userId, userId), and(eq(schema.tasks.assigneeUserId, userId), isNull(schema.tasks.parentId)), subtaskOfAssigned(userId));
 }

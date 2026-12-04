@@ -1,7 +1,8 @@
 /**
- * Files attached to notes and tasks. Stored like mail attachments (content-addressed blobs,
+ * Files attached to notes, tasks and Streams posts. Stored like mail attachments (content-addressed blobs,
  * virus-scanned on upload). A note's files are its owner's; a task's files can be added and
- * opened by its owner and its assignee. Deleting the note or task deletes its files (the
+ * opened by its owner and its assignee; a post's files are added by its author and opened by the
+ * members of its group. Deleting the note or task deletes its files (the
  * blobs stay as long as anything else references the same content).
  */
 import { and, asc, eq, sql } from "drizzle-orm";
@@ -13,13 +14,20 @@ import { assertDownloadable, scanUpload } from "../security/virus-scan";
 import { taskFor } from "./task-sharing";
 import { noteFor } from "./note-sharing";
 
-export type FileOwner = "note" | "task";
+export type FileOwner = "note" | "task" | "post";
 export const MAX_APP_FILE_BYTES = 25 * 1024 * 1024;
 export const MAX_FILES_PER_ITEM = 20;
 
 /** Throws not-found unless this user may see the note or task (and, to change files, edit it). */
 async function assertAccess(userId: string, kind: FileOwner, ownerId: string, write = false): Promise<void> {
   if (kind === "task") { await taskFor(userId, ownerId); return; }
+  if (kind === "post") {
+    const post = await getDb().query.streamPosts.findFirst({ where: eq(schema.streamPosts.id, ownerId) });
+    const member = post && await getDb().query.streamMembers.findFirst({ where: and(eq(schema.streamMembers.groupId, post.groupId), eq(schema.streamMembers.userId, userId)) });
+    if (!post || !member) throw notFound("Post");
+    if (write && post.authorId !== userId) throw new AppError("forbidden", "Only the post's author can change its files");
+    return;
+  }
   const { role } = await noteFor(userId, ownerId);
   if (write && role === "viewer") throw new AppError("forbidden", "You can view this note but not change it");
 }
@@ -74,7 +82,14 @@ export async function deleteFile(userId: string, kind: FileOwner, ownerId: strin
   await getDb().delete(schema.appFiles).where(eq(schema.appFiles.id, f.id));
 }
 
-/** Called when a note or task is deleted. */
+/** Files of several posts at once (the Streams feed). */
+export async function filesOfPosts(postIds: string[]) {
+  if (!postIds.length) return [];
+  return getDb().select({ ...columns, ownerId: schema.appFiles.ownerId, scanStatus: schema.appFiles.scanStatus }).from(schema.appFiles)
+    .where(and(eq(schema.appFiles.ownerKind, "post"), sql`${schema.appFiles.ownerId} in (${sql.join(postIds.map((id) => sql`${id}`), sql`, `)})`)).orderBy(asc(schema.appFiles.createdAt));
+}
+
+/** Called when a note, task or post is deleted. */
 export async function deleteFilesOf(kind: FileOwner, ownerIds: string[]) {
   for (const id of ownerIds) await getDb().delete(schema.appFiles).where(and(eq(schema.appFiles.ownerKind, kind), eq(schema.appFiles.ownerId, id)));
 }

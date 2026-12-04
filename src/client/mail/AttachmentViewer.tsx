@@ -35,7 +35,7 @@ export function AttachmentViewer({ mailboxId, base, attachments, start, onClose 
     return () => window.removeEventListener("keydown", k);
   }, [onClose, n]);
 
-  const textual = p?.kind === "text" || p?.kind === "html";
+  const textual = p?.kind === "text" || p?.kind === "html" || p?.kind === "document";
   useEffect(() => {
     if (!textual) return;
     let live = true;
@@ -61,7 +61,7 @@ export function AttachmentViewer({ mailboxId, base, attachments, start, onClose 
   else body = (
     <div className="att-viewer-doc">
       {loaded.truncated && <div className="att-viewer-note">Showing the first 1 MB. Download the file to see all of it.</div>}
-      {p.kind === "html"
+      {p.kind === "html" || p.kind === "document"
         // sandbox="": no scripts, forms, popups or same-origin access.
         ? <iframe key={a.id} className="att-viewer-frame att-viewer-html" sandbox="" srcDoc={HTML_CSP + loaded.text} title={a.filename} />
         : <pre className="att-viewer-text">{loaded.text}</pre>}

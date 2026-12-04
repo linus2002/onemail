@@ -536,6 +536,8 @@ export const mailGroups = pgTable("mail_groups", {
    * every message sent to the group, readable by its members. Turned off = mailbox disabled.
    */
   archiveMailboxId: uuid("archive_mailbox_id").references((): AnyPgColumn => mailboxes.id, { onDelete: "set null" }),
+  /** Group calendar (apps/group-calendar.ts): what members may do — view or edit; null = no group calendar shown. Moderators always edit. */
+  calendarAccess: text("calendar_access").$type<"view" | "edit">(),
   createdAt: createdAt(),
 }, (t) => [index("mail_groups_org_idx").on(t.orgId), uniqueIndex("mail_groups_provisioned").on(t.orgId, t.provisionedBy, t.externalId).where(sql`${t.provisionedBy} is not null`)]);
 
@@ -1067,7 +1069,12 @@ export const taskStatus = pgEnum("task_status", ["open", "in_progress", "complet
 
 export const calendars = pgTable("calendars", {
   id: id(),
-  userId: uuid("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+  /** The owner; null for a group calendar (apps/group-calendar.ts), which belongs to groupId instead. */
+  userId: uuid("user_id").references(() => users.id, { onDelete: "cascade" }),
+  groupId: uuid("group_id").unique().references((): AnyPgColumn => mailGroups.id, { onDelete: "cascade" }),
+  /** Subscription link (apps/calendar-feed.ts): SHA-256 of its secret token, and what it shows (full details or busy times). */
+  feedTokenHash: text("feed_token_hash").unique(),
+  feedDetail: text("feed_detail").$type<"full" | "busy">(),
   name: text("name").notNull(),
   color: text("color").notNull().default("#2563eb"),
   isDefault: boolean("is_default").notNull().default(false),
@@ -1085,6 +1092,12 @@ export const calendarShares = pgTable("calendar_shares", {
   visible: boolean("visible").notNull().default(true),
   createdAt: createdAt(),
 }, (t) => [primaryKey({ columns: [t.calendarId, t.userId] }), index("calendar_shares_user_idx").on(t.userId)]);
+
+/** Group calendars someone has hidden from their calendar list. */
+export const groupCalendarHidden = pgTable("group_calendar_hidden", {
+  calendarId: uuid("calendar_id").notNull().references(() => calendars.id, { onDelete: "cascade" }),
+  userId: uuid("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+}, (t) => [primaryKey({ columns: [t.calendarId, t.userId] })]);
 
 export type Attendee = { email: string; name?: string; status: "needs_action" | "accepted" | "declined" | "tentative" };
 
@@ -1186,6 +1199,19 @@ export const bookmarks = pgTable("bookmarks", {
   favorite: boolean("favorite").notNull().default(false),
   createdAt: createdAt(),
 }, (t) => [index("bookmarks_user_idx").on(t.userId, t.collection)]);
+
+/**
+ * A bookmark collection (and the collections inside it) shared with a colleague
+ * (apps/bookmark-sharing.ts): to view, or to add, change and delete its bookmarks.
+ */
+export const bookmarkShares = pgTable("bookmark_shares", {
+  id: id(),
+  ownerId: uuid("owner_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+  collection: text("collection").notNull(),
+  userId: uuid("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+  canEdit: boolean("can_edit").notNull().default(false),
+  createdAt: createdAt(),
+}, (t) => [uniqueIndex("bookmark_shares_unique").on(t.ownerId, t.collection, t.userId), index("bookmark_shares_user_idx").on(t.userId)]);
 
 // ---------------------------------------------------------------- streams (team collaboration)
 export const streamRole = pgEnum("stream_role", ["moderator", "member"]);
