@@ -2,6 +2,7 @@
  * Job handlers executed by services/worker. Each handler is idempotent where
  * possible because the job engine guarantees at-least-once execution.
  */
+import { pruneVanished } from "../access/imap-store";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import MailComposer from "nodemailer/lib/mail-composer";
 import { getDb, schema } from "../db";
@@ -262,6 +263,7 @@ const maintenance: JobHandler = async () => {
   await failStuckImports().catch((e: unknown) => console.error("[maintenance] import cleanup failed", e));
   await backfillDocumentText().catch((e: unknown) => console.error("[maintenance] document text backfill failed", e));
   await cleanupLargeFiles().catch((e: unknown) => console.error("[maintenance] large file cleanup failed", e));
+  await pruneVanished().catch((e: unknown) => console.error("[maintenance] IMAP vanished log prune failed", e));
   return { requeueAt: new Date(Date.now() + 3600_000) };
 };
 

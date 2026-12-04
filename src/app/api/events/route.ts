@@ -8,6 +8,7 @@ import { sessionUser, errorResponse } from "@/server/api/http";
 import { listAccessibleMailboxes } from "@/server/auth/authz";
 import { subscribe, type StampedEvent } from "@/server/platform/realtime";
 import { membership } from "@/server/apps/streams";
+import { watchFolderShares } from "@/server/mail/folder-share-live";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -38,6 +39,9 @@ export async function GET(req: NextRequest) {
         groupCache.set(groupId, { member, at: Date.now() });
         return member;
       };
+      // Folders shared with me: only "this share changed", never the owner's mailbox events themselves.
+      const shares = watchFolderShares(userId, (shareId, modseq) => send(`id: share-${shareId}-${modseq}\nevent: shared.changed\ndata: ${JSON.stringify({ type: "shared.changed", shareId })}\n\n`));
+      await shares.ready.catch(() => undefined);
       const unsub = await subscribe((ev: StampedEvent) => {
         const emit = () => send(`id: ${ev.eventId}\nevent: ${ev.type}\ndata: ${JSON.stringify(ev)}\n\n`);
         if (ev.type === "access.changed") {
@@ -52,9 +56,14 @@ export async function GET(req: NextRequest) {
         }
         const visible = "mailboxId" in ev ? allowed.has(ev.mailboxId) : ev.userId === user.userId;
         if (visible) emit();
+        else if ("mailboxId" in ev) shares.onEvent(ev);
+        // A folder shared with me arrives with a notification; pick the new share up at once.
+        if (visible && ev.type === "notification") void shares.refresh().catch(() => undefined);
       });
       const ping = setInterval(() => send(": ping\n\n"), 25_000);
-      cleanup = () => { clearInterval(ping); unsub(); };
+      // Shares removed or disabled mailboxes are noticed within a minute.
+      const reshares = setInterval(() => void shares.refresh().catch(() => undefined), 60_000);
+      cleanup = () => { clearInterval(ping); clearInterval(reshares); shares.close(); unsub(); };
       req.signal.addEventListener("abort", () => { cleanup(); try { controller.close(); } catch { /* closed */ } });
     },
     cancel() { cleanup(); },

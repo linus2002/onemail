@@ -115,6 +115,10 @@ function Workspace() {
   // Folder sharing: folders others shared with me, the one open, and which of my folders are shared.
   const [sharedWithMe, setSharedWithMe] = useState<SharedFolder[]>([]);
   const [activeShare, setActiveShare] = useState<string | null>(null);
+  // Live updates of shared folders (server sends "shared.changed"), and a search carried into one.
+  const [sharedTick, setSharedTick] = useState(0);
+  const [shareQuery, setShareQuery] = useState("");
+  const [sharedHits, setSharedHits] = useState<{ shareId: string; folderName: string; ownerName: string; items: { id: string }[]; more: boolean }[]>([]);
   const [shareDialog, setShareDialog] = useState<Folder | null>(null);
   const [mySharedIds, setMySharedIds] = useState<Set<string>>(new Set());
   // Account switching: every account signed in on this browser (active one first).
@@ -266,6 +270,15 @@ function Workspace() {
     setActiveTab("search");
   }, [activeQuery]);
   const closeSearch = () => { setTabs((t) => t.filter((x) => x.id !== "search")); setQuery(""); setActiveQuery(""); setActiveTab("mail"); };
+  // The main search also looks in folders shared with me; hits are offered under the results.
+  const hasShares = sharedWithMe.length > 0;
+  useEffect(() => {
+    if (!activeQuery || !hasShares) { setSharedHits([]); return; }
+    let cancelled = false;
+    api<typeof sharedHits>(`shared-folders/search?${new URLSearchParams({ q: activeQuery })}`).then((r) => !cancelled && setSharedHits(r), () => !cancelled && setSharedHits([]));
+    return () => { cancelled = true; };
+  }, [activeQuery, hasShares]);
+  const openShareSearch = (shareId: string, q: string) => { closeSearch(); setShareQuery(q); setActiveShare(shareId); };
 
   const refresh = useCallback(() => {
     void loadFolders();
@@ -311,9 +324,12 @@ function Workspace() {
     }) as EventListener);
     // Shared mailbox access was granted or removed: refresh the mailbox list (the server already re-filtered this stream).
     es.addEventListener("access.changed", (() => reloadMe()) as EventListener);
+    // A folder shared with me changed: refresh its unread count and, if it is open, its list.
+    let sh: ReturnType<typeof setTimeout> | undefined;
+    es.addEventListener("shared.changed", (() => { clearTimeout(sh); sh = setTimeout(() => { void loadSharedWithMe(); setSharedTick((n) => n + 1); }, 300); }) as EventListener);
     es.onopen = () => { schedule(); void loadNotes(); }; // resync after reconnect (events may have been missed)
     return () => { clearTimeout(t); clearTimeout(mt); es.close(); };
-  }, [mailboxId, prefs?.general.desktopNotifications, toast, loadNotes, reloadMe]);
+  }, [mailboxId, prefs?.general.desktopNotifications, toast, loadNotes, reloadMe, loadSharedWithMe]);
 
   const updatePrefs = useCallback(async (patch: Record<string, unknown>) => {
     try { setPrefs(await api<Preferences>("me/preferences", { method: "PATCH", body: patch })); } catch (e) { toast({ text: (e as Error).message }); }
@@ -726,7 +742,7 @@ function Workspace() {
             {notifOpen && (
               <NotificationPanel notes={notes} recent={recent} onReload={() => void loadNotes()}
                 onClose={() => { setNotifOpen(false); setRecent([]); }}
-                onOpenNote={(n) => { if (n.link?.startsWith("calendar:")) setApp("calendar"); else if (n.link?.startsWith("todo:")) setApp("todo"); else if (n.link?.startsWith("notes:")) setApp("notes"); else if (n.link?.startsWith("streams:")) { setStreamFocus(n.link.slice(8)); setApp("streams"); } else if (n.link?.startsWith("folder-share:")) { const id = n.link.slice(13); setApp("mail"); setActiveTab("mail"); void loadSharedWithMe().then(() => setActiveShare(id)); } }}
+                onOpenNote={(n) => { if (n.link?.startsWith("calendar:")) setApp("calendar"); else if (n.link?.startsWith("todo:")) setApp("todo"); else if (n.link?.startsWith("notes:")) setApp("notes"); else if (n.link?.startsWith("streams:")) { setStreamFocus(n.link.slice(8)); setApp("streams"); } else if (n.link?.startsWith("folder-share:")) { const id = n.link.slice(13); setApp("mail"); setActiveTab("mail"); setShareQuery(""); void loadSharedWithMe().then(() => setActiveShare(id)); } }}
                 onOpenMail={(n) => { setApp("mail"); const f = folders.find((x) => x.id === n.folderId); if (f) goView({ kind: "folder", folderId: f.id }); }} />
             )}
           </span>
@@ -799,7 +815,7 @@ function Workspace() {
           {sharedWithMe.length > 0 && <div className="section-title">Shared with me</div>}
           {sharedWithMe.map((s) => (
             <button key={s.id} className={`navitem${activeShare === s.id ? " active" : ""}${s.unread > 0 ? " unread" : ""}`} title={`${s.folderName} · shared by ${s.ownerName} (${s.ownerAddress})`}
-              onClick={() => { setActiveShare(s.id); setActiveTab("mail"); setOpen(null); if (window.innerWidth < 820) setPaneOpen(false); }}>
+              onClick={() => { setShareQuery(""); setActiveShare(s.id); setActiveTab("mail"); setOpen(null); if (window.innerWidth < 820) setPaneOpen(false); }}>
               <span style={{ minWidth: 0, display: "grid" }}>
                 <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{s.folderName}</span>
                 <span className="sub" style={{ fontSize: 11, fontWeight: 400, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{s.ownerName}</span>
@@ -859,7 +875,7 @@ function Workspace() {
 
         {activeTab === "mail" && activeShare && (() => {
           const s = sharedWithMe.find((x) => x.id === activeShare);
-          return s ? <SharedFolderView key={s.id} share={s} prefs={prefs} onChanged={() => void loadSharedWithMe()} onLeave={() => { setActiveShare(null); void loadSharedWithMe(); }} />
+          return s ? <SharedFolderView key={`${s.id}:${shareQuery}`} share={s} prefs={prefs} liveTick={sharedTick} initialQuery={shareQuery} onChanged={() => void loadSharedWithMe()} onLeave={() => { setActiveShare(null); void loadSharedWithMe(); }} />
             : <div className="reader"><EmptyState kind="reader" text="This folder is no longer shared with you." /></div>;
         })()}
         {(activeTab === "search" || (activeTab === "mail" && !activeShare)) && (
@@ -919,6 +935,16 @@ function Workspace() {
                 )}
               </div>
               {searchErrors.length > 0 && <div className="banner error" style={{ margin: "8px 24px" }}>{searchErrors.join("; ")}</div>}
+              {activeQuery && sharedHits.length > 0 && (
+                <div className="banner" style={{ margin: "8px 24px", display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center" }}>
+                  <span className="muted">Also in folders shared with you:</span>
+                  {sharedHits.map((h) => (
+                    <button key={h.shareId} className="btn" onClick={() => openShareSearch(h.shareId, activeQuery)}>
+                      {h.folderName} · {h.ownerName} ({h.items.length}{h.more ? "+" : ""})
+                    </button>
+                  ))}
+                </div>
+              )}
               <LoadingBar active={loading && items.length > 0} />
               <MessageList grouped={sort.startsWith("date")} items={items} loading={loading} hasMore={Boolean(cursor)} loadMore={() => void loadList(true)} selected={selected} openId={open?.id ?? null} tags={tags} prefs={prefs}
                 highlight={activeQuery ? hl : null}

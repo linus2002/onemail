@@ -164,6 +164,23 @@ export async function listSharedMessages(s: SharedFolderContext, query: Record<s
   return { ...res, items: res.items.map((i) => ({ ...i, conversationId: null, threadCount: 1, tagIds: [], assignedUserId: null, handled: false })) };
 }
 
+/**
+ * The main search box also looks in folders shared with this person: the first few hits per folder
+ * (same search syntax, scoped to each shared folder), for a "Also in folders shared with you" strip.
+ */
+export async function searchSharedFolders(userId: string, q: string, perFolder = 5) {
+  const query = q.trim();
+  if (!query) return [];
+  const out: { shareId: string; folderName: string; ownerName: string; items: Awaited<ReturnType<typeof listSharedMessages>>["items"]; more: boolean }[] = [];
+  for (const f of (await foldersSharedWith(userId)).slice(0, 20)) {
+    const s = await requireFolderShare(userId, f.id).catch(() => null);
+    if (!s) continue;
+    const res = await listSharedMessages(s, { q: query, limit: String(perFolder) }).catch(() => null);
+    if (res?.items.length) out.push({ shareId: f.id, folderName: f.folderName, ownerName: f.ownerName, items: res.items, more: Boolean(res.nextCursor) });
+  }
+  return out;
+}
+
 async function messageInFolder(s: SharedFolderContext, messageId: string) {
   const msg = await getDb().query.messages.findFirst({ columns: { id: true, folderId: true, isArchived: true }, where: and(eq(schema.messages.id, messageId), eq(schema.messages.mailboxId, s.mailboxId)) });
   if (!msg || msg.folderId !== s.folderId) throw notFound("Message");

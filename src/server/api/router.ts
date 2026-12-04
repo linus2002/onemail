@@ -408,6 +408,7 @@ route("PATCH", "mailboxes/:mb/folder-shares/:id", async (c) => {
 route("DELETE", "mailboxes/:mb/folder-shares/:id", async (c) => { await folderShares.removeFolderShare(await mb(c, "admin"), c.user.userId, uuid.parse(c.params.id)); return { ok: true }; });
 // Recipient side: everything is resolved from the share id, never from a mailbox id.
 route("GET", "shared-folders", async ({ user }) => folderShares.foldersSharedWith(user.userId));
+route("GET", "shared-folders/search", async ({ user, query }) => folderShares.searchSharedFolders(user.userId, z.string().max(500).parse(query.get("q") ?? "")));
 route("DELETE", "shared-folders/:id", async ({ user, params }) => { await folderShares.leaveFolderShare(user.userId, uuid.parse(params.id)); return { ok: true }; });
 route("GET", "shared-folders/:id/messages", async ({ user, params, query }) => folderShares.listSharedMessages(await folderShares.requireFolderShare(user.userId, uuid.parse(params.id)), Object.fromEntries(query)));
 route("GET", "shared-folders/:id/messages/:msg", async ({ user, params }) => folderShares.getSharedMessage(await folderShares.requireFolderShare(user.userId, uuid.parse(params.id)), uuid.parse(params.msg)));

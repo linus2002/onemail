@@ -102,7 +102,13 @@ export function ShareFolderDialog({ mailboxId, folder, onClose, onChanged }: { m
 const I = { size: 18, strokeWidth: 1.6 } as const;
 const RANK: Record<FolderSharePermission, number> = { read: 0, write: 1, delete: 2 };
 
-export function SharedFolderView({ share, prefs, onLeave, onChanged }: { share: SharedFolder; prefs: Preferences; onLeave: () => void; onChanged: () => void }) {
+export function SharedFolderView({ share, prefs, onLeave, onChanged, liveTick = 0, initialQuery = "" }: {
+  share: SharedFolder; prefs: Preferences; onLeave: () => void; onChanged: () => void;
+  /** Bumped when the server says this person's shared folders changed (live updates). */
+  liveTick?: number;
+  /** A search carried over from the main search box. */
+  initialQuery?: string;
+}) {
   const toast = useToast();
   const menu = useMenu();
   const base = `shared-folders/${share.id}`;
@@ -116,21 +122,30 @@ export function SharedFolderView({ share, prefs, onLeave, onChanged }: { share: 
   const [detail, setDetail] = useState<MessageDetail | null>(null);
   const [error, setError] = useState<string | null>(null);
   const version = useRef(0);
+  const [q, setQ] = useState(initialQuery);
+  const [activeQ, setActiveQ] = useState(initialQuery);
 
   const load = useCallback(async (more = false) => {
     const v = ++version.current;
     setLoading(true);
     try {
-      const qs = new URLSearchParams({ limit: "50", ...(more && cursor ? { cursor } : {}) });
+      const qs = new URLSearchParams({ limit: "50", ...(more && cursor ? { cursor } : {}), ...(activeQ ? { q: activeQ } : {}) });
       const r = await api<{ items: ListItem[]; nextCursor: string | null }>(`${base}/messages?${qs}`);
       if (v !== version.current) return;
       setItems((list) => (more ? [...list, ...r.items] : r.items));
       setCursor(r.nextCursor);
       setError(null);
     } catch (e) { if (v === version.current) setError(errText(e)); } finally { if (v === version.current) setLoading(false); }
-  }, [base, cursor]);
+  }, [base, cursor, activeQ]);
 
-  useEffect(() => { setItems([]); setCursor(null); setSelected(new Set()); setOpenId(null); setDetail(null); void load(); }, [share.id]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { setItems([]); setCursor(null); setSelected(new Set()); setOpenId(null); setDetail(null); void load(); }, [share.id, activeQ]); // eslint-disable-line react-hooks/exhaustive-deps
+  // Live update: reload the first page (selection and the open message stay).
+  const firstTick = useRef(liveTick);
+  useEffect(() => {
+    if (liveTick === firstTick.current) return;
+    void load();
+    if (openId) api<MessageDetail>(`${base}/messages/${openId}`).then(setDetail, () => setOpenId(null));
+  }, [liveTick]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     if (!openId) { setDetail(null); return; }
@@ -175,6 +190,10 @@ export function SharedFolderView({ share, prefs, onLeave, onChanged }: { share: 
         <div className="list-head">
           <div className="title" title={share.ownerAddress}>{share.folderName} <span className="muted" style={{ fontSize: 12, fontWeight: 400 }}>· {share.ownerName}</span></div>
           <div className="tools">
+            <form role="search" onSubmit={(e) => { e.preventDefault(); setActiveQ(q.trim()); }} style={{ display: "flex", alignItems: "center", gap: 4 }}>
+              <input className="input" style={{ width: 180, height: 30 }} placeholder={`Search ${share.folderName}`} aria-label={`Search ${share.folderName}`} value={q} onChange={(e) => setQ(e.target.value)} />
+              {activeQ && <button type="button" className="icon-btn sm" title="Clear search" onClick={() => { setQ(""); setActiveQ(""); }}><X size={15} /></button>}
+            </form>
             <button className="icon-btn" title="Refresh" onClick={() => void load()}><RefreshCw {...I} /></button>
             <button className="icon-btn" title="Remove from my list" onClick={() => { if (confirm(`Remove “${share.folderName}” from your list? ${share.ownerName} can share it with you again.`)) void api(base, { method: "DELETE" }).then(onLeave, (e) => toast({ text: errText(e) })); }}><X {...I} /></button>
           </div>
@@ -192,7 +211,7 @@ export function SharedFolderView({ share, prefs, onLeave, onChanged }: { share: 
         </div>
         {error && <div className="banner error" style={{ margin: "8px 24px" }}>{error}</div>}
         <MessageList items={items} loading={loading} hasMore={Boolean(cursor)} loadMore={() => void load(true)} selected={selected} openId={openId} tags={[]} prefs={prefs}
-          emptyText={`No messages in ${share.folderName}.`}
+          emptyText={activeQ ? `Nothing in ${share.folderName} matches “${activeQ}”.` : `No messages in ${share.folderName}.`}
           onSelect={(s) => setSelected(s)} onOpen={(item) => setOpenId(item.id)} onContextMenu={rowMenu}
           onToggleFlag={(item, e) => { if (!canWrite) { toast({ text: "You can read this folder but not flag messages in it" }); return; } if (item.flag === "none") menu.open(e, flagItems([item.id])); else void act([item.id], { op: "flag", flag: "none" }, ""); }}
           onQuickAction={(item, op) => { if (op === "trash" && canDelete) void act([item.id], { op: "trash" }, `Moved to ${share.ownerName}'s Trash`); else toast({ text: op === "trash" ? "You can't delete messages in this folder" : "Archiving isn't available in a shared folder" }); }} />

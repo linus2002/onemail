@@ -8,7 +8,8 @@
  * the same steps as mail written on the web: mail policy limits, a Sent copy
  * (an app's later IMAP APPEND of the same message is recognised as a
  * duplicate), local delivery, queued remote delivery with retries and
- * bounces, reports counters and recipient suggestions.
+ * bounces, reports counters and recipient suggestions. The From domain's
+ * disclaimer is added to the text and HTML body (not to signed or encrypted mail).
  */
 import { simpleParser } from "mailparser";
 import { SMTPServer, type SMTPServerOptions } from "smtp-server";
@@ -21,7 +22,8 @@ import { enqueue } from "../platform/jobs";
 import { publish } from "../platform/realtime";
 import { folderByKind } from "../org/provisioning";
 import { listAccessibleMailboxes } from "../auth/authz";
-import { allowedFromAddresses, bumpRecipientStats, onBehalfSender } from "../mail/compose-service";
+import { allowedFromAddresses, bumpRecipientStats, domainDisclaimer, onBehalfSender } from "../mail/compose-service";
+import { addDisclaimerToMime } from "../mail/disclaimer-mime";
 import { ingestRaw, resolveRecipient } from "../mail/ingest";
 import { checkOutbound } from "../mail/policy";
 import { attachmentText } from "../mail/attachment-text";
@@ -76,7 +78,11 @@ export async function submitRaw(user: ClientUser, mailFrom: string, rcptTo: stri
 
   const sendAs = await sendAsFor(mb.id, fromAddrs[0]!);
   const viaUs = sendAs && !sendAs.smtpHost; // Send mail as without its own SMTP: name the mailbox in Sender:
-  const { raw, messageId } = prepareRaw(input, { messageIdDomain: mb.address.split("@")[1]!, sender: viaUs ? mb.address : await onBehalfSender(mb.id, user.userId) });
+  const prepared = prepareRaw(input, { messageIdDomain: mb.address.split("@")[1]!, sender: viaUs ? mb.address : await onBehalfSender(mb.id, user.userId) });
+  const messageId = prepared.messageId;
+  // The From domain's disclaimer (Admin → Domains), as on the web; signed or encrypted mail is left as is.
+  const disclaimer = await domainDisclaimer(getDb(), mb.orgId, fromAddrs[0]!, to);
+  const raw = disclaimer ? addDisclaimerToMime(prepared.raw, disclaimer).raw : prepared.raw;
   const parsed = await simpleParser(raw, { skipImageLinks: true, skipTextToHtml: true });
   const content = [parsed.subject ?? "", parsed.text ?? (parsed.html ? htmlToText(parsed.html) : ""),
     ...(await Promise.all(parsed.attachments.map(async (a) => `${a.filename ?? ""}\n${(await attachmentText(a.content, a.contentType || "", a.filename ?? "")) ?? ""}`)))].join("\n");

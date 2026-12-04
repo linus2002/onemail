@@ -1,7 +1,8 @@
 /**
  * IMAP4rev1 server (RFC 3501) for mail apps, with IDLE (2177), MOVE (6851),
  * UIDPLUS (4315), SPECIAL-USE (6154), NAMESPACE (2342), ID (2971),
- * UNSELECT (3691), LITERAL+ (7888), SASL-IR (4959) and AUTH=PLAIN.
+ * UNSELECT (3691), LITERAL+ (7888), SASL-IR (4959), CONDSTORE and QRESYNC (7162)
+ * and AUTH=PLAIN.
  *
  * Sessions keep a snapshot of the selected folder (UIDs in order + flags) so
  * sequence numbers stay stable between commands; NOOP/CHECK/IDLE compare it
@@ -132,6 +133,21 @@ const flagList = (s: store.Snap | store.MsgRow, kind: string | null) => {
 
 type Selected = { box: store.Box; readOnly: boolean; snap: store.Snap[] };
 
+/** SELECT … (QRESYNC (uidvalidity modseq [known-uids] [(seq-match-data)])); seq-match-data is accepted and not needed (we keep a vanished log). */
+type Qresync = { uidValidity: number; modseq: number; knownUids: string | null };
+function parseQresync(t: Tok | undefined): Qresync {
+  if (t?.t !== "list") throw new ParseError("Bad QRESYNC parameters");
+  const [v, m, k] = t.v;
+  const uidValidity = Number(tv(v)), modseq = Number(tv(m));
+  if (!/^\d+$/.test(tv(v)) || !/^\d+$/.test(tv(m)) || uidValidity < 1) throw new ParseError("Bad QRESYNC parameters");
+  let knownUids: string | null = null;
+  if (k && k.t !== "list") {
+    knownUids = tv(k);
+    if (!/^[0-9*:,]+$/.test(knownUids)) throw new ParseError("Bad QRESYNC known UIDs");
+  }
+  return { uidValidity, modseq, knownUids };
+}
+
 class Session {
   private buf = Buffer.alloc(0);
   private busy = false;
@@ -146,6 +162,8 @@ class Session {
   private closed = false;
   /** CONDSTORE turned on for this connection (ENABLE, SELECT (CONDSTORE), or a CONDSTORE command): FETCH responses then carry MODSEQ. */
   private condstore = false;
+  /** QRESYNC turned on (ENABLE QRESYNC; implies CONDSTORE): expunges are reported as VANISHED, SELECT can resync. */
+  private qresync = false;
 
   constructor(private socket: net.Socket | tls.TLSSocket, private opts: ImapOptions) {
     this.secure = Boolean(opts.implicitTls);
@@ -157,7 +175,7 @@ class Session {
   }
 
   private caps() {
-    const c = ["IMAP4rev1", "LITERAL+", "SASL-IR", "IDLE", "MOVE", "UIDPLUS", "SPECIAL-USE", "NAMESPACE", "ID", "UNSELECT", "CHILDREN", "ENABLE", "CONDSTORE"];
+    const c = ["IMAP4rev1", "LITERAL+", "SASL-IR", "IDLE", "MOVE", "UIDPLUS", "SPECIAL-USE", "NAMESPACE", "ID", "UNSELECT", "CHILDREN", "ENABLE", "CONDSTORE", "QRESYNC"];
     if (!this.secure && this.opts.tls) c.push("STARTTLS");
     if (this.secure || this.opts.allowPlaintext) c.push("AUTH=PLAIN"); else c.push("LOGINDISABLED");
     return c.join(" ");
@@ -264,9 +282,11 @@ class Session {
       case "LOGOUT": this.write(`* BYE Logging out\r\n${tag} OK Done\r\n`); this.socket.end(); return;
       case "ID": this.write(`* ID ("name" "Relaymail")\r\n${tag} OK Done\r\n`); return;
       case "ENABLE": {
-        const on = a.map((x) => tv(x).toUpperCase()).filter((x) => x === "CONDSTORE");
-        if (on.length) this.condstore = true;
-        this.write(`* ENABLED${on.length ? " CONDSTORE" : ""}\r\n${tag} OK Done\r\n`);
+        const asked = a.map((x) => tv(x).toUpperCase());
+        const on: string[] = [];
+        if (asked.includes("CONDSTORE")) { this.condstore = true; on.push("CONDSTORE"); }
+        if (asked.includes("QRESYNC")) { this.condstore = true; this.qresync = true; on.push("QRESYNC"); }
+        this.write(`* ENABLED${on.map((x) => ` ${x}`).join("")}\r\n${tag} OK Done\r\n`);
         return;
       }
       case "STARTTLS": {
@@ -309,8 +329,19 @@ class Session {
         return;
       }
       case "SELECT": case "EXAMINE": {
-        if (a[1]?.t === "list" && a[1].v.some((x) => tv(x).toUpperCase() === "CONDSTORE")) this.condstore = true;
-        return this.select(tag, cmd === "EXAMINE", tv(a[0]));
+        let qr: Qresync | null = null;
+        if (a[1]?.t === "list") {
+          const p = a[1].v;
+          for (let i = 0; i < p.length; i++) {
+            const k = tv(p[i]).toUpperCase();
+            if (k === "CONDSTORE") this.condstore = true;
+            else if (k === "QRESYNC") {
+              if (!this.qresync) throw new ParseError("ENABLE QRESYNC first");
+              qr = parseQresync(p[++i]);
+            } else throw new ParseError(`Unknown ${cmd} parameter ${k}`);
+          }
+        }
+        return this.select(tag, cmd === "EXAMINE", tv(a[0]), qr);
       }
       case "CREATE": await store.createFolder(userId, tv(a[0])); this.write(`${tag} OK Created\r\n`); return;
       case "DELETE": await store.deleteFolder(userId, await this.box(tv(a[0]))); this.write(`${tag} OK Deleted\r\n`); return;
@@ -368,7 +399,9 @@ class Session {
     this.write(joinParts(out));
   }
 
-  private async select(tag: string, examine: boolean, path: string) {
+  private async select(tag: string, examine: boolean, path: string, qr: Qresync | null) {
+    // RFC 7162 §3.2.11: say so when selecting another folder closes the current one.
+    if (this.sel) this.write("* OK [CLOSED] Previous mailbox closed\r\n");
     this.sel = null;
     const box = await this.box(path);
     if (!box.folderId) throw new AppError("invalid_input", "That folder can't be selected");
@@ -379,6 +412,16 @@ class Session {
     const firstUnseen = snap.findIndex((s) => !s.seen);
     // Tags are keywords; new keywords become new tags (\*).
     const keywords = (await store.mailboxKeywords(box.mailboxId)).join(" ");
+    // QRESYNC: what vanished and what changed since the client's last sync, if its UIDs are still valid.
+    const resync: string[] = [];
+    if (qr && qr.uidValidity === fresh.uidValidity) {
+      const within = qr.knownUids ? parseSequenceSet(qr.knownUids, Math.max(1, fresh.uidNext - 1)) : null;
+      const gone = await store.vanishedSince(box.folderId, qr.modseq, within);
+      if (gone) resync.push(`* VANISHED (EARLIER) ${gone}`);
+      snap.forEach((s, i) => {
+        if (s.modseq > qr.modseq && (!within || inSet(within, s.uid))) resync.push(`* ${i + 1} FETCH (UID ${s.uid} FLAGS ${flagList(s, box.kind)} MODSEQ (${s.modseq}))`);
+      });
+    }
     this.write([
       `* FLAGS (\\Answered \\Flagged \\Deleted \\Seen \\Draft $Forwarded${keywords ? ` ${keywords}` : ""})`,
       `* OK [PERMANENTFLAGS (${readOnly ? "" : `\\Answered \\Flagged \\Deleted \\Seen $Forwarded${keywords ? ` ${keywords}` : ""} \\*`})] Flags permitted`,
@@ -386,6 +429,7 @@ class Session {
       ...(firstUnseen >= 0 ? [`* OK [UNSEEN ${firstUnseen + 1}] First unseen`] : []),
       `* OK [UIDVALIDITY ${fresh.uidValidity}] UIDs valid`, `* OK [UIDNEXT ${fresh.uidNext}] Predicted next UID`,
       `* OK [HIGHESTMODSEQ ${await store.highestModseq(box.folderId)}] Highest`,
+      ...resync,
       `${tag} OK [${readOnly ? "READ-ONLY" : "READ-WRITE"}] ${examine ? "EXAMINE" : "SELECT"} completed`,
     ].join("\r\n") + "\r\n");
   }
@@ -396,7 +440,7 @@ class Session {
     const now = await store.snapshot(sel.box.folderId!);
     const nowByUid = new Map(now.map((s) => [s.uid, s]));
     const lines: string[] = [];
-    for (let i = sel.snap.length - 1; i >= 0; i--) if (!nowByUid.has(sel.snap[i]!.uid)) { lines.push(`* ${i + 1} EXPUNGE`); sel.snap.splice(i, 1); }
+    lines.push(...this.dropFromSnap((s) => !nowByUid.has(s.uid)));
     sel.snap.forEach((old, i) => {
       const cur = nowByUid.get(old.uid)!;
       if (cur.modseq !== old.modseq || cur.seen !== old.seen || cur.answered !== old.answered || cur.flagged !== old.flagged || cur.deleted !== old.deleted || cur.forwarded !== old.forwarded || cur.keywords.join(" ") !== old.keywords.join(" ")) {
@@ -429,11 +473,20 @@ class Session {
     let items = a[1]?.t === "list" ? a[1].v.map(tv) : [tv(a[1])];
     // CONDSTORE: FETCH … (CHANGEDSINCE n) returns only messages changed after n, with their MODSEQ.
     let changedSince: number | null = null;
+    let vanished = false;
     if (a[2]?.t === "list") {
       const mods = a[2].v.map(tv);
-      const at = mods.findIndex((m) => m.toUpperCase() === "CHANGEDSINCE");
-      if (at < 0 || !/^\d+$/.test(mods[at + 1] ?? "")) throw new ParseError("Bad FETCH modifier");
-      changedSince = Number(mods[at + 1]);
+      for (let i = 0; i < mods.length; i++) {
+        const k = mods[i]!.toUpperCase();
+        if (k === "CHANGEDSINCE") {
+          if (!/^\d+$/.test(mods[i + 1] ?? "")) throw new ParseError("Bad CHANGEDSINCE");
+          changedSince = Number(mods[++i]);
+        } else if (k === "VANISHED") vanished = true;
+        else throw new ParseError(`Unknown FETCH modifier ${k}`);
+      }
+      if (changedSince === null) throw new ParseError("FETCH modifiers need CHANGEDSINCE");
+      // QRESYNC: UID FETCH … (CHANGEDSINCE n VANISHED) also reports the UIDs in the set that vanished since n.
+      if (vanished && (!byUid || !this.qresync)) throw new ParseError("VANISHED needs UID FETCH and ENABLE QRESYNC");
       this.condstore = true;
       if (!items.some((x) => x.toUpperCase() === "MODSEQ")) items.push("MODSEQ");
     }
@@ -444,6 +497,11 @@ class Session {
     const needsRaw = items.some((x) => /^(BODY|RFC822|ENVELOPE)/i.test(x) && x.toUpperCase() !== "RFC822.SIZE");
     const needsSize = items.some((x) => x.toUpperCase() === "RFC822.SIZE");
     const sel = this.sel!;
+    if (vanished) {
+      const fresh = await store.refreshBox(sel.box);
+      const gone = await store.vanishedSince(sel.box.folderId!, changedSince!, parseSequenceSet(tv(a[0]), Math.max(1, fresh.uidNext - 1)));
+      if (gone) this.write(`* VANISHED (EARLIER) ${gone}\r\n`);
+    }
     let rows = await store.messageRows(sel.box.folderId!, uids);
     if (changedSince !== null) rows = rows.filter((r) => r.modseq > changedSince!);
     // With CONDSTORE on, a response that carries FLAGS also carries MODSEQ.
@@ -645,11 +703,24 @@ class Session {
   }
 
   private reportExpunged(uids: number[]) {
-    const sel = this.sel!;
     const gone = new Set(uids);
-    const lines: string[] = [];
-    for (let i = sel.snap.length - 1; i >= 0; i--) if (gone.has(sel.snap[i]!.uid)) { lines.push(`* ${i + 1} EXPUNGE`); sel.snap.splice(i, 1); }
+    const lines = this.dropFromSnap((s) => gone.has(s.uid));
     if (lines.length) this.write(lines.join("\r\n") + "\r\n");
+  }
+
+  /** Remove messages from the snapshot; the responses are EXPUNGE per message, or one VANISHED with QRESYNC. */
+  private dropFromSnap(gone: (s: store.Snap) => boolean): string[] {
+    const sel = this.sel!;
+    const lines: string[] = [];
+    const uids: number[] = [];
+    for (let i = sel.snap.length - 1; i >= 0; i--) {
+      if (!gone(sel.snap[i]!)) continue;
+      uids.push(sel.snap[i]!.uid);
+      lines.push(`* ${i + 1} EXPUNGE`);
+      sel.snap.splice(i, 1);
+    }
+    if (this.qresync) return uids.length ? [`* VANISHED ${toSequenceSet(uids)}`] : [];
+    return lines;
   }
 
   private async expunge(tag: string, only: number[] | null) {

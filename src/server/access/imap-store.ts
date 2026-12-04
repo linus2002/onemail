@@ -111,6 +111,62 @@ export async function highestModseq(folderId: string): Promise<number> {
   return Number((rows[0] as { h: string | number } | undefined)?.h ?? 1);
 }
 
+type Ranges = [number, number][];
+/** Sort and merge overlapping or touching ranges. */
+function mergeRanges(r: Ranges): Ranges {
+  const s = [...r].sort((a, b) => a[0] - b[0]);
+  const out: Ranges = [];
+  for (const [lo, hi] of s) {
+    const last = out[out.length - 1];
+    if (last && lo <= last[1] + 1) last[1] = Math.max(last[1], hi); else out.push([lo, hi]);
+  }
+  return out;
+}
+function intersectRanges(a: Ranges, b: Ranges): Ranges {
+  const out: Ranges = [];
+  const x = mergeRanges(a), y = mergeRanges(b);
+  let i = 0, j = 0;
+  while (i < x.length && j < y.length) {
+    const lo = Math.max(x[i]![0], y[j]![0]), hi = Math.min(x[i]![1], y[j]![1]);
+    if (lo <= hi) out.push([lo, hi]);
+    if (x[i]![1] < y[j]![1]) i++; else j++;
+  }
+  return out;
+}
+const rangesToSet = (r: Ranges) => mergeRanges(r).map(([lo, hi]) => (lo === hi ? String(lo) : `${lo}:${hi}`)).join(",");
+
+/**
+ * QRESYNC: the UIDs that left the folder after mod-sequence `since`, as a sequence set ("" if none),
+ * limited to `within` when the client named the UIDs it knows. When `since` is older than the log
+ * (pruned, or before migration 0059), every UID below UIDNEXT that isn't in the folder is reported:
+ * RFC 7162 allows reporting UIDs the client never saw.
+ */
+export async function vanishedSince(folderId: string, since: number, within: Ranges | null): Promise<string> {
+  const db = getDb();
+  const f = await db.query.folders.findFirst({ where: eq(F.id, folderId), columns: { vanishedFloor: true, uidNext: true } });
+  if (!f) return "";
+  let gone: Ranges;
+  if (since >= f.vanishedFloor) {
+    const rows = await db.select({ uid: schema.imapVanished.uid }).from(schema.imapVanished)
+      .where(and(eq(schema.imapVanished.folderId, folderId), sql`${schema.imapVanished.modseq} > ${since}`)).orderBy(asc(schema.imapVanished.uid));
+    gone = rows.map((r) => [r.uid, r.uid] as [number, number]);
+  } else {
+    const present = (await db.select({ uid: M.imapUid }).from(M).where(and(eq(M.folderId, folderId), sql`${M.imapUid} is not null`)).orderBy(asc(M.imapUid))).map((r) => r.uid!);
+    gone = [];
+    let next = 1;
+    for (const u of present) { if (u > next) gone.push([next, u - 1]); next = Math.max(next, u + 1); }
+    if (next <= f.uidNext - 1) gone.push([next, f.uidNext - 1]);
+  }
+  return rangesToSet(within ? intersectRanges(gone, within) : gone);
+}
+
+/** Maintenance: forget vanished UIDs after 90 days; clients older than that get the full fallback. */
+export async function pruneVanished(days = 90) {
+  await getDb().execute(sql`
+    with d as (delete from imap_vanished where created_at < now() - make_interval(days => ${days}) returning folder_id, modseq)
+    update folders f set vanished_floor = greatest(f.vanished_floor, m.mx) from (select folder_id, max(modseq) as mx from d group by folder_id) m where f.id = m.folder_id`);
+}
+
 export async function status(box: Box) {
   if (!box.folderId) throw new AppError("invalid_input", "That folder can't be selected");
   const [r] = await getDb().select({ n: sql<number>`count(*)::int`, unseen: sql<number>`count(*) filter (where not ${M.isRead})::int` }).from(M).where(eq(M.folderId, box.folderId));

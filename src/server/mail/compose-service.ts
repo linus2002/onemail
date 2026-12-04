@@ -242,15 +242,30 @@ async function filterAppendix(tx: Tx, mailboxId: string, templateIds: string[], 
 
 /** The From domain's disclaimer, when it applies to these recipients (Admin → Domains). Always last. */
 async function disclaimerFor(tx: Tx, orgId: string, from: string, recipients: string[]): Promise<string[]> {
-  const d = await tx.query.domains.findFirst({ where: and(eq(schema.domains.name, domainOf(from)), eq(schema.domains.orgId, orgId)) });
+  const text = await domainDisclaimer(tx, orgId, from, recipients);
+  return text ? [disclaimerHtml(text)] : [];
+}
+
+/**
+ * The disclaimer text of the From address's domain, or null when there is none or it doesn't apply:
+ * "only for mail leaving the organization" and every recipient is on an organization domain.
+ * Used for web sending and for mail apps (SMTP submission).
+ */
+export async function domainDisclaimer(db: Pick<Tx, "query">, orgId: string, from: string, recipients: string[]): Promise<string | null> {
+  const d = await db.query.domains.findFirst({ where: and(eq(schema.domains.name, domainOf(from)), eq(schema.domains.orgId, orgId)) });
   const disc = d?.disclaimer;
-  if (!disc?.text.trim()) return [];
+  if (!disc?.text.trim()) return null;
   if (disc.externalOnly) {
     const internal = await orgDomainNames(orgId);
-    if (recipients.every((r) => internal.has(domainOf(r)))) return [];
+    if (recipients.every((r) => internal.has(domainOf(r)))) return null;
   }
+  return disc.text.trim();
+}
+
+/** The disclaimer as the HTML block appended to the message body. */
+export function disclaimerHtml(text: string): string {
   const esc = (s: string) => s.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]!);
-  return [`<div style="color:#666;font-size:11px;border-top:1px solid #ddd;margin-top:16px;padding-top:8px">${disc.text.trim().split(/\r?\n/).map(esc).join("<br>")}</div>`];
+  return `<div style="color:#666;font-size:11px;border-top:1px solid #ddd;margin-top:16px;padding-top:8px">${text.split(/\r?\n/).map(esc).join("<br>")}</div>`;
 }
 
 /** Undo send / stop schedule: pulls a not-yet-dispatched message back into Drafts. */

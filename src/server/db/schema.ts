@@ -590,12 +590,26 @@ export const folders = pgTable("folders", {
   subscribed: boolean("subscribed").notNull().default(true),
   /** IMAP CONDSTORE: raised when a message leaves the folder, so HIGHESTMODSEQ moves on deletions too (migration 0057). */
   modseqFloor: bigint("modseq_floor", { mode: "number" }).notNull().default(0),
+  /** IMAP QRESYNC: imap_vanished is complete only for mod-sequences above this (older entries are pruned). Migration 0059. */
+  vanishedFloor: bigint("vanished_floor", { mode: "number" }).notNull().default(0),
   createdAt: createdAt(),
 }, (t) => [
   index("folders_mailbox_idx").on(t.mailboxId),
   uniqueIndex("folders_unique_name").on(t.mailboxId, sql`coalesce(${t.parentId}, '00000000-0000-0000-0000-000000000000'::uuid)`, sql`lower(${t.name})`),
   uniqueIndex("folders_unique_system").on(t.mailboxId, t.kind).where(sql`${t.kind} <> 'custom'`),
 ]);
+
+/**
+ * IMAP QRESYNC (RFC 7162): UIDs that left a folder (moved, deleted, expunged) and the mod-sequence
+ * of that change, so a mail app can be told which messages vanished since it last synced.
+ * Filled by triggers (migration 0059); maintenance prunes entries after 90 days and raises folders.vanished_floor.
+ */
+export const imapVanished = pgTable("imap_vanished", {
+  folderId: uuid("folder_id").notNull().references(() => folders.id, { onDelete: "cascade" }),
+  uid: integer("uid").notNull(),
+  modseq: bigint("modseq", { mode: "number" }).notNull(),
+  createdAt: createdAt(),
+}, (t) => [primaryKey({ columns: [t.folderId, t.uid] }), index("imap_vanished_folder_modseq_idx").on(t.folderId, t.modseq)]);
 
 /**
  * Folder sharing: one folder of a mailbox shown to a colleague in the same organization.
