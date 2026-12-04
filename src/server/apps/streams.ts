@@ -238,6 +238,14 @@ export function registerStreamRoutes(route: RouteRegistrar) {
     await changed(id);
     return { ok: true };
   });
+  route("PUT", "streams/groups/:id/post-by-email", async ({ user, params, body }) => {
+    const id = uuid.parse(params.id);
+    const { on } = z.object({ on: z.boolean() }).parse(body);
+    const { setPostByEmail } = await import("./stream-email");
+    const r = await setPostByEmail(user.userId, id, on);
+    await changed(id);
+    return r;
+  });
   route("POST", "streams/groups/:id/read", async ({ user, params }) => {
     const id = uuid.parse(params.id);
     await membership(user.userId, id);

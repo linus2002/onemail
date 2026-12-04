@@ -9,7 +9,7 @@ import {
   Archive, Bell, ChevronDown, Clock, Filter, FolderInput, Inbox, Keyboard, LayoutList, Mail, MailOpen, MessagesSquare, Moon, MoreVertical, ArrowDownUp,
   BookmarkPlus, PanelBottom, PanelRight, Paperclip, PenLine, RefreshCw, Rows3, Search, SearchCheck, Settings as SettingsIcon, SquarePlus, Sun, Tag as TagIcon, Trash2, X,
 } from "lucide-react";
-import { Bookmark, CalendarDays, ListTodo, MessageSquareText, NotebookPen, Users } from "lucide-react";
+import { Bookmark, CalendarDays, ListTodo, MessageSquareText, NotebookPen, ShieldCheck, Users } from "lucide-react";
 import { BookmarksApp } from "../apps/BookmarksApp";
 import { StreamsApp } from "../apps/StreamsApp";
 import { CalendarApp } from "../apps/CalendarApp";
@@ -24,6 +24,7 @@ import { matchers, type SearchHighlight } from "./highlight";
 import { addToHistory, clearAllHistory, clearHistory, loadHistory, removeFromHistory } from "./search-history";
 import { mailMoveTargets, templateFolderIds } from "./folders";
 import { NotificationPanel, type Note } from "./Notifications";
+import { AppLauncher } from "./AppLauncher";
 import { Logo } from "../Logo";
 import { ShareFolderDialog, SharedFolderView, type SharedFolder } from "./SharedFolders";
 
@@ -39,6 +40,12 @@ const APPS: { key: AppKey; label: string; Icon: typeof Mail }[] = [
   { key: "notes", label: "Notes", Icon: NotebookPen }, { key: "contacts", label: "Contacts", Icon: Users }, { key: "bookmarks", label: "Bookmarks", Icon: Bookmark },
   { key: "streams", label: "Streams", Icon: MessageSquareText },
 ];
+
+const APP_HINTS: Record<AppKey, string> = {
+  mail: "Your mailboxes and shared folders", calendar: "Events, invitations and shared calendars", todo: "Tasks, lists and assigned work",
+  notes: "Notes and notebooks", contacts: "People, groups and the organization directory", bookmarks: "Saved links and shared collections",
+  streams: "Group conversations with your colleagues",
+};
 
 const LAST_MAILBOX = "rm.mailbox";
 type Prefill = { from: string; to: string; cc: string; subject: string; html: string; forwardOfMessageId?: string; forwardAttachments: { id: string; filename: string; sizeBytes: number }[] };
@@ -735,6 +742,13 @@ function Workspace() {
             {activeQuery && <button type="button" className="icon-btn sm" title="Clear search" onClick={closeSearch}><X size={16} /></button>}
           </form>
           <button className="icon-btn" title="Sync now" onClick={refresh}><RefreshCw {...ic} /></button>
+          <AppLauncher
+            apps={APPS.map(({ key, label, Icon }) => ({ key, label, Icon, hint: APP_HINTS[key], active: app === key, onOpen: () => { setApp(key); if (key === "mail" && activeTab === "settings") setActiveTab("mail"); } }))}
+            more={[
+              { key: "settings", label: "Settings", hint: "Signatures, filters, mail apps, security", Icon: SettingsIcon, onOpen: () => { setApp("mail"); openSettings(); } },
+              ...(me.adminAccess || me.orgRole !== "user" ? [{ key: "admin", label: "Admin console", hint: "Users, domains, policies and reports", Icon: ShieldCheck, onOpen: () => { window.location.href = "/admin"; } }] : []),
+              { key: "shortcuts", label: "Shortcuts", hint: "Keyboard shortcuts", Icon: Keyboard, onOpen: () => setShortcutsHelp(true) },
+            ]} />
           <span style={{ position: "relative" }}>
             <button className="icon-btn" title="Notifications" data-notif-toggle aria-expanded={notifOpen} onClick={() => { if (notifOpen) setRecent([]); setNotifOpen((o) => !o); }}>
               <span style={{ position: "relative", display: "grid" }}><Bell {...ic} />{(recent.length > 0 || notes.some((n) => !n.readAt)) && <span style={{ position: "absolute", top: -2, right: -2, width: 8, height: 8, borderRadius: 4, background: "var(--danger)" }} />}</span>

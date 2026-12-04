@@ -1223,6 +1223,8 @@ export const streamGroups = pgTable("stream_groups", {
   description: text("description").notNull().default(""),
   color: text("color").notNull().default("#2563eb"),
   createdBy: uuid("created_by").references(() => users.id, { onDelete: "set null" }),
+  /** Post by email: members' mail to this address becomes a post (null = off). */
+  postAddress: text("post_address").unique(),
   createdAt: createdAt(),
 }, (t) => [index("stream_groups_org_idx").on(t.orgId)]);
 

@@ -355,3 +355,10 @@ npm run worker          # terminal 3
 npm run smtp            # terminal 4: inbound SMTP on :2525
 npm test
 ```
+
+## Contacts from Google and Outlook, app launcher, Streams compact view and posting by email (session 1, part 36)
+- Contacts: `parseCsv` (formats.ts) reads every email/phone column in file order (labels, types and fax skipped), Google's " ::: " multi-values, "Labels"/"Group Membership" (system labels like "* myContacts" dropped), Outlook's Home/Business/Other street…country columns, and `normalizeBirthday` (ISO, Google "--MM-DD", Outlook M/D/YY(YY), "0/0/00" → none). Rows with nothing in them are skipped. The editor shows a text field for year-less birthdays so saving keeps them.
+- App launcher: `src/client/mail/AppLauncher.tsx`, next to the notification bell; apps plus Settings, Admin console (admins only) and shortcuts.
+- Streams compact view: `.stream-wrap.compact` (CSS only, plus an `open` state per post); the choice is kept in localStorage `rm.streams.compact`.
+- Streams posting by email: `stream_groups.post_address` (migration 0065, unique). `src/server/apps/stream-email.ts` (setPostByEmail, postTextFromMail, postFromMail). `resolveAddress` in ingest.ts resolves it after groups (so domain aliases work) to `{ stream }`; delivery hands the parsed message to `postFromMail` (loaded lazily to keep streams.ts out of ingest's import graph) and answers delivered / 550. The sender is the owner of the mailbox behind the From address, must be a member, and must be proven (trustedLocal or DMARC pass); infected mail is refused whole; files over the limits or refused by the scanner are left out. Recall counts these addresses as inside the organization. Route `PUT streams/groups/:id/post-by-email {on}` (moderators); groups list returns `postAddress` to members.
+- Tests: apps.test.ts (Google and Outlook CSV), stream-email.test.ts.

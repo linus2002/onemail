@@ -45,6 +45,23 @@ describe("interchange formats", () => {
     expect(csv).toContain(`"'=cmd()"`);
     expect(parseCsv(csv)[0]).toMatchObject({ displayName: "Ana Lim", emails: ["ana@x.io", "a2@x.io"], notes: "=cmd()" });
   });
+  it("reads Google Contacts CSV exports (several values per cell, labels)", () => {
+    const google = "First Name,Middle Name,Last Name,Organization Name,Organization Title,Birthday,Notes,Labels,E-mail 1 - Label,E-mail 1 - Value,E-mail 2 - Label,E-mail 2 - Value,Phone 1 - Label,Phone 1 - Value,Address 1 - Formatted\r\n"
+      + "Ana,M,Lim,Acme,CTO,--04-15,Met at expo,* myContacts ::: Clients ::: Friends,* Work,ana@acme.io ::: ana.lim@acme.io,Home,ANA@home.example,Mobile,+63 917 000 0000 ::: +63 2 555 0000,\"1 Main St\nManila\"\r\n"
+      + ",,,,,,,,,,,,,,\r\n";
+    const [c, ...rest] = parseCsv(google);
+    expect(rest).toEqual([]);
+    expect(c).toMatchObject({ firstName: "Ana M", lastName: "Lim", displayName: "Ana M Lim", company: "Acme", jobTitle: "CTO", birthday: "--04-15", notes: "Met at expo",
+      groups: ["Clients", "Friends"], emails: ["ana@acme.io", "ana.lim@acme.io", "ana@home.example"], phones: ["+63 917 000 0000", "+63 2 555 0000"], address: "1 Main St\nManila" });
+  });
+  it("reads Outlook CSV exports (numbered emails, phone kinds, address parts, M/D/YYYY)", () => {
+    const outlook = "First Name,Last Name,Company,Job Title,Home Street,Home City,Home State,Home Postal Code,Home Country/Region,Business Fax,Business Phone,Mobile Phone,E-mail Address,E-mail Type,E-mail Display Name,E-mail 2 Address,Birthday,Categories,Notes\r\n"
+      + "Bo,Reyes,Beta Inc,Engineer,5 Oak Ave,Cebu,,6000,Philippines,111,+63 32 1,+63 918 2,bo@beta.io,SMTP,Bo Reyes (bo@beta.io),bo@gmail.example,4/5/1990,VIP;Team,\r\n"
+      + "Cy,,,,,,,,,,,,cy@x.io,,,,0/0/00,,\r\n";
+    const [bo, cy] = parseCsv(outlook);
+    expect(bo).toMatchObject({ displayName: "Bo Reyes", emails: ["bo@beta.io", "bo@gmail.example"], phones: ["+63 32 1", "+63 918 2"], address: "5 Oak Ave, Cebu, 6000, Philippines", birthday: "1990-04-05", groups: ["VIP", "Team"], company: "Beta Inc" });
+    expect(cy).toMatchObject({ displayName: "Cy", emails: ["cy@x.io"], birthday: null, phones: [] });
+  });
   it("finds duplicate contacts by email or name", () => {
     const groups = findDuplicates([
       { id: "1", displayName: "Ana Lim", emails: ["ana@x.io"] }, { id: "2", displayName: "A. Lim", emails: ["ANA@x.io".toLowerCase()] },

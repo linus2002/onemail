@@ -90,7 +90,7 @@ export interface ImportMeta {
 export type RecipientResult = { address: string; mailboxId?: string; status: "delivered" | "duplicate" | "spam" | "quarantined" | "rejected" | "unknown" | "over_quota"; messageId?: string; reason?: string };
 
 export type GroupTarget = { id: string; orgId: string; access: "public" | "org" | "members" | "moderators"; address: string; moderated: boolean; archiveMailboxId?: string | null };
-export type ResolvedRecipient = { mailboxIds: string[]; group?: GroupTarget; /** Group members outside the organization. */ external?: string[] };
+export type ResolvedRecipient = { mailboxIds: string[]; group?: GroupTarget; /** Group members outside the organization. */ external?: string[]; /** A Streams group's posting address. */ stream?: { groupId: string; orgId: string } };
 
 /**
  * Resolve an envelope recipient: exact address, alias, group (fan-out to members),
@@ -135,6 +135,8 @@ async function resolveAddress(addr: string, viaDomainAlias: boolean): Promise<Re
     const archiveMailboxId = group.archiveMailboxId ? await activeArchiveOf(group.id) : null;
     return { mailboxIds, external, group: { id: group.id, orgId: group.orgId, access: group.access, address: group.address, moderated: group.moderated, archiveMailboxId } };
   }
+  const stream = await db.query.streamGroups.findFirst({ where: eq(schema.streamGroups.postAddress, addr), columns: { id: true, orgId: true } });
+  if (stream) return { mailboxIds: [], stream: { groupId: stream.id, orgId: stream.orgId } };
   const domain = await db.query.domains.findFirst({ where: eq(schema.domains.name, domainOf(addr)) });
   if (!domain?.verifiedAt) return null;
   if (domain.aliasOfDomainId) {
@@ -327,6 +329,19 @@ export async function ingestRaw(raw: Buffer, envelope: Envelope, opts: IngestOpt
   for (const rcpt of envelope.rcptTo) {
     const target = await resolveRecipient(rcpt);
     if (!target) { results.push({ address: rcpt, status: "unknown" }); continue; }
+    // A Streams group's posting address: the message becomes a post by the (proven) member who sent it.
+    if (target.stream) {
+      if (opts.importToFolderId) { results.push({ address: rcpt, status: "unknown" }); continue; }
+      if (seen.has(`stream:${target.stream.groupId}`)) continue;
+      seen.add(`stream:${target.stream.groupId}`);
+      if (infected) { results.push({ address: rcpt, status: "rejected", reason: `550 5.7.1 Message rejected: it contains a virus (${infected.signature})` }); continue; }
+      const senderBox = await mailboxForAddress(from.address);
+      const ownBox = senderBox && !senderBox.disabledAt && senderBox.orgId === target.stream.orgId ? senderBox.id : null;
+      const { postFromMail } = await import("../apps/stream-email");
+      const r = await postFromMail(target.stream.groupId, parsed, ownBox, Boolean(opts.trustedLocal) || auth.dmarc === "pass");
+      results.push(r.ok ? { address: rcpt, status: "delivered" } : { address: rcpt, status: "rejected", reason: r.reason });
+      continue;
+    }
     const approved = Boolean(target.group && opts.approvedGroupId === target.group.id);
     if (target.group && !approved && !(await groupAllowsSender(target.group, from.address, Boolean(opts.trustedLocal)))) {
       results.push({ address: rcpt, status: "rejected", reason: "550 5.7.1 You are not allowed to send messages to this group" });

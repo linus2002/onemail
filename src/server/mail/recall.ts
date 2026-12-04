@@ -57,7 +57,7 @@ export async function recallMessage(ctx: MailboxContext, messageId: string, acto
     const target = await resolveRecipient(address, { senderOrgId: orgId });
     const ids = target?.mailboxIds ?? [];
     const orgs = ids.length ? await db.select({ orgId: schema.mailboxes.orgId }).from(schema.mailboxes).where(inArray(schema.mailboxes.id, ids)) : [];
-    const inOrg = target?.group ? target.group.orgId === orgId : orgs.length > 0 && orgs.every((o) => o.orgId === orgId);
+    const inOrg = target?.stream ? target.stream.orgId === orgId : target?.group ? target.group.orgId === orgId : orgs.length > 0 && orgs.every((o) => o.orgId === orgId);
     if (!inOrg) outside.push(address);
   }
 

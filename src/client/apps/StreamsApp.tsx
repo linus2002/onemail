@@ -1,11 +1,11 @@
 "use client";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Heart, Mail, MessageCircle, MoreHorizontal, Paperclip, Pin, Plus, Send, Settings2, UserPlus, Users, X } from "lucide-react";
+import { Copy, Heart, LayoutList, Mail, MessageCircle, MoreHorizontal, Paperclip, Pin, Plus, Rows3, Send, Settings2, UserPlus, Users, X } from "lucide-react";
 import { api, ApiError } from "../api";
 import { Modal, useMenu, useToast } from "../mail/ui";
 import { dayKey, fmt as fmtDate } from "../time";
 
-interface Group { id: string; name: string; description: string; color: string; role: "moderator" | "member"; memberCount: number; unread: number }
+interface Group { id: string; name: string; description: string; color: string; role: "moderator" | "member"; memberCount: number; unread: number; postAddress: string | null }
 interface Member { userId: string; displayName: string; email: string; role: "moderator" | "member" }
 interface Comment { id: string; text: string; html: string; authorName: string | null; createdAt: string; mine: boolean }
 interface Post {
@@ -103,6 +103,11 @@ export function StreamsApp({ tick, focusGroupId }: { tick: number; focusGroupId:
   const [pending, setPending] = useState<File[]>([]);
   const [mentions, setMentions] = useState<string[]>([]);
   const [postGroup, setPostGroup] = useState<string>("");
+  const [emailing, setEmailing] = useState(false);
+  // Compact view: each post as a short summary (two lines, small pictures); click one to open it in full.
+  const [compact, setCompact] = useState(() => typeof window !== "undefined" && localStorage.getItem("rm.streams.compact") === "1");
+  const toggleCompact = () => setCompact((c) => { localStorage.setItem("rm.streams.compact", c ? "0" : "1"); return !c; });
+  const viewToggle = <button className="icon-btn" title={compact ? "Show posts in full" : "Compact view"} aria-pressed={compact} onClick={toggleCompact}>{compact ? <LayoutList {...I} /> : <Rows3 {...I} />}</button>;
   const [creating, setCreating] = useState(false);
   const [managing, setManaging] = useState(false);
   const [editing, setEditing] = useState<Post | null>(null);
@@ -174,8 +179,10 @@ export function StreamsApp({ tick, focusGroupId }: { tick: number; focusGroupId:
           {group ? <span className="dot" style={{ width: 12, height: 12, borderRadius: 6, background: group.color }} /> : <Users {...I} />}
           <h2>{group ? group.name : "My Streams"}</h2>
           {group?.description && <span className="muted ellipsis" style={{ maxWidth: 360 }}>{group.description}</span>}
+          {!group && <div className="row" style={{ marginLeft: "auto" }}>{viewToggle}</div>}
           {group && (
             <div className="row" style={{ marginLeft: "auto" }}>
+              {viewToggle}
               <button className="btn" onClick={() => setManaging(true)}><Users {...I} />{group.memberCount} {group.memberCount === 1 ? "member" : "members"}</button>
               <button className="icon-btn" title="Group options" onClick={(e) => menu.openAt(e.currentTarget, [
                 ...(group.role === "moderator" ? [
@@ -183,6 +190,7 @@ export function StreamsApp({ tick, focusGroupId }: { tick: number; focusGroupId:
                   { label: "Edit description…", onClick: async () => { const description = prompt("Description", group.description); if (description !== null) { await api(`streams/groups/${group.id}`, { method: "PATCH", body: { description } }); await loadGroups(); } } },
                   { label: "Delete group", danger: true, onClick: async () => { if (confirm(`Delete "${group.name}" and all its posts?`)) { await api(`streams/groups/${group.id}`, { method: "DELETE" }); setGroupId(null); await loadGroups(); } } },
                 ] : []),
+                { label: "Post by email…", onClick: () => setEmailing(true) },
                 { label: "Leave group", danger: true, onClick: async () => {
                   if (!confirm(`Leave "${group.name}"?`)) return;
                   try { await api(`streams/groups/${group.id}/members/${meId}`, { method: "DELETE" }); setGroupId(null); await loadGroups(); }
@@ -193,7 +201,7 @@ export function StreamsApp({ tick, focusGroupId }: { tick: number; focusGroupId:
           )}
         </div>
         <div className="app-body">
-          <div className="stream-wrap">
+          <div className={`stream-wrap${compact ? " compact" : ""}`}>
             {groups.length > 0 && (
               <div className="post-card composer-card">
                 {!groupId && (
@@ -220,6 +228,7 @@ export function StreamsApp({ tick, focusGroupId }: { tick: number; focusGroupId:
       </div>
       {creating && <CreateGroup onClose={() => setCreating(false)} onCreated={async (id) => { setCreating(false); await loadGroups(); setGroupId(id); }} />}
       {managing && group && <ManageMembers group={group} members={members} onClose={() => setManaging(false)} onChanged={async () => { await loadGroups(); const g = await api<{ members: Member[] }>(`streams/groups/${group.id}`); setMembers(g.members); }} />}
+      {emailing && group && <PostByEmail group={group} onClose={() => setEmailing(false)} onChanged={loadGroups} />}
       {editing && <EditPost post={editing} members={members} onClose={() => setEditing(null)} onSaved={async () => { setEditing(null); await loadFeed(false); }} />}
       {menu.node}
     </div>
@@ -233,6 +242,7 @@ function PostCard({ post, showGroup, members, onChanged, onEdit, openMenu }: {
   const [comment, setComment] = useState("");
   const [mentions, setMentions] = useState<string[]>([]);
   const [showComments, setShowComments] = useState(post.comments.length > 0 && post.comments.length <= 3);
+  const [open, setOpen] = useState(false);
   const items = useMemo(() => [
     ...(post.canModerate ? [{ label: post.pinned ? "Unpin post" : "Pin to top", onClick: () => void api(`streams/posts/${post.id}/pin`, { body: { pinned: !post.pinned } }).then(onChanged) }] : []),
     ...(post.mine ? [{ label: "Edit post", onClick: onEdit }] : []),
@@ -244,7 +254,7 @@ function PostCard({ post, showGroup, members, onChanged, onEdit, openMenu }: {
     catch (e) { toast({ text: (e as Error).message }); }
   };
   return (
-    <article className="post-card">
+    <article className={`post-card${open ? " open" : ""}`} onClick={(e) => { if (!open && (e.currentTarget.closest(".compact")) && !(e.target as HTMLElement).closest("a,button,textarea,input")) setOpen(true); }}>
       <div className="row">
         <div className="initials">{initials(post.authorName)}</div>
         <div style={{ flex: 1, minWidth: 0 }}>
@@ -268,7 +278,7 @@ function PostCard({ post, showGroup, members, onChanged, onEdit, openMenu }: {
         <button className={`btn btn-ghost${post.likedByMe ? " liked" : ""}`} title={post.likes.join(", ") || "Like"} onClick={() => void api(`streams/posts/${post.id}/like`, { method: "POST" }).then(onChanged)}>
           <Heart size={17} strokeWidth={1.6} fill={post.likedByMe ? "currentColor" : "none"} />{post.likes.length || ""} Like
         </button>
-        <button className="btn btn-ghost" onClick={() => setShowComments(!showComments)}><MessageCircle size={17} strokeWidth={1.6} />{post.comments.length || ""} Comment</button>
+        <button className="btn btn-ghost" onClick={() => { setOpen(true); setShowComments(!showComments); }}><MessageCircle size={17} strokeWidth={1.6} />{post.comments.length || ""} Comment</button>
       </div>
       {showComments && (
         <div className="comments">
@@ -289,6 +299,37 @@ function PostCard({ post, showGroup, members, onChanged, onEdit, openMenu }: {
         </div>
       )}
     </article>
+  );
+}
+
+function PostByEmail({ group, onClose, onChanged }: { group: Group; onClose: () => void; onChanged: () => Promise<void> }) {
+  const toast = useToast();
+  const [busy, setBusy] = useState(false);
+  const mod = group.role === "moderator";
+  const set = async (on: boolean) => {
+    setBusy(true);
+    try { await api(`streams/groups/${group.id}/post-by-email`, { method: "PUT", body: { on } }); await onChanged(); }
+    catch (e) { toast({ text: (e as Error).message }); }
+    finally { setBusy(false); }
+  };
+  return (
+    <Modal title={`Post to ${group.name} by email`} onClose={onClose}>
+      <div style={{ display: "grid", gap: 10, maxWidth: 460 }}>
+        {group.postAddress ? <>
+          <p style={{ margin: 0 }}>Send an email to this address from your own mailbox and it becomes your post in this group. The subject is its first line; attachments become its files; quoted replies and your signature are left out.</p>
+          <div className="row"><input className="input" readOnly value={group.postAddress} onFocus={(e) => e.target.select()} aria-label="Posting address" />
+            <button className="btn" onClick={() => void navigator.clipboard.writeText(group.postAddress!).then(() => toast({ text: "Address copied" }))}><Copy size={15} strokeWidth={1.6} />Copy</button></div>
+          <p className="muted" style={{ margin: 0, fontSize: 12 }}>Only members of the group can post this way; mail from anyone else is refused.</p>
+          {mod && <div className="row" style={{ justifyContent: "flex-end" }}>
+            <button className="btn" disabled={busy} onClick={() => { if (confirm("Make a new address? The current one stops working.")) void set(true); }}>New address</button>
+            <button className="btn btn-danger" disabled={busy} onClick={() => void set(false)}>Turn off</button>
+          </div>}
+        </> : <>
+          <p style={{ margin: 0 }}>{mod ? "Give this group an email address: members can then post by sending an email to it, with attachments as the post's files." : "Posting by email is off for this group. A moderator can turn it on."}</p>
+          {mod && <div className="row" style={{ justifyContent: "flex-end" }}><button className="btn btn-primary" disabled={busy} onClick={() => void set(true)}>Turn on</button></div>}
+        </>}
+      </div>
+    </Modal>
   );
 }
 

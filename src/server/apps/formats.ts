@@ -165,25 +165,70 @@ export function parseCsvRows(text: string): string[][] {
   return rows.filter((r) => r.some((c) => c.trim()));
 }
 
+/**
+ * Birthdays as YYYY-MM-DD. Accepts ISO dates, Google's "--MM-DD" (no year: kept as is),
+ * and Outlook's M/D/YYYY; Outlook's empty "0/0/00" and anything unreadable become null.
+ */
+export function normalizeBirthday(v: string): string | null {
+  const s = v.trim();
+  if (!s) return null;
+  let m = /^(\d{4})-(\d{1,2})-(\d{1,2})/.exec(s);
+  const pad = (n: string) => n.padStart(2, "0");
+  const ok = (mo: string, d: string) => +mo >= 1 && +mo <= 12 && +d >= 1 && +d <= 31;
+  if (m) return ok(m[2]!, m[3]!) ? `${m[1]}-${pad(m[2]!)}-${pad(m[3]!)}` : null;
+  if ((m = /^--(\d{2})-?(\d{2})$/.exec(s))) return ok(m[1]!, m[2]!) ? `--${m[1]}-${m[2]}` : null;
+  if ((m = /^(\d{1,2})\/(\d{1,2})\/(\d{2}|\d{4})$/.exec(s))) {
+    if (!ok(m[1]!, m[2]!)) return null;
+    const y = m[3]!.length === 2 ? (+m[3]! > 30 ? `19${m[3]}` : `20${m[3]}`) : m[3]!;
+    return `${y}-${pad(m[1]!)}-${pad(m[2]!)}`;
+  }
+  return s.length <= 20 ? s : null;
+}
+
+/**
+ * Contacts from CSV: Relaymail's own export, Google Contacts (old and new export: "E-mail 1 - Value",
+ * "Phone 2 - Value", "Address 1 - Formatted", "Labels"/"Group Membership", several values in one cell
+ * separated by " ::: ") and Outlook (Outlook.com and desktop: "E-mail 2 Address", Home/Business/Mobile
+ * phones, Home/Business street, city, \u2026 columns, "Categories", M/D/YYYY birthdays).
+ */
 export function parseCsv(text: string): CardContact[] {
   const [head, ...rows] = parseCsvRows(text.replace(/^\uFEFF/, ""));
   if (!head) return [];
-  const idx = (...names: string[]) => head.findIndex((h) => names.some((n) => h.trim().toLowerCase() === n));
+  const h = head.map((x) => x.trim().toLowerCase());
+  const idx = (...names: string[]) => h.findIndex((x) => names.includes(x));
+  const all = (test: (x: string) => boolean) => h.flatMap((x, i) => (test(x) ? [i] : []));
   const col = {
-    first: idx("first name", "given name"), last: idx("last name", "family name"), display: idx("display name", "name", "full name"),
-    email: idx("email", "e-mail address", "email address", "e-mail 1 - value"), other: idx("other emails"), phone: idx("phone", "mobile phone", "phone 1 - value"),
-    company: idx("company", "organization 1 - name"), title: idx("job title", "organization 1 - title"), address: idx("address"), bday: idx("birthday"), groups: idx("groups", "categories"), notes: idx("notes"),
+    first: idx("first name", "given name"), middle: idx("middle name", "additional name"), last: idx("last name", "family name"),
+    display: idx("display name", "name", "full name"),
+    company: idx("company", "organization 1 - name", "organization name"), title: idx("job title", "organization 1 - title", "organization title"),
+    address: idx("address", "address 1 - formatted"), bday: idx("birthday"), notes: idx("notes"),
+    groups: all((x) => ["groups", "categories", "labels", "group membership"].includes(x)),
   };
+  // Every email or phone column, in the order the file has them; labels and types are skipped.
+  const emailCols = all((x) => (/e-?mail/.test(x) || x === "other emails") && !/(label|type|display|- name)/.test(x));
+  const phoneCols = all((x) => /(phone|mobile|pager)/.test(x) && !/(label|type)/.test(x) && !/fax/.test(x));
+  const addressParts = (kind: string) => ["street", "street 2", "street 3", "city", "state", "postal code", "country/region"].map((p) => idx(`${kind} ${p}`));
   const get = (r: string[], i: number) => (i >= 0 ? (r[i] ?? "").trim().replace(/^'(?=[=+\-@])/, "") : "");
+  const multi = (v: string) => v.split(/\s*:::\s*/).map((x) => x.trim()).filter(Boolean);
   return rows.map((r) => {
-    const emails = [get(r, col.email), ...get(r, col.other).split(/[\s;]+/)].map((e) => e.toLowerCase()).filter((e) => e.includes("@"));
-    const firstName = get(r, col.first), lastName = get(r, col.last);
+    const emails = [...new Set(emailCols.flatMap((i) => multi(get(r, i)).flatMap((v) => v.split(/[\s;,]+/))).map((e) => e.toLowerCase()).filter((e) => /^[^@\s]+@[^@\s]+$/.test(e)))];
+    const phones = [...new Set(phoneCols.flatMap((i) => multi(get(r, i))))];
+    let address = get(r, col.address) || null;
+    if (!address) {
+      for (const kind of ["home", "business", "other"]) {
+        const parts = addressParts(kind).map((i) => get(r, i)).filter(Boolean);
+        if (parts.length) { address = parts.join(", "); break; }
+      }
+    }
+    const groups = [...new Set(col.groups.flatMap((i) => get(r, i).split(/\s*(?::::|;)\s*/)).map((g) => g.trim())
+      .filter((g) => g && !g.startsWith("* ") && !/^system group:/i.test(g)))];
+    const firstName = [get(r, col.first), get(r, col.middle)].filter(Boolean).join(" "), lastName = get(r, col.last);
     return {
-      firstName, lastName, displayName: get(r, col.display) || `${firstName} ${lastName}`.trim() || emails[0] || "Unnamed",
-      emails, phones: get(r, col.phone) ? [get(r, col.phone)] : [], company: get(r, col.company) || null, jobTitle: get(r, col.title) || null,
-      address: get(r, col.address) || null, birthday: get(r, col.bday) || null, groups: get(r, col.groups).split(";").map((g) => g.trim()).filter(Boolean), notes: get(r, col.notes) || null,
+      firstName, lastName, displayName: get(r, col.display) || `${firstName} ${lastName}`.trim() || get(r, col.company) || emails[0] || "Unnamed",
+      emails, phones, company: get(r, col.company) || null, jobTitle: get(r, col.title) || null,
+      address, birthday: normalizeBirthday(get(r, col.bday)), groups, notes: get(r, col.notes) || null,
     };
-  });
+  }).filter((c) => c.displayName !== "Unnamed" || c.emails.length || c.phones.length);
 }
 
 // ---------------------------------------------------------------- iTIP (RFC 5546) scheduling messages

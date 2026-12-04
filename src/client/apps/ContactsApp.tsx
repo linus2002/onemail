@@ -81,6 +81,7 @@ export function ContactsApp({ onCompose }: { onCompose: (to: string) => void }) 
         {nav({ kind: "directory" }, "Directory", 0)}
         <div className="section-title">Tools</div>
         <button className="navitem" onClick={() => fileRef.current?.click()}><Upload {...I} />Import (vCard, CSV or LDIF)</button>
+        <p className="muted" style={{ fontSize: 12, padding: "0 12px", margin: "0 0 6px" }}>CSV files exported from Google Contacts or Outlook work as they are.</p>
         <button className="navitem" onClick={(e) => menu.openAt(e.currentTarget, [
           { label: "Export as vCard (.vcf)", onClick: () => { window.location.href = "/api/contacts/export?format=vcf"; } },
           { label: "Export as CSV", onClick: () => { window.location.href = "/api/contacts/export?format=csv"; } },
@@ -163,7 +164,7 @@ export function ContactsApp({ onCompose }: { onCompose: (to: string) => void }) 
                 <label style={{ flex: 1 }}>Job title<input className="input" value={edit.jobTitle ?? ""} onChange={(e) => setEdit({ ...edit, jobTitle: e.target.value })} /></label>
               </div>
               <label>Address<input className="input" value={edit.address ?? ""} onChange={(e) => setEdit({ ...edit, address: e.target.value })} /></label>
-              <label>Birthday<input className="input" type="date" value={edit.birthday ?? ""} onChange={(e) => setEdit({ ...edit, birthday: e.target.value })} /></label>
+              <label>Birthday<input className="input" type={!edit.birthday || /^\d{4}-\d{2}-\d{2}$/.test(edit.birthday) ? "date" : "text"} placeholder="--MM-DD (no year)" value={edit.birthday ?? ""} onChange={(e) => setEdit({ ...edit, birthday: e.target.value })} /></label>
               <label>Groups (comma separated)<input className="input" value={edit.groups.join(", ")} onChange={(e) => setEdit({ ...edit, groups: e.target.value.split(",").map((g) => g.trim()).filter(Boolean) })} /></label>
               <label>Notes<textarea className="input" rows={3} value={edit.notes ?? ""} onChange={(e) => setEdit({ ...edit, notes: e.target.value })} /></label>
               <div className="row">
