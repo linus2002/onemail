@@ -756,7 +756,7 @@ function Workspace() {
             {notifOpen && (
               <NotificationPanel notes={notes} recent={recent} onReload={() => void loadNotes()}
                 onClose={() => { setNotifOpen(false); setRecent([]); }}
-                onOpenNote={(n) => { if (n.link?.startsWith("calendar:")) setApp("calendar"); else if (n.link?.startsWith("todo:")) setApp("todo"); else if (n.link?.startsWith("notes:")) setApp("notes"); else if (n.link?.startsWith("streams:")) { setStreamFocus(n.link.slice(8)); setApp("streams"); } else if (n.link?.startsWith("folder-share:")) { const id = n.link.slice(13); setApp("mail"); setActiveTab("mail"); setShareQuery(""); void loadSharedWithMe().then(() => setActiveShare(id)); } }}
+                onOpenNote={(n) => { if (n.link?.startsWith("message:")) { const [, mbId, msgId] = n.link.split(":"); window.open(`/mail/message?mb=${encodeURIComponent(mbId ?? "")}&id=${encodeURIComponent(msgId ?? "")}`, "_blank", "popup,width=960,height=820"); } else if (n.link?.startsWith("calendar:")) setApp("calendar"); else if (n.link?.startsWith("todo:")) setApp("todo"); else if (n.link?.startsWith("notes:")) setApp("notes"); else if (n.link?.startsWith("streams:")) { setStreamFocus(n.link.slice(8)); setApp("streams"); } else if (n.link?.startsWith("folder-share:")) { const id = n.link.slice(13); setApp("mail"); setActiveTab("mail"); setShareQuery(""); void loadSharedWithMe().then(() => setActiveShare(id)); } }}
                 onOpenMail={(n) => { setApp("mail"); const f = folders.find((x) => x.id === n.folderId); if (f) goView({ kind: "folder", folderId: f.id }); }} />
             )}
           </span>

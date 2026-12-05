@@ -30,6 +30,7 @@ import { mailToAppJob } from "../apps/mail-to-app";
 import { purgeAuditLogs } from "../admin/audit-log";
 import { ACCOUNT_EMAIL_QUEUE, bounce, deliverAccountEmail, deliverGroupRelay, deliverRedirect, deliverRemote } from "../mail/delivery";
 import { REDIRECT_QUEUE } from "../mail/forwarding";
+import { REPLY_REMINDER_QUEUE, replyReminderJob } from "../mail/reply-reminders";
 import { ingestRaw, resolveRecipient } from "../mail/ingest";
 import { purgeOldTrash } from "../mail/mailbox-service";
 import { orgDomainNames, policyForMailbox } from "../mail/policy";
@@ -279,6 +280,7 @@ export const handlers: Record<string, JobHandler> = {
   [BIMI_QUEUE]: async (p) => { await refreshBimiLogo(str(p.domain)); },
   "mail.expire": expire,
   "mail.to_app": mailToAppJob,
+  [REPLY_REMINDER_QUEUE]: replyReminderJob,
   "note.reminder": noteReminderJob,
   "group.relay": (p) => deliverGroupRelay({ from: str(p.from), rawKey: str(p.rawKey), to: Array.isArray(p.to) ? p.to.map(String) : [], tries: Number(p.tries ?? 0) }),
   maintenance,

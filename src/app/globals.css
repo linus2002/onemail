@@ -580,3 +580,7 @@ button.notif-item, .notif-open { display: grid; grid-template-columns: 12px 1fr 
   .sk, .skeleton-row, .loading-mail, .loading-mail .lm-env, .loading-mail .lm-lines rect, .loading-bar.on::after { animation: none !important; }
   .loading-bar.on::after { left: 0; width: 100%; opacity: .5; }
 }
+
+/* Reader: unsubscribe link next to the sender (mail/MailExtras.tsx) */
+.unsub-link { display: inline-flex; align-items: center; gap: 4px; margin-left: 8px; padding: 1px 6px; border: 0; border-radius: 4px; background: transparent; color: var(--accent, #2f6fde); font: inherit; font-size: 11px; cursor: pointer; }
+.unsub-link:hover { background: color-mix(in srgb, var(--accent, #2f6fde) 12%, transparent); text-decoration: underline; }

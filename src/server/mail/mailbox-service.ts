@@ -4,6 +4,9 @@
  * undo data, folders and tags management, and search on persisted data.
  * Callers must have authorized the mailbox via requireMailbox() first.
  */
+import { unsubscribeInfo } from "./unsubscribe";
+import { reminderFor } from "./reply-reminders";
+import { isMuted } from "./mute";
 import { and, asc, eq, inArray, isNotNull, ne, sql, type SQL, isNull } from "drizzle-orm";
 import { z } from "zod";
 import { getDb, schema, type Tx } from "../db";
@@ -310,7 +313,10 @@ export async function getMessage(mailboxId: string, messageId: string) {
     db.select({ recipient: schema.deliveries.recipient, state: schema.deliveries.state, lastError: schema.deliveries.lastError }).from(schema.deliveries).where(eq(schema.deliveries.messageId, messageId)),
   ]);
   const { searchVector: _sv, rawBlobKey: _rb, ...rest } = msg;
-  return { ...rest, attachments: atts, tagIds: tagRows.map((t) => t.tagId), deliveries, brandLogo: await brandLogoFor(mailboxId, msg) };
+  const [brandLogo, unsubscribe, replyReminder, muted] = await Promise.all([
+    brandLogoFor(mailboxId, msg), unsubscribeInfo(mailboxId, msg), msg.direction === "outbound" ? reminderFor(msg.id) : null, isMuted(msg.conversationId),
+  ]);
+  return { ...rest, attachments: atts, tagIds: tagRows.map((t) => t.tagId), deliveries, brandLogo, unsubscribe, replyReminder, muted };
 }
 
 export async function getConversation(mailboxId: string, conversationId: string) {

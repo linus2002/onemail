@@ -280,6 +280,7 @@ export async function cancelSend(ctx: MailboxContext, messageId: string) {
     if (!cancelled.length) throw new AppError("conflict", "This message is already being sent");
     const drafts = await folderByKind(tx, ctx.mailboxId, "drafts");
     await tx.update(m).set({ folderId: drafts.id, direction: "local", scheduledSendAt: null, sendRepeat: null }).where(eq(m.id, messageId));
+    await tx.delete(schema.replyReminders).where(eq(schema.replyReminders.messageId, messageId));
   });
   await publish({ type: "mail.changed", mailboxId: ctx.mailboxId, messageIds: [messageId] });
 }

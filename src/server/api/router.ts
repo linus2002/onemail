@@ -51,6 +51,9 @@ import * as storage from "../mail/storage";
 import * as savedSearches from "../mail/saved-searches";
 import { assertDownloadable, scanUpload } from "../security/virus-scan";
 import { recallMessage } from "../mail/recall";
+import * as replyReminders from "../mail/reply-reminders";
+import { unsubscribe } from "../mail/unsubscribe";
+import { setMuted } from "../mail/mute";
 import { attachmentPreview } from "../mail/attachment-preview";
 import { adminContext } from "../admin/admin";
 import * as groupDelivery from "../mail/group-delivery";
@@ -595,11 +598,19 @@ route("POST", "mailboxes/:mb/templates/:id/use", async (c) => compose.useTemplat
 route("DELETE", "mailboxes/:mb/drafts/:id", async (c) => { await compose.discardDraft(await mb(c, "write"), uuid.parse(c.params.id)); return { ok: true }; });
 route("POST", "mailboxes/:mb/send", async (c) => {
   const x = await mb(c, "send");
-  const body = z.object({ message: compose.composeSchema, scheduledAt: z.coerce.date().optional(), repeat: repeatInputSchema.optional() }).parse(c.body);
+  const body = z.object({ message: compose.composeSchema, scheduledAt: z.coerce.date().optional(), repeat: repeatInputSchema.optional(), remindIfNoReplyAt: z.coerce.date().optional() }).parse(c.body);
   const prefs = await getPreferences(c.user.userId);
   const repeat = body.repeat && body.scheduledAt ? repeatRule(body.repeat, body.scheduledAt, (await regionFor(c.user.userId)).timeZone) : undefined;
-  return compose.sendMessage(x, body.message, { undoSeconds: body.scheduledAt ? 0 : prefs.compose.undoSendSeconds, scheduledAt: body.scheduledAt, repeat, actorUserId: c.user.userId });
+  if (body.remindIfNoReplyAt && body.remindIfNoReplyAt.getTime() < (body.scheduledAt ?? new Date()).getTime() + 60_000) throw new AppError("invalid_input", "The reply reminder must be after the message is sent");
+  const sent = await compose.sendMessage(x, body.message, { undoSeconds: body.scheduledAt ? 0 : prefs.compose.undoSendSeconds, scheduledAt: body.scheduledAt, repeat, actorUserId: c.user.userId });
+  if (body.remindIfNoReplyAt) await replyReminders.setReplyReminder(x, c.user.userId, sent.messageId, body.remindIfNoReplyAt);
+  return sent;
 });
+// ---------------------------------------------------------------- reply reminders, unsubscribe, mute
+route("PUT", "mailboxes/:mb/messages/:id/reply-reminder", async (c) => replyReminders.setReplyReminder(await mb(c, "write"), c.user.userId, uuid.parse(c.params.id), z.object({ at: z.coerce.date() }).parse(c.body).at));
+route("DELETE", "mailboxes/:mb/messages/:id/reply-reminder", async (c) => { await replyReminders.clearReplyReminder(await mb(c, "write"), uuid.parse(c.params.id)); return { ok: true }; });
+route("POST", "mailboxes/:mb/messages/:id/unsubscribe", async (c) => unsubscribe(await mb(c, "write"), c.user.userId, uuid.parse(c.params.id), { block: z.object({ block: z.boolean().default(false) }).parse(c.body ?? {}).block }));
+route("POST", "mailboxes/:mb/conversations/:id/mute", async (c) => setMuted(await mb(c, "write"), uuid.parse(c.params.id), z.object({ muted: z.boolean() }).parse(c.body).muted));
 route("POST", "mailboxes/:mb/send/:id/cancel", async (c) => { await compose.cancelSend(await mb(c, "send"), uuid.parse(c.params.id)); return { ok: true }; });
 route("POST", "mailboxes/:mb/messages/:id/recall", async (c) => recallMessage(await mb(c, "send"), uuid.parse(c.params.id), c.user.userId, z.object({ notify: z.boolean().default(false) }).parse(c.body ?? {})));
 route("POST", "mailboxes/:mb/prepare/forward-as-attachment", async (c) => {

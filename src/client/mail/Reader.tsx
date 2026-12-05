@@ -15,6 +15,8 @@ import { highlight, markDom, type Matchers } from "./highlight";
 import { mailMoveTargets, templateFolderIds } from "./folders";
 import { ShareLinksDialog } from "./ShareLinks";
 import { Assignment } from "./Assignment";
+import { BellRing, BellOff, MailMinus } from "lucide-react";
+import { muteConversation, ReplyReminderDialog, UnsubscribeDialog } from "./MailExtras";
 
 interface Props {
   mailboxId: string;
@@ -195,6 +197,8 @@ export function Reader(p: Props) {
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [showHeaders, setShowHeaders] = useState<string | null>(null);
   const [sharing, setSharing] = useState(false);
+  const [unsubscribing, setUnsubscribing] = useState<MessageDetail | null>(null);
+  const [reminding, setReminding] = useState<MessageDetail | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -240,6 +244,19 @@ export function Reader(p: Props) {
     } catch (e) { toast({ text: (e as Error).message }); }
   };
 
+  const patch = (id: string, change: Partial<MessageDetail>) => setMessages((list) => list && list.map((x) => (x.id === id ? { ...x, ...change } : x)));
+  const muted = Boolean(primary.muted);
+  const toggleMute = async () => {
+    if (!primary.conversationId) return;
+    try {
+      const r = await muteConversation(p.mailboxId, primary.conversationId, !muted);
+      setMessages((list) => list && list.map((x) => ({ ...x, muted: r.muted })));
+      toast({ text: r.muted ? "Conversation muted. New replies will skip your Inbox" : "Conversation unmuted" });
+      if (r.muted && r.archived) p.onClose();
+    } catch (e) { toast({ text: (e as Error).message }); }
+  };
+  const canUnsubscribe = (m: MessageDetail) => Boolean(m.unsubscribe && !m.unsubscribe.doneAt && !inSpam);
+
   // Templates move between template categories; other mail between ordinary folders.
   const moveItems = (copy: boolean): MenuItem[] => (isTemplate ? p.folders.filter((f) => tplFolders.has(f.id) && f.id !== primary.folderId) : mailMoveTargets(p.folders)).map((f) => ({
     label: f.name, onClick: () => p.onAction([primary.id], copy ? { op: "copy", folderId: f.id } : { op: "move", folderId: f.id }, copy ? `Copied to ${f.name}` : `Moved to ${f.name}`),
@@ -278,6 +295,9 @@ export function Reader(p: Props) {
           { label: "Clear flag", onClick: () => p.onAction([primary.id], { op: "flag", flag: "none" }, "Flag cleared") },
           { divider: true, label: "" },
           ...(isDraft ? [] : [{ label: "Forward as attachment", onClick: () => p.onForwardAsAttachment([primary.id]) }]),
+          ...(!isDraft && primary.direction === "outbound" ? [{ label: primary.replyReminder?.status === "pending" ? "Change reply reminder…" : "Remind me if no reply…", onClick: () => setReminding(primary) }] : []),
+          ...(!isDraft && primary.conversationId ? [{ label: muted ? "Unmute conversation" : "Mute conversation", onClick: () => void toggleMute() }] : []),
+          ...(canUnsubscribe(primary) ? [{ label: "Unsubscribe…", onClick: () => setUnsubscribing(primary) }] : []),
           ...(canRecall(primary, folder?.kind) ? [{ label: "Recall message…", onClick: () => void recall(primary) }] : []),
           ...(isDraft ? [] : [{ label: "Share link…", onClick: () => setShareOpen(true) }]),
           { label: "Copy to folder…", onClick: () => setTimeout(() => p.openMenu(document.querySelector(".reader-toolbar") as HTMLElement, moveItems(true)), 0) },
@@ -293,6 +313,7 @@ export function Reader(p: Props) {
           { label: showHeaders === primary.id ? "Hide headers" : "Show headers", onClick: () => setShowHeaders(showHeaders === primary.id ? null : primary.id) },
         ])} title="More actions"><MoreHorizontal {...I} /></button>
       </div>
+      {muted && !isDraft && <div className="banner" style={{ margin: "8px 16px 0" }}><BellOff {...I} />This conversation is muted. New replies skip your Inbox unless they are sent to you alone. <button className="btn" onClick={() => void toggleMute()}>Unmute</button></div>}
       <div className="msg" style={{ borderBottom: 0, paddingBottom: 0 }}>
         <h2>{primary.subject ? highlight(primary.subject, p.highlight?.subject) : "(no subject)"} {primary.tagIds.map((t) => tagById.get(t)).filter(Boolean).map((t) => <span key={t!.id} className="chip" style={{ background: t!.color }}>{t!.name}</span>)}</h2>
       </div>
@@ -303,7 +324,10 @@ export function Reader(p: Props) {
             <div className="hdr" onClick={() => messages.length > 1 && setExpanded((s) => { const n = new Set(s); if (n.has(m.id)) n.delete(m.id); else n.add(m.id); return n; })} style={{ cursor: messages.length > 1 ? "pointer" : "default" }}>
               <SenderAvatar m={m} />
               <div style={{ flex: 1, minWidth: 0 }}>
-                <div><strong>{displayFrom(m)}</strong> {m.fromName && <span className="muted">&lt;{m.fromAddress}&gt;</span>}</div>
+                <div><strong>{displayFrom(m)}</strong> {m.fromName && <span className="muted">&lt;{m.fromAddress}&gt;</span>}
+                  {open && canUnsubscribe(m) && <button type="button" className="unsub-link" onClick={(e) => { e.stopPropagation(); setUnsubscribing(m); }}><MailMinus size={13} />Unsubscribe</button>}
+                  {open && m.unsubscribe?.doneAt && !inSpam && <span className="muted" style={{ fontSize: 11, marginLeft: 8 }} title={`Unsubscribed ${fmtDate(m.unsubscribe.doneAt)}`}>Unsubscribed</span>}
+                </div>
                 {open ? (
                   <div className="muted" style={{ fontSize: 10 }}>
                     To: {m.toList.map((a) => a.name || a.address).join(", ") || "—"}
@@ -323,6 +347,8 @@ export function Reader(p: Props) {
                 {m.deliveries.some((d) => d.state === "deferred" || d.state === "queued" || d.state === "sending") && <div className="banner">Delivery in progress for {m.deliveries.filter((d) => ["deferred", "queued", "sending"].includes(d.state)).map((d) => d.recipient).join(", ")}</div>}
                 {m.scheduledSendAt && <div className="banner">Scheduled to send {fmtDate(m.scheduledSendAt)}{m.sendRepeat && <> · repeats {REPEAT_LABEL[m.sendRepeat.freq]}{m.sendRepeat.endsOn ? ` until ${m.sendRepeat.endsOn}` : m.sendRepeat.remaining !== undefined ? ` (${m.sendRepeat.remaining} more after this)` : ""}. Cancel sending to stop the series.</>}</div>}
                 {m.recalledAt && m.recallResult && <RecallBanner at={m.recalledAt} r={m.recallResult} />}
+                {m.replyReminder?.status === "pending" && <div className="banner"><BellRing {...I} />If nobody replies by {fmtDate(m.replyReminder.remindAt)}, you'll be reminded. <button className="btn" onClick={() => setReminding(m)}>Change</button></div>}
+                {m.replyReminder?.status === "reminded" && <div className="banner"><BellRing {...I} />Nobody had replied by {fmtDate(m.replyReminder.remindAt)}, so you were reminded.</div>}
                 {showHeaders === m.id && (
                   <pre className="banner" style={{ whiteSpace: "pre-wrap", display: "block", maxHeight: 300, overflow: "auto", fontSize: 9 }}>
                     {(m.headers ?? []).map(([, line]) => line).join("\n") || "No stored headers (message composed here)."}
@@ -335,6 +361,9 @@ export function Reader(p: Props) {
           </article>
         );
       })}
+      {unsubscribing && <UnsubscribeDialog mailboxId={p.mailboxId} m={unsubscribing} onClose={() => setUnsubscribing(null)}
+        onDone={(doneAt) => { const key = unsubscribing.unsubscribe!.listKey; setMessages((list) => list && list.map((x) => (x.unsubscribe?.listKey === key ? { ...x, unsubscribe: { ...x.unsubscribe, doneAt } } : x))); }} />}
+      {reminding && <ReplyReminderDialog mailboxId={p.mailboxId} m={reminding} onClose={() => setReminding(null)} onSaved={(r) => patch(reminding.id, { replyReminder: r })} />}
       {sharing && <ShareToStreams mailboxId={p.mailboxId} messageId={primary.id} subject={primary.subject} onClose={() => setSharing(false)} />}
     </div>
   );

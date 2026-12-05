@@ -26,6 +26,12 @@ export interface MessageDetail extends Omit<ListItem, "threadCount" | "tagIds"> 
   sendRepeat?: { freq: "daily" | "weekdays" | "weekly" | "monthly"; endsOn?: string; remaining?: number } | null;
   recalledAt?: string | null; recallResult?: RecallResult | null;
   handledByUserId?: string | null; handledAt?: string | null;
+  /** Mailing list unsubscribe (server: mail/unsubscribe.ts). */
+  unsubscribe?: { method: "one_click" | "mailto" | "link"; target: string; listKey: string; doneAt: string | null } | null;
+  /** "Remind me if no reply" on sent mail (server: mail/reply-reminders.ts). */
+  replyReminder?: { remindAt: string; status: "pending" | "replied" | "reminded" } | null;
+  /** The conversation is muted (server: mail/mute.ts). */
+  muted?: boolean;
 }
 
 /** Server: RecallResult in db/schema.ts. */

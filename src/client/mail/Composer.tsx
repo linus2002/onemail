@@ -100,6 +100,8 @@ export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTit
   const [plainBody, setPlainBody] = useState("");
   const [priority, setPriority] = useState<"high" | "normal" | "low">("normal");
   const [receipt, setReceipt] = useState(false);
+  /** "Remind me if no reply": days after it goes out (0 = off). */
+  const [remindDays, setRemindDays] = useState(0);
   const [uploads, setUploads] = useState<Upload[]>(init.attachments?.map((a) => ({ ...a, progress: 1 })) ?? []);
   const [draftId, setDraftId] = useState<string | undefined>(init.draftId);
   const [status, setStatus] = useState<string>("");
@@ -209,6 +211,7 @@ export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTit
       const r = await api<{ messageId: string; sendAt: string }>(`mailboxes/${mailboxId}/send`, {
         body: {
           message: payload(), scheduledAt: scheduledAt ? fromInput(scheduledAt)?.toISOString() : undefined,
+          remindIfNoReplyAt: remindDays ? new Date((scheduledAt ? fromInput(scheduledAt)?.getTime() ?? Date.now() : Date.now()) + remindDays * 86400_000).toISOString() : undefined,
           repeat: scheduledAt && repeat.freq ? { freq: repeat.freq, ...(repeat.end === "on" && repeat.endsOn ? { endsOn: repeat.endsOn } : {}), ...(repeat.end === "after" ? { count: repeat.count } : {}) } : undefined,
         },
       });
@@ -581,6 +584,9 @@ Download link, available until ${until}.
         </span>
         <select className="btn" value={priority} onChange={(e) => setPriority(e.target.value as typeof priority)} title="Priority">
           <option value="high">High priority</option><option value="normal">Normal priority</option><option value="low">Low priority</option>
+        </select>
+        <select className="btn" value={remindDays} onChange={(e) => setRemindDays(Number(e.target.value))} title="Get a reminder if nobody replies">
+          <option value={0}>No reply reminder</option><option value={1}>Remind if no reply in 1 day</option><option value={3}>Remind if no reply in 3 days</option><option value={7}>Remind if no reply in a week</option><option value={14}>Remind if no reply in 2 weeks</option>
         </select>
         <label className="row muted"><input type="checkbox" checked={receipt} onChange={(e) => setReceipt(e.target.checked)} /> Ask receipt</label>
         <button className="btn" onClick={togglePlain}>{plain ? "Rich text" : "Plain text"}</button>

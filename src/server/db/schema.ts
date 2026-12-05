@@ -710,6 +710,8 @@ export const conversations = pgTable("conversations", {
   mailboxId: uuid("mailbox_id").notNull().references(() => mailboxes.id, { onDelete: "cascade" }),
   subjectKey: text("subject_key").notNull(),
   lastMessageAt: ts("last_message_at").notNull().defaultNow(),
+  /** Muted (mail/mute.ts): new mail in the conversation skips the Inbox (archived, read) unless it is to this mailbox alone. */
+  mutedAt: ts("muted_at"),
   createdAt: createdAt(),
 }, (t) => [index("conversations_mailbox_idx").on(t.mailboxId, t.lastMessageAt)]);
 
@@ -888,6 +890,28 @@ export const senderLists = pgTable("sender_lists", {
   value: citext("value").notNull(), // full address or @domain
   createdAt: createdAt(),
 }, (t) => [uniqueIndex("sender_lists_unique").on(t.mailboxId, t.listType, t.value)]);
+
+/** Mailing lists this mailbox unsubscribed from (mail/unsubscribe.ts), keyed by List-Id or sender address. */
+export const mailUnsubscribes = pgTable("mail_unsubscribes", {
+  mailboxId: uuid("mailbox_id").notNull().references(() => mailboxes.id, { onDelete: "cascade" }),
+  listKey: citext("list_key").notNull(),
+  /** one_click (RFC 8058 POST by the server), mailto (an email sent from the mailbox) or link (the sender's page, opened by the person). */
+  method: text("method").notNull(),
+  createdAt: createdAt(),
+}, (t) => [primaryKey({ columns: [t.mailboxId, t.listKey] })]);
+
+/** "Remind me if no reply" on a sent message (mail/reply-reminders.ts). */
+export const replyReminders = pgTable("reply_reminders", {
+  id: id(),
+  mailboxId: uuid("mailbox_id").notNull().references(() => mailboxes.id, { onDelete: "cascade" }),
+  messageId: uuid("message_id").notNull().unique().references(() => messages.id, { onDelete: "cascade" }),
+  /** Who is reminded. */
+  userId: uuid("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+  remindAt: ts("remind_at").notNull(),
+  /** pending → replied (someone answered in time) or reminded (nobody did). */
+  status: text("status").notNull().default("pending"),
+  createdAt: createdAt(),
+}, (t) => [index("reply_reminders_mailbox_idx").on(t.mailboxId)]);
 
 export const vacationResponders = pgTable("vacation_responders", {
   mailboxId: uuid("mailbox_id").primaryKey().references(() => mailboxes.id, { onDelete: "cascade" }),

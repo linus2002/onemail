@@ -25,6 +25,7 @@ import { addressInScope, blockedFile, listMatch, orgDomainNames, orgSpam, policy
 import { forwardPlan, REDIRECT_QUEUE } from "./forwarding";
 import { recordDetection, scanFile, type ScanStatus, type ScanVerdict } from "../security/virus-scan";
 import { arcFromMailauth, type ArcInfo } from "./arc";
+import { addressedOnlyTo } from "./mute";
 import { mailboxAddressSet } from "./domain-alias";
 import { attachmentText } from "./attachment-text";
 import { expandGroup, holdForGroup, queueRelay } from "./group-delivery";
@@ -503,11 +504,17 @@ export async function ingestRaw(raw: Buffer, envelope: Envelope, opts: IngestOpt
       let conversationId = await findConversation(tx, mailboxId, threadCandidateIds(inReplyTo, references), subjectKey, subjectGrouping);
       const meta = opts.importMeta;
       const receivedAt = meta?.receivedAt && !Number.isNaN(meta.receivedAt.getTime()) ? meta.receivedAt : new Date();
+      // A muted conversation (mail/mute.ts): mail that would land in the Inbox is archived and read instead,
+      // unless it is to this mailbox alone.
+      let muted = false;
       if (!conversationId) {
         const [conv] = await tx.insert(schema.conversations).values({ mailboxId, subjectKey, lastMessageAt: receivedAt }).returning();
         conversationId = conv!.id;
       } else {
-        await tx.update(schema.conversations).set({ lastMessageAt: sql`greatest(${schema.conversations.lastMessageAt}, ${receivedAt})` }).where(eq(schema.conversations.id, conversationId));
+        const [conv] = await tx.update(schema.conversations).set({ lastMessageAt: sql`greatest(${schema.conversations.lastMessageAt}, ${receivedAt})` })
+          .where(eq(schema.conversations.id, conversationId)).returning({ mutedAt: schema.conversations.mutedAt });
+        muted = Boolean(conv?.mutedAt) && !isSpam && !opts.importToFolderId && !addressedOnlyTo(to, cc, mailboxAddresses)
+          && folderId === (await folderByKind(tx, mailboxId, "inbox")).id;
       }
 
       const cidMap = new Map(storedAttachments.filter((a) => a.contentId).map((a) => [a.contentId!, a.blobKey]));
@@ -526,8 +533,8 @@ export async function ingestRaw(raw: Buffer, envelope: Envelope, opts: IngestOpt
         messageIdHeader, inReplyTo, references, subject, fromAddress: from.address, fromName: from.name ?? null,
         toList: to, ccList: cc, replyTo, snippet: makeSnippet(text), textBody: text.slice(0, 2_000_000), htmlBody: html,
         sizeBytes: raw.length, rawBlobKey: rawBlob.key, sentAt: parsed.date ?? null, receivedAt,
-        isRead: importRules ? Boolean(meta?.isRead || plan.read) : meta?.isRead ?? (forward && forward.mode !== "keep" ? true : plan.read ?? false), flag: meta?.flagged ? "important" : plan.flag ?? "none", isAnswered: meta?.answered ?? false, priority: priorityOf(parsed), hasAttachments: storedAttachments.some((a) => !a.isInline),
-        isArchived: plan.archive ?? false, spamScore, authResults, headers: headerPairs,
+        isRead: muted || (importRules ? Boolean(meta?.isRead || plan.read) : meta?.isRead ?? (forward && forward.mode !== "keep" ? true : plan.read ?? false)), flag: meta?.flagged ? "important" : plan.flag ?? "none", isAnswered: meta?.answered ?? false, priority: priorityOf(parsed), hasAttachments: storedAttachments.some((a) => !a.isInline),
+        isArchived: muted || (plan.archive ?? false), spamScore, authResults, headers: headerPairs,
         readReceiptRequested: headerMap.has("disposition-notification-to"),
         snoozedUntil: isSnoozed ? new Date(Date.now() + plan.snoozeMinutes! * 60_000) : null,
         snoozeReturnFolderId: isSnoozed ? folderId : null,
@@ -566,7 +573,8 @@ export async function ingestRaw(raw: Buffer, envelope: Envelope, opts: IngestOpt
       if (plan.deleteAfterDays) await enqueue("mail.expire", { mailboxId, messageId }, { tx, runAt: new Date(Date.now() + plan.deleteAfterDays * 86400_000) });
       if (isSnoozed) await enqueue("mail.unsnooze", { mailboxId, messageId }, { tx, runAt: new Date(Date.now() + plan.snoozeMinutes! * 60_000) });
 
-      if (!meta?.silent) await publish({ type: "mail.new", mailboxId, messageId, folderId, subject: subject.slice(0, 200), from: from.name ?? from.address }, tx);
+      if (muted) await publish({ type: "mail.changed", mailboxId, messageIds: [messageId] }, tx);
+      else if (!meta?.silent) await publish({ type: "mail.new", mailboxId, messageId, folderId, subject: subject.slice(0, 200), from: from.name ?? from.address }, tx);
       return { status: isSpam ? ("spam" as const) : ("delivered" as const), messageId };
     });
     return { address: rcpt, mailboxId, ...outcome };

@@ -463,6 +463,13 @@
       "when": 1796396123554,
       "tag": "0065_stream_post_by_email",
       "breakpoints": true
+    },
+    {
+      "idx": 66,
+      "version": "7",
+      "when": 1796438037580,
+      "tag": "0066_mail_unsubscribe_reminders_mute",
+      "breakpoints": true
     }
   ]
 }
