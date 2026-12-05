@@ -16,7 +16,7 @@ import { passwordSchema, createSession } from "../auth/service";
 import { createMailbox } from "../org/provisioning";
 import { composeMime, sendSystemMessage } from "../mail/system-send";
 import { primaryMailbox } from "../apps/calendar-service";
-import { clientInfo, setSessionCookie } from "../api/http";
+import { clientInfo, readFormLimited, setSessionCookie } from "../api/http";
 import type { RouteRegistrar } from "../api/router";
 import { registerAliasAndGroupRoutes } from "./groups";
 import { registerDomainRoutingRoutes } from "./domain-routing";
@@ -242,7 +242,7 @@ export function registerAdminRoutes(baseRoute: RouteRegistrar) {
 
   route("PUT", "admin/org/logo", async ({ user, req }) => {
     const ctx = await adminContext(user.userId);
-    const file = (await req.formData()).get("file");
+    const file = (await readFormLimited(req, 5 * 1024 * 1024, "The logo can be at most 5 MB")).get("file");
     if (!(file instanceof File)) throw new AppError("invalid_input", "No file uploaded");
     return setLogo(ctx, Buffer.from(await file.arrayBuffer()));
   });

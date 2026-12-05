@@ -20,7 +20,7 @@
  */
 import https from "node:https";
 import { createHash } from "node:crypto";
-import { resolveTxt } from "node:dns/promises";
+import { dnsResolver } from "../platform/dns";
 import { isIP } from "node:net";
 import { and, eq, lt } from "drizzle-orm";
 import { z } from "zod";
@@ -182,7 +182,7 @@ export async function refreshBimiLogo(domain: string, opts: { txt?: BimiTxt; fet
   const d = domain.toLowerCase();
   let row: typeof schema.bimiLogos.$inferInsert;
   try {
-    const tags = await findRecord(d, opts.txt ?? resolveTxt);
+    const tags = await findRecord(d, opts.txt ?? ((name: string) => dnsResolver().resolveTxt(name)));
     const url = (tags.get("l") ?? "").split(",")[0]!.trim();
     if (!url) throw new BimiProblem("none", "The record declines BIMI (empty l=)");
     if (!/^https:\/\//i.test(url)) throw new BimiProblem("invalid", "The logo address isn't https");

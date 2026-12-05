@@ -4,6 +4,7 @@ import { Pause, Play, Plug, Plus, RefreshCw, Trash2 } from "lucide-react";
 import { api, ApiError } from "../api";
 import { Modal, useToast, LoadingMail } from "./ui";
 import { fmt as fmtDate, num } from "../time";
+import { askConfirm, askPassword } from "../apps/dialogs";
 
 const I = { size: 16, strokeWidth: 1.6 } as const;
 const errText = (e: unknown) => (e instanceof ApiError ? e.message : String(e));
@@ -53,12 +54,12 @@ export function ExternalAccounts({ mailboxId }: { mailboxId: string }) {
                   <div className="muted" style={{ fontSize: 11.5 }}>{a.protocol === "pop3" ? "POP3 · " : ""}{a.host} · {a.folderScope === "all" ? "All folders" : "Inbox"} → {a.targetFolderName} · every {a.intervalMinutes} min</div></div>
                 <div className="row">
                   {a.status === "active" && <button className="btn" onClick={() => void run(() => api(`${base}/${a.id}/sync`, { method: "POST" }), "Fetching now")}><RefreshCw {...I} />Fetch now</button>}
-                  {a.status === "error" && <button className="btn btn-primary" onClick={() => { const password = prompt(`Current password or app password for ${a.username}`); if (password) void run(() => api(`${base}/${a.id}`, { method: "PATCH", body: { password } }), "Password updated, fetching mail"); }}>Update password</button>}
+                  {a.status === "error" && <button className="btn btn-primary" onClick={async () => { const password = await askPassword(`Current password or app password for ${a.username}`, { title: "Update password", ok: "Save", autoComplete: "off" }); if (password) void run(() => api(`${base}/${a.id}`, { method: "PATCH", body: { password } }), "Password updated, fetching mail"); }}>Update password</button>}
                   {a.status !== "error" && <button className="btn" onClick={() => void run(() => api(`${base}/${a.id}`, { method: "PATCH", body: { paused: a.status === "active" } }), a.status === "active" ? "Paused" : "Resumed")}>{a.status === "active" ? <><Pause {...I} />Pause</> : <><Play {...I} />Resume</>}</button>}
                   <select className="input" style={{ width: "auto" }} value={a.intervalMinutes} title="How often to check" onChange={(e) => void run(() => api(`${base}/${a.id}`, { method: "PATCH", body: { intervalMinutes: Number(e.target.value) } }), "Saved")}>
                     {[5, 10, 15, 30, 60].map((n) => <option key={n} value={n}>Every {n} min</option>)}
                   </select>
-                  <button className="icon-btn sm" title="Remove" onClick={() => { if (confirm(`Stop fetching from ${a.email}? Mail already copied stays in Relaymail.`)) void run(() => api(`${base}/${a.id}`, { method: "DELETE" }), "Account removed"); }}><Trash2 size={15} /></button>
+                  <button className="icon-btn sm" title="Remove" onClick={async () => { if (await askConfirm(`Stop fetching from ${a.email}? Mail already copied stays in Relaymail.`)) void run(() => api(`${base}/${a.id}`, { method: "DELETE" }), "Account removed"); }}><Trash2 size={15} /></button>
                 </div>
               </div>
               <div className="muted" style={{ fontSize: 11.5 }}>{num(a.messagesImported)} messages fetched · last checked {ago(a.lastSyncAt)}{a.lastSuccessAt && a.lastSuccessAt !== a.lastSyncAt ? ` · last successful ${ago(a.lastSuccessAt)}` : ""}</div>

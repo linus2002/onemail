@@ -153,8 +153,15 @@ export const loginEvents = pgTable("login_events", {
   reason: text("reason"),
   ip: text("ip"),
   userAgent: text("user_agent"),
+  /** web (browser sign-in, passkeys, SSO, two-factor) or mail (IMAP / POP / SMTP apps): throttled separately (auth/throttle.ts). */
+  channel: text("channel").notNull().default("web"),
   createdAt: createdAt(),
-}, (t) => [index("login_events_user_idx").on(t.userId, t.createdAt)]);
+}, (t) => [
+  index("login_events_user_idx").on(t.userId, t.createdAt),
+  // Sign-in throttling (auth/throttle.ts): failures per address, and per client address.
+  index("login_events_email_idx").on(t.email, t.createdAt),
+  index("login_events_ip_idx").on(t.ip, t.createdAt),
+]);
 
 export const authTokens = pgTable("auth_tokens", {
   id: id(),
@@ -1056,7 +1063,11 @@ export const auditLogs = pgTable("audit_logs", {
   ip: text("ip"),
   meta: jsonb("meta").$type<Record<string, unknown>>(),
   createdAt: createdAt(),
-}, (t) => [index("audit_logs_org_idx").on(t.orgId, t.createdAt)]);
+}, (t) => [
+  index("audit_logs_org_idx").on(t.orgId, t.createdAt),
+  // Per-address limits on public actions (password reset requests, sign-ups).
+  index("audit_logs_action_ip_idx").on(t.action, t.ip, t.createdAt),
+]);
 
 /** Permalink to one message (Reader → Share link): who can open it, until when; revocable. Only the token's hash is stored. */
 export const messageShares = pgTable("message_shares", {

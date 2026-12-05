@@ -283,6 +283,11 @@ mark.hit { background: var(--hit-bg); color: inherit; border-radius: 2px; }
 .toasts { position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%); display: grid; gap: 8px; z-index: 70; }
 .toast { background: #22272e; color: #fff; padding: 10px 16px; border-radius: 8px; display: flex; gap: 16px; align-items: center; box-shadow: var(--shadow); }
 .toast button { background: none; border: 0; color: #8ab4ff; font-weight: 500; }
+.toast .toast-x { color: #c9ced6; padding: 2px; display: grid; place-items: center; border-radius: 4px; margin-left: -6px; }
+.toast .toast-x:hover { color: #fff; background: rgba(255,255,255,.12); }
+.toast.toast-error { background: #5c1a14; border-left: 4px solid #f97066; }
+.btn-danger-solid { background: var(--danger); border-color: var(--danger); color: #fff; font-weight: 500; }
+.btn-danger-solid:hover { background: var(--danger); filter: brightness(1.08); }
 
 /* ---------- composer */
 .composer { display: flex; flex-direction: column; height: 100%; min-height: 0; }
@@ -319,17 +324,31 @@ textarea.editor { border: 0; resize: none; font-family: ui-monospace, Consolas, 
 .table { width: 100%; border-collapse: collapse; }
 .table td, .table th { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
 
+/* Mobile-only controls (folder pane button in the top bar, side-nav toggle in app toolbars). */
+.ws-menu-btn, .side-toggle, .pane-backdrop { display: none; }
+/* Keyboard focus in the message list (the list is one tab stop; arrows move this cursor). */
+.list:focus { outline: none; }
+.list:focus-visible .mrow.kbd { outline: 2px solid var(--accent); outline-offset: -2px; }
 @media (max-width: 900px) {
-  .ws { grid-template-columns: 1fr; grid-template-rows: 56px 1fr auto; }
+  .ws { grid-template-columns: 1fr; grid-template-rows: auto 1fr auto; }
   .ws-brand { display: none; }
-  .ws-head { grid-column: 1; padding-left: 8px; }
-  .search { width: auto; flex: 1; }
-  .ws-head .tabs { display: none; }
-  .appbar { grid-row: 3; flex-direction: row; justify-content: space-around; padding: 4px; border-right: 0; border-top: 1px solid var(--border); }
+  /* Top bar: menu button + tools on the first line, the tab strip (scrolls sideways) below when there is more than one tab. */
+  .ws-head { grid-column: 1; flex-wrap: wrap; align-items: center; gap: 6px 6px; padding: 6px 8px; min-height: 56px; }
+  .ws-menu-btn { display: inline-grid; flex: none; }
+  .head-tools { flex: 1; min-width: 0; gap: 2px; }
+  .search { width: auto; flex: 1; min-width: 0; }
+  .search .scope { display: none; }
+  .ws-head .tabs { order: 3; flex: 0 0 100%; align-self: auto; margin-bottom: -6px; overflow-x: auto; }
+  .ws-head .tabs.single { display: none; }
+  .ws-head .tab { padding: 6px 10px; max-width: 170px; flex: none; }
+  .appbar { grid-row: 3; flex-direction: row; justify-content: space-around; padding: 4px; border-right: 0; border-top: 1px solid var(--border); overflow-x: auto; }
   .appbar button.active::before { display: none; }
   .rrail { display: none; }
   .main { grid-column: 1; }
-  .folderpane { position: fixed; inset: 0 auto 0 0; z-index: 40; box-shadow: var(--shadow); }
+  /* Folder pane: an off-canvas drawer with a backdrop (tap outside, Esc or picking a folder closes it). */
+  .folderpane { position: fixed; inset: 0 auto 0 0; z-index: 46; box-shadow: var(--shadow); width: min(300px, 86vw); }
+  .folderpane.collapsed { width: 0; box-shadow: none; }
+  .pane-backdrop { display: block; position: fixed; inset: 0; z-index: 45; background: rgba(0,0,0,.35); border: 0; padding: 0; }
   .mailview.vertical, .mailview.horizontal { grid-template-columns: 1fr; grid-template-rows: 1fr; }
   .mailview.has-open .listpane { display: none; }
   .pane-resizer { display: none; }
@@ -406,6 +425,10 @@ textarea.editor { border: 0; resize: none; font-family: ui-monospace, Consolas, 
 
 @media (max-width: 900px) {
   .app-layout { grid-template-columns: 1fr; } .app-side { display: none; }
+  /* Side navigation as an off-canvas drawer: <SideToggle /> (client/SideDrawer.tsx) adds .side-open to the .app-layout. */
+  .side-toggle { display: inline-grid; }
+  .app-layout.side-open .app-side { display: flex; position: fixed; inset: 0 auto 0 0; width: min(300px, 86vw); z-index: 46; background: var(--bg); box-shadow: var(--shadow); padding-top: 8px; }
+  .app-layout.side-open::after { content: ""; position: fixed; inset: 0; z-index: 45; background: rgba(0,0,0,.35); }
   .split-view { grid-template-columns: 1fr; } .split-view .detail { position: fixed; inset: 56px 0 56px 0; background: var(--bg); z-index: 30; }
 }
 
@@ -584,3 +607,6 @@ button.notif-item, .notif-open { display: grid; grid-template-columns: 12px 1fr 
 /* Reader: unsubscribe link next to the sender (mail/MailExtras.tsx) */
 .unsub-link { display: inline-flex; align-items: center; gap: 4px; margin-left: 8px; padding: 1px 6px; border: 0; border-radius: 4px; background: transparent; color: var(--accent, #2f6fde); font: inherit; font-size: 11px; cursor: pointer; }
 .unsub-link:hover { background: color-mix(in srgb, var(--accent, #2f6fde) 12%, transparent); text-decoration: underline; }
+
+/* Dialogs take focus themselves when they have nothing focusable; no ring around the whole box. */
+.modal:focus { outline: none; }

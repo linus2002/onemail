@@ -3,6 +3,7 @@ import { useCallback, useEffect, useState } from "react";
 import { Plus, Trash2 } from "lucide-react";
 import { api, ApiError } from "../api";
 import { Modal, useToast, LoadingMail } from "./ui";
+import { askConfirm, askPrompt } from "../apps/dialogs";
 
 const I = { size: 16, strokeWidth: 1.6 } as const;
 const errText = (e: unknown) => (e instanceof ApiError ? e.message : String(e));
@@ -42,9 +43,9 @@ export function SendAs({ mailboxId, defaultName, canChange }: { mailboxId: strin
                 <div><strong>{a.displayName}</strong> &lt;{a.address}&gt; <span className={`att-status ${a.verified ? "accepted" : "tentative"}`}>{a.verified ? "Ready to use" : "Needs the code"}</span>
                   <div className="muted" style={{ fontSize: 11.5 }}>{a.via === "smtp" ? `Sent through ${a.smtp!.host} as ${a.smtp!.username}` : "Sent by Relaymail on your behalf"}{a.replyTo ? ` · replies go to ${a.replyTo}` : ""}</div></div>
                 {canChange && <div className="row">
-                  <button className="btn" onClick={() => { const name = prompt("Name shown to recipients", a.displayName); if (name?.trim()) void run(() => api(`${base}/${a.id}`, { method: "PATCH", body: { displayName: name.trim() } }), "Saved"); }}>Rename</button>
+                  <button className="btn" onClick={async () => { const name = await askPrompt("Name shown to recipients", a.displayName); if (name?.trim()) void run(() => api(`${base}/${a.id}`, { method: "PATCH", body: { displayName: name.trim() } }), "Saved"); }}>Rename</button>
                   <button className="btn" onClick={() => setSmtpFor(a)}>{a.via === "smtp" ? "SMTP settings" : "Use its SMTP server"}</button>
-                  <button className="icon-btn sm" title="Remove" onClick={() => { if (confirm(`Stop sending as ${a.address}?`)) void run(() => api(`${base}/${a.id}`, { method: "DELETE" }), "Removed"); }}><Trash2 size={15} /></button>
+                  <button className="icon-btn sm" title="Remove" onClick={async () => { if (await askConfirm(`Stop sending as ${a.address}?`)) void run(() => api(`${base}/${a.id}`, { method: "DELETE" }), "Removed"); }}><Trash2 size={15} /></button>
                 </div>}
               </div>
               {!a.verified && canChange && (

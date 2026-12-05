@@ -6,6 +6,8 @@ import { Modal, useMenu, useToast, LoadingMail } from "../mail/ui";
 import { formatSize } from "../mail/types";
 import { PeoplePicker, toggleIn, usePeople } from "./GroupsAliases";
 import { fmt as fmtDate } from "../time";
+import { askConfirm } from "../apps/dialogs";
+import { LoadError } from "./LoadError";
 
 const I = { size: 16, strokeWidth: 1.6 } as const;
 const errText = (e: unknown) => (e instanceof ApiError ? e.message : String(e));
@@ -171,10 +173,12 @@ function PolicyDetail({ id, defaultId, onBack }: { id: string; defaultId: string
   const [extText, setExtText] = useState("");
   const [assigning, setAssigning] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [loadErr, setLoadErr] = useState<string | null>(null);
   const load = useCallback(() => {
-    void api<PolicyFull>(`admin/mail-policies/${id}`).then((r) => { setP(r); setEdit({ name: r.name, description: r.description, rules: r.rules }); setExtText(r.rules.blockedExtensions.join(", ")); }, (e) => toast({ text: errText(e) }));
+    void api<PolicyFull>(`admin/mail-policies/${id}`).then((r) => { setP(r); setEdit({ name: r.name, description: r.description, rules: r.rules }); setExtText(r.rules.blockedExtensions.join(", ")); }, (e) => setLoadErr(errText(e)));
   }, [id, toast]);
   useEffect(load, [load]);
+  if (loadErr && (!p || !edit)) return <LoadError error={loadErr} onRetry={() => { setLoadErr(null); load(); }} />;
   if (!p || !edit) return <LoadingMail />;
   const r = edit.rules;
   const setRules = (patch: Partial<Rules>) => setEdit({ ...edit, rules: { ...r, ...patch } });
@@ -194,8 +198,8 @@ function PolicyDetail({ id, defaultId, onBack }: { id: string; defaultId: string
         <div><h2>{p.name}{p.isDefault && <span className="tag-pill" style={{ marginLeft: 8 }}>Default</span>}</h2>{p.description && <div className="muted">{p.description}</div>}</div>
         {!p.isDefault && (
           <div className="row">
-            <button className="btn" onClick={() => { if (confirm(`Make ${p.name} the default policy? Everyone without another policy will follow it.`)) void run(() => api(`admin/mail-policies/${p.id}/default`, { method: "POST" }), "Default policy changed"); }}><Star {...I} />Make default</button>
-            <button className="btn btn-danger" onClick={() => { if (confirm(`Delete ${p.name}? Its users will follow the default policy.`)) void run(() => api(`admin/mail-policies/${p.id}`, { method: "DELETE" }), "Policy deleted", onBack); }}><Trash2 {...I} />Delete</button>
+            <button className="btn" onClick={async () => { if (await askConfirm(`Make ${p.name} the default policy? Everyone without another policy will follow it.`)) void run(() => api(`admin/mail-policies/${p.id}/default`, { method: "POST" }), "Default policy changed"); }}><Star {...I} />Make default</button>
+            <button className="btn btn-danger" onClick={async () => { if (await askConfirm(`Delete ${p.name}? Its users will follow the default policy.`)) void run(() => api(`admin/mail-policies/${p.id}`, { method: "DELETE" }), "Policy deleted", onBack); }}><Trash2 {...I} />Delete</button>
           </div>
         )}
       </div>
@@ -290,8 +294,10 @@ export function SpamControlSection() {
   const toast = useToast();
   const [tab, setTab] = useState<"settings" | "lists" | "quarantine">("settings");
   const [data, setData] = useState<{ settings: SpamSettings; lists: ListEntry[]; quarantined: number } | null>(null);
-  const load = useCallback(() => { void api<NonNullable<typeof data>>("admin/spam").then(setData, (e) => toast({ text: errText(e) })); }, [toast]);
+  const [loadErr, setLoadErr] = useState<string | null>(null);
+  const load = useCallback(() => { void api<NonNullable<typeof data>>("admin/spam").then(setData, (e) => setLoadErr(errText(e))); }, [toast]);
   useEffect(load, [load]);
+  if (loadErr && (!data)) return <LoadError error={loadErr} onRetry={() => { setLoadErr(null); load(); }} />;
   if (!data) return <LoadingMail />;
   return (
     <div className="admin-page">
@@ -465,7 +471,7 @@ function QuarantineList({ onChanged }: { onChanged: () => void }) {
     { label: "Release to inbox", onClick: () => void act(q, "release") },
     ...(q.fromAddress ? [{ label: `Release and allow ${q.fromAddress}`, onClick: () => void act(q, "allow") }] : []),
     { divider: true, label: "" },
-    { label: "Delete", danger: true, onClick: () => { if (confirm("Delete this message? It cannot be recovered.")) void act(q, "delete"); } },
+    { label: "Delete", danger: true, onClick: async () => { if (await askConfirm("Delete this message? It cannot be recovered.")) void act(q, "delete"); } },
   ];
   return (
     <div style={{ display: "grid", gap: 10 }}>
@@ -502,7 +508,7 @@ function QuarantineList({ onChanged }: { onChanged: () => void }) {
           {open.snippet && <div className="admin-card muted" style={{ whiteSpace: "pre-wrap" }}>{open.snippet}</div>}
           <div className="muted" style={{ fontSize: 11.5 }}>Only a short preview is shown, so links and images in the message stay inactive.</div>
           <div className="row" style={{ justifyContent: "flex-end" }}>
-            <button className="btn btn-danger" onClick={() => { if (confirm("Delete this message? It cannot be recovered.")) void act(open, "delete"); }}><Trash2 {...I} />Delete</button>
+            <button className="btn btn-danger" onClick={async () => { if (await askConfirm("Delete this message? It cannot be recovered.")) void act(open, "delete"); }}><Trash2 {...I} />Delete</button>
             <button className="btn btn-primary" onClick={() => void act(open, "release")}><ShieldCheck {...I} />Release to inbox</button>
           </div>
         </Modal>

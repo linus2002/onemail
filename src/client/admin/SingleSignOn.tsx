@@ -4,6 +4,8 @@ import { Copy, FileUp, Trash2 } from "lucide-react";
 import { api, ApiError } from "../api";
 import { useToast, LoadingMail } from "../mail/ui";
 import { fmt as fmtDate } from "../time";
+import { askConfirm } from "../apps/dialogs";
+import { LoadError } from "./LoadError";
 
 const I = { size: 16, strokeWidth: 1.6 } as const;
 const errText = (e: unknown) => (e instanceof ApiError ? e.message : String(e));
@@ -33,6 +35,7 @@ export function SingleSignOnSection() {
   const [d, setD] = useState<Overview | null>(null);
   const [f, setF] = useState<Form | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
+  const [loadErr, setLoadErr] = useState<string | null>(null);
   const load = useCallback(() => {
     void api<Overview>("admin/sso").then((o) => {
       setD(o);
@@ -42,9 +45,10 @@ export function SingleSignOnSection() {
         emailAttribute: c?.emailAttribute ?? "", nameAttribute: c?.nameAttribute ?? "", enforce: c?.enforce ?? false, createUsers: c?.createUsers ?? false,
         idpSloUrl: c?.idpSloUrl ?? "", allowIdpInitiated: c?.allowIdpInitiated ?? false, signRequests: c?.signRequests ?? true,
       });
-    }, (e) => toast({ text: errText(e) }));
+    }, (e) => setLoadErr(errText(e)));
   }, [toast]);
   useEffect(load, [load]);
+  if (loadErr && (!d || !f)) return <LoadError error={loadErr} onRetry={() => { setLoadErr(null); load(); }} />;
   if (!d || !f) return <LoadingMail />;
   const c = d.config;
   const ro = !d.canEdit;
@@ -107,7 +111,7 @@ export function SingleSignOnSection() {
           <button className="btn btn-primary" onClick={() => void save()}>Save</button>
           {c && !c.enabled && <button className="btn" onClick={() => void save({ enabled: true })}>Turn on</button>}
           {c?.enabled && <button className="btn" onClick={() => void save({ enabled: false, enforce: false })}>Turn off</button>}
-          {c && <button className="btn btn-danger" onClick={() => { if (confirm("Remove single sign-on? People who only ever signed in with it will need a password (send reset links from Users).")) void act("remove", async () => { await api("admin/sso", { method: "DELETE" }); load(); }, "Single sign-on removed"); }}><Trash2 {...I} />Remove</button>}
+          {c && <button className="btn btn-danger" onClick={async () => { if (await askConfirm("Remove single sign-on? People who only ever signed in with it will need a password (send reset links from Users).")) void act("remove", async () => { await api("admin/sso", { method: "DELETE" }); load(); }, "Single sign-on removed"); }}><Trash2 {...I} />Remove</button>}
         </div>
       </fieldset>
 

@@ -27,7 +27,7 @@ import { addDisclaimerToMime } from "../mail/disclaimer-mime";
 import { ingestRaw, resolveRecipient } from "../mail/ingest";
 import { checkOutbound } from "../mail/policy";
 import { attachmentText } from "../mail/attachment-text";
-import { bounce } from "../mail/delivery";
+import { deliverLocal, LOCAL_DELIVERY_QUEUE } from "../mail/delivery";
 import { sendAsFor } from "../mail/send-as";
 import { normalizeSubject } from "../mail/threading";
 import { makeSnippet, htmlToText, sanitizeEmailHtml } from "../mail/sanitize";
@@ -101,7 +101,7 @@ export async function submitRaw(user: ClientUser, mailFrom: string, rcptTo: stri
   const bcc = to.filter((r) => !listed.has(r)).map((address) => ({ address }));
   const envFrom = viaUs ? mb.address : fromAddrs[0]!;
 
-  const messageRowId = await db.transaction(async (tx) => {
+  const committed = await db.transaction(async (tx) => {
     const sent = await folderByKind(tx, mb.id, "sent");
     const [conv] = await tx.insert(schema.conversations).values({ mailboxId: mb.id, subjectKey: normalizeSubject(parsed.subject ?? ""), lastMessageAt: new Date() }).returning();
     const [row] = await tx.insert(schema.messages).values({
@@ -116,23 +116,27 @@ export async function submitRaw(user: ClientUser, mailFrom: string, rcptTo: stri
       const rows = await tx.insert(schema.deliveries).values(remote.map((recipient) => ({ messageId: row!.id, recipient }))).returning({ id: schema.deliveries.id });
       await enqueue("mail.deliver", { messageId: row!.id, deliveryIds: rows.map((r) => r.id) }, { tx, maxAttempts: 12 });
     }
-    if (local.length) await tx.insert(schema.deliveries).values(local.map((recipient) => ({ messageId: row!.id, recipient, state: "sent" as const, remoteResponse: "local delivery" })));
+    let job: { messageId: string; deliveryIds: string[]; mailFrom: string } | null = null;
+    if (local.length) {
+      // Local recipients are delivered right after the commit; the queued job retries if that fails, so the
+      // app is never asked to resend (which would duplicate the Sent copy and the remote delivery).
+      const rows = await tx.insert(schema.deliveries).values(local.map((recipient) => ({ messageId: row!.id, recipient }))).returning({ id: schema.deliveries.id });
+      job = { messageId: row!.id, deliveryIds: rows.map((r) => r.id), mailFrom: envFrom };
+      await enqueue(LOCAL_DELIVERY_QUEUE, job, { tx, maxAttempts: 10, runAt: new Date(Date.now() + 60_000) });
+    }
     await bumpRecipientStats(tx, user.userId, [...headerTo, ...headerCc, ...bcc]);
-    return row!.id;
+    return { id: row!.id, job };
   });
-  await recordStat(mb.orgId, mb.id, "sent");
-  await recordStat(mb.orgId, mb.id, "external_recipients", remote.length);
-  if (local.length) {
-    const results = await ingestRaw(raw, { mailFrom: envFrom, rcptTo: local }, { trustedLocal: true });
-    const refused = results.filter((r) => r.status === "rejected");
-    for (const r of refused) await db.update(schema.deliveries).set({ state: "bounced", remoteResponse: r.reason ?? "refused" }).where(and(eq(schema.deliveries.messageId, messageRowId), eq(schema.deliveries.recipient, r.address.toLowerCase())));
-    if (refused.length) await bounce(mb.id, { subject: parsed.subject ?? "", fromAddress: fromAddrs[0]!, messageIdHeader: messageId }, refused.map((r) => ({ address: r.address, response: r.reason ?? "550 5.7.1 Message refused" })));
-  }
-  await publish({ type: "mail.changed", mailboxId: mb.id, messageIds: [messageRowId] });
+  const messageRowId = committed.id;
+  // Accepted from here on: nothing below may turn into an error for the app.
+  await recordStat(mb.orgId, mb.id, "sent").catch(() => undefined);
+  await recordStat(mb.orgId, mb.id, "external_recipients", remote.length).catch(() => undefined);
+  if (committed.job) await deliverLocal(committed.job).catch((e: unknown) => console.error("[submission] local delivery failed (will retry)", e));
+  await publish({ type: "mail.changed", mailboxId: mb.id, messageIds: [messageRowId] }).catch(() => undefined);
   return { messageId: messageRowId, mailboxId: mb.id };
 }
 
-export interface SubmissionOptions { tls?: { key: Buffer; cert: Buffer }; implicitTls?: boolean; allowPlaintext?: boolean; maxMessageBytes: number; hostname: string }
+export interface SubmissionOptions { tls?: { key: Buffer; cert: Buffer }; implicitTls?: boolean; allowPlaintext?: boolean; maxMessageBytes: number; hostname: string; /** Simultaneous connections (default SUBMISSION_MAX_CLIENTS or 200). */ maxClients?: number }
 
 const smtpError = (e: unknown, fallback = 451) => {
   const msg = e instanceof Error ? e.message : String(e);
@@ -146,6 +150,7 @@ export function createSubmissionServer(opts: SubmissionOptions) {
     name: opts.hostname, banner: "Relaymail submission", secure: Boolean(opts.implicitTls), ...(opts.tls ?? {}),
     authMethods: ["PLAIN", "LOGIN"], authOptional: false, allowInsecureAuth: Boolean(opts.allowPlaintext), disabledCommands: opts.tls ? [] : ["STARTTLS"],
     size: opts.maxMessageBytes, logger: false,
+    maxClients: opts.maxClients ?? Number(process.env.SUBMISSION_MAX_CLIENTS ?? 200),
     onAuth(auth, session, cb) {
       authenticateClient(auth.username ?? "", auth.password ?? "", "smtp", session.remoteAddress).then(
         (u) => { users.set(session, u); cb(null, { user: u.userId }); },
@@ -162,10 +167,16 @@ export function createSubmissionServer(opts: SubmissionOptions) {
       cb();
     },
     onData(stream, session, cb) {
+      // Stop keeping data once the message is too big (the rest is read and dropped), so a huge DATA can't fill memory.
       const chunks: Buffer[] = [];
-      stream.on("data", (c: Buffer) => chunks.push(c));
+      let bytes = 0, tooBig = false;
+      stream.on("data", (c: Buffer) => {
+        bytes += c.length;
+        if (tooBig || stream.sizeExceeded || bytes > opts.maxMessageBytes) { tooBig = true; chunks.length = 0; return; }
+        chunks.push(c);
+      });
       stream.on("end", () => {
-        if (stream.sizeExceeded) return cb(Object.assign(new Error("5.3.4 Message too large"), { responseCode: 552 }));
+        if (tooBig || stream.sizeExceeded) return cb(Object.assign(new Error("5.3.4 Message too large"), { responseCode: 552 }));
         const u = users.get(session);
         if (!u || !session.envelope.mailFrom) return cb(Object.assign(new Error("Authentication required"), { responseCode: 530 }));
         submitRaw(u, session.envelope.mailFrom.address, session.envelope.rcptTo.map((r) => r.address), Buffer.concat(chunks)).then(() => cb(), (e) => cb(smtpError(e)));

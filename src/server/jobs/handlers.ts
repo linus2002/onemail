@@ -7,7 +7,8 @@ import { and, eq, inArray, sql } from "drizzle-orm";
 import MailComposer from "nodemailer/lib/mail-composer";
 import { getDb, schema } from "../db";
 import type { JobHandler } from "../platform/jobs";
-import { enqueue } from "../platform/jobs";
+import { enqueue, PermanentJobError } from "../platform/jobs";
+import { releaseBlobs, sweepBlobs } from "../platform/blob-gc";
 import { blobStore } from "../platform/storage";
 import { publish } from "../platform/realtime";
 import { folderByKind } from "../org/provisioning";
@@ -28,10 +29,10 @@ import { runAutoArchive } from "../mail/auto-archive";
 import { queueNextOccurrence } from "../mail/send-repeat";
 import { mailToAppJob } from "../apps/mail-to-app";
 import { purgeAuditLogs } from "../admin/audit-log";
-import { ACCOUNT_EMAIL_QUEUE, bounce, deliverAccountEmail, deliverGroupRelay, deliverRedirect, deliverRemote } from "../mail/delivery";
+import { ACCOUNT_EMAIL_QUEUE, BOUNCE_QUEUE, bounceJob, deliverAccountEmail, deliverGroupRelay, deliverLocal, deliverRedirect, deliverRemote, LOCAL_DELIVERY_QUEUE } from "../mail/delivery";
 import { REDIRECT_QUEUE } from "../mail/forwarding";
 import { REPLY_REMINDER_QUEUE, replyReminderJob } from "../mail/reply-reminders";
-import { ingestRaw, resolveRecipient } from "../mail/ingest";
+import { resolveRecipient } from "../mail/ingest";
 import { purgeOldTrash } from "../mail/mailbox-service";
 import { orgDomainNames, policyForMailbox } from "../mail/policy";
 import { recordStat } from "../reports/stats";
@@ -46,14 +47,32 @@ import { recheckDomains } from "../admin/domain-dns";
 import { regionFor } from "../settings/preferences";
 import { wallOf } from "../../lib/time";
 import { BIMI_QUEUE, pruneBimiLogos, refreshBimiLogo } from "../mail/bimi";
+import { purgeLoginEvents } from "../auth/throttle";
 
 const m = schema.messages;
 const str = (v: unknown) => (typeof v === "string" ? v : "");
 
-/** Outbox → Sent: build MIME, deliver locally or queue remote delivery. */
-const send: JobHandler = async (p) => {
-  const db = getDb();
+/**
+ * Outbox → Sent: build MIME, move to Sent, queue remote delivery and local delivery (both retried
+ * on their own, so a failing local delivery is retried even though the message has left the Outbox).
+ * When sending fails for good (e.g. the message can't be built) the message goes back to Drafts and
+ * the sender is notified, instead of staying in the Outbox.
+ */
+const send: JobHandler = async (p, ctx) => {
   const mailboxId = str(p.mailboxId), messageId = str(p.messageId);
+  try {
+    await sendFromOutbox(p, mailboxId, messageId);
+  } catch (err) {
+    if (err instanceof PermanentJobError || ctx.final) {
+      await returnToDrafts(mailboxId, messageId, err instanceof Error ? err.message : String(err))
+        .catch((e: unknown) => console.error("[mail.send] could not return the message to Drafts", e));
+    }
+    throw err;
+  }
+};
+
+async function sendFromOutbox(p: Record<string, unknown>, mailboxId: string, messageId: string) {
+  const db = getDb();
   const outbox = await folderByKind(db, mailboxId, "outbox");
   const msg = await db.query.messages.findFirst({ where: and(eq(m.id, messageId), eq(m.mailboxId, mailboxId)) });
   if (!msg || msg.folderId !== outbox.id) return; // cancelled (undo) or already processed
@@ -65,7 +84,7 @@ const send: JobHandler = async (p) => {
   const remote: string[] = [];
   for (const rcpt of envelope.to) ((await resolveRecipient(rcpt, { senderOrgId: sender?.orgId ?? null })) ? local : remote).push(rcpt);
 
-  await db.transaction(async (tx) => {
+  const localJob = await db.transaction(async (tx) => {
     let target = (await folderByKind(tx, mailboxId, "sent")).id;
     const filterFolder = str(p.sentFolderId);
     if (filterFolder) {
@@ -97,32 +116,57 @@ const send: JobHandler = async (p) => {
       const rows = await tx.insert(schema.deliveries).values(remote.map((recipient) => ({ messageId, recipient }))).returning({ id: schema.deliveries.id });
       await enqueue("mail.deliver", { messageId, deliveryIds: rows.map((r) => r.id) }, { tx, maxAttempts: 12 });
     }
-    if (local.length) await tx.insert(schema.deliveries).values(local.map((recipient) => ({ messageId, recipient, state: "sent" as const, remoteResponse: "local delivery" })));
+    let job: { messageId: string; deliveryIds: string[]; mailFrom: string } | null = null;
+    if (local.length) {
+      // Queued, not "sent": marked once each recipient really has it. The job is the safety net; it's tried right below first.
+      const rows = await tx.insert(schema.deliveries).values(local.map((recipient) => ({ messageId, recipient }))).returning({ id: schema.deliveries.id });
+      job = { messageId, deliveryIds: rows.map((r) => r.id), mailFrom: envelope.from };
+      await enqueue(LOCAL_DELIVERY_QUEUE, job, { tx, maxAttempts: 10, runAt: new Date(Date.now() + 60_000) });
+    }
     const parentId = str(p.parentId);
     if (parentId) {
       await tx.update(m).set(p.replyMode === "forward" ? { isForwarded: true } : { isAnswered: true }).where(and(eq(m.id, parentId), eq(m.mailboxId, mailboxId)));
     }
     const owner = await tx.query.mailboxAccess.findFirst({ where: and(eq(schema.mailboxAccess.mailboxId, mailboxId), eq(schema.mailboxAccess.permission, "owner")) });
     if (owner) await bumpRecipientStats(tx, owner.userId, [...msg.toList, ...msg.ccList, ...msg.bccList]);
+    return job;
   });
-  await recordStat(sender?.orgId, mailboxId, "sent");
-  await recordStat(sender?.orgId, mailboxId, "external_recipients", remote.length);
-  if (local.length) {
-    const results = await ingestRaw(raw, { mailFrom: envelope.from, rcptTo: local }, { trustedLocal: true });
-    // Refused local recipients (group posting rules, the recipient's mail policy or spam control) bounce back to the sender.
-    const refused = new Map<string, string>();
-    for (const r of results) if (r.status === "rejected" && !refused.has(r.address.toLowerCase())) refused.set(r.address.toLowerCase(), r.reason ?? "550 5.7.1 Message refused by the recipient's organization");
-    for (const [address, response] of refused) {
-      await db.update(schema.deliveries).set({ state: "bounced", remoteResponse: response })
-        .where(and(eq(schema.deliveries.messageId, messageId), eq(schema.deliveries.recipient, address)));
+  // From here on the message is sent: nothing below may fail the job (a retry would find it out of the Outbox anyway).
+  await recordStat(sender?.orgId, mailboxId, "sent").catch(() => undefined);
+  await recordStat(sender?.orgId, mailboxId, "external_recipients", remote.length).catch(() => undefined);
+  if (localJob) await deliverLocal(localJob).catch((e: unknown) => console.error("[mail.send] local delivery failed (will retry)", e));
+  await publish({ type: "mail.changed", mailboxId, messageIds: [messageId] }).catch(() => undefined);
+}
+
+/** A message that can't be sent: back to Drafts (if still in the Outbox), and tell the person who sent it. */
+async function returnToDrafts(mailboxId: string, messageId: string, reason: string) {
+  const db = getDb();
+  const moved = await db.transaction(async (tx) => {
+    const outbox = await folderByKind(tx, mailboxId, "outbox");
+    const msg = await tx.query.messages.findFirst({ where: and(eq(m.id, messageId), eq(m.mailboxId, mailboxId), eq(m.folderId, outbox.id)) });
+    if (!msg) return null;
+    const drafts = await folderByKind(tx, mailboxId, "drafts");
+    await tx.update(m).set({ folderId: drafts.id, direction: "local", scheduledSendAt: null, sendRepeat: null }).where(eq(m.id, messageId));
+    await tx.delete(schema.replyReminders).where(eq(schema.replyReminders.messageId, messageId));
+    const owner = msg.sentByUserId ? { userId: msg.sentByUserId }
+      : await tx.query.mailboxAccess.findFirst({ where: and(eq(schema.mailboxAccess.mailboxId, mailboxId), eq(schema.mailboxAccess.permission, "owner")) });
+    const title = `Couldn't send "${(msg.subject || "(no subject)").slice(0, 150)}"`;
+    if (owner) {
+      await tx.insert(schema.notifications).values({ userId: owner.userId, kind: "mail.send_failed", title, body: `It is back in Drafts. ${reason}`.slice(0, 1000), link: `message:${mailboxId}:${messageId}` });
     }
-    if (refused.size) await bounce(mailboxId, { subject: msg.subject, fromAddress: msg.fromAddress, messageIdHeader }, [...refused].map(([address, response]) => ({ address, response })));
-  }
+    return owner ? { userId: owner.userId, title } : { userId: null, title };
+  });
+  if (!moved) return;
   await publish({ type: "mail.changed", mailboxId, messageIds: [messageId] });
-};
+  if (moved.userId) await publish({ type: "notification", userId: moved.userId, title: moved.title });
+}
 
 const deliver: JobHandler = async (p, ctx) => {
-  await deliverRemote({ messageId: str(p.messageId), deliveryIds: (p.deliveryIds as string[]) ?? [] }, ctx.attempt);
+  await deliverRemote({ messageId: str(p.messageId), deliveryIds: (p.deliveryIds as string[]) ?? [] }, ctx);
+};
+
+const deliverLocalJob: JobHandler = async (p, ctx) => {
+  await deliverLocal({ messageId: str(p.messageId), deliveryIds: Array.isArray(p.deliveryIds) ? p.deliveryIds.map(String) : [], mailFrom: str(p.mailFrom) }, ctx);
 };
 
 const unsnooze: JobHandler = async (p) => {
@@ -246,33 +290,63 @@ const expire: JobHandler = async (p) => {
   await publish({ type: "mail.changed", mailboxId: msg.mailboxId, messageIds: [msg.id] });
 };
 
+/** Each part of maintenance runs on its own: one failing is logged and doesn't stop the others (or the hourly chain). */
+async function step(name: string, fn: () => Promise<unknown>) {
+  try {
+    await fn();
+  } catch (e) {
+    console.error(`[maintenance] ${name} failed`, e);
+  }
+}
+
 const maintenance: JobHandler = async () => {
-  await purgeOldTrash(30);
-  await runRetention();
-  await getDb().execute(sql`delete from jobs where status in ('done') and finished_at < now() - interval '7 days'`);
-  await getDb().execute(sql`delete from sessions where expires_at < now() - interval '7 days'`);
-  await purgeSamlCache();
-  await ensureSyncScheduled();
-  await reconcileUsage();
-  await ensureDirectorySyncScheduled(); // keep storage counters (used by quota checks) equal to the real totals
-  await recheckDomains().catch((e: unknown) => console.error("[maintenance] domain DNS checks failed", e));
-  await getDb().execute(sql`delete from preserved_messages where expires_at < now()`).catch((e: unknown) => console.error("[maintenance] preserved mail purge failed", e));
-  await getDb().execute(sql`delete from contacts where deleted_at < now() - interval '30 days'`).catch((e: unknown) => console.error("[maintenance] contact trash purge failed", e));
-  await purgeAuditLogs().catch((e: unknown) => console.error("[maintenance] audit retention failed", e));
-  await runAutoArchive().catch((e: unknown) => console.error("[maintenance] auto-archive failed", e));
-  await sendQuarantineDigests().catch((e: unknown) => console.error("[maintenance] quarantine digests failed", e));
-  await sendScheduledReports().catch((e: unknown) => console.error("[maintenance] scheduled reports failed", e));
-  await failStuckImports().catch((e: unknown) => console.error("[maintenance] import cleanup failed", e));
-  await backfillDocumentText().catch((e: unknown) => console.error("[maintenance] document text backfill failed", e));
-  await cleanupLargeFiles().catch((e: unknown) => console.error("[maintenance] large file cleanup failed", e));
-  await pruneBimiLogos().catch((e: unknown) => console.error("[maintenance] BIMI logo cache prune failed", e));
-  await pruneVanished().catch((e: unknown) => console.error("[maintenance] IMAP vanished log prune failed", e));
+  await step("trash cleanup", () => purgeOldTrash(30));
+  await step("retention rules", () => runRetention());
+  await step("finished jobs purge", () => getDb().execute(sql`delete from jobs where status in ('done') and finished_at < now() - interval '7 days'`));
+  await step("expired sessions purge", () => getDb().execute(sql`delete from sessions where expires_at < now() - interval '7 days'`));
+  await step("SAML cache purge", () => purgeSamlCache());
+  await step("external account sync scheduling", () => ensureSyncScheduled());
+  await step("storage counters", () => reconcileUsage()); // keep storage counters (used by quota checks) equal to the real totals
+  await step("directory sync scheduling", () => ensureDirectorySyncScheduled());
+  await step("domain DNS checks", () => recheckDomains());
+  await step("preserved mail purge", async () => {
+    const { rows } = await getDb().execute<{ raw_blob_key: string }>(sql`delete from preserved_messages where expires_at < now() returning raw_blob_key`);
+    await releaseBlobs(rows.map((r) => r.raw_blob_key));
+  });
+  await step("contact trash purge", () => getDb().execute(sql`delete from contacts where deleted_at < now() - interval '30 days'`));
+  await step("audit retention", () => purgeAuditLogs());
+  await step("sign-in history purge", () => purgeLoginEvents());
+  await step("auto-archive", () => runAutoArchive());
+  await step("quarantine digests", () => sendQuarantineDigests());
+  await step("scheduled reports", () => sendScheduledReports());
+  await step("import cleanup", () => failStuckImports());
+  await step("document text backfill", () => backfillDocumentText());
+  await step("large file cleanup", () => cleanupLargeFiles());
+  await step("BIMI logo cache prune", () => pruneBimiLogos());
+  await step("IMAP vanished log prune", () => pruneVanished());
   return { requeueAt: new Date(Date.now() + 3600_000) };
 };
+
+/** Daily: delete stored blobs (messages, attachments, files) that nothing references any more. */
+export const BLOB_GC_QUEUE = "blob.gc";
+const blobGc: JobHandler = async () => {
+  const r = await sweepBlobs();
+  if (r.deleted) console.log(`[blob.gc] deleted ${r.deleted} unreferenced blob(s) of ${r.scanned}`);
+  return { requeueAt: new Date(Date.now() + 24 * 3600_000) };
+};
+
+/** Periodic jobs the worker makes sure exist (on start and every few minutes); a no-op when one is already queued or running. */
+export async function ensurePeriodicJobs() {
+  await enqueue("maintenance", {}, { dedupeKey: "maintenance" });
+  await enqueue(BLOB_GC_QUEUE, {}, { dedupeKey: BLOB_GC_QUEUE, runAt: new Date(Date.now() + 3600_000) });
+}
 
 export const handlers: Record<string, JobHandler> = {
   "mail.send": send,
   "mail.deliver": deliver,
+  [LOCAL_DELIVERY_QUEUE]: deliverLocalJob,
+  [BOUNCE_QUEUE]: bounceJob,
+  [BLOB_GC_QUEUE]: blobGc,
   "mail.unsnooze": unsnooze,
   "mail.forward": forward,
   "mail.auto_reply": autoReply,

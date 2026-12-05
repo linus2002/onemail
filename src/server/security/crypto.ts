@@ -38,10 +38,18 @@ export function sha256Hex(data: Buffer | string): string {
 }
 
 // ---------------------------------------------------------------- encryption at rest (AES-256-GCM)
+let devKeyWarned = false;
 function masterKey(): Buffer {
   const raw = process.env.APP_ENCRYPTION_KEY;
   if (!raw) {
-    if (process.env.NODE_ENV === "production") throw new Error("APP_ENCRYPTION_KEY missing");
+    const mode = process.env.NODE_ENV;
+    // The built-in key is public (it's in the source): only development and tests may use it.
+    if (mode && mode !== "development" && mode !== "test") throw new Error(`APP_ENCRYPTION_KEY missing (NODE_ENV=${mode})`);
+    if (!mode && !process.env.VITEST && !devKeyWarned) {
+      devKeyWarned = true;
+      console.warn("[security] WARNING: APP_ENCRYPTION_KEY is not set and NODE_ENV is unset. Secrets are being encrypted with the PUBLIC development key. "
+        + "Set NODE_ENV=production and APP_ENCRYPTION_KEY for any real deployment, or NODE_ENV=development to silence this warning.");
+    }
     return createHash("sha256").update("relaymail-dev-only-key").digest();
   }
   const key = Buffer.from(raw, "base64");

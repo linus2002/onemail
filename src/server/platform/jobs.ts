@@ -3,7 +3,7 @@
  * Enqueue is transactional (a job commits atomically with the business write),
  * with exponential backoff, dedupe keys, and stale-lock recovery.
  */
-import { and, eq, lt, sql } from "drizzle-orm";
+import { and, eq, inArray, lt, sql } from "drizzle-orm";
 import { getDb, schema, type DBOrTx } from "../db";
 
 /**
@@ -13,7 +13,14 @@ import { getDb, schema, type DBOrTx } from "../db";
  * dedupe index and be silently dropped.
  */
 export type JobResult = void | { requeueAt: Date };
-export type JobHandler = (payload: Record<string, unknown>, ctx: { attempt: number; jobId: string }) => Promise<JobResult>;
+export type JobContext = {
+  attempt: number;
+  jobId: string;
+  maxAttempts?: number;
+  /** This is the last attempt: an error thrown now fails the job for good, so handlers settle their state first. */
+  final?: boolean;
+};
+export type JobHandler = (payload: Record<string, unknown>, ctx: JobContext) => Promise<JobResult>;
 
 /** Throw to fail a job immediately without further retries. */
 export class PermanentJobError extends Error {}
@@ -58,23 +65,48 @@ export async function claimJobs(queues: string[], workerId: string, limit = 10):
 export async function runJob(job: ClaimedJob, handler: JobHandler): Promise<"done" | "retry" | "failed"> {
   const db = getDb();
   try {
-    const result = await handler(job.payload, { attempt: job.attempts, jobId: job.id });
-    await db.update(schema.jobs).set({ status: "done", finishedAt: new Date(), lockedAt: null }).where(eq(schema.jobs.id, job.id));
-    if (result?.requeueAt) await enqueue(job.queue, job.payload, { runAt: result.requeueAt, maxAttempts: job.max_attempts, dedupeKey: job.dedupe_key ?? undefined });
+    const result = await handler(job.payload, { attempt: job.attempts, jobId: job.id, maxAttempts: job.max_attempts, final: job.attempts >= job.max_attempts });
+    // Done and the next run of a periodic job commit together, so a crash in between can't end the chain.
+    await db.transaction(async (tx) => {
+      await tx.update(schema.jobs).set({ status: "done", finishedAt: new Date(), lockedAt: null }).where(eq(schema.jobs.id, job.id));
+      if (result?.requeueAt) await enqueue(job.queue, job.payload, { runAt: result.requeueAt, maxAttempts: job.max_attempts, dedupeKey: job.dedupe_key ?? undefined, tx });
+    });
     return "done";
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     const permanent = err instanceof PermanentJobError || job.attempts >= job.max_attempts;
-    await db.update(schema.jobs).set(
-      permanent
-        ? { status: "failed", lastError: message, finishedAt: new Date(), lockedAt: null }
-        : { status: "pending", lastError: message, runAt: new Date(Date.now() + backoffMs(job.attempts)), lockedAt: null },
-    ).where(eq(schema.jobs.id, job.id));
+    try {
+      await db.update(schema.jobs).set(
+        permanent
+          ? { status: "failed", lastError: message, finishedAt: new Date(), lockedAt: null }
+          : { status: "pending", lastError: message, runAt: new Date(Date.now() + backoffMs(job.attempts)), lockedAt: null },
+      ).where(eq(schema.jobs.id, job.id));
+    } catch (dbErr) {
+      // The database is unreachable: the row stays "running" and recoverStaleJobs returns it to the queue later.
+      console.error(`[jobs] could not record the outcome of ${job.queue} ${job.id}:`, dbErr);
+    }
     return permanent ? "failed" : "retry";
   }
 }
 
-/** Return jobs locked by crashed workers to the queue. */
+/** Heartbeat: a worker refreshes the lock of jobs it is still running, so long jobs aren't taken as stale. */
+export async function touchJobs(ids: string[], workerId: string): Promise<void> {
+  if (!ids.length) return;
+  await getDb().update(schema.jobs).set({ lockedAt: new Date() })
+    .where(and(inArray(schema.jobs.id, ids), eq(schema.jobs.status, "running"), eq(schema.jobs.lockedBy, workerId)));
+}
+
+/** Shutdown: give jobs this worker could not finish back to the queue right away. */
+export async function releaseJobs(ids: string[], workerId: string): Promise<void> {
+  if (!ids.length) return;
+  await getDb().update(schema.jobs).set({ status: "pending", lockedAt: null, lockedBy: null, runAt: new Date() })
+    .where(and(inArray(schema.jobs.id, ids), eq(schema.jobs.status, "running"), eq(schema.jobs.lockedBy, workerId)));
+}
+
+/**
+ * Return jobs locked by crashed workers to the queue. Running jobs refresh their lock every minute
+ * (touchJobs), so the threshold only has to cover a few missed heartbeats.
+ */
 export async function recoverStaleJobs(olderThanMs = 10 * 60_000): Promise<void> {
   await getDb().update(schema.jobs)
     .set({ status: "pending", lockedAt: null, lockedBy: null })

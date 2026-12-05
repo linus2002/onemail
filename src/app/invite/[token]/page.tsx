@@ -32,9 +32,9 @@ export default function InvitePage({ params }: { params: Promise<{ token: string
   return (
     <main className="auth-wrap">
       <form className="auth-card" onSubmit={accept}>
-        <div className="brand"><Logo size={24} />Mail</div>
+        <div className="brand"><Logo size={24} />Relaymail</div>
         {!info && !error && <div className="muted">Loading invitation…</div>}
-        {!info && error && <><h1>Invitation not found</h1><div className="muted">{error} Ask your administrator to send a new one.</div></>}
+        {!info && error && <><h1>Invitation not found</h1><div className="muted">{error} Ask your administrator to send a new one.</div><div className="muted">Already have an account? <a href="/login">Sign in</a></div></>}
         {info && info.state !== "valid" && <><h1>Invitation {info.state === "used" ? "already used" : "expired"}</h1>
           <div className="muted">{info.state === "used" ? "This account has already been set up. " : "Ask your administrator for a new invitation. "}<a href="/login">Go to sign in</a></div></>}
         {info && info.state === "valid" && (

@@ -3,6 +3,8 @@ import { useCallback, useEffect, useState } from "react";
 import { Pencil, Plus, ShieldAlert, Trash2 } from "lucide-react";
 import { api, ApiError } from "../api";
 import { Modal, useToast, LoadingMail } from "../mail/ui";
+import { askConfirm } from "../apps/dialogs";
+import { LoadError } from "./LoadError";
 
 const I = { size: 16, strokeWidth: 1.6 } as const;
 const errText = (e: unknown) => (e instanceof ApiError ? e.message : String(e));
@@ -21,8 +23,10 @@ export function RolesSection() {
   const toast = useToast();
   const [d, setD] = useState<{ catalog: Perm[]; roles: Role[] } | null>(null);
   const [editing, setEditing] = useState<Role | "new" | null>(null);
-  const load = useCallback(() => { void api<NonNullable<typeof d>>("admin/roles").then(setD, (e) => toast({ text: errText(e) })); }, [toast]);
+  const [loadErr, setLoadErr] = useState<string | null>(null);
+  const load = useCallback(() => { void api<NonNullable<typeof d>>("admin/roles").then(setD, (e) => setLoadErr(errText(e))); }, [toast]);
   useEffect(load, [load]);
+  if (loadErr && (!d)) return <LoadError error={loadErr} onRetry={() => { setLoadErr(null); load(); }} />;
   if (!d) return <LoadingMail />;
   const label = (k: string) => d.catalog.find((p) => p.key === k)?.label ?? k;
 
@@ -44,7 +48,7 @@ export function RolesSection() {
               <td className="num">{r.members}</td>
               <td style={{ whiteSpace: "nowrap", width: 1 }}>
                 <button className="icon-btn sm" title="Edit" onClick={() => setEditing(r)}><Pencil size={15} /></button>{" "}
-                <button className="icon-btn sm" title="Delete" onClick={() => { if (confirm(`Delete "${r.name}"? ${r.members ? `${r.members} ${r.members === 1 ? "person loses" : "people lose"} this admin access right away.` : ""}`)) void api(`admin/roles/${r.id}`, { method: "DELETE" }).then(() => { toast({ text: "Role deleted" }); load(); }, (e) => toast({ text: errText(e) })); }}><Trash2 size={15} /></button>
+                <button className="icon-btn sm" title="Delete" onClick={async () => { if (await askConfirm(`Delete "${r.name}"? ${r.members ? `${r.members} ${r.members === 1 ? "person loses" : "people lose"} this admin access right away.` : ""}`)) void api(`admin/roles/${r.id}`, { method: "DELETE" }).then(() => { toast({ text: "Role deleted" }); load(); }, (e) => toast({ text: errText(e) })); }}><Trash2 size={15} /></button>
               </td>
             </tr>
           ))}</tbody>

@@ -5,6 +5,7 @@ import { api, ApiError } from "../api";
 import { useToast, LoadingMail } from "./ui";
 import { formatSize } from "./types";
 import { fmt as fmtDate, num } from "../time";
+import { askConfirm } from "../apps/dialogs";
 
 const I = { size: 16, strokeWidth: 1.6 } as const;
 const errText = (e: unknown) => (e instanceof ApiError ? e.message : String(e));
@@ -51,8 +52,8 @@ export function StorageView({ mailboxId, canChange, onShowFolder }: { mailboxId:
         <div className="muted" style={{ fontSize: 11.5 }}>Attachments make up {formatSize(d.attachments.bytes)} ({num(d.attachments.count)} files). Trash is emptied automatically after 30 days, unless your organization keeps mail longer.</div>
         {canChange && reclaimable > 0 && (
           <div className="row" style={{ flexWrap: "wrap" }}>
-            {trash && trash.bytes > 0 && <button className="btn" disabled={busy} onClick={() => { if (confirm(`Permanently delete the ${num(trash.count)} messages in Trash?`)) void run(() => api(`mailboxes/${mailboxId}/folders/${trash.id}/empty`, { method: "POST" }), "Trash emptied"); }}><Trash2 {...I} />Empty Trash ({formatSize(trash.bytes)})</button>}
-            {spam && spam.bytes > 0 && <button className="btn" disabled={busy} onClick={() => { if (confirm(`Permanently delete the ${num(spam.count)} messages in Spam?`)) void run(() => api(`mailboxes/${mailboxId}/folders/${spam.id}/empty`, { method: "POST" }), "Spam emptied"); }}><Trash2 {...I} />Empty Spam ({formatSize(spam.bytes)})</button>}
+            {trash && trash.bytes > 0 && <button className="btn" disabled={busy} onClick={async () => { if (await askConfirm(`Permanently delete the ${num(trash.count)} messages in Trash?`)) void run(() => api(`mailboxes/${mailboxId}/folders/${trash.id}/empty`, { method: "POST" }), "Trash emptied"); }}><Trash2 {...I} />Empty Trash ({formatSize(trash.bytes)})</button>}
+            {spam && spam.bytes > 0 && <button className="btn" disabled={busy} onClick={async () => { if (await askConfirm(`Permanently delete the ${num(spam.count)} messages in Spam?`)) void run(() => api(`mailboxes/${mailboxId}/folders/${spam.id}/empty`, { method: "POST" }), "Spam emptied"); }}><Trash2 {...I} />Empty Spam ({formatSize(spam.bytes)})</button>}
           </div>
         )}
       </div>

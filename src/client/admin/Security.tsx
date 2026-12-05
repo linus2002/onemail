@@ -4,6 +4,7 @@ import { CheckCircle2, Plus, RefreshCw } from "lucide-react";
 import { api, ApiError } from "../api";
 import { useToast, LoadingMail } from "../mail/ui";
 import { fmt as fmtDate } from "../time";
+import { LoadError } from "./LoadError";
 
 const I = { size: 16, strokeWidth: 1.6 } as const;
 const errText = (e: unknown) => (e instanceof ApiError ? e.message : String(e));
@@ -53,10 +54,12 @@ export function SecuritySection() {
   const [s, setS] = useState<Settings | null>(null);
   const [ipText, setIpText] = useState("");
   const [busy, setBusy] = useState(false);
+  const [loadErr, setLoadErr] = useState<string | null>(null);
   const load = useCallback(() => {
-    void api<NonNullable<typeof data>>("admin/security").then((r) => { setData(r); setS(r.settings); setIpText(r.settings.ipRestriction.allowed.join("\n")); }, (e) => toast({ text: errText(e) }));
+    void api<NonNullable<typeof data>>("admin/security").then((r) => { setData(r); setS(r.settings); setIpText(r.settings.ipRestriction.allowed.join("\n")); }, (e) => setLoadErr(errText(e)));
   }, [toast]);
   useEffect(load, [load]);
+  if (loadErr && (!data || !s)) return <LoadError error={loadErr} onRetry={() => { setLoadErr(null); load(); }} />;
   if (!data || !s) return <LoadingMail />;
 
   const ipList = ipText.split(/[\s,;]+/).map((x) => x.trim()).filter(Boolean);

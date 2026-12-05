@@ -277,7 +277,12 @@ export async function cancelSend(ctx: MailboxContext, messageId: string) {
     if (!msg) throw new AppError("conflict", "This message has already been sent");
     const cancelled = await tx.update(schema.jobs).set({ status: "done", finishedAt: new Date(), lastError: "cancelled by user" })
       .where(and(eq(schema.jobs.queue, "mail.send"), eq(schema.jobs.dedupeKey, messageId), eq(schema.jobs.status, "pending"))).returning({ id: schema.jobs.id });
-    if (!cancelled.length) throw new AppError("conflict", "This message is already being sent");
+    if (!cancelled.length) {
+      // No waiting job: either a worker is sending it right now, or its send job failed for good (or is gone),
+      // and then the message would otherwise be stuck in the Outbox.
+      const running = await tx.query.jobs.findFirst({ where: and(eq(schema.jobs.queue, "mail.send"), eq(schema.jobs.dedupeKey, messageId), eq(schema.jobs.status, "running")), columns: { id: true } });
+      if (running) throw new AppError("conflict", "This message is already being sent");
+    }
     const drafts = await folderByKind(tx, ctx.mailboxId, "drafts");
     await tx.update(m).set({ folderId: drafts.id, direction: "local", scheduledSendAt: null, sendRepeat: null }).where(eq(m.id, messageId));
     await tx.delete(schema.replyReminders).where(eq(schema.replyReminders.messageId, messageId));

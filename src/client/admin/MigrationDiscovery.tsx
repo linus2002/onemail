@@ -7,6 +7,8 @@ import { formatSize } from "../mail/types";
 import { PeoplePicker, toggleIn, usePeople } from "./GroupsAliases";
 import { fmt as fmtDate, num } from "../time";
 import { readSpreadsheet } from "../spreadsheet";
+import { askConfirm, askPassword, showAlert } from "../apps/dialogs";
+import { LoadError } from "./LoadError";
 
 const I = { size: 16, strokeWidth: 1.6 } as const;
 const errText = (e: unknown) => (e instanceof ApiError ? e.message : String(e));
@@ -118,7 +120,8 @@ function MigrationDetailView({ id, onBack }: { id: string; onBack: () => void })
   const [editing, setEditing] = useState(false);
   const [test, setTest] = useState<{ title: string; r: TestResult | null } | null>(null);
   const [detail, setDetail] = useState<Account | null>(null);
-  const load = useCallback(() => { void api<MigrationDetail>(`admin/migrations/${id}`).then(setD, (e) => toast({ text: errText(e) })); }, [id, toast]);
+  const [loadErr, setLoadErr] = useState<string | null>(null);
+  const load = useCallback(() => { void api<MigrationDetail>(`admin/migrations/${id}`).then(setD, (e) => setLoadErr(errText(e))); }, [id, toast]);
   useEffect(load, [load]);
   const active = d?.accounts.some((a) => a.status === "queued" || a.status === "running");
   useEffect(() => { if (!active) return; const t = setInterval(load, 3000); return () => clearInterval(t); }, [active, load]);
@@ -127,6 +130,7 @@ function MigrationDetailView({ id, onBack }: { id: string; onBack: () => void })
     setTest({ title, r: null });
     try { setTest({ title, r: await api<TestResult>(`admin/migrations/${id}/test`, { body }) }); } catch (e) { setTest(null); toast({ text: errText(e) }); }
   };
+  if (loadErr && (!d)) return <LoadError error={loadErr} onRetry={() => { setLoadErr(null); load(); }} />;
   if (!d) return <LoadingMail />;
   const totals = d.accounts.reduce((t, a) => ({ done: t.done + a.messagesImported, total: t.total + a.messagesTotal }), { done: 0, total: 0 });
   const startable = d.accounts.filter((a) => !["queued", "running"].includes(a.status));
@@ -137,7 +141,7 @@ function MigrationDetailView({ id, onBack }: { id: string; onBack: () => void })
         <div className="row"><button className="btn" onClick={onBack}><ArrowLeft {...I} />All migrations</button><h2 style={{ margin: 0 }}>{d.name}</h2></div>
         <div className="row">
           <button className="btn" onClick={() => setEditing(true)}>Settings</button>
-          <button className="btn btn-danger" onClick={() => { if (confirm(`Delete "${d.name}"? Copying stops and saved passwords are deleted. Mail already copied stays in people's mailboxes.`)) void api(`admin/migrations/${id}`, { method: "DELETE" }).then(onBack, (e) => toast({ text: errText(e) })); }}><Trash2 {...I} />Delete</button>
+          <button className="btn btn-danger" onClick={async () => { if (await askConfirm(`Delete "${d.name}"? Copying stops and saved passwords are deleted. Mail already copied stays in people's mailboxes.`)) void api(`admin/migrations/${id}`, { method: "DELETE" }).then(onBack, (e) => toast({ text: errText(e) })); }}><Trash2 {...I} />Delete</button>
         </div>
       </div>
       <div className="muted">{d.host}:{d.port} · {d.secure ? "SSL/TLS" : "STARTTLS"}{d.options.skipSpamTrash ? " · Spam and Trash skipped" : ""}{d.options.since ? ` · mail since ${d.options.since}` : ""}{d.options.excludeFolders.length ? ` · leaving out ${d.options.excludeFolders.join(", ")}` : ""}</div>
@@ -173,9 +177,9 @@ function MigrationDetailView({ id, onBack }: { id: string; onBack: () => void })
                   : [{ label: a.status === "pending" ? "Start" : a.status === "done" ? "Sync again (new mail only)" : "Resume", onClick: () => void run(() => api(`admin/migrations/${id}/start`, { body: { accountIds: [a.id] } }), "Started") }]),
                 { label: "Test connection", onClick: () => void runTest(a.username, { accountId: a.id }) },
                 ...(a.folders.length ? [{ label: "Folder details…", onClick: () => setDetail(a) }] : []),
-                ...(["queued", "running"].includes(a.status) ? [] : [{ label: "Change password…", onClick: () => { const pw = prompt(`New password for ${a.username}`); if (pw) void run(() => api(`admin/migrations/${id}/accounts/${a.id}`, { method: "PATCH", body: { password: pw } }), "Password updated"); } }]),
+                ...(["queued", "running"].includes(a.status) ? [] : [{ label: "Change password…", onClick: async () => { const pw = await askPassword(`Password for ${a.username} on the old mail server (or an app password)`, { title: "Change password", ok: "Save", autoComplete: "off" }); if (pw) void run(() => api(`admin/migrations/${id}/accounts/${a.id}`, { method: "PATCH", body: { password: pw } }), "Password updated"); } }]),
                 { divider: true, label: "" },
-                { label: "Remove from migration", danger: true, onClick: () => { if (confirm(`Remove ${a.username}? Mail already copied is kept.`)) void run(() => api(`admin/migrations/${id}/accounts/${a.id}`, { method: "DELETE" }), "Account removed"); } },
+                { label: "Remove from migration", danger: true, onClick: async () => { if (await askConfirm(`Remove ${a.username}? Mail already copied is kept.`)) void run(() => api(`admin/migrations/${id}/accounts/${a.id}`, { method: "DELETE" }), "Account removed"); } },
               ])}>Manage</button></td>
             </tr>
           ))}</tbody>
@@ -257,7 +261,7 @@ function AddAccountsModal({ migrationId, people, onTest, onClose, onAdded }: { m
         <div style={{ display: "grid", gap: 10 }}>
           <div className="muted">One account per line: <code>email here, username on old server, password</code></div>
           <textarea className="input" rows={8} value={csv} onChange={(e) => setCsv(e.target.value)} placeholder={"ann@yourcompany.com, ann@oldmail.com, app-password\nben@yourcompany.com, ben@oldmail.com, app-password"} style={{ fontFamily: "monospace", fontSize: 12 }} />
-          <div className="row"><input ref={fileRef} type="file" accept=".csv,.xlsx,.txt,text/csv,text/plain,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" hidden onChange={(e) => { const f = e.target.files?.[0]; if (f) void readSpreadsheet(f).then(setCsv, (err: Error) => alert(err.message)); e.target.value = ""; }} />
+          <div className="row"><input ref={fileRef} type="file" accept=".csv,.xlsx,.txt,text/csv,text/plain,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" hidden onChange={(e) => { const f = e.target.files?.[0]; if (f) void readSpreadsheet(f).then(setCsv, (err: Error) => void showAlert(err.message, { title: "Couldn't read the file" })); e.target.value = ""; }} />
             <button className="btn" onClick={() => fileRef.current?.click()}><Upload {...I} />Load a CSV or Excel file</button>
             <span className="muted">{parsed.rows.length} ready</span></div>
           {parsed.problems.length > 0 && <div className="error" style={{ fontSize: 11.5 }}>{parsed.problems.slice(0, 6).map((p) => <div key={p}>{p}</div>)}{parsed.problems.length > 6 && <div>…and {parsed.problems.length - 6} more</div>}</div>}
@@ -343,19 +347,20 @@ function PreservedMail() {
 function CaseModal({ existing, onClose, onSaved }: { existing?: Case; onClose: () => void; onSaved: (id?: string) => void }) {
   const [f, setF] = useState({ name: existing?.name ?? "", description: existing?.description ?? "" });
   const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
   return (
     <Modal title={existing ? "Edit case" : "New case"} onClose={onClose}>
       <form style={{ display: "grid", gap: 10 }} onSubmit={async (e) => {
-        e.preventDefault(); setError(null);
+        e.preventDefault(); if (busy) return; setError(null); setBusy(true);
         try {
           if (existing) { await api(`admin/ediscovery/cases/${existing.id}`, { method: "PATCH", body: f }); onSaved(); }
           else onSaved((await api<{ id: string }>("admin/ediscovery/cases", { body: f })).id);
-        } catch (err) { setError(errText(err)); }
+        } catch (err) { setError(errText(err)); } finally { setBusy(false); }
       }}>
         <label className="muted">Case name<input className="input" required autoFocus maxLength={120} value={f.name} onChange={(e) => setF({ ...f, name: e.target.value })} placeholder="Vendor contract dispute" /></label>
         <label className="muted">Description (optional)<textarea className="input" rows={3} maxLength={2000} value={f.description} onChange={(e) => setF({ ...f, description: e.target.value })} placeholder="Matter number, requester, scope" /></label>
         {error && <div className="error">{error}</div>}
-        <div className="row" style={{ justifyContent: "flex-end" }}><button type="button" className="btn" onClick={onClose}>Cancel</button><button className="btn btn-primary">{existing ? "Save" : "Create case"}</button></div>
+        <div className="row" style={{ justifyContent: "flex-end" }}><button type="button" className="btn" onClick={onClose}>Cancel</button><button className="btn btn-primary" disabled={busy}>{existing ? "Save" : "Create case"}</button></div>
       </form>
     </Modal>
   );
@@ -370,11 +375,13 @@ function CaseView({ id, onBack }: { id: string; onBack: () => void }) {
   const [editingSearch, setEditingSearch] = useState<SavedSearch | "new" | null>(null);
   const [editingCase, setEditingCase] = useState(false);
   const [holding, setHolding] = useState(false);
-  const load = useCallback(() => { void api<NonNullable<typeof d>>(`admin/ediscovery/cases/${id}`).then(setD, (e) => toast({ text: errText(e) })); }, [id, toast]);
+  const [loadErr, setLoadErr] = useState<string | null>(null);
+  const load = useCallback(() => { void api<NonNullable<typeof d>>(`admin/ediscovery/cases/${id}`).then(setD, (e) => setLoadErr(errText(e))); }, [id, toast]);
   useEffect(load, [load]);
   const pending = d?.exports.some((e) => e.status === "pending" || e.status === "running");
   useEffect(() => { if (!pending) return; const t = setInterval(load, 3000); return () => clearInterval(t); }, [pending, load]);
   const run = async (fn: () => Promise<unknown>, ok: string) => { try { await fn(); toast({ text: ok }); load(); } catch (e) { toast({ text: errText(e) }); } };
+  if (loadErr && (!d)) return <LoadError error={loadErr} onRetry={() => { setLoadErr(null); load(); }} />;
   if (!d) return <LoadingMail />;
   const c = d.case, isOpen = c.status === "open";
   const search = d.searches.find((s) => s.id === selected) ?? null;
@@ -389,9 +396,9 @@ function CaseView({ id, onBack }: { id: string; onBack: () => void }) {
           {isOpen && <button className="btn" onClick={() => setHolding(true)}><Gavel {...I} />Place people on hold</button>}
           <button className="btn" onClick={(e) => menu.openAt(e.currentTarget, [
             { label: "Edit name and description…", onClick: () => setEditingCase(true) },
-            isOpen ? { label: "Close case", onClick: () => { if (confirm("Close this case? Searches, viewing and downloads are turned off until it is reopened. Legal holds stay in place; release them under Retention.")) void run(() => api(`admin/ediscovery/cases/${id}`, { method: "PATCH", body: { status: "closed" } }), "Case closed"); } }
+            isOpen ? { label: "Close case", onClick: async () => { if (await askConfirm("Close this case? Searches, viewing and downloads are turned off until it is reopened. Legal holds stay in place; release them under Retention.")) void run(() => api(`admin/ediscovery/cases/${id}`, { method: "PATCH", body: { status: "closed" } }), "Case closed"); } }
               : { label: "Reopen case", onClick: () => void run(() => api(`admin/ediscovery/cases/${id}`, { method: "PATCH", body: { status: "open" } }), "Case reopened") },
-            ...(!isOpen ? [{ divider: true, label: "" }, { label: "Delete case", danger: true, onClick: () => { if (confirm(`Delete "${c.name}" with its searches and exports? The audit log keeps its history. Mail itself is not affected.`)) void api(`admin/ediscovery/cases/${id}`, { method: "DELETE" }).then(onBack, (e) => toast({ text: errText(e) })); } }] : []),
+            ...(!isOpen ? [{ divider: true, label: "" }, { label: "Delete case", danger: true, onClick: async () => { if (await askConfirm(`Delete "${c.name}" with its searches and exports? The audit log keeps its history. Mail itself is not affected.`)) void api(`admin/ediscovery/cases/${id}`, { method: "DELETE" }).then(onBack, (e) => toast({ text: errText(e) })); } }] : []),
           ])}>Case</button>
         </div>
       </div>
@@ -414,7 +421,7 @@ function CaseView({ id, onBack }: { id: string; onBack: () => void }) {
                     { label: "Export results (mbox)", onClick: () => void api<{ messages: number }>(`admin/ediscovery/cases/${id}/searches/${s.id}/export`, { method: "POST" }).then((r) => { toast({ text: `Preparing an export of ${fmt(r.messages)} messages` }); load(); }, (e) => toast({ text: errText(e) })) },
                     { label: "Edit search…", onClick: () => setEditingSearch(s) },
                   ] : []),
-                  { label: "Delete search", danger: true, onClick: () => { if (confirm(`Delete the search "${s.name}"? Exports made from it are kept.`)) void run(() => api(`admin/ediscovery/cases/${id}/searches/${s.id}`, { method: "DELETE" }), "Search deleted").then(() => selected === s.id && setSelected(null)); } },
+                  { label: "Delete search", danger: true, onClick: async () => { if (await askConfirm(`Delete the search "${s.name}"? Exports made from it are kept.`)) void run(() => api(`admin/ediscovery/cases/${id}/searches/${s.id}`, { method: "DELETE" }), "Search deleted").then(() => selected === s.id && setSelected(null)); } },
                 ])}>More</button>
               </td>
             </tr>
@@ -436,7 +443,7 @@ function CaseView({ id, onBack }: { id: string; onBack: () => void }) {
               <td className="muted">{e.status === "done" ? formatSize(e.sizeBytes) : "—"}</td>
               <td style={{ whiteSpace: "nowrap", width: 1 }}>
                 {e.status === "done" && isOpen && <><a className="btn" href={`${base}/exports/${e.id}/zip`} title="One .eml file per message, by mailbox and folder, with the list. Drag .eml files into Outlook, or load the ZIP into a review tool."><Download {...I} />Mail (.eml in .zip)</a>{" "}<a className="btn" href={`${base}/exports/${e.id}/mbox`}><Download {...I} />Mail (.mbox)</a>{" "}<a className="btn" href={`${base}/exports/${e.id}/manifest`}><Download {...I} />List (.csv)</a>{" "}</>}
-                <button className="icon-btn sm" title="Delete export" onClick={() => { if (confirm("Delete this export file?")) void run(() => api(`admin/ediscovery/cases/${id}/exports/${e.id}`, { method: "DELETE" }), "Export deleted"); }}><Trash2 size={15} /></button>
+                <button className="icon-btn sm" title="Delete export" onClick={async () => { if (await askConfirm("Delete this export file?")) void run(() => api(`admin/ediscovery/cases/${id}/exports/${e.id}`, { method: "DELETE" }), "Export deleted"); }}><Trash2 size={15} /></button>
               </td>
             </tr>
           ))}</tbody>
@@ -458,15 +465,16 @@ function SearchModal({ caseId, search, people, onClose, onSaved }: { caseId: str
   const [f, setF] = useState({ name: search?.name ?? "", query: search?.query ?? "", allMailboxes: search?.allMailboxes ?? true, includeSpamTrash: search?.includeSpamTrash ?? true });
   const [members, setMembers] = useState<Set<string>>(new Set(search?.mailboxIds ?? []));
   const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
   return (
     <Modal title={search ? "Edit search" : "New search"} onClose={onClose}>
       <form style={{ display: "grid", gap: 10 }} onSubmit={async (e) => {
-        e.preventDefault(); setError(null);
+        e.preventDefault(); if (busy) return; setError(null); setBusy(true);
         const body = { ...f, mailboxIds: f.allMailboxes ? [] : [...members] };
         try {
           if (search) { await api(`admin/ediscovery/cases/${caseId}/searches/${search.id}`, { method: "PATCH", body }); onSaved(search.id); }
           else onSaved((await api<{ id: string }>(`admin/ediscovery/cases/${caseId}/searches`, { body })).id);
-        } catch (err) { setError(errText(err)); }
+        } catch (err) { setError(errText(err)); } finally { setBusy(false); }
       }}>
         <label className="muted">Search name<input className="input" required autoFocus maxLength={120} value={f.name} onChange={(e) => setF({ ...f, name: e.target.value })} placeholder="Messages with the vendor" /></label>
         <label className="muted">Look for<input className="input" value={f.query} maxLength={1000} onChange={(e) => setF({ ...f, query: e.target.value })} placeholder='invoice from:vendor.com after:2025-01-01' style={{ fontFamily: "monospace" }} /></label>
@@ -476,7 +484,7 @@ function SearchModal({ caseId, search, people, onClose, onSaved }: { caseId: str
         {!f.allMailboxes && <PeoplePicker people={people} selected={members} onToggle={(mid) => setMembers((s) => toggleIn(s, mid))} />}
         <label className="row" style={{ display: "flex" }}><input type="checkbox" className="check" checked={f.includeSpamTrash} onChange={(e) => setF({ ...f, includeSpamTrash: e.target.checked })} />Include Spam and Trash</label>
         {error && <div className="error">{error}</div>}
-        <div className="row" style={{ justifyContent: "flex-end" }}><button type="button" className="btn" onClick={onClose}>Cancel</button><button className="btn btn-primary"><FileSearch {...I} />{search ? "Save and search" : "Search"}</button></div>
+        <div className="row" style={{ justifyContent: "flex-end" }}><button type="button" className="btn" onClick={onClose}>Cancel</button><button className="btn btn-primary" disabled={busy}><FileSearch {...I} />{search ? "Save and search" : "Search"}</button></div>
       </form>
     </Modal>
   );

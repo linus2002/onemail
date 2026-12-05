@@ -1,8 +1,12 @@
 import { z } from "zod";
 
+const DEV_ORIGIN = "http://localhost:3000";
+const bool = z.enum(["true", "false", "1", "0", ""]).transform((v) => v === "true" || v === "1");
+
 const schema = z.object({
   DATABASE_URL: z.string().min(1),
-  APP_ORIGIN: z.string().url().default("http://localhost:3000"),
+  /** Public origin of the web app. Required in production (checked in env()); development defaults to http://localhost:3000. */
+  APP_ORIGIN: z.string().url().optional(),
   APP_ENCRYPTION_KEY: z.string().optional(),
   STORAGE_DRIVER: z.enum(["local"]).default("local"),
   STORAGE_LOCAL_DIR: z.string().default("./storage"),
@@ -25,20 +29,84 @@ const schema = z.object({
   /** Keep equal to clamd's StreamMaxLength; bigger files are stored as "too_large" (not scanned). */
   CLAMAV_MAX_BYTES: z.coerce.number().default(25 * 1024 * 1024),
   NODE_ENV: z.enum(["development", "test", "production"]).default("development"),
+  /** Validated here; read live through allowPublicSignup() / trustProxyHops() so they can change without a restart in tests. */
+  ALLOW_PUBLIC_SIGNUP: bool.optional(),
+  TRUST_PROXY: z.coerce.number().int().min(0).max(10).default(0),
+  ALLOW_UNVERIFIED_SENDING: bool.optional(),
 });
 
-export type Env = z.infer<typeof schema>;
+export type Env = Omit<z.infer<typeof schema>, "APP_ORIGIN"> & { APP_ORIGIN: string };
 let cached: Env | undefined;
+
+function isLocalOrigin(origin: string): boolean {
+  try {
+    const host = new URL(origin).hostname.replace(/^\[|\]$/g, "").toLowerCase();
+    return host === "localhost" || host.endsWith(".localhost") || host === "::1" || /^127\./.test(host) || host === "0.0.0.0";
+  } catch {
+    return true;
+  }
+}
 
 /** Validated server-only environment. Never import from client components. */
 export function env(): Env {
   if (!cached) {
     const parsed = schema.safeParse(process.env);
     if (!parsed.success) throw new Error(`Invalid environment: ${parsed.error.message}`);
-    if (parsed.data.NODE_ENV === "production" && !parsed.data.APP_ENCRYPTION_KEY) {
-      throw new Error("APP_ENCRYPTION_KEY is required in production");
+    const d = parsed.data;
+    if (d.NODE_ENV === "production") {
+      if (!d.APP_ENCRYPTION_KEY) throw new Error("APP_ENCRYPTION_KEY is required in production");
+      if (!d.APP_ORIGIN) throw new Error("APP_ORIGIN is required in production: set it to the public https:// address of the web app");
+      if (isLocalOrigin(d.APP_ORIGIN)) throw new Error(`APP_ORIGIN=${d.APP_ORIGIN} points at this machine; in production set it to the public https:// address of the web app`);
     }
-    cached = parsed.data;
+    cached = { ...d, APP_ORIGIN: d.APP_ORIGIN ?? DEV_ORIGIN };
   }
   return cached;
+}
+
+const flag = (v: string | undefined): boolean | undefined => {
+  if (v === undefined || v === "") return undefined;
+  return v === "true" || v === "1";
+};
+const isProduction = () => process.env.NODE_ENV === "production";
+
+/**
+ * Whether anyone may create a new organization from the sign-up page. Default: on outside
+ * production, off in production (an open sign-up lets anyone claim a domain and send mail).
+ */
+export function allowPublicSignup(): boolean {
+  return flag(process.env.ALLOW_PUBLIC_SIGNUP) ?? !isProduction();
+}
+
+/**
+ * Number of reverse proxies in front of the web app that append the client address to
+ * X-Forwarded-For. 0 (default): the header is ignored, because anyone can send it.
+ */
+export function trustProxyHops(): number {
+  const n = Number(process.env.TRUST_PROXY ?? "0");
+  return Number.isInteger(n) && n > 0 ? Math.min(n, 10) : 0;
+}
+
+/**
+ * Whether mail may go to outside addresses from a domain the organization hasn't verified.
+ * Off by default; the automated test suite (NODE_ENV=test) turns it on unless set, because its
+ * fixtures send through a capture transport without DNS. Never enable in production.
+ */
+export function allowUnverifiedSending(): boolean {
+  return flag(process.env.ALLOW_UNVERIFIED_SENDING) ?? process.env.NODE_ENV === "test";
+}
+
+/** Outbound delivery has nowhere to go: relay mode without a relay host. */
+export function outboundUnconfigured(): boolean {
+  return (process.env.OUTBOUND_MODE ?? "relay") === "relay" && !process.env.SMTP_RELAY_HOST;
+}
+
+/**
+ * Start-up check for the mail-access service (IMAP / POP3 / SMTP submission): refuses to run in
+ * production with MAIL_ALLOW_PLAINTEXT=true, which would accept passwords without TLS.
+ * Call it before listening.
+ */
+export function assertProductionMailSafety(): void {
+  if (isProduction() && flag(process.env.MAIL_ALLOW_PLAINTEXT)) {
+    throw new Error("MAIL_ALLOW_PLAINTEXT=true is not allowed in production: mail apps would send passwords without encryption. Set MAIL_TLS_KEY / MAIL_TLS_CERT instead.");
+  }
 }

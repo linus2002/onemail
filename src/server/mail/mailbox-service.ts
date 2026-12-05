@@ -102,19 +102,24 @@ export async function deleteFolder(mailboxId: string, folderId: string) {
 }
 
 // ---------------------------------------------------------------- listing
+/** A boolean from a query string: "true"/"1"/"on" are true, "false"/"0"/"off"/"" are false. */
+export const queryBool = z.union([z.boolean(), z.enum(["true", "false", "1", "0", "on", "off", ""])])
+  .transform((v) => v === true || v === "true" || v === "1" || v === "on");
+
 export const listQuerySchema = z.object({
   folderId: z.string().uuid().optional(),
   view: z.enum(["folder", "unread", "flagged", "archived", "attachments", "tag", "all"]).default("folder"),
   flag: z.enum(["info", "important", "followup"]).optional(),
   tagId: z.string().uuid().optional(),
   q: z.string().max(500).optional(),
-  conversation: z.coerce.boolean().default(true),
+  // Query strings arrive as text: z.coerce.boolean() would turn "false" into true.
+  conversation: queryBool.default(true),
   sort: z.enum(["date_desc", "date_asc", "size_desc", "size_asc"]).default("date_desc"),
   cursor: z.string().max(200).optional(),
   limit: z.coerce.number().int().min(1).max(200).default(50),
   /** Shared mailboxes: only mail assigned to the viewer, or not assigned to anyone; open = not handled yet. */
   assignee: z.enum(["me", "none"]).optional(),
-  open: z.coerce.boolean().optional(),
+  open: queryBool.optional(),
 });
 export type ListQuery = z.infer<typeof listQuerySchema>;
 

@@ -39,8 +39,13 @@ function listeners(): Set<Listener> {
 
 async function connectListener(): Promise<pg.Client> {
   const client = new pg.Client({ connectionString: process.env.DATABASE_URL });
-  await client.connect();
-  await client.query(`LISTEN ${CHANNEL}`);
+  try {
+    await client.connect();
+    await client.query(`LISTEN ${CHANNEL}`);
+  } catch (e) {
+    void client.end().catch(() => undefined);
+    throw e;
+  }
   client.on("notification", (msg) => {
     if (!msg.payload) return;
     try {
@@ -50,11 +55,42 @@ async function connectListener(): Promise<pg.Client> {
       /* ignore malformed payloads */
     }
   });
-  client.on("error", () => {
+  let lost = false;
+  const onLost = () => {
+    if (lost) return;
+    lost = true;
+    client.removeAllListeners("notification");
+    void client.end().catch(() => undefined);
     g.__rmListenClient = undefined;
-    setTimeout(() => void ensureListening().catch(() => undefined), 2000);
-  });
+    scheduleReconnect();
+  };
+  client.on("error", onLost);
+  client.on("end", onLost);
   return client;
+}
+
+const RECONNECT_MIN_MS = 1000;
+const RECONNECT_MAX_MS = 30_000;
+const r = globalThis as unknown as { __rmReconnect?: { timer?: ReturnType<typeof setTimeout>; attempt: number } };
+
+/**
+ * After the LISTEN connection is lost, keep trying (1 s, 2 s, 4 s ... up to 30 s apart) until it is
+ * back, as long as someone is listening. Events published while disconnected are missed; clients
+ * refetch when their stream reconnects.
+ */
+function scheduleReconnect(): void {
+  const state = (r.__rmReconnect ??= { attempt: 0 });
+  if (state.timer || !listeners().size) return;
+  const delay = Math.min(RECONNECT_MAX_MS, RECONNECT_MIN_MS * 2 ** state.attempt);
+  state.attempt++;
+  state.timer = setTimeout(() => {
+    state.timer = undefined;
+    ensureListening().then(() => { state.attempt = 0; }, (e: unknown) => {
+      console.warn(`[realtime] reconnecting to PostgreSQL LISTEN failed (attempt ${state.attempt}): ${(e as Error)?.message ?? e}`);
+      scheduleReconnect();
+    });
+  }, delay);
+  state.timer.unref?.();
 }
 
 function ensureListening(): Promise<pg.Client> {

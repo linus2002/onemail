@@ -13,7 +13,7 @@
  * (daily per domain, hourly while something is waiting on DNS).
  */
 import { generateKeyPairSync } from "node:crypto";
-import { resolveMx, resolveTxt } from "node:dns/promises";
+import { dnsResolver } from "../platform/dns";
 import { and, eq, isNotNull, isNull, or, sql } from "drizzle-orm";
 import { getDb, schema } from "../db";
 import { AppError, notFound } from "../platform/errors";
@@ -26,7 +26,11 @@ type Domain = typeof schema.domains.$inferSelect;
 export type TxtResolver = (name: string) => Promise<string[][]>;
 export type MxResolver = (name: string) => Promise<{ exchange: string; priority: number }[]>;
 export type Resolvers = { txt: TxtResolver; mx: MxResolver };
-const systemResolvers: Resolvers = { txt: resolveTxt, mx: resolveMx };
+// Through dnsResolver() so DNS_SERVERS applies (see platform/dns.ts).
+const systemResolvers: Resolvers = {
+  txt: (name) => dnsResolver().resolveTxt(name),
+  mx: (name) => dnsResolver().resolveMx(name),
+};
 
 export type RecordKey = "ownership" | "mx" | "spf" | "dkim" | "dkimNext" | "dmarc" | "bimi";
 /** ok: as recommended · warning: works, worth improving · missing · wrong: present but broken · error: lookup failed */

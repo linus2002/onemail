@@ -2,16 +2,66 @@ import { NextResponse, type NextRequest } from "next/server";
 import { ZodError } from "zod";
 import { AppError } from "../platform/errors";
 import { resolveSession, type SessionUser } from "../auth/service";
-import { env } from "../env";
+import { isIP } from "node:net";
+import { env, trustProxyHops } from "../env";
 import { ipAllowed, ipBlockedError } from "../auth/security-policy";
 
 export const SESSION_COOKIE = "rm_session";
 
+/**
+ * The client's address. X-Forwarded-For is only believed for the TRUST_PROXY reverse proxies in
+ * front of the app: each appends the address it received the request from, so the client is the
+ * TRUST_PROXY-th entry from the right. Entries further left were written by the client and are ignored.
+ * With TRUST_PROXY=0 (default) the header is ignored entirely. Next.js route handlers don't expose
+ * the socket address, so the address is then unknown (null): put the app behind a proxy and set TRUST_PROXY.
+ */
+export function clientIp(headers: Headers, hops = trustProxyHops()): string | null {
+  if (hops <= 0) return null;
+  const entries = (headers.get("x-forwarded-for") ?? "").split(",").map((s) => s.trim()).filter(Boolean);
+  const ip = entries[entries.length - hops];
+  if (!ip) return null;
+  const plain = ip.replace(/^\[([^\]]+)\](?::\d+)?$/, "$1").replace(/^(\d{1,3}(?:\.\d{1,3}){3}):\d+$/, "$1");
+  return isIP(plain) ? plain : null;
+}
+
 export function clientInfo(req: NextRequest) {
-  return {
-    ip: req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ?? req.headers.get("x-real-ip") ?? null,
-    userAgent: req.headers.get("user-agent"),
-  };
+  return { ip: clientIp(req.headers), userAgent: req.headers.get("user-agent") };
+}
+
+/**
+ * Reads a request body into memory, refusing it as soon as it passes `maxBytes` (before it is all
+ * read), and at once when Content-Length already says it is too big.
+ */
+export async function readBodyLimited(req: Request, maxBytes: number, message = "This upload is too large"): Promise<Buffer> {
+  const declared = req.headers.get("content-length");
+  if (declared !== null && (!/^\d+$/.test(declared) || Number(declared) > maxBytes)) throw new AppError("quota_exceeded", message);
+  if (!req.body) return Buffer.alloc(0);
+  const reader = req.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      await reader.cancel().catch(() => undefined);
+      throw new AppError("quota_exceeded", message);
+    }
+    chunks.push(value);
+  }
+  return Buffer.concat(chunks, total);
+}
+
+/** multipart/form-data with a hard size limit (see readBodyLimited). */
+export async function readFormLimited(req: Request, maxBytes: number, message?: string): Promise<FormData> {
+  const type = req.headers.get("content-type") ?? "";
+  if (!type.toLowerCase().startsWith("multipart/form-data")) throw new AppError("invalid_input", "Expected a file upload (multipart/form-data)");
+  const buf = await readBodyLimited(req, maxBytes, message);
+  try {
+    return await new Response(new Uint8Array(buf), { headers: { "content-type": type } }).formData();
+  } catch {
+    throw new AppError("invalid_input", "Malformed upload");
+  }
 }
 
 /**

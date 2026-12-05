@@ -3,6 +3,8 @@ import { useCallback, useEffect, useState } from "react";
 import { ArrowLeft, AtSign, Plus, Trash2, UserPlus, UsersRound, X } from "lucide-react";
 import { api, ApiError } from "../api";
 import { Modal, useMenu, useToast, LoadingMail } from "../mail/ui";
+import { askConfirm } from "../apps/dialogs";
+import { LoadError } from "./LoadError";
 
 const I = { size: 16, strokeWidth: 1.6 } as const;
 interface DomainOpt { id: string; name: string; isPrimary: boolean; verifiedAt: string | null }
@@ -22,7 +24,8 @@ const errText = (e: unknown) => (e instanceof ApiError ? e.message : String(e));
 
 export function useDomains() {
   const [domains, setDomains] = useState<DomainOpt[]>([]);
-  useEffect(() => { void api<DomainOpt[]>("admin/domains").then(setDomains); }, []);
+  const toast = useToast();
+  useEffect(() => { void api<DomainOpt[]>("admin/domains").then(setDomains, (e) => toast({ text: `Couldn't load domains: ${errText(e)}` })); }, [toast]);
   return domains;
 }
 
@@ -56,7 +59,7 @@ export function AliasesModal({ user, onClose, onChanged }: { user: AliasUser; on
     } catch (err) { setError(errText(err)); } finally { setBusy(false); }
   }
   async function remove(address: string) {
-    if (!confirm(`Remove ${address}? Mail sent to it will no longer arrive.`)) return;
+    if (!await askConfirm(`Remove ${address}? Mail sent to it will no longer arrive.`)) return;
     try {
       await api(`admin/users/${user.id}/aliases/${encodeURIComponent(address)}`, { method: "DELETE" });
       setAliases((a) => a.filter((x) => x !== address)); onChanged(); toast({ text: `Removed ${address}` });
@@ -83,12 +86,14 @@ export function AliasesModal({ user, onClose, onChanged }: { user: AliasUser; on
 export function AliasesSection() {
   const [users, setUsers] = useState<AliasUser[]>([]);
   const [editing, setEditing] = useState<AliasUser | null>(null);
-  const load = useCallback(() => { void api<AliasUser[]>("admin/users").then((u) => setUsers(u.filter((x) => x.status !== "deleted" && x.mailboxId))); }, []);
+  const [loadErr, setLoadErr] = useState<string | null>(null);
+  const load = useCallback(() => { setLoadErr(null); void api<AliasUser[]>("admin/users").then((u) => setUsers(u.filter((x) => x.status !== "deleted" && x.mailboxId)), (e) => setLoadErr(errText(e))); }, []);
   useEffect(load, [load]);
   return (
     <div className="admin-page">
       <h2>Email aliases</h2>
       <div className="muted">An alias is an extra address for a user, such as sales@ or info@. Mail sent to it arrives in their mailbox, and they can send from it. To deliver one address to several people, create a group instead.</div>
+      {loadErr && <LoadError error={loadErr} onRetry={load} what="the user list" />}
       <table className="table">
         <thead><tr><th>User</th><th>Aliases</th><th /></tr></thead>
         <tbody>
@@ -142,7 +147,8 @@ export function GroupsSection() {
 
 export function usePeople() {
   const [people, setPeople] = useState<AliasUser[]>([]);
-  useEffect(() => { void api<AliasUser[]>("admin/users").then((u) => setPeople(u.filter((x) => x.status === "active" && x.mailboxId))); }, []);
+  const toast = useToast();
+  useEffect(() => { void api<AliasUser[]>("admin/users").then((u) => setPeople(u.filter((x) => x.status === "active" && x.mailboxId)), (e) => toast({ text: `Couldn't load people: ${errText(e)}` })); }, [toast]);
   return people;
 }
 
@@ -242,11 +248,13 @@ function GroupDetail({ id, onBack }: { id: string; onBack: () => void }) {
   const [g, setG] = useState<(Group & { members: Member[] }) | null>(null);
   const [edit, setEdit] = useState({ name: "", description: "", access: "org" as Access });
   const [adding, setAdding] = useState(false);
+  const [loadErr, setLoadErr] = useState<string | null>(null);
   const load = useCallback(() => {
-    void api<Group & { members: Member[] }>(`admin/groups/${id}`).then((r) => { setG(r); setEdit({ name: r.name, description: r.description, access: r.access }); }, (e) => toast({ text: errText(e) }));
+    void api<Group & { members: Member[] }>(`admin/groups/${id}`).then((r) => { setG(r); setEdit({ name: r.name, description: r.description, access: r.access }); }, (e) => setLoadErr(errText(e)));
   }, [id, toast]);
   useEffect(load, [load]);
   const run = async (fn: () => Promise<unknown>, ok: string) => { try { await fn(); toast({ text: ok }); load(); } catch (e) { toast({ text: errText(e) }); } };
+  if (loadErr && (!g)) return <LoadError error={loadErr} onRetry={() => { setLoadErr(null); load(); }} />;
   if (!g) return <LoadingMail />;
   const dirty = edit.name !== g.name || edit.description !== g.description || edit.access !== g.access;
 
@@ -255,7 +263,7 @@ function GroupDetail({ id, onBack }: { id: string; onBack: () => void }) {
       <div className="row"><button className="btn btn-ghost" onClick={onBack}><ArrowLeft {...I} />All groups</button></div>
       <div className="row" style={{ justifyContent: "space-between" }}>
         <div><h2>{g.name}</h2><div className="muted">{g.address}</div></div>
-        <button className="btn btn-danger" onClick={() => { if (confirm(`Delete the group ${g.address}? Mail sent to it will be rejected.`)) void api(`admin/groups/${g.id}`, { method: "DELETE" }).then(() => { toast({ text: "Group deleted" }); onBack(); }, (e) => toast({ text: errText(e) })); }}><Trash2 {...I} />Delete group</button>
+        <button className="btn btn-danger" onClick={async () => { if (await askConfirm(`Delete the group ${g.address}? Mail sent to it will be rejected.`)) void api(`admin/groups/${g.id}`, { method: "DELETE" }).then(() => { toast({ text: "Group deleted" }); onBack(); }, (e) => toast({ text: errText(e) })); }}><Trash2 {...I} />Delete group</button>
       </div>
 
       <form className="admin-card" onSubmit={(e) => { e.preventDefault(); void run(() => api(`admin/groups/${g.id}`, { method: "PATCH", body: edit }), "Group updated"); }}>
@@ -321,15 +329,15 @@ function GroupExtras({ groupId }: { groupId: string }) {
   const [email, setEmail] = useState("");
   const [pick, setPick] = useState("");
   const load = () => api<NonNullable<typeof x>>(`admin/groups/${groupId}/extras`).then(setX, (e) => toast({ text: errText(e) }));
-  const loadAll = () => api<typeof all>("admin/groups").then(setAll).catch(() => undefined);
+  const loadAll = () => api<typeof all>("admin/groups").then(setAll, (e) => toast({ text: errText(e) }));
   useEffect(() => { void load(); void loadAll(); }, [groupId]); // eslint-disable-line react-hooks/exhaustive-deps
   const me = all.find((c) => c.id === groupId);
   const setCalendar = async (access: "off" | "view" | "edit") => {
-    if (access === "off" && !confirm("Turn the group calendar off? Members stop seeing it; its events are kept and come back if you turn it on again.")) return;
+    if (access === "off" && !await askConfirm("Turn the group calendar off? Members stop seeing it; its events are kept and come back if you turn it on again.")) return;
     try { await api(`admin/groups/${groupId}/calendar`, { method: "PUT", body: { access } }); toast({ text: access === "off" ? "Group calendar turned off" : "Group calendar saved" }); await loadAll(); } catch (e) { toast({ text: errText(e) }); }
   };
   const setArchive = async (enabled: boolean) => {
-    if (!enabled && !confirm("Stop keeping the archive? Members lose access to it; the mail already kept isn't deleted, and turning the archive on again brings it back.")) return;
+    if (!enabled && !await askConfirm("Stop keeping the archive? Members lose access to it; the mail already kept isn't deleted, and turning the archive on again brings it back.")) return;
     try { await api(`admin/groups/${groupId}/archive`, { method: "PUT", body: { enabled } }); toast({ text: enabled ? "The group now keeps an archive" : "Archive turned off" }); await loadAll(); } catch (e) { toast({ text: errText(e) }); }
   };
   const patch = async (body: Record<string, unknown>, ok: string) => { try { setX(await api(`admin/groups/${groupId}/extras`, { method: "PATCH", body })); toast({ text: ok }); } catch (e) { toast({ text: errText(e) }); } };

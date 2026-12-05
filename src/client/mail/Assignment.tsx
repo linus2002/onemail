@@ -19,7 +19,7 @@ export function Assignment({ mailboxId, message, onChanged }: { mailboxId: strin
   const [members, setMembers] = useState<Member[]>([]);
   const [assigned, setAssigned] = useState<string | null>(message.assignedUserId ?? null);
   const [handled, setHandled] = useState<{ by: string | null; at: string | null }>({ by: message.handledByUserId ?? null, at: message.handledAt ?? null });
-  useEffect(() => { void mailboxMembers(mailboxId).then(setMembers); }, [mailboxId]);
+  useEffect(() => { void mailboxMembers(mailboxId).then(setMembers, (e: Error) => toast({ text: `Couldn't load the mailbox members: ${e.message}`, kind: "error" })); }, [mailboxId]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => { setAssigned(message.assignedUserId ?? null); setHandled({ by: message.handledByUserId ?? null, at: message.handledAt ?? null }); }, [message]);
   const nameOf = (id: string | null) => (id === "me" ? "you" : members.find((m) => m.userId === id)?.displayName ?? "someone");
   const run = async (fn: () => Promise<unknown>) => { try { await fn(); onChanged(); } catch (e) { toast({ text: e instanceof ApiError ? e.message : String(e) }); } };

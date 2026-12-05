@@ -470,6 +470,13 @@
       "when": 1796438037580,
       "tag": "0066_mail_unsubscribe_reminders_mute",
       "breakpoints": true
+    },
+    {
+      "idx": 67,
+      "version": "7",
+      "when": 1796452274865,
+      "tag": "0067_login_indexes",
+      "breakpoints": true
     }
   ]
 }

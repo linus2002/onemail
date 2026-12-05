@@ -12,13 +12,15 @@
 import "../load-env";
 import { readFileSync } from "node:fs";
 import type net from "node:net";
-import { env } from "../../src/server/env";
+import { assertProductionMailSafety, env } from "../../src/server/env";
 import { createImapServer } from "../../src/server/access/imap";
 import { createPop3Server } from "../../src/server/access/pop3";
 import { createSubmissionServer } from "../../src/server/access/submission";
 import { getPool } from "../../src/server/db";
 
 const e = env();
+// Refuses to start in production with MAIL_ALLOW_PLAINTEXT=true (passwords would travel unencrypted).
+assertProductionMailSafety();
 const keyPath = process.env.MAIL_TLS_KEY ?? e.SMTP_TLS_KEY;
 const certPath = process.env.MAIL_TLS_CERT ?? e.SMTP_TLS_CERT;
 const tls = keyPath && certPath ? { key: readFileSync(keyPath), cert: readFileSync(certPath) } : undefined;
@@ -42,8 +44,19 @@ if (tls) {
   );
 }
 for (const s of servers) {
-  s.server.on("error", (err: Error) => console.error(`[mail-access] ${s.name} error:`, err.message));
-  s.server.listen(s.port, host, () => console.log(`[mail-access] ${s.name} listening on ${host}:${s.port}`));
+  let listening = false;
+  s.server.on("error", (err: Error) => {
+    console.error(`[mail-access] ${s.name} error:`, err.message);
+    // Couldn't start listening (port in use, no permission ...): exit non-zero so the supervisor notices.
+    if (!listening) {
+      console.error(`[mail-access] ${s.name} could not listen on ${host}:${s.port}; exiting`);
+      process.exit(1);
+    }
+  });
+  s.server.listen(s.port, host, () => {
+    listening = true;
+    console.log(`[mail-access] ${s.name} listening on ${host}:${s.port}`);
+  });
 }
 
 const shutdown = async () => {

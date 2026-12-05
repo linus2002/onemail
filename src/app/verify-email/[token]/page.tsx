@@ -20,7 +20,7 @@ export default function VerifyEmailPage({ params }: { params: Promise<{ token: s
   return (
     <main className="auth-wrap">
       <div className="auth-card">
-        <div className="brand"><Logo size={24} />Mail</div>
+        <div className="brand"><Logo size={24} />Relaymail</div>
         {!state && (
           <>
             <h1>Confirm your recovery email</h1>
@@ -28,8 +28,8 @@ export default function VerifyEmailPage({ params }: { params: Promise<{ token: s
             <button className="btn btn-primary" disabled={busy} onClick={() => void confirm()}>{busy ? "Confirming…" : "Confirm this address"}</button>
           </>
         )}
-        {state?.ok && <><h1>Recovery email confirmed</h1><div className="muted"><strong style={{ color: "var(--fg)" }}>{state.email}</strong> will receive password reset links.</div><a className="btn" href="/mail">Go to Mail</a></>}
-        {state && !state.ok && <><h1>Couldn&apos;t confirm</h1><div className="error">{state.error}</div><a className="btn" href="/mail">Go to Mail</a></>}
+        {state?.ok && <><h1>Recovery email confirmed</h1><div className="muted"><strong style={{ color: "var(--fg)" }}>{state.email}</strong> will receive password reset links.</div><a className="btn" href="/mail">Go to Relaymail</a></>}
+        {state && !state.ok && <><h1>Couldn&apos;t confirm</h1><div className="error">{state.error}</div><a className="btn" href="/mail">Go to Relaymail</a></>}
       </div>
     </main>
   );

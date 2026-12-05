@@ -20,6 +20,7 @@ import { AppError } from "../platform/errors";
 import { domainOf, isValidEmail, normalizeEmail } from "./address";
 import { isSealerDomain } from "./arc";
 import { checkContent, dlpRuleSchema } from "./dlp";
+import { allowUnverifiedSending } from "../env";
 
 // ================================================================ mail policy rules
 const domainName = z.string().trim().toLowerCase().transform((s) => s.replace(/^@/, ""))
@@ -107,6 +108,27 @@ async function sentSince(mailboxId: string, ms: number): Promise<number> {
 }
 
 /**
+ * Mail to outside addresses needs the sending mailbox's domain to be verified (Admin console →
+ * Domains): until then anyone could sign up with a domain they don't own and send as it.
+ * Mail inside the organization (its own domains) is always allowed, so a new setup can be tried
+ * before DNS is in place. ALLOW_UNVERIFIED_SENDING (tests only) turns the check off.
+ */
+export async function assertSendingDomainVerified(mailboxId: string, orgId: string, recipients: string[]): Promise<void> {
+  if (allowUnverifiedSending() || !recipients.length) return;
+  const internal = await orgDomainNames(orgId);
+  const outside = recipients.some((r) => !internal.has(domainOf(normalizeEmail(r))));
+  if (!outside) return;
+  const db = getDb();
+  const mb = await db.query.mailboxes.findFirst({ where: eq(schema.mailboxes.id, mailboxId), columns: { address: true, orgId: true } });
+  if (!mb) return;
+  const name = domainOf(normalizeEmail(mb.address));
+  const domain = await db.query.domains.findFirst({ where: and(eq(schema.domains.name, name), eq(schema.domains.orgId, mb.orgId)), columns: { verifiedAt: true } });
+  if (!domain?.verifiedAt) {
+    throw new AppError("forbidden", `Verify ${name} in Admin console → Domains before sending to outside addresses. Until then you can send to people in your organization.`);
+  }
+}
+
+/**
  * Checks a message a user is about to send against their mail policy.
  * Throws a user-facing error naming the rule that blocks it.
  */
@@ -122,6 +144,7 @@ export async function checkOutbound(mailboxId: string, recipients: string[], att
       throw new AppError("forbidden", `Your organization's mail policy does not allow sending to ${outside.slice(0, 5).join(", ")}${outside.length > 5 ? ` and ${outside.length - 5} more` : ""}`);
     }
   }
+  await assertSendingDomainVerified(mailboxId, orgId, recipients);
   const bad = blockedFile(rules, attachments.map((a) => a.filename));
   if (bad) throw new AppError("forbidden", `Your organization's mail policy does not allow sending this type of file: ${bad}`);
   if (rules.maxAttachmentMb) {

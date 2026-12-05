@@ -11,7 +11,7 @@
  *   download page says so.
  */
 import { createReadStream } from "node:fs";
-import { mkdir, open, readFile, rm, stat } from "node:fs/promises";
+import { mkdir, open, readdir, readFile, rm, stat } from "node:fs/promises";
 import path from "node:path";
 import { Readable } from "node:stream";
 import { and, desc, eq, gt, inArray, lt, or, sql } from "drizzle-orm";
@@ -21,6 +21,7 @@ import type { MailboxContext } from "../auth/authz";
 import { env } from "../env";
 import { AppError, notFound } from "../platform/errors";
 import { audit } from "../platform/audit";
+import { storageDir } from "../platform/storage";
 import { hashToken, randomToken } from "../security/crypto";
 import { scanFile, recordDetection } from "../security/virus-scan";
 import { blockedFile, policyForMailbox } from "./policy";
@@ -31,7 +32,7 @@ export const MAX_CHUNK = 16 * 1024 * 1024;
 const L = schema.largeFiles;
 type Row = typeof L.$inferSelect;
 
-const dir = () => path.resolve(/*turbopackIgnore: true*/ process.env.STORAGE_LOCAL_DIR ?? "./storage", "large");
+const dir = () => storageDir("large"); // relative STORAGE_LOCAL_DIR is resolved against the project root, as for every service
 const filePath = (id: string) => path.join(dir(), id);
 const linkFor = (token: string) => `${env().APP_ORIGIN.replace(/\/$/, "")}/large/${token}`;
 
@@ -168,5 +169,16 @@ export async function cleanupLargeFiles(now = new Date()) {
     and(eq(L.status, "uploading"), lt(L.updatedAt, new Date(now.getTime() - 2 * 86400_000))),
   ));
   for (const r of old) await removeFile(r.id, "expired");
+  // Files whose row is gone (the mailbox or account was deleted) or no longer live: remove them too, after a day.
+  const names = await readdir(dir()).catch(() => [] as string[]);
+  const ids = names.filter((n) => /^[0-9a-f-]{36}$/i.test(n));
+  if (ids.length) {
+    const live = new Set((await db.select({ id: L.id }).from(L).where(and(inArray(L.id, ids), inArray(L.status, ["uploading", "ready"])))).map((r) => r.id));
+    for (const id of ids) {
+      if (live.has(id)) continue;
+      const st = await stat(filePath(id)).catch(() => null);
+      if (st && now.getTime() - st.mtime.getTime() > 86400_000) await rm(filePath(id), { force: true }).catch(() => undefined);
+    }
+  }
   return old.length;
 }

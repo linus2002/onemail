@@ -4,7 +4,9 @@
  * has an id so clients can de-duplicate; EventSource reconnects automatically.
  */
 import type { NextRequest } from "next/server";
-import { sessionUser, errorResponse } from "@/server/api/http";
+import { sessionUser, errorResponse, clientInfo, SESSION_COOKIE } from "@/server/api/http";
+import { resolveSession } from "@/server/auth/service";
+import { ipAllowed } from "@/server/auth/security-policy";
 import { listAccessibleMailboxes } from "@/server/auth/authz";
 import { subscribe, type StampedEvent } from "@/server/platform/realtime";
 import { membership } from "@/server/apps/streams";
@@ -12,6 +14,15 @@ import { watchFolderShares } from "@/server/mail/folder-share-live";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
+
+const HEARTBEAT_MS = 25_000;
+
+/** The stream's session is still valid, for the same person, from an allowed address. Doesn't count as activity. */
+async function stillSignedIn(req: NextRequest, userId: string): Promise<boolean> {
+  const user = await resolveSession(req.cookies.get(SESSION_COOKIE)?.value, { touch: false });
+  if (!user || user.userId !== userId) return false;
+  return !user.security || ipAllowed(user.security.ipRestriction, clientInfo(req).ip);
+}
 
 export async function GET(req: NextRequest) {
   let user;
@@ -24,6 +35,7 @@ export async function GET(req: NextRequest) {
   const userId = user.userId;
   const enc = new TextEncoder();
   let cleanup = () => {};
+  let close = () => {};
   const stream = new ReadableStream<Uint8Array>({
     async start(controller) {
       const send = (s: string) => {
@@ -60,11 +72,23 @@ export async function GET(req: NextRequest) {
         // A folder shared with me arrives with a notification; pick the new share up at once.
         if (visible && ev.type === "notification") void shares.refresh().catch(() => undefined);
       });
-      const ping = setInterval(() => send(": ping\n\n"), 25_000);
+      // The session is checked again with every heartbeat: signing out, a password reset, a suspension,
+      // a revoked or expired session, or a changed allowed-IP list ends the stream within HEARTBEAT_MS.
+      let checking = false;
+      const ping = setInterval(() => {
+        if (checking) return;
+        checking = true;
+        void stillSignedIn(req, userId).then(
+          (ok) => (ok ? send(": ping\n\n") : close()),
+          () => send(": ping\n\n"), // a database hiccup is not a sign-out
+        ).finally(() => { checking = false; });
+      }, HEARTBEAT_MS);
       // Shares removed or disabled mailboxes are noticed within a minute.
       const reshares = setInterval(() => void shares.refresh().catch(() => undefined), 60_000);
-      cleanup = () => { clearInterval(ping); clearInterval(reshares); shares.close(); unsub(); };
-      req.signal.addEventListener("abort", () => { cleanup(); try { controller.close(); } catch { /* closed */ } });
+      let cleaned = false;
+      cleanup = () => { if (cleaned) return; cleaned = true; clearInterval(ping); clearInterval(reshares); shares.close(); unsub(); };
+      close = () => { cleanup(); try { controller.close(); } catch { /* closed */ } };
+      req.signal.addEventListener("abort", close);
     },
     cancel() { cleanup(); },
   });

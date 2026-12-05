@@ -13,6 +13,7 @@ import { MessageList } from "./MessageList";
 import { MessageBody } from "./Reader";
 import { displayFrom, type Folder, type ListItem, type MessageDetail, type Preferences } from "./types";
 import { fmt as fmtDate } from "../time";
+import { askConfirm } from "../apps/dialogs";
 
 export type FolderSharePermission = "read" | "write" | "delete";
 export interface SharedFolder { id: string; permission: FolderSharePermission; folderName: string; ownerName: string; ownerAddress: string; unread: number }
@@ -195,7 +196,7 @@ export function SharedFolderView({ share, prefs, onLeave, onChanged, liveTick = 
               {activeQ && <button type="button" className="icon-btn sm" title="Clear search" onClick={() => { setQ(""); setActiveQ(""); }}><X size={15} /></button>}
             </form>
             <button className="icon-btn" title="Refresh" onClick={() => void load()}><RefreshCw {...I} /></button>
-            <button className="icon-btn" title="Remove from my list" onClick={() => { if (confirm(`Remove “${share.folderName}” from your list? ${share.ownerName} can share it with you again.`)) void api(base, { method: "DELETE" }).then(onLeave, (e) => toast({ text: errText(e) })); }}><X {...I} /></button>
+            <button className="icon-btn" title="Remove from my list" onClick={async () => { if (await askConfirm(`Remove “${share.folderName}” from your list? ${share.ownerName} can share it with you again.`)) void api(base, { method: "DELETE" }).then(onLeave, (e) => toast({ text: errText(e) })); }}><X {...I} /></button>
           </div>
         </div>
         <div className="listtools">

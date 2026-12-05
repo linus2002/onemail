@@ -21,6 +21,7 @@ import type { MailboxContext } from "../auth/authz";
 import { AppError, notFound } from "../platform/errors";
 import { enqueue, PermanentJobError, type JobHandler } from "../platform/jobs";
 import { publish } from "../platform/realtime";
+import { storageDir } from "../platform/storage";
 import { audit } from "../platform/audit";
 import { ensureFolderPath } from "../migration/engine";
 import { composeMime } from "./system-send";
@@ -40,7 +41,8 @@ type ImportRow = typeof T.$inferSelect;
 type Progress = ImportRow["progress"];
 
 function importDir() {
-  return path.resolve(/*turbopackIgnore: true*/ process.env.STORAGE_LOCAL_DIR ?? "./storage", "imports");
+  // Same folder for the web app and the worker, whatever folder each was started from.
+  return storageDir("imports");
 }
 const tempPath = (id: string) => path.join(importDir(), `${id}.pst`);
 

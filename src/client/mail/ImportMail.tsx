@@ -171,7 +171,7 @@ export function ImportMail({ mailboxId, folders, canChange, onImported }: { mail
             <div key={i.id} className="banner" style={{ display: "grid", gap: 4 }}>
               <div className="row" style={{ justifyContent: "space-between" }}>
                 <span><strong>{i.fileName}</strong> — {PST_STATUS[i.status]}{i.status === "uploading" ? ` (${Math.round((i.receivedBytes / i.sizeBytes) * 100)}%)` : ""}</span>
-                {["uploading", "queued", "running"].includes(i.status) && !uploading && <button className="btn" onClick={() => void api(`mailboxes/${mailboxId}/imports/${i.id}/stop`, { method: "POST" }).then(loadPst)}><Square size={14} strokeWidth={1.8} />Stop</button>}
+                {["uploading", "queued", "running"].includes(i.status) && !uploading && <button className="btn" onClick={() => void api(`mailboxes/${mailboxId}/imports/${i.id}/stop`, { method: "POST" }).then(loadPst, (e: Error) => toast({ text: e.message }))}><Square size={14} strokeWidth={1.8} />Stop</button>}
               </div>
               {i.status !== "uploading" && <div className="muted" style={{ fontSize: 12 }}>{i.progress.imported.toLocaleString()} imported · {i.progress.duplicates.toLocaleString()} already there · {i.progress.skipped.toLocaleString()} skipped{i.progress.folders ? ` · ${i.progress.folders} folders` : ""} · {formatSize(i.sizeBytes)}</div>}
               {i.error && <div className="error" style={{ fontSize: 12 }}>{i.error}</div>}

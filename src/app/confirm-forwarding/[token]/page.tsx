@@ -25,11 +25,12 @@ export default function ConfirmForwardingPage({ params }: { params: Promise<{ to
   return (
     <main className="auth-wrap">
       <div className="auth-card">
-        <div className="brand"><Logo size={24} />Mail</div>
+        <div className="brand"><Logo size={24} />Relaymail</div>
         {!info && <div className="muted">Checking the link…</div>}
         {info && info.state !== "valid" && !done && (
           <><h1>{info.state === "expired" ? "This link has expired" : info.state === "used" ? "This link was already used" : "This link isn't valid"}</h1>
-            <div className="muted">Ask the person who wants to forward mail to you to send a new confirmation.</div></>
+            <div className="muted">Ask the person who wants to forward mail to you to send a new confirmation.</div>
+            <a className="btn" href="/mail">Go to Relaymail</a></>
         )}
         {info?.state === "valid" && !done && (
           <>
@@ -38,9 +39,10 @@ export default function ConfirmForwardingPage({ params }: { params: Promise<{ to
             <div className="muted">Only accept if you expect this. You can't stop it from here later; ask them to remove your address.</div>
             {error && <div className="error" role="alert">{error}</div>}
             <button className="btn btn-primary" disabled={busy} onClick={() => void confirm()}>{busy ? "Confirming…" : "Yes, forward mail to me"}</button>
+            <a className="btn btn-ghost" href="/mail">Not now, go to Relaymail</a>
           </>
         )}
-        {done && <><h1>Forwarding confirmed</h1><div className="muted">Mail will be forwarded to {done} once the sender turns forwarding on.</div></>}
+        {done && <><h1>Forwarding confirmed</h1><div className="muted">Mail will be forwarded to {done} once the sender turns forwarding on.</div><a className="btn" href="/mail">Go to Relaymail</a></>}
       </div>
     </main>
   );

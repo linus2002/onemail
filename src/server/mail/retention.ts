@@ -16,6 +16,7 @@ import { getDb, schema } from "../db";
 import { AppError } from "../platform/errors";
 import { audit } from "../platform/audit";
 import { publish } from "../platform/realtime";
+import { releaseBlobs } from "../platform/blob-gc";
 
 export const RETENTION_FOLDERS = ["inbox", "sent", "archive", "custom", "spam", "trash"] as const;
 export type RetentionFolder = (typeof RETENTION_FOLDERS)[number];
@@ -129,15 +130,21 @@ export async function applyPolicy(p: PolicyRow): Promise<number> {
     const { rows } = await db.execute(sql`
       with doomed as (
         delete from messages where id in (${matchSql(p, minimumDays, BATCH)})
-        returning mailbox_id, size_bytes),
+        returning id, mailbox_id, size_bytes, raw_blob_key),
       freed as (
         update mailboxes mb set used_bytes = greatest(0, mb.used_bytes - d.total)
         from (select mailbox_id, sum(size_bytes) total from doomed group by mailbox_id) d where mb.id = d.mailbox_id
-        returning mb.id)
-      select (select count(*)::int from doomed) as n, (select coalesce(json_agg(id), '[]'::json) from freed) as mailboxes`);
-    const row = rows[0] as { n: number; mailboxes: string[] } | undefined;
+        returning mb.id),
+      blobs as (
+        select raw_blob_key as k from doomed where raw_blob_key is not null
+        union select a.blob_key from attachments a where a.message_id in (select id from doomed))
+      select (select count(*)::int from doomed) as n, (select coalesce(json_agg(id), '[]'::json) from freed) as mailboxes,
+        (select coalesce(json_agg(k), '[]'::json) from blobs) as blobs`);
+    const row = rows[0] as { n: number; mailboxes: string[]; blobs: string[] } | undefined;
     const n = Number(row?.n ?? 0);
     for (const id of row?.mailboxes ?? []) touched.add(id);
+    // Their stored bytes go too, unless another copy (another mailbox, preserved mail ...) still uses them.
+    await releaseBlobs(row?.blobs ?? []);
     total += n;
     if (n < BATCH) break;
   }

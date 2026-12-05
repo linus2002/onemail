@@ -7,7 +7,10 @@ export type DB = NodePgDatabase<typeof schema>;
 export type Tx = Parameters<Parameters<DB["transaction"]>[0]>[0];
 export type DBOrTx = DB | Tx;
 
-const globalForDb = globalThis as unknown as { __rmPool?: pg.Pool; __rmDb?: DB };
+// __rmSchema: the schema module the cached Drizzle instance was built from. In `next dev`, hot reload
+// re-evaluates schema.ts (e.g. after a migration adds a table) while globalThis keeps the old instance,
+// whose db.query.<table> would then be undefined; rebuilding when the module changes avoids that.
+const globalForDb = globalThis as unknown as { __rmPool?: pg.Pool; __rmDb?: DB; __rmSchema?: unknown };
 
 export function getPool(): pg.Pool {
   if (!globalForDb.__rmPool) {
@@ -22,7 +25,10 @@ export function getPool(): pg.Pool {
 }
 
 export function getDb(): DB {
-  if (!globalForDb.__rmDb) globalForDb.__rmDb = drizzle(getPool(), { schema });
+  if (!globalForDb.__rmDb || globalForDb.__rmSchema !== schema) {
+    globalForDb.__rmDb = drizzle(getPool(), { schema });
+    globalForDb.__rmSchema = schema;
+  }
   return globalForDb.__rmDb;
 }
 

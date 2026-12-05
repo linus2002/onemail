@@ -17,7 +17,7 @@ import * as mail from "../mail/mailbox-service";
 import * as compose from "../mail/compose-service";
 import { filterInputSchema } from "../mail/rules";
 import { getPreferences, regionFor, updatePreferences } from "../settings/preferences";
-import { assertSameOrigin, clearSessionCookie, clientInfo, sessionUser, setSessionCookie, SESSION_COOKIE } from "./http";
+import { assertSameOrigin, clearSessionCookie, clientInfo, readBodyLimited, readFormLimited, sessionUser, setSessionCookie, SESSION_COOKIE } from "./http";
 import type { SessionUser } from "../auth/service";
 import { registerAppRoutes } from "../apps/routes";
 import { registerStreamRoutes } from "../apps/streams";
@@ -74,6 +74,8 @@ export type RouteRegistrar = typeof route;
 const mb = (ctx: Ctx, cap: Capability) => requireMailbox(ctx.user.userId, ctx.params.mb!, cap);
 const uuid = z.string().uuid();
 export const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
+/** Allowance for multipart boundaries and the small form fields sent with an upload. */
+const MULTIPART_SLACK = 1024 * 1024;
 /** A JSON response that keeps the cookies already set on `res`. */
 function withBody(res: NextResponse, body: unknown) {
   const out = NextResponse.json(body, { headers: { "Cache-Control": "private, no-store" } });
@@ -83,8 +85,11 @@ function withBody(res: NextResponse, body: unknown) {
 
 // ---------------------------------------------------------------- auth
 route("POST", "auth/register", async ({ req, body }) => {
+  const client = clientInfo(req);
+  // Sign-up switch (ALLOW_PUBLIC_SIGNUP) and a per-address limit; checked before anything else.
+  await auth.assertSignupAllowed(client);
   const input = auth.registerSchema.parse(body);
-  const r = await auth.register(input, clientInfo(req));
+  const r = await auth.register(input, client);
   const res = NextResponse.json({ ok: true, mailboxId: r.mailbox.id });
   setSessionCookie(res, r.session.token);
   return res;
@@ -369,8 +374,7 @@ route("POST", "mailboxes/:mb/large-files", async (c) => largeFiles.createLargeFi
 route("PUT", "mailboxes/:mb/large-files/:id/chunk", async (c) => {
   const x = await mb(c, "send");
   const offset = z.coerce.number().int().min(0).parse(c.query.get("offset"));
-  if (Number(c.req.headers.get("content-length") ?? "0") > largeFiles.MAX_CHUNK) throw new AppError("invalid_input", "Chunk too large");
-  return largeFiles.appendLargeChunk(x, uuid.parse(c.params.id), offset, Buffer.from(await c.req.arrayBuffer()));
+  return largeFiles.appendLargeChunk(x, uuid.parse(c.params.id), offset, await readBodyLimited(c.req, largeFiles.MAX_CHUNK, "Chunk too large"));
 });
 route("POST", "mailboxes/:mb/large-files/:id/finish", async (c) => largeFiles.finishLargeFile(await mb(c, "send"), c.user.userId, uuid.parse(c.params.id)));
 route("DELETE", "mailboxes/:mb/large-files/:id", async (c) => { await largeFiles.revokeLargeFile(await mb(c, "send"), c.user.userId, uuid.parse(c.params.id)); return { ok: true }; });
@@ -500,7 +504,8 @@ route("GET", "mailboxes/:mb/messages/:id/original", async (c) => {
 // ---------------------------------------------------------------- attachments
 route("POST", "mailboxes/:mb/attachments", async (c) => {
   const x = await mb(c, "write");
-  const form = await c.req.formData();
+  // Multipart framing adds a little; the file itself is checked against MAX_UPLOAD_BYTES below.
+  const form = await readFormLimited(c.req, MAX_UPLOAD_BYTES + MULTIPART_SLACK, `Attachments are limited to ${MAX_UPLOAD_BYTES / 1024 / 1024} MB`);
   const file = form.get("file");
   if (!(file instanceof File)) throw new AppError("invalid_input", "No file uploaded");
   if (file.size > MAX_UPLOAD_BYTES) throw new AppError("quota_exceeded", `Attachments are limited to ${MAX_UPLOAD_BYTES / 1024 / 1024} MB`);
@@ -520,7 +525,7 @@ route("POST", "mailboxes/:mb/attachments", async (c) => {
 /** Settings → Import mail: a batch of messages split from an .mbox file (or .eml files) by the browser. */
 route("POST", "mailboxes/:mb/import", async (c) => {
   const x = await mb(c, "write");
-  const form = await c.req.formData();
+  const form = await readFormLimited(c.req, Math.max(mailImport.MAX_BATCH_BYTES, mailImport.MAX_MESSAGE_BYTES) + MULTIPART_SLACK);
   const folderId = uuid.parse(form.get("folderId"));
   const files = form.getAll("message").filter((f): f is File => f instanceof File);
   if (!files.length) throw new AppError("invalid_input", "No messages in this upload");
@@ -539,9 +544,7 @@ route("POST", "mailboxes/:mb/imports", async (c) => {
 route("PUT", "mailboxes/:mb/imports/:id/chunk", async (c) => {
   const x = await mb(c, "write");
   const offset = z.coerce.number().int().min(0).parse(c.query.get("offset"));
-  const len = Number(c.req.headers.get("content-length") ?? "0");
-  if (len > pstImport.MAX_CHUNK_BYTES) throw new AppError("invalid_input", "Chunk too large");
-  return pstImport.appendChunk(x, uuid.parse(c.params.id), offset, Buffer.from(await c.req.arrayBuffer()));
+  return pstImport.appendChunk(x, uuid.parse(c.params.id), offset, await readBodyLimited(c.req, pstImport.MAX_CHUNK_BYTES, "Chunk too large"));
 });
 route("POST", "mailboxes/:mb/imports/:id/finish", async (c) => pstImport.finishUpload(await mb(c, "write"), c.user.userId, uuid.parse(c.params.id)));
 route("POST", "mailboxes/:mb/imports/:id/stop", async (c) => pstImport.stopImport(await mb(c, "write"), uuid.parse(c.params.id)));
@@ -770,6 +773,15 @@ function match(pattern: string, path: string): Record<string, string> | null {
   return params;
 }
 
+/** JSON bodies are read with a size cap so a huge body can't exhaust memory. */
+const MAX_JSON_BYTES = 50 * 1024 * 1024;
+async function readJson(req: NextRequest): Promise<unknown> {
+  const buf = await readBodyLimited(req, MAX_JSON_BYTES, "This request is too large");
+  // A JSON content type with no body (a bare POST from a script or proxy) means "no body", not an error.
+  if (!buf.toString("utf8").trim()) return undefined;
+  try { return JSON.parse(buf.toString("utf8")); } catch { throw new AppError("invalid_input", "Malformed JSON"); }
+}
+
 export async function dispatch(req: NextRequest, segments: string[]): Promise<NextResponse> {
   const { errorResponse } = await import("./http");
   try {
@@ -784,7 +796,7 @@ export async function dispatch(req: NextRequest, segments: string[]): Promise<Ne
     if (!found.r.crossSite) assertSameOrigin(req);
     const user = found.r.public ? (undefined as unknown as SessionUser) : await sessionUser(req, { allowRestricted: found.r.restricted });
     const isJson = req.headers.get("content-type")?.includes("application/json");
-    const body = ["POST", "PUT", "PATCH", "DELETE"].includes(req.method) && isJson ? await req.json().catch(() => { throw new AppError("invalid_input", "Malformed JSON"); }) : undefined;
+    const body = ["POST", "PUT", "PATCH", "DELETE"].includes(req.method) && isJson ? await readJson(req) : undefined;
     const result = await found.r.handler({ req, params: found.params, user, body, query: req.nextUrl.searchParams });
     if (result instanceof NextResponse) return result;
     return NextResponse.json(result ?? { ok: true }, { headers: { "Cache-Control": "private, no-store" } });

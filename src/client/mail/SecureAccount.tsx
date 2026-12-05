@@ -24,14 +24,14 @@ export default function SecureAccount({ actions, passwordRules }: { actions: Act
   return (
     <main className="auth-wrap">
       <div className="auth-card" style={{ maxWidth: 480 }}>
-        <div className="brand"><Logo size={24} />Mail</div>
+        <div className="brand"><Logo size={24} />Relaymail</div>
         <h1>Secure your account</h1>
         {left.length > 0 ? (
           <div className="muted">Your organization&apos;s security policy asks you to finish {left.length === 1 ? "this step" : "these steps"} before you continue.</div>
         ) : (
           <>
             <div className="row"><CheckCircle2 size={20} strokeWidth={1.6} color="#16a34a" />Your account meets your organization&apos;s security policy.</div>
-            <button className="btn btn-primary" onClick={() => { window.location.href = "/mail"; }}>Continue to Mail</button>
+            <button className="btn btn-primary" onClick={() => { window.location.href = "/mail"; }}>Continue to Relaymail</button>
           </>
         )}
         {actions.includes("password_change") && (left.includes("password_change") ? <PasswordStep rules={passwordRules} onDone={() => done("password_change")} /> : <div className="row muted"><CheckCircle2 {...I} />Password changed</div>)}

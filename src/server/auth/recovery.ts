@@ -14,7 +14,7 @@
 import { and, count, eq, gt, inArray, isNull, sql } from "drizzle-orm";
 import { z } from "zod";
 import { getDb, schema } from "../db";
-import { env } from "../env";
+import { env, outboundUnconfigured } from "../env";
 import { AppError, notFound } from "../platform/errors";
 import { audit } from "../platform/audit";
 import { enqueue } from "../platform/jobs";
@@ -46,9 +46,21 @@ async function senderFor(orgId: string | null | undefined) {
   return `no-reply@${domain?.name ?? env().SMTP_HOSTNAME}`;
 }
 
+/**
+ * The person is always told "check your email" (the answer never reveals whether an account
+ * exists), so when outbound mail can't leave this server the operator is told in the log instead.
+ */
+async function warnIfUndeliverable(to: string, subject: string) {
+  if (!outboundUnconfigured()) return;
+  const domain = normalizeEmail(to).split("@")[1] ?? "";
+  const local = await getDb().query.domains.findFirst({ where: eq(schema.domains.name, domain), columns: { id: true } });
+  if (!local) console.warn(`[account-email] "${subject}" to an outside address (@${domain}) can't be delivered: OUTBOUND_MODE=relay but SMTP_RELAY_HOST is not set.`);
+}
+
 /** Queue an account email. The rendered message is encrypted in the job payload because it may contain a live link. */
 export async function queueAccountEmail(orgId: string | null | undefined, to: string, subject: string, lines: string[]) {
   const from = await senderFor(orgId);
+  await warnIfUndeliverable(to, subject);
   const raw = await composeMime({ from: { name: "Relaymail", address: from }, to, subject, text: lines.join("\n"), headers: { "Auto-Submitted": "auto-generated" } });
   await enqueue(ACCOUNT_EMAIL_QUEUE, { from, to, orgId: orgId ?? null, rawEnc: encryptSecret(raw.toString("base64")) }, { maxAttempts: 6 });
 }

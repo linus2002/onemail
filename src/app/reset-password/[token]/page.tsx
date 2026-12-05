@@ -29,7 +29,7 @@ export default function ResetPasswordPage({ params }: { params: Promise<{ token:
   return (
     <main className="auth-wrap">
       <form className="auth-card" onSubmit={submit}>
-        <div className="brand"><Logo size={24} />Mail</div>
+        <div className="brand"><Logo size={24} />Relaymail</div>
         {!info && <div className="muted">Checking your link…</div>}
         {done && (
           <>

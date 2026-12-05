@@ -5,6 +5,8 @@ import { api } from "../api";
 import { AppFiles } from "./AppFiles";
 import { useToast } from "../mail/ui";
 import { fmt as fmtDate, fromInput, fromWallDate, toInput, toWallDate } from "../time";
+import { askConfirm, askPrompt, errText } from "./dialogs";
+import { useEmptyNames } from "./emptyNames";
 
 interface Task {
   id: string; parentId: string | null; list: string; title: string; notes: string; priority: "high" | "medium" | "low" | "none";
@@ -24,9 +26,12 @@ export function TodoApp() {
   const [filter, setFilter] = useState<Filter>({ kind: "all" });
   const [openId, setOpenId] = useState<string | null>(null);
   const [quick, setQuick] = useState("");
-  const [extraLists, setExtraLists] = useState<string[]>([]);
+  const [extraLists, setExtraLists] = useEmptyNames("todo-lists");
+  const [adding, setAdding] = useState(false);
   const load = useCallback(() => api<Task[]>("tasks").then(setTasks, (e: Error) => toast({ text: e.message })), [toast]);
   useEffect(() => { void load(); }, [load]);
+  // A remembered empty list that now has tasks on the server doesn't need remembering any more.
+  useEffect(() => { if (tasks.length) setExtraLists((x) => x.filter((l) => !tasks.some((t) => t.list === l))); }, [tasks, setExtraLists]);
 
   const lists = useMemo(() => [...new Set(["Personal", ...tasks.map((t) => t.list), ...extraLists])].sort(), [tasks, extraLists]);
   const today = new Date(); today.setHours(0, 0, 0, 0);
@@ -53,10 +58,11 @@ export function TodoApp() {
     void load();
   };
   const add = async (title: string, parentId: string | null = null) => {
-    if (!title.trim()) return;
+    if (!title.trim() || adding) return;
     const list = filter.kind === "list" ? filter.list : "Personal";
     const dueAt = filter.kind === "today" ? new Date(today.getTime() + 17 * 3600_000).toISOString() : null;
-    try { await api("tasks", { body: { title, parentId, list, dueAt } }); await load(); } catch (e) { toast({ text: (e as Error).message }); }
+    setAdding(true);
+    try { await api("tasks", { body: { title, parentId, list, dueAt } }); await load(); } catch (e) { toast({ text: (e as Error).message }); } finally { setAdding(false); }
   };
   const toggle = (t: Task) => void patch(t.id, { status: t.status === "completed" ? "open" : "completed" });
   const open = tasks.find((t) => t.id === openId) ?? null;
@@ -73,7 +79,7 @@ export function TodoApp() {
         <button className="btn btn-primary primary" onClick={() => document.getElementById("todo-quick")?.focus()}><Plus {...I} />New Task</button>
         <div className="section-title">My tasks</div>
         {nav({ kind: "all" }, "All tasks")}{nav({ kind: "today" }, "Due today")}{nav({ kind: "upcoming" }, "Upcoming")}{nav({ kind: "overdue" }, "Overdue")}{nav({ kind: "assigned" }, "Assigned")}{nav({ kind: "completed" }, "Completed")}
-        <div className="section-title">Lists<button className="icon-btn sm" title="New list" onClick={() => { const n = prompt("List name")?.trim(); if (n) { setExtraLists((l) => [...l, n.slice(0, 60)]); setFilter({ kind: "list", list: n.slice(0, 60) }); } }}><ListPlus size={16} strokeWidth={1.6} /></button></div>
+        <div className="section-title">Lists<button className="icon-btn sm" title="New list" onClick={async () => { const n = (await askPrompt("List name"))?.trim(); if (n) { setExtraLists((l) => [...l, n.slice(0, 60)]); setFilter({ kind: "list", list: n.slice(0, 60) }); } }}><ListPlus size={16} strokeWidth={1.6} /></button></div>
         {lists.map((l) => nav({ kind: "list", list: l }, l))}
       </aside>
       <div className="app-main">
@@ -101,7 +107,7 @@ export function TodoApp() {
           ) : (
           <div className="app-body">
             {filter.kind !== "completed" && (
-              <form className="item-row" style={{ cursor: "default" }} onSubmit={(e) => { e.preventDefault(); void add(quick); setQuick(""); }}>
+              <form className="item-row" style={{ cursor: "default" }} onSubmit={(e) => { e.preventDefault(); if (adding) return; void add(quick); setQuick(""); }}>
                 <Plus {...I} className="muted" />
                 <input id="todo-quick" className="input" style={{ border: 0, padding: 0 }} placeholder={`Add a task to ${filter.kind === "list" ? filter.list : "Personal"} — press Enter`} value={quick} onChange={(e) => setQuick(e.target.value)} />
               </form>
@@ -131,7 +137,7 @@ export function TodoApp() {
           </div>
           )}
           {open && <TaskDetail key={open.id} task={open} subs={tasks.filter((s) => s.parentId === open.id)} lists={lists} onPatch={patch} onAddSub={(title) => add(title, open.id)} onToggle={toggle}
-            onDelete={async () => { await api(`tasks/${open.id}`, { method: "DELETE" }); setOpenId(null); await load(); toast({ text: "Task deleted" }); }} onClose={() => setOpenId(null)} />}
+            onDelete={async () => { try { await api(`tasks/${open.id}`, { method: "DELETE" }); setOpenId(null); await load(); toast({ text: "Task deleted" }); } catch (e) { toast({ text: `Couldn't delete the task: ${errText(e)}` }); } }} onClose={() => setOpenId(null)} />}
         </div>
       </div>
     </div>
@@ -200,7 +206,7 @@ function TaskDetail({ task, subs, lists, onPatch, onAddSub, onToggle, onDelete, 
         </form> : subs.length === 0 && <div className="muted" style={{ fontSize: 11.5 }}>None.</div>}
       </div>
       <div className="muted" style={{ fontSize: 11 }}>Created {fmtDate(task.createdAt)}{task.completedAt && ` · completed ${fmtDate(task.completedAt)}`}</div>
-      {!ro && <button className="btn btn-danger" style={{ justifySelf: "start" }} onClick={() => { if (confirm("Delete this task and its subtasks?")) onDelete(); }}><Trash2 size={17} strokeWidth={1.6} />Delete task</button>}
+      {!ro && <button className="btn btn-danger" style={{ justifySelf: "start" }} onClick={async () => { if (await askConfirm("Delete this task and its subtasks?")) onDelete(); }}><Trash2 size={17} strokeWidth={1.6} />Delete task</button>}
     </div>
   );
 }

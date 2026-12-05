@@ -3,7 +3,7 @@
  * two-factor (see mfa.ts), session issuance/rotation/revocation, password changes.
  * Framework-agnostic (no Next.js imports) so it is unit/integration testable.
  */
-import { and, count, desc, eq, gt, isNull, ne, sql } from "drizzle-orm";
+import { and, count, desc, eq, gt, isNull, ne } from "drizzle-orm";
 import { groupRequiresMfaSql } from "../mail/group-policy";
 import { z } from "zod";
 import { getDb, schema } from "../db";
@@ -14,14 +14,16 @@ import { completeWithCode, confirmTotp, hasSecondFactor, methodsFor, removeTotp,
 import { createOrganizationWithOwner } from "../org/provisioning";
 import { checkDirectoryPassword } from "../directory/sync";
 import { passwordSignInBlocked } from "../sso/saml";
+import { allowPublicSignup } from "../env";
+import { beginSignInAttempt, TOO_MANY_SIGNIN_ATTEMPTS } from "./throttle";
 import {
   assertPasswordAllowed, DEFAULT_SECURITY, enforceSessionCap, ipAllowed, ipBlockedError, membershipOf, parseSecurity, requiredActions,
   securityForOrg, type RequiredAction, type SecuritySettings,
 } from "./security-policy";
 
 export const SESSION_TTL_MS = 30 * 24 * 3600_000;
-const MAX_FAILED_LOGINS = 8;
-const FAILED_WINDOW_MS = 15 * 60_000;
+/** New organizations from one client address per hour (public sign-up). */
+const MAX_SIGNUPS_PER_IP_HOUR = 5;
 
 /** Baseline shape only; each organization's password policy (security-policy.ts) adds its own rules. */
 export const passwordSchema = z.string().min(8, "Password must be at least 8 characters").max(256);
@@ -37,6 +39,21 @@ export const registerSchema = z.object({
 export interface ClientInfo {
   ip: string | null;
   userAgent: string | null;
+}
+
+/**
+ * Public sign-up gate: ALLOW_PUBLIC_SIGNUP (off by default in production) and at most
+ * MAX_SIGNUPS_PER_IP_HOUR new organizations per client address per hour. Requests whose address
+ * is unknown (no trusted proxy, see TRUST_PROXY) share one allowance.
+ */
+export async function assertSignupAllowed(client: ClientInfo): Promise<void> {
+  if (!allowPublicSignup()) throw new AppError("forbidden", "Sign-up is turned off on this server. Ask your administrator for an invitation.");
+  const [r] = await getDb().select({ n: count() }).from(schema.auditLogs).where(and(
+    eq(schema.auditLogs.action, "org.create"),
+    client.ip ? eq(schema.auditLogs.ip, client.ip) : isNull(schema.auditLogs.ip),
+    gt(schema.auditLogs.createdAt, new Date(Date.now() - 3600_000)),
+  ));
+  if ((r?.n ?? 0) >= MAX_SIGNUPS_PER_IP_HOUR) throw new AppError("rate_limited", "Too many new organizations were created from your network. Try again in an hour.");
 }
 
 export async function register(input: z.infer<typeof registerSchema>, client: ClientInfo) {
@@ -64,18 +81,12 @@ export type LoginResult = { status: "ok"; token: string } | { status: "mfa_requi
 export async function login(email: string, password: string, client: ClientInfo): Promise<LoginResult> {
   const db = getDb();
   const normalized = email.trim().toLowerCase();
-  // Failures since the last success (a sign-in or a password reset) inside the window.
-  const [recent] = await db.select({ n: count() }).from(schema.loginEvents).where(and(
-    eq(schema.loginEvents.email, normalized), eq(schema.loginEvents.success, false),
-    gt(schema.loginEvents.createdAt, new Date(Date.now() - FAILED_WINDOW_MS)),
-    sql`${schema.loginEvents.createdAt} > coalesce((select max(le.created_at) from login_events le where le.email = ${normalized} and le.success), '-infinity'::timestamptz)`,
-  ));
-  if ((recent?.n ?? 0) >= MAX_FAILED_LOGINS) throw new AppError("rate_limited", "Too many failed sign-in attempts. Try again in 15 minutes.");
+  // Recorded before the password is checked, so parallel guesses count against each other (throttle.ts).
+  const attempt = await beginSignInAttempt({ email: normalized, ip: client.ip, channel: "web", userAgent: client.userAgent });
+  if (!attempt.allowed) throw new AppError("rate_limited", TOO_MANY_SIGNIN_ATTEMPTS);
 
   const user = await db.query.users.findFirst({ where: eq(schema.users.email, normalized) });
-  const record = (success: boolean, reason?: string) => db.insert(schema.loginEvents).values({
-    userId: user?.id ?? null, email: normalized, success, reason, ip: client.ip, userAgent: client.userAgent?.slice(0, 500) ?? null,
-  });
+  const record = (success: boolean, reason?: string) => attempt.finish({ success, reason, userId: user?.id ?? null });
   // Directory-managed accounts check the password with the directory; others run a hash comparison
   // (always, so response timing does not reveal whether the account exists).
   let ok: boolean;

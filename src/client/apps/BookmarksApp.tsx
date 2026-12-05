@@ -3,6 +3,8 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Bookmark, BookmarkPlus, Download, ExternalLink, FolderPlus, Globe, Pencil, Search, Share2, Star, Trash2, Upload, Users, X } from "lucide-react";
 import { api, ApiError } from "../api";
 import { Modal, useToast } from "../mail/ui";
+import { askConfirm, askPrompt, errText } from "./dialogs";
+import { useEmptyNames } from "./emptyNames";
 
 interface Bm { id: string; url: string; title: string; description: string; collection: string; tags: string[]; favorite: boolean; createdAt: string }
 type Filter = { kind: "all" } | { kind: "favorite" } | { kind: "collection"; name: string } | { kind: "shared"; id: string };
@@ -15,7 +17,8 @@ export function BookmarksApp() {
   const [filter, setFilter] = useState<Filter>({ kind: "all" });
   const [q, setQ] = useState("");
   const [edit, setEdit] = useState<Partial<Bm> | null>(null);
-  const [extra, setExtra] = useState<string[]>([]);
+  const [extra, setExtra] = useEmptyNames("bookmark-collections");
+  const [saving, setSaving] = useState(false);
   const [sharedList, setSharedList] = useState<SharedCollection[]>([]);
   const [sharedItems, setSharedItems] = useState<Bm[]>([]);
   const [mine, setMine] = useState<string[]>([]);
@@ -35,7 +38,9 @@ export function BookmarksApp() {
     } catch (e) { toast({ text: (e as Error).message }); }
   }, [q, toast, filter]);
   useEffect(() => { const t = setTimeout(() => void load(), 200); return () => clearTimeout(t); }, [load]);
-  useEffect(() => { void loadShared().catch(() => undefined); }, [loadShared]);
+  useEffect(() => { void loadShared().catch((e: Error) => toast({ text: e.message })); }, [loadShared, toast]);
+  // A remembered empty collection that now holds bookmarks (or a sub-collection with some) is on the server now.
+  useEffect(() => { if (!q && all.length) setExtra((x) => x.filter((c) => !all.some((b) => b.collection === c || b.collection.startsWith(`${c}/`)))); }, [all, q, setExtra]);
 
   // Collections are paths ("Work/Clients"); every parent shows in the tree too.
   const withParents = (c: string) => c.split("/").map((_, i, parts) => parts.slice(0, i + 1).join("/"));
@@ -53,23 +58,25 @@ export function BookmarksApp() {
     } catch (e) { toast({ text: e instanceof ApiError ? e.message : String(e) }); }
   };
   const renameCollection = async (from: string) => {
-    const to = prompt(`Rename or move "${from}" (use / for nesting, e.g. Work/Clients)`, from)?.trim();
+    const to = (await askPrompt(`Rename or move "${from}" (use / for nesting, e.g. Work/Clients)`, from))?.trim();
     if (!to || to === from) return;
-    try { await api("bookmarks/collections/rename", { body: { from, to } }); setExtra((x) => x.map((c) => (c === from || c.startsWith(`${from}/`) ? to + c.slice(from.length) : c))); setFilter({ kind: "collection", name: to }); await load(); }
+    try { if (all.some((b) => b.collection === from || b.collection.startsWith(`${from}/`))) await api("bookmarks/collections/rename", { body: { from, to } }); setExtra((x) => x.map((c) => (c === from || c.startsWith(`${from}/`) ? to + c.slice(from.length) : c))); setFilter({ kind: "collection", name: to }); await load(); }
     catch (e) { toast({ text: e instanceof ApiError ? e.message : String(e) }); }
   };
   const nav = (f: Filter, label: string, n: number) => (
     <button key={label} className={`navitem${JSON.stringify(f) === JSON.stringify(filter) ? " active" : ""}`} onClick={() => setFilter(f)}><span>{label}</span>{n > 0 && <span className="count">{n}</span>}</button>
   );
   const save = async () => {
-    if (!edit) return;
+    if (!edit || saving) return;
     const body = { url: edit.url ?? "", title: edit.title ?? "", description: edit.description ?? "", collection: edit.collection || "Unsorted", tags: edit.tags ?? [], favorite: Boolean(edit.favorite) };
+    setSaving(true);
     try {
       await api(bmUrl(edit.id), { method: edit.id ? "PUT" : "POST", body });
       setEdit(null);
       await load();
       toast({ text: "Bookmark saved" });
     } catch (e) { toast({ text: e instanceof ApiError ? e.message : String(e) }); }
+    finally { setSaving(false); }
   };
   const host = (u: string) => { try { return new URL(u).hostname; } catch { return u; } };
 
@@ -80,9 +87,9 @@ export function BookmarksApp() {
         <div className="section-title">Bookmarks</div>
         {nav({ kind: "all" }, "All bookmarks", all.length)}
         {nav({ kind: "favorite" }, "Favourites", all.filter((b) => b.favorite).length)}
-        <div className="section-title">Collections<button className="icon-btn sm" title={filter.kind === "collection" ? `New collection inside ${filter.name}` : "New collection"} onClick={() => {
+        <div className="section-title">Collections<button className="icon-btn sm" title={filter.kind === "collection" ? `New collection inside ${filter.name}` : "New collection"} onClick={async () => {
           const parent = filter.kind === "collection" && filter.name !== "Unsorted" ? `${filter.name}/` : "";
-          const n = prompt(parent ? `New collection inside "${parent.slice(0, -1)}"` : "Collection name")?.trim().replace(/\//g, "-").slice(0, 60);
+          const n = (await askPrompt(parent ? `New collection inside "${parent.slice(0, -1)}"` : "Collection name"))?.trim().replace(/\//g, "-").slice(0, 60);
           if (n) { setExtra((x) => [...x, parent + n]); setFilter({ kind: "collection", name: parent + n }); }
         }}><FolderPlus size={16} strokeWidth={1.6} /></button></div>
         {collections.map((c) => {
@@ -90,10 +97,13 @@ export function BookmarksApp() {
           const label = c.split("/").pop()!;
           const active = filter.kind === "collection" && filter.name === c;
           return (
-            <button key={c} className={`navitem${active ? " active" : ""}`} style={{ paddingLeft: 22 + depth * 14 }} title={c} onClick={() => setFilter({ kind: "collection", name: c })}
-              onDoubleClick={() => { if (c !== "Unsorted") void renameCollection(c); }}>
-              <span>{label}{mine.includes(c) && <Users size={12} strokeWidth={1.8} style={{ marginLeft: 5, verticalAlign: -1 }} aria-label="shared" />}</span>{all.filter((b) => inside(b, c)).length > 0 && <span className="count">{all.filter((b) => inside(b, c)).length}</span>}
-            </button>
+            <div key={c} className="row" style={{ gap: 0 }}>
+              <button className={`navitem${active ? " active" : ""}`} style={{ paddingLeft: 22 + depth * 14, flex: 1, minWidth: 0 }} title={c} onClick={() => setFilter({ kind: "collection", name: c })}
+                onDoubleClick={() => { if (c !== "Unsorted") void renameCollection(c); }}>
+                <span className="ellipsis">{label}{mine.includes(c) && <Users size={12} strokeWidth={1.8} style={{ marginLeft: 5, verticalAlign: -1 }} aria-label="shared" />}</span>{all.filter((b) => inside(b, c)).length > 0 && <span className="count">{all.filter((b) => inside(b, c)).length}</span>}
+              </button>
+              {extra.includes(c) && !all.some((b) => inside(b, c)) && <button className="icon-btn sm" title={`Remove empty collection "${c}"`} aria-label={`Remove empty collection ${c}`} onClick={() => { setExtra((x) => x.filter((y) => y !== c && !y.startsWith(`${c}/`))); if (active) setFilter({ kind: "all" }); }}><X size={14} strokeWidth={1.6} /></button>}
+            </div>
           );
         })}
         {sharedList.length > 0 && <div className="section-title">Shared with me</div>}
@@ -113,7 +123,7 @@ export function BookmarksApp() {
           {filter.kind === "collection" && filter.name !== "Unsorted" && <button className="btn btn-ghost" onClick={() => void renameCollection(filter.name)}><Pencil {...I} />Rename or move</button>}
           {filter.kind === "collection" && <button className="btn btn-ghost" onClick={() => setSharing(filter.name)}><Share2 {...I} />Share</button>}
           {share && <span className="muted" style={{ fontSize: 12 }}>{share.canEdit ? "You can add and change bookmarks here" : "View only"}</span>}
-          {share && <button className="btn btn-ghost" onClick={async () => { if (!confirm(`Remove "${share.collection}" from your list? ${share.ownerName} can share it again.`)) return; await api(`bookmarks/collection-shares/${share.id}`, { method: "DELETE" }); setFilter({ kind: "all" }); await loadShared(); }}><X {...I} />Remove from my list</button>}
+          {share && <button className="btn btn-ghost" onClick={async () => { if (!await askConfirm(`Remove "${share.collection}" from your list? ${share.ownerName} can share it again.`)) return; try { await api(`bookmarks/collection-shares/${share.id}`, { method: "DELETE" }); setFilter({ kind: "all" }); await loadShared(); } catch (e) { toast({ text: errText(e) }); } }}><X {...I} />Remove from my list</button>}
           <div className="search" style={{ marginLeft: "auto", width: 320 }}><Search size={16} strokeWidth={1.6} /><input placeholder="Search bookmarks" value={q} onChange={(e) => setQ(e.target.value)} /></div>
         </div>
         <div className="app-body">
@@ -126,12 +136,12 @@ export function BookmarksApp() {
                 <div>{b.tags.map((t) => <span key={t} className="tag-pill">{t}</span>)}</div>
                 <div className="row" style={{ marginTop: "auto" }} onClick={(e) => e.stopPropagation()}>
                   <span className="muted" style={{ fontSize: 10.5, flex: 1 }}>{b.collection}</span>
-                  {filter.kind !== "shared" && <button className="icon-btn sm" title={b.favorite ? "Remove from favourites" : "Add to favourites"} onClick={async () => { await api(`bookmarks/${b.id}`, { method: "PUT", body: { ...b, favorite: !b.favorite } }); await load(); }}>
+                  {filter.kind !== "shared" && <button className="icon-btn sm" title={b.favorite ? "Remove from favourites" : "Add to favourites"} onClick={async () => { try { await api(`bookmarks/${b.id}`, { method: "PUT", body: { ...b, favorite: !b.favorite } }); await load(); } catch (e) { toast({ text: errText(e) }); } }}>
                     <Star size={17} strokeWidth={1.6} fill={b.favorite ? "#f5b400" : "none"} color={b.favorite ? "#f5b400" : "currentColor"} />
                   </button>}
                   <button className="icon-btn sm" title="Open" onClick={() => window.open(b.url, "_blank", "noopener,noreferrer")}><ExternalLink {...I} /></button>
                   {canChange && <button className="icon-btn sm" title="Edit" onClick={() => setEdit(b)}><Pencil {...I} /></button>}
-                  {canChange && <button className="icon-btn sm" title="Delete" onClick={async () => { if (confirm(`Delete "${b.title}"?`)) { await api(bmUrl(b.id), { method: "DELETE" }); await load(); } }}><Trash2 {...I} /></button>}
+                  {canChange && <button className="icon-btn sm" title="Delete" onClick={async () => { if (await askConfirm(`Delete "${b.title}"?`)) { try { await api(bmUrl(b.id), { method: "DELETE" }); await load(); } catch (e) { toast({ text: errText(e) }); } } }}><Trash2 {...I} /></button>}
                 </div>
               </div>
             ))}
@@ -151,7 +161,7 @@ export function BookmarksApp() {
             </label>
             <label className="muted">Tags (comma separated)<input className="input" value={(edit.tags ?? []).join(", ")} onChange={(e) => setEdit({ ...edit, tags: e.target.value.split(",").map((t) => t.trim()).filter(Boolean) })} /></label>
             {filter.kind !== "shared" && <label className="row muted"><input type="checkbox" className="check" checked={Boolean(edit.favorite)} onChange={(e) => setEdit({ ...edit, favorite: e.target.checked })} /> Favourite</label>}
-            <div className="row" style={{ justifyContent: "flex-end" }}><button type="button" className="btn" onClick={() => setEdit(null)}>Cancel</button><button className="btn btn-primary">Save</button></div>
+            <div className="row" style={{ justifyContent: "flex-end" }}><button type="button" className="btn" onClick={() => setEdit(null)}>Cancel</button><button className="btn btn-primary" disabled={saving}>{saving ? "Saving…" : "Save"}</button></div>
           </form>
         </Modal>
       )}
@@ -168,10 +178,14 @@ function ShareCollection({ collection, onClose }: { collection: string; onClose:
   const [canEdit, setCanEdit] = useState(false);
   const load = useCallback(() => api<typeof list>(`bookmarks/collection-shares?collection=${encodeURIComponent(collection)}`).then(setList, (e: Error) => toast({ text: e.message })), [collection, toast]);
   useEffect(() => { void load(); }, [load]);
+  const [busy, setBusy] = useState(false);
   const add = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (busy) return;
+    setBusy(true);
     try { await api("bookmarks/collection-shares", { body: { collection, email, canEdit } }); setEmail(""); await load(); toast({ text: "Shared" }); }
     catch (err) { toast({ text: err instanceof ApiError ? err.message : String(err) }); }
+    finally { setBusy(false); }
   };
   return (
     <Modal title={`Share "${collection}"`} onClose={onClose}>
@@ -180,12 +194,12 @@ function ShareCollection({ collection, onClose }: { collection: string; onClose:
         <form className="row" onSubmit={add} style={{ flexWrap: "wrap" }}>
           <input className="input" type="email" required placeholder="colleague@example.com" value={email} onChange={(e) => setEmail(e.target.value)} style={{ flex: 1, minWidth: 200 }} />
           <select className="input" style={{ width: "auto" }} value={canEdit ? "edit" : "view"} onChange={(e) => setCanEdit(e.target.value === "edit")}><option value="view">Can view</option><option value="edit">Can add and change</option></select>
-          <button className="btn btn-primary">Share</button>
+          <button className="btn btn-primary" disabled={busy}>{busy ? "Sharing…" : "Share"}</button>
         </form>
         {list.length === 0 ? <div className="muted">Not shared with anyone.</div> : list.map((x) => (
           <div key={x.id} className="row" style={{ justifyContent: "space-between" }}>
             <span>{x.name} <span className="muted">{x.email} · {x.canEdit ? "can add and change" : "can view"}</span></span>
-            <button className="btn btn-ghost" onClick={async () => { await api(`bookmarks/collection-shares/${x.id}`, { method: "DELETE" }); await load(); }}>Remove</button>
+            <button className="btn btn-ghost" onClick={async () => { try { await api(`bookmarks/collection-shares/${x.id}`, { method: "DELETE" }); await load(); } catch (err) { toast({ text: errText(err) }); } }}>Remove</button>
           </div>
         ))}
       </div>

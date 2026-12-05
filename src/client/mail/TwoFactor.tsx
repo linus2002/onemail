@@ -9,6 +9,7 @@ import { Copy, Download, Fingerprint, KeyRound, Pencil, ShieldCheck, Smartphone,
 import { api, ApiError } from "../api";
 import { Modal, useToast, LoadingMail } from "./ui";
 import { fmt as fmtDate } from "../time";
+import { askConfirm, askPrompt } from "../apps/dialogs";
 
 const I = { size: 16, strokeWidth: 1.6 } as const;
 export const errText = (e: unknown) =>
@@ -47,7 +48,7 @@ export function RecoveryCodes({ codes, onDone }: { codes: string[]; onDone: () =
         {codes.map((c) => <span key={c}>{c}</span>)}
       </div>
       <div className="row" style={{ flexWrap: "wrap" }}>
-        <button type="button" className="btn" onClick={() => void navigator.clipboard.writeText(text).then(() => { setSaved(true); toast({ text: "Copied" }); })}><Copy {...I} />Copy</button>
+        <button type="button" className="btn" onClick={() => void navigator.clipboard.writeText(text).then(() => { setSaved(true); toast({ text: "Copied" }); }, () => toast({ text: "Couldn't copy; select the codes and copy them yourself" }))}><Copy {...I} />Copy</button>
         <button type="button" className="btn" onClick={() => {
           const a = document.createElement("a");
           a.href = URL.createObjectURL(new Blob([text], { type: "text/plain" }));
@@ -101,16 +102,16 @@ export function TwoFactorSettings() {
 
   const withCodes = (r: { recoveryCodes?: string[] }) => { if (r.recoveryCodes?.length) setCodes(r.recoveryCodes); };
   /** Asks for the password only when the account has one (accounts made by single sign-on don't). */
-  const guarded = (a: NonNullable<typeof confirmAction>) => {
+  const guarded = async (a: NonNullable<typeof confirmAction>) => {
     if (st.passwordRequired) { setConfirmAction(a); return; }
-    if (!confirm(`${a.title}? ${a.text}`)) return;
+    if (!await askConfirm(`${a.title}? ${a.text}`)) return;
     void a.run(undefined).then(() => { toast({ text: a.ok }); load(); }, (e) => toast({ text: errText(e) }));
   };
   const lastOne = (st.totp ? 1 : 0) + st.passkeys.length === 1;
   const lastWarning = lastOne ? (st.required ? " Your organization requires two-factor, so add another method first." : " This is your last method: two-factor turns off and your recovery codes stop working.") : "";
 
   const onAddPasskey = async () => {
-    const name = prompt("Name this passkey or security key", deviceName(navigator.userAgent));
+    const name = await askPrompt("Name this passkey or security key", deviceName(navigator.userAgent));
     if (!name?.trim()) return;
     setBusy(true);
     try { withCodes(await addPasskey(name.trim())); toast({ text: "Passkey added" }); load(); } catch (e) { toast({ text: errText(e) }); } finally { setBusy(false); }
@@ -139,7 +140,7 @@ export function TwoFactorSettings() {
               <tr key={p.id}>
                 <td>{p.name}<div className="muted" style={{ fontSize: 11.5 }}>{p.deviceType === "multiDevice" ? "Synced passkey" : "Security key or single-device passkey"} · added {fmtDate(p.createdAt)}{p.lastUsedAt ? ` · last used ${fmtDate(p.lastUsedAt)}` : " · not used yet"}</div></td>
                 <td style={{ whiteSpace: "nowrap", textAlign: "right" }}>
-                  <button className="icon-btn sm" title="Rename" onClick={() => { const name = prompt("Name", p.name); if (name?.trim()) void api(`me/passkeys/${p.id}`, { method: "PATCH", body: { name } }).then(load, (e) => toast({ text: errText(e) })); }}><Pencil size={15} /></button>
+                  <button className="icon-btn sm" title="Rename" onClick={async () => { const name = await askPrompt("Name", p.name); if (name?.trim()) void api(`me/passkeys/${p.id}`, { method: "PATCH", body: { name } }).then(load, (e) => toast({ text: errText(e) })); }}><Pencil size={15} /></button>
                   <button className="icon-btn sm" title="Remove" onClick={() => guarded({ title: `Remove “${p.name}”`, text: `You won't be able to sign in with it any more.${lastWarning}`, confirm: "Remove", danger: true, ok: "Passkey removed",
                     run: (password) => api(`me/passkeys/${p.id}`, { method: "DELETE", body: { password } }) })}><Trash2 size={15} /></button>
                 </td>
@@ -161,14 +162,17 @@ export function TwoFactorSettings() {
         {totpSetup && (
           <form style={{ display: "grid", gap: 6 }} onSubmit={async (e) => {
             e.preventDefault();
+            if (busy) return;
+            setBusy(true);
             try { withCodes(await api<{ recoveryCodes?: string[] }>("me/mfa/confirm", { body: { code } })); setTotpSetup(null); setCode(""); toast({ text: "Authenticator app set up" }); load(); } catch (err) { toast({ text: errText(err) }); }
+            finally { setBusy(false); }
           }}>
             <div>Add this key to your authenticator app (or open the link on your phone), then enter the 6-digit code it shows:</div>
             <code style={{ wordBreak: "break-all" }}>{totpSetup.secret}</code>
             <a href={totpSetup.uri}>Open in authenticator app</a>
             <div className="row">
               <input className="input" inputMode="numeric" autoComplete="one-time-code" maxLength={6} required value={code} onChange={(e) => setCode(e.target.value.replace(/\D/g, ""))} placeholder="123456" style={{ maxWidth: 140 }} />
-              <button className="btn btn-primary">Verify and turn on</button>
+              <button className="btn btn-primary" disabled={busy}>Verify and turn on</button>
               <button type="button" className="btn" onClick={() => { setTotpSetup(null); setCode(""); }}>Cancel</button>
             </div>
           </form>

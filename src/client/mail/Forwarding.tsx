@@ -3,6 +3,7 @@ import { useCallback, useEffect, useState } from "react";
 import { Plus, Trash2 } from "lucide-react";
 import { api, ApiError } from "../api";
 import { useToast, LoadingMail } from "./ui";
+import { askConfirm } from "../apps/dialogs";
 
 const I = { size: 16, strokeWidth: 1.6 } as const;
 const errText = (e: unknown) => (e instanceof ApiError ? e.message : String(e));
@@ -56,7 +57,7 @@ export function Forwarding({ mailboxId, canChange }: { mailboxId: string; canCha
                 {a.blocked && <div className="muted" style={{ fontSize: 11 }}>{a.blocked}</div>}</td>
               <td style={{ whiteSpace: "nowrap", width: 1 }}>
                 {canChange && !a.verified && <button className="btn" disabled={busy} onClick={() => void run(() => api(`${base}/addresses/${a.id}/resend`, { method: "POST" }), `Sent a new confirmation to ${a.address}`)}>Resend</button>}{" "}
-                {canChange && <button className="icon-btn sm" title="Remove" onClick={() => { if (confirm(`Stop forwarding to ${a.address}?`)) void run(() => api(`${base}/addresses/${a.id}`, { method: "DELETE" }), "Address removed"); }}><Trash2 size={15} /></button>}
+                {canChange && <button className="icon-btn sm" title="Remove" onClick={async () => { if (await askConfirm(`Stop forwarding to ${a.address}?`)) void run(() => api(`${base}/addresses/${a.id}`, { method: "DELETE" }), "Address removed"); }}><Trash2 size={15} /></button>}
               </td>
             </tr>
           ))}

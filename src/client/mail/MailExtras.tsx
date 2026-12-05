@@ -31,7 +31,7 @@ export function UnsubscribeDialog({ mailboxId, m, onDone, onClose }: { mailboxId
       toast({ text: r.method === "link" ? "Finish unsubscribing on the sender's page" : `Unsubscribed${r.blocked ? " and sender blocked" : ""}` });
       onDone(new Date().toISOString());
       onClose();
-    } catch (e) { toast({ text: (e as Error).message }); } finally { setBusy(false); }
+    } catch (e) { toast({ text: (e as Error).message, kind: "error" }); } finally { setBusy(false); }
   };
   return (
     <Modal title="Unsubscribe" onClose={onClose}>
@@ -62,12 +62,12 @@ export function ReplyReminderDialog({ mailboxId, m, onSaved, onClose }: { mailbo
       toast({ text: `We'll remind you ${fmtDate(r.remindAt)} if nobody replies` });
       onSaved(r);
       onClose();
-    } catch (e) { toast({ text: (e as Error).message }); } finally { setBusy(false); }
+    } catch (e) { toast({ text: (e as Error).message, kind: "error" }); } finally { setBusy(false); }
   };
   const remove = async () => {
     setBusy(true);
     try { await api(`mailboxes/${mailboxId}/messages/${m.id}/reply-reminder`, { method: "DELETE" }); toast({ text: "Reminder removed" }); onSaved(null); onClose(); }
-    catch (e) { toast({ text: (e as Error).message }); } finally { setBusy(false); }
+    catch (e) { toast({ text: (e as Error).message, kind: "error" }); } finally { setBusy(false); }
   };
   return (
     <Modal title="Remind me if no reply" onClose={onClose}>

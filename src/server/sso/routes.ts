@@ -13,7 +13,7 @@ import { NextResponse, type NextRequest } from "next/server";
 import { z } from "zod";
 import { adminContext } from "../admin/admin";
 import type { RouteRegistrar } from "../api/router";
-import { clientInfo, setSessionCookie } from "../api/http";
+import { clientInfo, readBodyLimited, setSessionCookie } from "../api/http";
 import { env } from "../env";
 import { AppError } from "../platform/errors";
 import { completeSso, handleSlo, parseIdpMetadata, removeSsoConfig, saveSsoConfig, spMetadata, ssoOverview, SSO_REQUEST_TTL_MS, startSso } from "./saml";
@@ -70,8 +70,7 @@ export function registerSsoRoutes(route: RouteRegistrar) {
   route("POST", "auth/saml/:orgId/slo", async ({ req, params }) => {
     try {
       if (!req.headers.get("content-type")?.includes("application/x-www-form-urlencoded")) throw new AppError("invalid_input", "Unexpected logout message");
-      const text = await req.text();
-      if (text.length > MAX_RESPONSE_BYTES) throw new AppError("invalid_input", "The logout message is too large");
+      const text = (await readBodyLimited(req, MAX_RESPONSE_BYTES, "The logout message is too large")).toString("utf8");
       const r = await handleSlo(params.orgId!, { form: Object.fromEntries(new URLSearchParams(text)) });
       return NextResponse.redirect(r.redirect, 303);
     } catch (e) { return NextResponse.redirect(loginWithError(safeMessage(e)), 303); }
@@ -91,8 +90,7 @@ export function registerSsoRoutes(route: RouteRegistrar) {
 async function readSamlResponse(req: NextRequest): Promise<{ samlResponse: string; relayState: string | null }> {
   if (Number(req.headers.get("content-length") ?? 0) > MAX_RESPONSE_BYTES) throw new AppError("invalid_input", "The sign-in response is too large");
   if (!req.headers.get("content-type")?.includes("application/x-www-form-urlencoded")) throw new AppError("invalid_input", "Unexpected sign-in response");
-  const text = await req.text();
-  if (text.length > MAX_RESPONSE_BYTES) throw new AppError("invalid_input", "The sign-in response is too large");
+  const text = (await readBodyLimited(req, MAX_RESPONSE_BYTES, "The sign-in response is too large")).toString("utf8");
   const form = new URLSearchParams(text);
   const v = form.get("SAMLResponse");
   if (!v) throw new AppError("invalid_input", "The identity provider didn't send a sign-in response");

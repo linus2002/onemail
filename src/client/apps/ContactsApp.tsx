@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Download, Mail, Merge, Search, Star, Trash2, Upload, UserPlus, Users, X } from "lucide-react";
 import { api, ApiError } from "../api";
 import { Modal, useMenu, useToast, LoadingMail } from "../mail/ui";
+import { askConfirm, errText } from "./dialogs";
 
 interface Contact {
   id: string; firstName: string; lastName: string; displayName: string; emails: string[]; phones: string[]; company: string | null; jobTitle: string | null;
@@ -42,17 +43,22 @@ export function ContactsApp({ onCompose }: { onCompose: (to: string) => void }) 
   const groups = [...new Set(all.flatMap((c) => c.groups))].sort();
   const shown = inTrash ? trash : all.filter((c) => filter.kind === "all" || (filter.kind === "favorite" ? c.favorite : filter.kind === "group" && c.groups.includes(filter.group)));
   const current = edit?.id ? all.find((c) => c.id === edit.id) : null;
+  const [saving, setSaving] = useState(false);
+  /** Runs an action, showing a toast if it fails. */
+  const attempt = async (fn: () => Promise<unknown>) => { try { await fn(); } catch (e) { toast({ text: errText(e) }); } };
 
   async function save() {
-    if (!edit) return;
+    if (!edit || saving) return;
     const body = { ...edit, emails: edit.emails.map((e) => e.trim()).filter(Boolean), phones: edit.phones.map((p) => p.trim()).filter(Boolean),
       company: edit.company || null, jobTitle: edit.jobTitle || null, address: edit.address || null, birthday: edit.birthday || null, notes: edit.notes || null };
+    setSaving(true);
     try {
       const saved = await api<Contact>(edit.id ? `contacts/${edit.id}` : "contacts", { method: edit.id ? "PUT" : "POST", body });
       setEdit({ ...saved, emails: saved.emails.length ? saved.emails : [""], phones: saved.phones.length ? saved.phones : [""] });
       toast({ text: "Contact saved" });
       await load();
     } catch (e) { toast({ text: e instanceof ApiError ? e.message : String(e) }); }
+    finally { setSaving(false); }
   }
   async function importFile(file: File) {
     try {
@@ -86,7 +92,7 @@ export function ContactsApp({ onCompose }: { onCompose: (to: string) => void }) 
           { label: "Export as vCard (.vcf)", onClick: () => { window.location.href = "/api/contacts/export?format=vcf"; } },
           { label: "Export as CSV", onClick: () => { window.location.href = "/api/contacts/export?format=csv"; } },
         ])}><Download {...I} />Export</button>
-        <button className="navitem" onClick={() => void api<Contact[][]>("contacts/duplicates").then(setDupes)}><Merge {...I} />Find duplicates</button>
+        <button className="navitem" onClick={() => void api<Contact[][]>("contacts/duplicates").then(setDupes, (e: Error) => toast({ text: e.message }))}><Merge {...I} />Find duplicates</button>
         <input ref={fileRef} type="file" accept=".vcf,.vcard,.csv,.ldif,.ldi,text/vcard,text/csv" hidden onChange={(e) => { const f = e.target.files?.[0]; if (f) void importFile(f); e.target.value = ""; }} />
       </aside>
       <div className="app-main">
@@ -95,15 +101,15 @@ export function ContactsApp({ onCompose }: { onCompose: (to: string) => void }) 
           <h2>{filter.kind === "all" ? "All contacts" : filter.kind === "favorite" ? "Favourites" : filter.kind === "trash" ? "Trash" : filter.kind === "directory" ? "Organization directory" : filter.group}</h2>
           {inTrash && selected.size > 0 && (
             <>
-              <button className="btn" onClick={async () => { await api("contacts/restore", { body: { ids: [...selected] } }); setSelected(new Set()); toast({ text: "Restored" }); await load(); }}>Restore {selected.size}</button>
-              <button className="btn btn-danger" onClick={async () => { if (confirm(`Delete ${selected.size} contact(s) for good?`)) { await api("contacts/purge", { body: { ids: [...selected] } }); setSelected(new Set()); await load(); } }}><Trash2 {...I} />Delete forever</button>
+              <button className="btn" onClick={() => attempt(async () => { await api("contacts/restore", { body: { ids: [...selected] } }); setSelected(new Set()); toast({ text: "Restored" }); await load(); })}>Restore {selected.size}</button>
+              <button className="btn btn-danger" onClick={async () => { if (await askConfirm(`Delete ${selected.size} contact(s) for good?`)) await attempt(async () => { await api("contacts/purge", { body: { ids: [...selected] } }); setSelected(new Set()); await load(); }); }}><Trash2 {...I} />Delete forever</button>
             </>
           )}
-          {inTrash && trash.length > 0 && selected.size === 0 && <button className="btn btn-danger" onClick={async () => { if (confirm("Empty the contacts Trash? This can't be undone.")) { await api("contacts/purge", { body: {} }); await load(); } }}>Empty Trash</button>}
+          {inTrash && trash.length > 0 && selected.size === 0 && <button className="btn btn-danger" onClick={async () => { if (await askConfirm("Empty the contacts Trash? This can't be undone.")) await attempt(async () => { await api("contacts/purge", { body: {} }); await load(); }); }}>Empty Trash</button>}
           {!inTrash && selected.size > 0 && (
             <>
               <button className="btn" onClick={() => onCompose(all.filter((c) => selected.has(c.id) && c.emails[0]).map((c) => `"${c.displayName.replace(/"/g, "")}" <${c.emails[0]}>`).join(", "))}><Mail {...I} />Email {selected.size}</button>
-              <button className="btn btn-danger" onClick={async () => { if (confirm(`Move ${selected.size} contact(s) to Trash? You can restore them for 30 days.`)) { await api("contacts/delete", { body: { ids: [...selected] } }); setSelected(new Set()); setEdit(null); await load(); } }}><Trash2 {...I} />Delete</button>
+              <button className="btn btn-danger" onClick={async () => { if (await askConfirm(`Move ${selected.size} contact(s) to Trash? You can restore them for 30 days.`)) await attempt(async () => { await api("contacts/delete", { body: { ids: [...selected] } }); setSelected(new Set()); setEdit(null); await load(); }); }}><Trash2 {...I} />Delete</button>
             </>
           )}
           <div className="search" style={{ marginLeft: "auto", width: 320 }}><Search size={16} strokeWidth={1.6} /><input placeholder="Search contacts" value={q} onChange={(e) => setQ(e.target.value)} /></div>
@@ -121,8 +127,8 @@ export function ContactsApp({ onCompose }: { onCompose: (to: string) => void }) 
                 <div className="grow"><div className="ellipsis">{c.displayName}</div><div className="muted ellipsis" style={{ fontSize: 11.5 }}>{c.emails[0] ?? c.phones[0] ?? ""}</div></div>
                 <span className="muted ellipsis" style={{ width: 180, fontSize: 11.5 }}>{c.company ?? ""}</span>
                 {inTrash
-                  ? <button className="btn" onClick={async (e) => { e.stopPropagation(); await api("contacts/restore", { body: { ids: [c.id] } }); toast({ text: "Restored" }); await load(); }}>Restore</button>
-                  : <button className="icon-btn sm" title={c.favorite ? "Remove from favourites" : "Add to favourites"} onClick={async (e) => { e.stopPropagation(); await api(`contacts/${c.id}/favorite`, { method: "PATCH", body: { favorite: !c.favorite } }); await load(); }}>
+                  ? <button className="btn" onClick={async (e) => { e.stopPropagation(); await attempt(async () => { await api("contacts/restore", { body: { ids: [c.id] } }); toast({ text: "Restored" }); await load(); }); }}>Restore</button>
+                  : <button className="icon-btn sm" title={c.favorite ? "Remove from favourites" : "Add to favourites"} onClick={async (e) => { e.stopPropagation(); await attempt(async () => { await api(`contacts/${c.id}/favorite`, { method: "PATCH", body: { favorite: !c.favorite } }); await load(); }); }}>
                   <Star size={17} strokeWidth={1.6} fill={c.favorite ? "#f5b400" : "none"} color={c.favorite ? "#f5b400" : "currentColor"} />
                 </button>}
               </div>
@@ -141,7 +147,7 @@ export function ContactsApp({ onCompose }: { onCompose: (to: string) => void }) 
                     const form = new FormData(); form.append("file", f);
                     try { await api(`contacts/${current.id}/photo`, { method: "PUT", form }); await load(); } catch (err) { toast({ text: (err as Error).message }); }
                   }} /></label>}
-                  {current?.photoKey && <button type="button" className="btn btn-ghost" style={{ fontSize: 11.5 }} onClick={async () => { await api(`contacts/${current.id}/photo`, { method: "DELETE" }); await load(); }}>Remove photo</button>}
+                  {current?.photoKey && <button type="button" className="btn btn-ghost" style={{ fontSize: 11.5 }} onClick={() => attempt(async () => { await api(`contacts/${current.id}/photo`, { method: "DELETE" }); await load(); })}>Remove photo</button>}
                 </div>
                 <button type="button" className="icon-btn" onClick={() => setEdit(null)} aria-label="Close"><X size={17} strokeWidth={1.6} /></button>
               </div>
@@ -168,8 +174,8 @@ export function ContactsApp({ onCompose }: { onCompose: (to: string) => void }) 
               <label>Groups (comma separated)<input className="input" value={edit.groups.join(", ")} onChange={(e) => setEdit({ ...edit, groups: e.target.value.split(",").map((g) => g.trim()).filter(Boolean) })} /></label>
               <label>Notes<textarea className="input" rows={3} value={edit.notes ?? ""} onChange={(e) => setEdit({ ...edit, notes: e.target.value })} /></label>
               <div className="row">
-                <button className="btn btn-primary">Save</button>
-                {current && <button type="button" className="btn btn-danger" onClick={async () => { if (confirm(`Move ${current.displayName} to Trash? You can restore it for 30 days.`)) { await api("contacts/delete", { body: { ids: [current.id] } }); setEdit(null); await load(); } }}><Trash2 {...I} />Delete</button>}
+                <button className="btn btn-primary" disabled={saving}>{saving ? "Saving…" : "Save"}</button>
+                {current && <button type="button" className="btn btn-danger" onClick={async () => { if (await askConfirm(`Move ${current.displayName} to Trash? You can restore it for 30 days.`)) await attempt(async () => { await api("contacts/delete", { body: { ids: [current.id] } }); setEdit(null); await load(); }); }}><Trash2 {...I} />Delete</button>}
               </div>
             </form>
           )}
@@ -181,12 +187,15 @@ export function ContactsApp({ onCompose }: { onCompose: (to: string) => void }) 
           {dupes.length === 0 ? <div className="muted">No duplicates found.</div> : dupes.map((g) => (
             <div key={g[0]!.id} className="banner" style={{ display: "grid", gap: 6 }}>
               {g.map((c) => <div key={c.id}>{c.displayName} <span className="muted">{c.emails.join(", ")}</span></div>)}
-              <button className="btn" style={{ justifySelf: "start" }} onClick={async () => {
-                await api("contacts/merge", { body: { keepId: g[0]!.id, mergeIds: g.slice(1).map((c) => c.id) } });
-                setDupes(await api<Contact[][]>("contacts/duplicates"));
-                await load();
-                toast({ text: "Contacts merged" });
-              }}><Merge {...I} />Merge into “{g[0]!.displayName}”</button>
+              <button className="btn" style={{ justifySelf: "start" }} disabled={saving} onClick={() => attempt(async () => {
+                setSaving(true);
+                try {
+                  await api("contacts/merge", { body: { keepId: g[0]!.id, mergeIds: g.slice(1).map((c) => c.id) } });
+                  setDupes(await api<Contact[][]>("contacts/duplicates"));
+                  await load();
+                  toast({ text: "Contacts merged" });
+                } finally { setSaving(false); }
+              })}><Merge {...I} />Merge into “{g[0]!.displayName}”</button>
             </div>
           ))}
         </Modal>

@@ -1,0 +1,79 @@
+/**
+ * Failed sign-in throttling, shared by web sign-in (service.ts) and mail apps (access/auth.ts).
+ *
+ * - Race-safe: every attempt is written to login_events *before* the password is checked, and
+ *   the limits count that row too. Parallel attempts each see the others, so a burst can't slip
+ *   past the limit while earlier attempts are still being checked.
+ * - Three limits inside a 15-minute window:
+ *     (address, client IP)  8 failures: stops guessing from one place without locking the owner out
+ *                           everywhere (they can still sign in from their own network);
+ *     address              50 failures from any number of places: a distributed attack locks the account;
+ *     client IP            30 failures across all addresses: stops one source spraying many accounts.
+ *   The first two count only failures since the address's last successful sign-in (or password reset).
+ * - Web sign-in and mail apps (IMAP / POP / SMTP) are counted separately (`channel`), so a mail app
+ *   with an old password doesn't lock its owner out of the web, and the reverse.
+ */
+import { sql } from "drizzle-orm";
+import { getDb, schema } from "../db";
+
+export type SignInChannel = "web" | "mail";
+
+export const SIGNIN_WINDOW_MS = 15 * 60_000;
+export const MAX_FAILURES_PER_ADDRESS_IP = 8;
+export const MAX_FAILURES_PER_ADDRESS = 50;
+export const MAX_FAILURES_PER_IP = 30;
+export const TOO_MANY_SIGNIN_ATTEMPTS = "Too many failed sign-in attempts. Try again in 15 minutes.";
+
+/** In-flight attempts are recorded with this reason until they finish. */
+const PENDING = "pending";
+
+export interface SignInAttempt {
+  /** False when a limit is reached: refuse without checking the password. The attempt is not kept. */
+  allowed: boolean;
+  /** Records the outcome. keep = false drops the row (successful mail-app sign-ins are logged at most hourly). */
+  finish(outcome: { success: boolean; reason?: string | null; userId?: string | null; keep?: boolean }): Promise<void>;
+}
+
+export async function beginSignInAttempt(a: { email: string; ip: string | null; channel: SignInChannel; userAgent?: string | null }): Promise<SignInAttempt> {
+  const db = getDb();
+  const le = schema.loginEvents;
+  const [row] = await db.insert(le).values({
+    email: a.email, success: false, reason: PENDING, ip: a.ip, channel: a.channel, userAgent: a.userAgent?.slice(0, 500) ?? null,
+  }).returning({ id: le.id });
+  const id = row!.id;
+  const window = sql`now() - make_interval(secs => ${SIGNIN_WINDOW_MS / 1000})`;
+  const { rows } = await db.execute<{ pair: number; account: number; per_ip: number }>(sql`
+    with s as (
+      select greatest(${window}, coalesce((select max(created_at) from login_events where email = ${a.email} and success), '-infinity'::timestamptz)) as since
+    )
+    select
+      (select count(*)::int from login_events l, s where l.email = ${a.email} and l.channel = ${a.channel} and not l.success and l.created_at > s.since
+         and l.ip is not distinct from ${a.ip}) as pair,
+      (select count(*)::int from login_events l, s where l.email = ${a.email} and l.channel = ${a.channel} and not l.success and l.created_at > s.since) as account,
+      (select count(*)::int from login_events l where ${a.ip}::text is not null and l.ip = ${a.ip} and l.channel = ${a.channel} and not l.success
+         and l.created_at > ${window}) as per_ip`);
+  const c = rows[0] ?? { pair: 0, account: 0, per_ip: 0 };
+  // The counts include this attempt, hence ">".
+  const allowed = c.pair <= MAX_FAILURES_PER_ADDRESS_IP && c.account <= MAX_FAILURES_PER_ADDRESS && c.per_ip <= MAX_FAILURES_PER_IP;
+  const drop = () => db.delete(le).where(sql`${le.id} = ${id}`).then(() => undefined);
+  if (!allowed) {
+    // Refused attempts aren't kept: they would extend the address's lockout for everyone else.
+    await drop();
+    return { allowed, finish: async () => undefined };
+  }
+  return {
+    allowed,
+    async finish(o) {
+      if (o.success && o.keep === false) return drop();
+      await db.update(le).set({ success: o.success, reason: o.reason ?? null, userId: o.userId ?? null }).where(sql`${le.id} = ${id}`);
+    },
+  };
+}
+
+/** Sign-in history older than this is removed by purgeLoginEvents (for the maintenance job). */
+export const LOGIN_EVENTS_RETENTION_DAYS = 180;
+
+export async function purgeLoginEvents(days = LOGIN_EVENTS_RETENTION_DAYS): Promise<number> {
+  const { rowCount } = await getDb().execute(sql`delete from login_events where created_at < now() - make_interval(days => ${days})`);
+  return rowCount ?? 0;
+}

@@ -25,7 +25,11 @@ export interface ListProps {
   onOpen: (item: ListItem) => void;
   onContextMenu: (e: React.MouseEvent, item: ListItem) => void;
   onToggleFlag: (item: ListItem, e: React.MouseEvent) => void;
-  onQuickAction: (item: ListItem, op: "trash" | "archive") => void;
+  onQuickAction: (item: ListItem, op: "trash" | "archive" | "delete_forever") => void;
+  /** Showing Trash: the row's Delete button deletes permanently. */
+  inTrash?: boolean;
+  /** Read-only mailbox: no Archive / Delete buttons on the rows. */
+  readOnly?: boolean;
   /** Search matches to mark in sender, subject and snippet. */
   highlight?: Matchers | null;
 }
@@ -53,6 +57,9 @@ export function MessageList(p: ListProps) {
   const ref = useRef<HTMLDivElement>(null);
   const [scroll, setScroll] = useState({ top: 0, height: 800 });
   const anchor = useRef<string | null>(null);
+  /** Keyboard cursor (the list is one tab stop; arrow keys move this, Enter opens, Space selects). */
+  const [cursor, setCursor] = useState<string | null>(null);
+  const cursorId = cursor && p.items.some((i) => i.id === cursor) ? cursor : p.openId ?? p.items[0]?.id ?? null;
   const rowH = ROW_H[p.prefs.appearance.density];
   const grouped = p.grouped !== false; // date-bucket headers (Today / Yesterday / Last 7 days …); off when sorted by size
 
@@ -81,14 +88,47 @@ export function MessageList(p: ListProps) {
     return () => ro.disconnect();
   }, []);
 
-  useEffect(() => {
-    // Keep the opened row visible when navigating with j/k.
+  const reveal = (id: string | null) => {
+    // Keep the opened (or keyboard-focused) row visible.
     const el = ref.current;
-    const e = entries.find((x) => x.kind === "item" && x.item.id === p.openId);
+    const e = entries.find((x) => x.kind === "item" && x.item.id === id);
     if (!el || !e) return;
     if (e.top < el.scrollTop) el.scrollTop = e.top;
     else if (e.top + e.h > el.scrollTop + el.clientHeight) el.scrollTop = e.top + e.h - el.clientHeight;
-  }, [p.openId, entries]);
+  };
+  useEffect(() => { reveal(p.openId); }, [p.openId, entries]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  function onKeyDown(e: React.KeyboardEvent) {
+    if (e.target !== e.currentTarget || e.altKey || e.ctrlKey || e.metaKey) return;
+    const i = p.items.findIndex((x) => x.id === cursorId);
+    let next = -1;
+    if (e.key === "ArrowDown") next = Math.min(i + 1, p.items.length - 1);
+    else if (e.key === "ArrowUp") next = Math.max(i - 1, 0);
+    else if (e.key === "Home") next = 0;
+    else if (e.key === "End") next = p.items.length - 1;
+    else if (e.key === "PageDown") next = Math.min(i + Math.max(1, Math.floor((ref.current?.clientHeight ?? 400) / rowH) - 1), p.items.length - 1);
+    else if (e.key === "PageUp") next = Math.max(i - Math.max(1, Math.floor((ref.current?.clientHeight ?? 400) / rowH) - 1), 0);
+    else if (e.key === "Enter" && i >= 0) {
+      e.preventDefault(); e.stopPropagation();
+      const item = p.items[i]!;
+      anchor.current = item.id;
+      p.onSelect(new Set([item.id]), item.id);
+      p.onOpen(item);
+      return;
+    } else if (e.key === " " && i >= 0) { e.preventDefault(); e.stopPropagation(); toggle(p.items[i]!); return; }
+    if (next < 0) return;
+    e.preventDefault();
+    e.stopPropagation(); // the arrows move the cursor here rather than opening the next message
+    const id = p.items[next]!.id;
+    setCursor(id);
+    reveal(id);
+    if (e.shiftKey && anchor.current) {
+      const a = p.items.findIndex((x) => x.id === anchor.current);
+      const [lo, hi] = a < next ? [a, next] : [next, a];
+      p.onSelect(new Set(p.items.slice(lo, hi + 1).map((x) => x.id)), anchor.current);
+    }
+    if (next >= p.items.length - 5 && p.hasMore && !p.loading) p.loadMore();
+  }
 
   const onScroll = () => {
     const el = ref.current!;
@@ -133,7 +173,8 @@ export function MessageList(p: ListProps) {
   if (!p.loading && p.items.length === 0) return <div className="list"><EmptyState kind={p.emptyText.includes("search") ? "search" : "inbox"} text={p.emptyText} /></div>;
 
   return (
-    <div className={`list density-${p.prefs.appearance.density}`} ref={ref} onScroll={onScroll} role="listbox" aria-multiselectable="true">
+    <div className={`list density-${p.prefs.appearance.density}`} ref={ref} onScroll={onScroll} role="listbox" aria-multiselectable="true" aria-label="Messages"
+      tabIndex={0} aria-activedescendant={cursorId ? `mrow-${cursorId}` : undefined} onKeyDown={onKeyDown}>
       <div style={{ height: total, position: "relative" }}>
         {visible.map((e) => {
           if (e.kind === "group") return <div key={`g-${e.label}-${e.top}`} className="group-head" style={{ top: e.top }}>{e.label}</div>;
@@ -143,16 +184,18 @@ export function MessageList(p: ListProps) {
           return (
             <div
               key={item.id}
+              id={`mrow-${item.id}`}
               role="option"
               aria-selected={sel}
-              className={`mrow${item.isRead ? "" : " unread"}${sel ? " selected" : ""}${isOpen ? " open" : ""}`}
+              aria-label={`${item.isRead ? "" : "Unread. "}${displayFrom(item)}: ${item.subject || "(no subject)"}`}
+              className={`mrow${item.isRead ? "" : " unread"}${sel ? " selected" : ""}${isOpen ? " open" : ""}${cursorId === item.id ? " kbd" : ""}`}
               style={{ top: e.top, height: e.h }}
-              onClick={(ev) => click(ev, item)}
+              onClick={(ev) => { setCursor(item.id); click(ev, item); }}
               onContextMenu={(ev) => { if (!p.selected.has(item.id)) p.onSelect(new Set([item.id]), item.id); p.onContextMenu(ev, item); }}
               draggable
               onDragStart={(ev) => dragStart(ev, item)}
             >
-              <input className="check c-check" type="checkbox" checked={sel} onClick={(ev) => { ev.stopPropagation(); toggle(item); }} onChange={() => {}} aria-label="Select message" />
+              <input className="check c-check" type="checkbox" tabIndex={-1} checked={sel} onClick={(ev) => { ev.stopPropagation(); toggle(item); }} onChange={() => {}} aria-label="Select message" />
               <span className="c-env" title={item.isRead ? "Read" : "Unread"}>{item.isRead ? <MailOpen size={17} strokeWidth={1.6} /> : <Mail size={17} strokeWidth={1.6} />}</span>
               <div className="c-from">
                 <span className="name">{highlight(displayFrom(item), p.highlight?.from)}</span>
@@ -160,11 +203,11 @@ export function MessageList(p: ListProps) {
                 {item.hasAttachments && <Paperclip size={15} strokeWidth={1.6} className="muted" aria-label="Has attachments" />}
                 {item.snoozedUntil && <span title={`Snoozed until ${fmtDate(item.snoozedUntil)}`}><Clock size={15} strokeWidth={1.6} className="muted" /></span>}
               </div>
-              <div className="c-hover" onClick={(ev) => ev.stopPropagation()}>
-                <button className="icon-btn sm" title="Archive" onClick={() => p.onQuickAction(item, "archive")}><Archive size={16} strokeWidth={1.6} /></button>
-                <button className="icon-btn sm" title="Delete" onClick={() => p.onQuickAction(item, "trash")}><Trash2 size={16} strokeWidth={1.6} /></button>
-              </div>
-              <button className={`flagbtn c-flag flag-${item.flag}`} title={item.flag === "none" ? "Flag" : `Flag: ${item.flag}`} onClick={(ev) => { ev.stopPropagation(); p.onToggleFlag(item, ev); }}>
+              {!p.readOnly && <div className="c-hover" onClick={(ev) => ev.stopPropagation()}>
+                {!p.inTrash && <button className="icon-btn sm" tabIndex={-1} title="Archive" onClick={() => p.onQuickAction(item, "archive")}><Archive size={16} strokeWidth={1.6} /></button>}
+                <button className="icon-btn sm" tabIndex={-1} title={p.inTrash ? "Delete permanently" : "Delete"} onClick={() => p.onQuickAction(item, p.inTrash ? "delete_forever" : "trash")}><Trash2 size={16} strokeWidth={1.6} /></button>
+              </div>}
+              <button tabIndex={-1} disabled={p.readOnly} className={`flagbtn c-flag flag-${item.flag}`} title={item.flag === "none" ? "Flag" : `Flag: ${item.flag}`} onClick={(ev) => { ev.stopPropagation(); p.onToggleFlag(item, ev); }}>
                 <Flag size={16} strokeWidth={1.6} fill={item.flag === "none" ? "none" : "currentColor"} />
               </button>
               <div className="c-subj">

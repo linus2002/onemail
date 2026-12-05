@@ -4,14 +4,14 @@
  * domain. SMTP 5xx → permanent failure + bounce (DSN) into the sender's inbox;
  * 4xx / network errors → retried with backoff by the job engine.
  */
-import { resolveMx } from "node:dns/promises";
+import { dnsResolver } from "../platform/dns";
 import nodemailer, { type Transporter } from "nodemailer";
 import { and, eq, inArray } from "drizzle-orm";
-import { getDb, schema } from "../db";
+import { getDb, schema, type DBOrTx } from "../db";
 import { env } from "../env";
 import { blobStore } from "../platform/storage";
 import { decryptSecret } from "../security/crypto";
-import { PermanentJobError } from "../platform/jobs";
+import { enqueue, PermanentJobError } from "../platform/jobs";
 import { publish } from "../platform/realtime";
 import { domainOf } from "./address";
 import { ingestRaw, resolveRecipient } from "./ingest";
@@ -32,51 +32,87 @@ function errInfo(err: unknown): { response: string; permanent: boolean } {
   return { response: e.response ?? e.message ?? String(err), permanent: code >= 500 && code < 600 };
 }
 
+/** Socket timeouts for outbound SMTP: below the job engine's stale-lock threshold (running jobs also refresh their lock). */
+const SOCKET_TIMEOUT_MS = Number(process.env.SMTP_SOCKET_TIMEOUT_MS ?? 180_000);
+const timeouts = () => ({ connectionTimeout: 60_000, greetingTimeout: 60_000, socketTimeout: SOCKET_TIMEOUT_MS, dnsTimeout: 30_000 });
+
+const isLoopbackHost = (h: string) => /^(localhost|127(\.\d{1,3}){3}|::1|\[::1\])$/i.test(h.trim());
+
+/**
+ * Whether the relay connection must be encrypted. Required unless the relay is on this machine, or
+ * SMTP_RELAY_REQUIRE_TLS=false (a relay on a trusted private network without STARTTLS). Not tied to
+ * NODE_ENV, which is often unset for the services.
+ */
+export function relayRequiresTls(e: { SMTP_RELAY_HOST?: string; SMTP_RELAY_SECURE: boolean }): boolean {
+  if (e.SMTP_RELAY_SECURE) return false; // implicit TLS already
+  if (process.env.SMTP_RELAY_REQUIRE_TLS === "false") return false;
+  return !isLoopbackHost(e.SMTP_RELAY_HOST ?? "");
+}
+
+/** The relay settings can't work: a message to show in the deliveries' status and the worker log. */
+export function relayConfigProblem(): string | null {
+  const e = env();
+  if (e.OUTBOUND_MODE === "relay" && !e.SMTP_RELAY_HOST) return "Outbound mail is set to go through a relay (OUTBOUND_MODE=relay) but SMTP_RELAY_HOST is not configured; it will be retried once an administrator sets it";
+  return null;
+}
+
+/** RFC 7505 "null MX" (a single MX record with the root as exchange): the domain accepts no mail. */
+export function isNullMx(mx: { exchange: string }[]): boolean {
+  return mx.length > 0 && mx.every((r) => r.exchange === "" || r.exchange === ".");
+}
+
 export class NodemailerTransport implements Transport {
   async send(raw: Buffer, envelope: { from: string; to: string[] }, dkim?: { domainName: string; keySelector: string; privateKey: string }): Promise<SmtpSendResult> {
     const e = env();
     if (e.OUTBOUND_MODE === "relay") {
-      if (!e.SMTP_RELAY_HOST) throw new Error("SMTP_RELAY_HOST is not configured; outbound mail cannot be delivered");
+      const problem = relayConfigProblem();
+      if (problem) throw new Error(problem); // temporary: kept queued (with this as the status) until the configuration is fixed
       const t = nodemailer.createTransport({
-        host: e.SMTP_RELAY_HOST, port: e.SMTP_RELAY_PORT, secure: e.SMTP_RELAY_SECURE, requireTLS: !e.SMTP_RELAY_SECURE && e.NODE_ENV === "production",
-        auth: e.SMTP_RELAY_USER ? { user: e.SMTP_RELAY_USER, pass: e.SMTP_RELAY_PASS ?? "" } : undefined, dkim,
+        host: e.SMTP_RELAY_HOST, port: e.SMTP_RELAY_PORT, secure: e.SMTP_RELAY_SECURE, requireTLS: relayRequiresTls(e),
+        auth: e.SMTP_RELAY_USER ? { user: e.SMTP_RELAY_USER, pass: e.SMTP_RELAY_PASS ?? "" } : undefined, dkim, ...timeouts(),
       });
       return this.sendVia(t, raw, envelope);
     }
-    // Direct-to-MX: group recipients by domain and try MX hosts in preference order.
+    // Direct-to-MX: group recipients by domain and try MX hosts in preference order. Each domain's outcome is
+    // recorded on its own, so a domain that is down doesn't make the others (already accepted) be sent again.
     const byDomain = new Map<string, string[]>();
     for (const r of envelope.to) byDomain.set(domainOf(r), [...(byDomain.get(domainOf(r)) ?? []), r]);
     const result: SmtpSendResult = { accepted: [], rejected: [] };
+    const fail = (rcpts: string[], response: string, permanent: boolean) => result.rejected.push(...rcpts.map((address) => ({ address, response, permanent })));
     for (const [domain, rcpts] of byDomain) {
       let mx: { exchange: string; priority: number }[] = [];
       try {
-        mx = (await resolveMx(domain)).sort((a, b) => a.priority - b.priority);
+        mx = (await dnsResolver().resolveMx(domain)).sort((a, b) => a.priority - b.priority);
       } catch (err) {
         const code = (err as { code?: string }).code;
-        const permanent = code === "ENOTFOUND" || code === "ENODATA";
-        if (!permanent) throw err;
-        mx = [{ exchange: domain, priority: 0 }]; // RFC 5321 §5.1 implicit MX
+        if (code === "ENOTFOUND") { fail(rcpts, `550 5.1.2 The domain ${domain} does not exist`, true); continue; }
+        if (code !== "ENODATA") { fail(rcpts, `451 4.4.3 DNS lookup for ${domain} failed (${code ?? String(err)})`, false); continue; }
+        mx = [{ exchange: domain, priority: 0 }]; // no MX records: RFC 5321 §5.1 implicit MX
       }
-      let lastErr: unknown;
+      if (isNullMx(mx)) { fail(rcpts, `556 5.1.10 The domain ${domain} does not accept email (null MX)`, true); continue; }
+      // Never an empty host: nodemailer would connect to localhost.
+      const hosts = mx.filter((h) => h.exchange && h.exchange !== "." && !isLoopbackHost(h.exchange));
+      if (!hosts.length) { fail(rcpts, `550 5.4.4 No usable mail server for ${domain}`, true); continue; }
+      let last: { response: string; permanent: boolean } | null = null;
       let done = false;
-      for (const host of mx) {
+      for (const host of hosts) {
         try {
-          const t = nodemailer.createTransport({ host: host.exchange, port: 25, secure: false, opportunisticTLS: true, name: e.SMTP_HOSTNAME, dkim, connectionTimeout: 30_000 });
+          const t = nodemailer.createTransport({ host: host.exchange, port: 25, secure: false, opportunisticTLS: true, name: e.SMTP_HOSTNAME, dkim, ...timeouts() });
           const r = await this.sendVia(t, raw, { from: envelope.from, to: rcpts });
           result.accepted.push(...r.accepted);
           result.rejected.push(...r.rejected);
           done = true;
           break;
         } catch (err) {
-          lastErr = err;
-          if (errInfo(err).permanent) {
-            result.rejected.push(...rcpts.map((address) => ({ address, ...errInfo(err) })));
+          last = errInfo(err);
+          if (last.permanent) {
+            fail(rcpts, last.response, true);
             done = true;
             break;
           }
         }
       }
-      if (!done) throw lastErr ?? new Error(`No MX host accepted mail for ${domain}`);
+      if (!done) fail(rcpts, last?.response ?? `451 4.4.1 No mail server for ${domain} accepted the connection`, false);
     }
     return result;
   }
@@ -89,6 +125,13 @@ export class NodemailerTransport implements Transport {
         accepted: (info.accepted as string[]).map(String),
         rejected: (info.rejected as string[]).map((address, i) => ({ address: String(address), ...errInfo(rejectedErrs[i] ?? "rejected") })),
       };
+    } catch (err) {
+      // Every recipient refused at RCPT TO: nodemailer throws, but lists each address with its own answer.
+      const e = err as { code?: string; rejected?: unknown[]; rejectedErrors?: unknown[] };
+      if (e.code === "EENVELOPE" && Array.isArray(e.rejected) && e.rejected.length) {
+        return { accepted: [], rejected: e.rejected.map((address, i) => ({ address: String(address), ...errInfo(e.rejectedErrors?.[i] ?? err) })) };
+      }
+      throw err;
     } finally {
       t.close();
     }
@@ -125,65 +168,163 @@ export async function deliverGroupRelay(payload: { from: string; rawKey: string;
   }
 }
 
-/** Job handler: deliver one outbound message to the listed remote recipients. */
-export async function deliverRemote(payload: { messageId: string; deliveryIds: string[] }, attempt: number): Promise<void> {
+type BouncedMessage = { subject: string; fromAddress: string | null; messageIdHeader: string | null };
+type Failure = { address: string; response: string };
+export const BOUNCE_QUEUE = "mail.bounce";
+
+/**
+ * Queues a delivery status notification for the sender (job mail.bounce, retried on its own). Pass the
+ * transaction that records the failure so both commit together. The DSN gets a fixed Message-ID, so
+ * running it again (retry, or an immediate attempt plus the job) never gives the sender two copies.
+ */
+export async function queueBounce(tx: DBOrTx | undefined, mailboxId: string, msg: BouncedMessage, failures: Failure[], opts: { runAt?: Date } = {}) {
+  const payload = { mailboxId, msg: { subject: msg.subject, fromAddress: msg.fromAddress, messageIdHeader: msg.messageIdHeader }, failures, dsnId: crypto.randomUUID() };
+  if (failures.length) await enqueue(BOUNCE_QUEUE, payload, { tx, maxAttempts: 10, runAt: opts.runAt });
+  return payload;
+}
+
+export async function bounceJob(p: Record<string, unknown>): Promise<void> {
+  const msg = (p.msg ?? {}) as BouncedMessage;
+  await bounce(String(p.mailboxId ?? ""), { subject: String(msg.subject ?? ""), fromAddress: msg.fromAddress ?? null, messageIdHeader: msg.messageIdHeader ?? null },
+    Array.isArray(p.failures) ? (p.failures as Failure[]) : [], { dsnId: typeof p.dsnId === "string" ? p.dsnId : undefined });
+}
+
+/**
+ * Job handler: deliver one outbound message to the listed remote recipients. Each recipient's outcome is
+ * recorded (accepted → sent, 5xx → bounced, otherwise deferred and retried). On the job's last attempt
+ * recipients still deferred are marked failed and the sender gets a bounce. Rows left "sending" by a
+ * worker that died mid-send are picked up again (the job lock means only one run at a time).
+ */
+export async function deliverRemote(payload: { messageId: string; deliveryIds: string[] }, ctx: { attempt: number; final?: boolean }): Promise<void> {
   const db = getDb();
   const msg = await db.query.messages.findFirst({ where: eq(schema.messages.id, payload.messageId) });
   if (!msg?.rawBlobKey || !msg.fromAddress) throw new PermanentJobError("Message missing or not built");
   const pending = await db.select().from(schema.deliveries)
-    .where(and(inArray(schema.deliveries.id, payload.deliveryIds), inArray(schema.deliveries.state, ["queued", "deferred"])));
+    .where(and(inArray(schema.deliveries.id, payload.deliveryIds), inArray(schema.deliveries.state, ["queued", "deferred", "sending"])));
   if (!pending.length) return;
   const raw = await blobStore().get(msg.rawBlobKey);
-  await db.update(schema.deliveries).set({ state: "sending", attempts: attempt, updatedAt: new Date() }).where(inArray(schema.deliveries.id, pending.map((p) => p.id)));
+  await db.update(schema.deliveries).set({ state: "sending", attempts: ctx.attempt, updatedAt: new Date() }).where(inArray(schema.deliveries.id, pending.map((p) => p.id)));
   // Send mail as: through the person's own SMTP server, or from us with the mailbox as envelope sender (and its DKIM key).
   const { sendAsFor, smtpConfigOf, getUserSmtp, noteSendAsError } = await import("./send-as");
   const sendAs = await sendAsFor(msg.mailboxId, msg.fromAddress);
   const smtp = sendAs ? smtpConfigOf(sendAs) : null;
   const mailbox = sendAs && !smtp ? await db.query.mailboxes.findFirst({ where: eq(schema.mailboxes.id, msg.mailboxId) }) : null;
   const envFrom = mailbox?.address ?? msg.fromAddress;
+  const to = pending.map((p) => p.recipient);
   let result: SmtpSendResult;
   try {
-    const to = pending.map((p) => p.recipient);
     result = smtp ? await getUserSmtp().send(smtp, raw, { from: msg.fromAddress, to }) : await transport.send(raw, { from: envFrom, to }, await dkimFor(envFrom));
     if (smtp) await noteSendAsError(msg.mailboxId, msg.fromAddress, null);
   } catch (err) {
+    // The whole attempt failed (connection, TLS, relay settings ...): the same outcome for every recipient.
     const info = errInfo(err);
-    if (smtp) await noteSendAsError(msg.mailboxId, msg.fromAddress, `Sending through ${smtp.host} failed: ${info.response}`);
-    await db.update(schema.deliveries).set({ state: info.permanent ? "failed" : "deferred", lastError: info.response, updatedAt: new Date() })
-      .where(inArray(schema.deliveries.id, pending.map((p) => p.id)));
-    if (info.permanent) {
-      await bounce(msg.mailboxId, msg, pending.map((p) => ({ address: p.recipient, response: info.response })));
-      throw new PermanentJobError(info.response);
-    }
-    await publish({ type: "mail.changed", mailboxId: msg.mailboxId, messageIds: [msg.id] });
-    throw err; // retry with backoff
+    if (smtp) await noteSendAsError(msg.mailboxId, msg.fromAddress, `Sending through ${smtp.host} failed: ${info.response}`).catch(() => undefined);
+    result = { accepted: [], rejected: to.map((address) => ({ address, ...info })) };
   }
+
   const accepted = new Set(result.accepted.map((a) => a.toLowerCase()));
-  for (const p of pending) {
-    const rej = result.rejected.find((r) => r.address.toLowerCase() === p.recipient.toLowerCase());
-    const state = accepted.has(p.recipient.toLowerCase()) ? "sent" : rej?.permanent ? "bounced" : "deferred";
-    await db.update(schema.deliveries).set({ state, remoteResponse: rej?.response ?? "250 accepted", lastError: rej?.response ?? null, updatedAt: new Date() }).where(eq(schema.deliveries.id, p.id));
-  }
-  const bounced = result.rejected.filter((r) => r.permanent);
-  if (bounced.length) await bounce(msg.mailboxId, msg, bounced);
+  const failures: Failure[] = [];
+  const deferred: string[] = [];
+  await db.transaction(async (tx) => {
+    for (const p of pending) {
+      const rej = result.rejected.find((r) => r.address.toLowerCase() === p.recipient.toLowerCase());
+      const now = new Date();
+      if (accepted.has(p.recipient.toLowerCase()) && !rej) {
+        await tx.update(schema.deliveries).set({ state: "sent", remoteResponse: "250 accepted", lastError: null, updatedAt: now }).where(eq(schema.deliveries.id, p.id));
+      } else if (rej?.permanent) {
+        await tx.update(schema.deliveries).set({ state: "bounced", remoteResponse: rej.response, lastError: rej.response, updatedAt: now }).where(eq(schema.deliveries.id, p.id));
+        failures.push({ address: p.recipient, response: rej.response });
+      } else {
+        const response = rej?.response ?? "The receiving server did not confirm the message";
+        if (ctx.final) {
+          await tx.update(schema.deliveries).set({ state: "failed", remoteResponse: response, lastError: response, updatedAt: now }).where(eq(schema.deliveries.id, p.id));
+          failures.push({ address: p.recipient, response: `Delivery was retried for ${ctx.attempt} attempts and given up: ${response}` });
+        } else {
+          await tx.update(schema.deliveries).set({ state: "deferred", lastError: response, updatedAt: now }).where(eq(schema.deliveries.id, p.id));
+          deferred.push(response);
+        }
+      }
+    }
+    // Failed recipients and the bounce to the sender commit together; the bounce job retries on its own.
+    await queueBounce(tx, msg.mailboxId, msg, failures);
+  });
   await publish({ type: "mail.changed", mailboxId: msg.mailboxId, messageIds: [msg.id] });
-  if (result.rejected.some((r) => !r.permanent)) throw new Error("Some recipients deferred; will retry");
+  if (deferred.length) throw new Error(`${deferred.length} recipient(s) deferred, will retry: ${deferred[0]}`);
 }
 
-/** Generates a delivery status notification (RFC 3464-style) into the sender's mailbox. */
-export async function bounce(mailboxId: string, msg: { subject: string; fromAddress: string | null; messageIdHeader: string | null }, failures: { address: string; response: string }[]) {
+/**
+ * Local delivery of an outgoing message (job mail.deliver_local; also run right away by the sender).
+ * Recipients still queued are delivered with ingestRaw, which skips mailboxes that already have the
+ * message, so a retry after a crash never gives anyone a second copy. Refused, full and unknown
+ * recipients bounce back to the sender.
+ */
+export const LOCAL_DELIVERY_QUEUE = "mail.deliver_local";
+
+export async function deliverLocal(payload: { messageId: string; deliveryIds: string[]; mailFrom: string }, ctx: { attempt?: number; final?: boolean } = {}): Promise<void> {
+  const db = getDb();
+  const msg = await db.query.messages.findFirst({ where: eq(schema.messages.id, payload.messageId) });
+  if (!msg?.rawBlobKey) return; // deleted since (its deliveries went with it)
+  const pending = await db.select().from(schema.deliveries)
+    .where(and(inArray(schema.deliveries.id, payload.deliveryIds.length ? payload.deliveryIds : [crypto.randomUUID()]), inArray(schema.deliveries.state, ["queued", "deferred", "sending"])));
+  if (!pending.length) return;
+  let results: Awaited<ReturnType<typeof ingestRaw>>;
+  try {
+    const raw = await blobStore().get(msg.rawBlobKey);
+    results = await ingestRaw(raw, { mailFrom: payload.mailFrom, rcptTo: pending.map((p) => p.recipient) }, { trustedLocal: true });
+  } catch (err) {
+    const response = `451 4.3.0 Local delivery failed: ${err instanceof Error ? err.message : String(err)}`;
+    if (ctx.final) {
+      await db.transaction(async (tx) => {
+        await tx.update(schema.deliveries).set({ state: "failed", lastError: response, remoteResponse: response, updatedAt: new Date() }).where(inArray(schema.deliveries.id, pending.map((p) => p.id)));
+        await queueBounce(tx, msg.mailboxId, msg, pending.map((p) => ({ address: p.recipient, response })));
+      });
+    } else {
+      await db.update(schema.deliveries).set({ state: "deferred", lastError: response, attempts: ctx.attempt ?? 0, updatedAt: new Date() }).where(inArray(schema.deliveries.id, pending.map((p) => p.id)));
+    }
+    throw err;
+  }
+  const failures: Failure[] = [];
+  const dsn = await db.transaction(async (tx) => {
+    for (const p of pending) {
+      const mine = results.filter((r) => r.address.toLowerCase() === p.recipient.toLowerCase());
+      const ok = mine.some((r) => r.status !== "rejected" && r.status !== "over_quota" && r.status !== "unknown");
+      const rejected = mine.find((r) => r.status === "rejected");
+      // Refused by group posting rules, the recipient's mail policy or spam control; or (nobody got it) a full or vanished mailbox.
+      const reason = rejected ? (rejected.reason ?? "550 5.7.1 Message refused by the recipient's organization")
+        : !ok && mine.some((r) => r.status === "over_quota") ? "552 5.2.2 The recipient's mailbox is full"
+          : !ok && mine.length && mine.every((r) => r.status === "unknown") ? "550 5.1.1 The recipient's mailbox no longer exists"
+            : null;
+      if (reason) {
+        await tx.update(schema.deliveries).set({ state: "bounced", remoteResponse: reason, lastError: reason, updatedAt: new Date() }).where(eq(schema.deliveries.id, p.id));
+        failures.push({ address: p.recipient, response: reason });
+      } else {
+        await tx.update(schema.deliveries).set({ state: "sent", remoteResponse: "local delivery", lastError: null, updatedAt: new Date() }).where(eq(schema.deliveries.id, p.id));
+      }
+    }
+    // The job sends the bounce in a minute unless the attempt right below already did (same DSN, so never twice).
+    return queueBounce(tx, msg.mailboxId, msg, failures, { runAt: new Date(Date.now() + 60_000) });
+  });
+  if (failures.length) await bounceJob(dsn).catch((e: unknown) => console.error("[delivery] bounce failed (the job will retry)", e));
+}
+
+/**
+ * Generates a delivery status notification (RFC 3464-style) into the sender's mailbox. With `dsnId`
+ * the DSN's Message-ID is fixed, so delivering it again is recognised as a duplicate.
+ */
+export async function bounce(mailboxId: string, msg: BouncedMessage, failures: Failure[], opts: { dsnId?: string } = {}) {
+  if (!failures.length) return;
   const mailbox = await getDb().query.mailboxes.findFirst({ where: eq(schema.mailboxes.id, mailboxId) });
   if (!mailbox) return;
-  await recordStat(mailbox.orgId, mailbox.id, "bounced", failures.length);
   const host = env().SMTP_HOSTNAME;
-  const boundary = `dsn-${crypto.randomUUID()}`;
+  const boundary = `dsn-${opts.dsnId ?? crypto.randomUUID()}`;
   const lines = failures.map((f) => `${f.address}: ${f.response}`).join("\r\n");
+  const status = (r: string) => /\b([245]\.\d{1,3}\.\d{1,3})\b/.exec(r)?.[1]?.replace(/^4/, "5") ?? "5.0.0";
   const raw = Buffer.from([
     `From: "Mail Delivery System" <mailer-daemon@${host}>`,
     `To: ${mailbox.address}`,
     `Subject: Undelivered Mail Returned to Sender: ${msg.subject.replace(/[\r\n]/g, " ")}`,
     `Date: ${new Date().toUTCString()}`,
-    `Message-ID: <${crypto.randomUUID()}@${host}>`,
+    `Message-ID: <${opts.dsnId ? `dsn-${opts.dsnId}` : crypto.randomUUID()}@${host}>`,
     ...(msg.messageIdHeader ? [`In-Reply-To: ${msg.messageIdHeader}`] : []),
     `Auto-Submitted: auto-replied`,
     `MIME-Version: 1.0`,
@@ -200,12 +341,13 @@ export async function bounce(mailboxId: string, msg: { subject: string; fromAddr
     `Content-Type: message/delivery-status`,
     ``,
     `Reporting-MTA: dns; ${host}`,
-    ...failures.flatMap((f) => [``, `Final-Recipient: rfc822; ${f.address}`, `Action: failed`, `Status: 5.0.0`, `Diagnostic-Code: smtp; ${f.response.replace(/[\r\n]/g, " ")}`]),
+    ...failures.flatMap((f) => [``, `Final-Recipient: rfc822; ${f.address}`, `Action: failed`, `Status: ${status(f.response)}`, `Diagnostic-Code: smtp; ${f.response.replace(/[\r\n]/g, " ")}`]),
     ``,
     `--${boundary}--`,
     ``,
   ].join("\r\n"));
-  await ingestRaw(raw, { mailFrom: "", rcptTo: [mailbox.address] }, { trustedLocal: true });
+  const results = await ingestRaw(raw, { mailFrom: "", rcptTo: [mailbox.address] }, { trustedLocal: true });
+  if (results.some((r) => r.status !== "duplicate")) await recordStat(mailbox.orgId, mailbox.id, "bounced", failures.length);
 }
 
 /**
@@ -249,18 +391,18 @@ export async function deliverRedirect(payload: { mailboxId: string; messageId: s
   } catch (err) {
     const info = errInfo(err);
     if (info.permanent || attempt >= 10) {
-      await bounce(mailbox.id, msg, remote.map((address) => ({ address, response: `Forwarding failed: ${info.response}` })));
+      await queueBounce(undefined, mailbox.id, msg, remote.map((address) => ({ address, response: `Forwarding failed: ${info.response}` })));
       throw new PermanentJobError(info.response);
     }
     throw err;
   }
   const failed = result.rejected.filter((r) => r.permanent);
-  if (failed.length) await bounce(mailbox.id, msg, failed.map((r) => ({ address: r.address, response: `Forwarding failed: ${r.response}` })));
+  if (failed.length) await queueBounce(undefined, mailbox.id, msg, failed.map((r) => ({ address: r.address, response: `Forwarding failed: ${r.response}` })));
   // Temporary refusals: retry only those addresses in a new job, so accepted ones never get a second copy.
   const retry = result.rejected.filter((r) => !r.permanent);
   if (retry.length) {
     const tries = Number((payload as { tries?: number }).tries ?? 0) + 1;
-    if (tries >= 10) { await bounce(mailbox.id, msg, retry.map((r) => ({ address: r.address, response: `Forwarding failed: ${r.response}` }))); return; }
+    if (tries >= 10) { await queueBounce(undefined, mailbox.id, msg, retry.map((r) => ({ address: r.address, response: `Forwarding failed: ${r.response}` }))); return; }
     const { enqueue, backoffMs } = await import("../platform/jobs");
     await enqueue("mail.redirect", { ...payload, to: retry.map((r) => r.address), tries }, { runAt: new Date(Date.now() + backoffMs(tries)), maxAttempts: 10 });
   }

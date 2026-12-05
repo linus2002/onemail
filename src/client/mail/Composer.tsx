@@ -6,7 +6,8 @@ import {
 } from "lucide-react";
 
 const I = { size: 18, strokeWidth: 1.6 } as const;
-import { api, ApiError } from "../api";
+import { api, ApiError, registerUnsavedWork } from "../api";
+import { askConfirm, askPrompt } from "../apps/dialogs";
 import { formatSize, type Folder, type Preferences } from "./types";
 import { useToast } from "./ui";
 import { fmt as fmtDate, fromInput, toInput, zone } from "../time";
@@ -31,6 +32,8 @@ interface Props {
   onTitle: (t: string) => void;
   /** Off in the pop-out window itself. */
   canPopOut?: boolean;
+  /** Bumped by the parent to close the composer the same way as its Close button (saving the draft first). */
+  closeSignal?: number;
 }
 
 type Upload = { id?: string; filename: string; sizeBytes: number; progress: number; error?: string; /** Sent as a download link (large file id), not attached. */ linkId?: string };
@@ -41,6 +44,8 @@ const LINK_DAYS = 14;
 function RecipientField({ label, value, onChange, autoFocus }: { label: string; value: string; onChange: (v: string) => void; autoFocus?: boolean }) {
   const [sugs, setSugs] = useState<{ address: string; name: string | null }[]>([]);
   const [hi, setHi] = useState(0);
+  /** Arrow keys were used on the current suggestions: Tab then takes the highlighted one. */
+  const [navigated, setNavigated] = useState(false);
   const timer = useRef<ReturnType<typeof setTimeout>>(undefined);
   const lastToken = value.split(/[,;]/).pop()!.trim();
 
@@ -48,7 +53,7 @@ function RecipientField({ label, value, onChange, autoFocus }: { label: string; 
     clearTimeout(timer.current);
     if (lastToken.length < 1) { setSugs([]); return; }
     timer.current = setTimeout(() => {
-      api<{ address: string; name: string | null }[]>(`contacts/suggest?q=${encodeURIComponent(lastToken)}`).then((r) => { setSugs(r); setHi(0); }, () => setSugs([]));
+      api<{ address: string; name: string | null }[]>(`contacts/suggest?q=${encodeURIComponent(lastToken)}`).then((r) => { setSugs(r); setHi(0); setNavigated(false); }, () => setSugs([]));
     }, 150);
   }, [lastToken]);
 
@@ -67,10 +72,17 @@ function RecipientField({ label, value, onChange, autoFocus }: { label: string; 
         onChange={(e) => onChange(e.target.value)}
         onKeyDown={(e) => {
           if (!sugs.length) return;
-          if (e.key === "ArrowDown") { e.preventDefault(); setHi((h) => Math.min(h + 1, sugs.length - 1)); }
-          if (e.key === "ArrowUp") { e.preventDefault(); setHi((h) => Math.max(h - 1, 0)); }
-          if (e.key === "Enter" || e.key === "Tab") { e.preventDefault(); pick(sugs[hi]!); }
-          if (e.key === "Escape") setSugs([]);
+          if (e.key === "ArrowDown") { e.preventDefault(); setNavigated(true); setHi((h) => Math.min(h + 1, sugs.length - 1)); }
+          if (e.key === "ArrowUp") { e.preventDefault(); setNavigated(true); setHi((h) => Math.max(h - 1, 0)); }
+          if (e.key === "Enter") { e.preventDefault(); pick(sugs[hi]!); }
+          if (e.key === "Tab") {
+            // Tab only completes when the person chose a suggestion with the arrows, or is mid-way through typing one;
+            // after a complete address it just moves on to the next field.
+            const s = sugs[hi]!, tok = lastToken.toLowerCase();
+            const typingIt = !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(lastToken) && (s.address.toLowerCase().startsWith(tok) || Boolean(s.name?.toLowerCase().startsWith(tok)));
+            if (navigated || typingIt) { e.preventDefault(); pick(s); } else setSugs([]);
+          }
+          if (e.key === "Escape") { e.stopPropagation(); setSugs([]); }
         }}
         onBlur={() => setTimeout(() => setSugs([]), 150)}
       />
@@ -88,7 +100,7 @@ function RecipientField({ label, value, onChange, autoFocus }: { label: string; 
   );
 }
 
-export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTitle, canPopOut = true }: Props) {
+export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTitle, canPopOut = true, closeSignal = 0 }: Props) {
   const toast = useToast();
   const [from, setFrom] = useState(init.from);
   const [to, setTo] = useState(init.to ?? "");
@@ -106,6 +118,8 @@ export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTit
   const [draftId, setDraftId] = useState<string | undefined>(init.draftId);
   const [status, setStatus] = useState<string>("");
   const [busy, setBusy] = useState(false);
+  /** A send is in flight (Ctrl+Enter twice, or Enter then a click, must not send twice). */
+  const sending = useRef(false);
   const [dragging, setDragging] = useState(false);
   const [scheduleOpen, setScheduleOpen] = useState(false);
   const [scheduleAt, setScheduleAt] = useState("");
@@ -192,6 +206,7 @@ export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTit
       return r.id;
     } catch (e) {
       setStatus(`Draft not saved: ${(e as Error).message}`);
+      if (manual) toast({ text: `Couldn't save the draft: ${(e as Error).message}`, kind: "error" });
       return undefined;
     } finally {
       saving.current = null;
@@ -205,7 +220,20 @@ export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTit
   }, [saveDraft]);
   useEffect(() => { dirty.current = true; }, [to, cc, bcc, subject, priority, receipt, plainBody, from]);
 
+  /** Something worth keeping that isn't saved yet. */
+  const unsaved = useRef<() => boolean>(() => false);
+  unsaved.current = () => dirty.current && Boolean(to.trim() || cc.trim() || bcc.trim() || subject.trim() || body().replace(/<[^>]+>/g, "").replace(/&nbsp;/g, " ").trim() || uploads.length);
+  // An expired session doesn't navigate away from unsaved edits (api.ts), and leaving the page asks first.
+  useEffect(() => {
+    const off = registerUnsavedWork(() => unsaved.current());
+    const warn = (e: BeforeUnloadEvent) => { if (unsaved.current()) { e.preventDefault(); e.returnValue = ""; } };
+    window.addEventListener("beforeunload", warn);
+    return () => { off(); window.removeEventListener("beforeunload", warn); };
+  }, []);
+
   async function send(scheduledAt?: string) {
+    if (sending.current) return;
+    sending.current = true;
     setBusy(true);
     try {
       const r = await api<{ messageId: string; sendAt: string }>(`mailboxes/${mailboxId}/send`, {
@@ -215,24 +243,26 @@ export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTit
           repeat: scheduledAt && repeat.freq ? { freq: repeat.freq, ...(repeat.end === "on" && repeat.endsOn ? { endsOn: repeat.endsOn } : {}), ...(repeat.end === "after" ? { count: repeat.count } : {}) } : undefined,
         },
       });
+      dirty.current = false;
       onClose();
       const seconds = Math.round((new Date(r.sendAt).getTime() - Date.now()) / 1000);
-      if (scheduledAt) toast({ text: `Scheduled for ${fmtDate(fromInput(scheduledAt))}`, action: { label: "Cancel", run: () => void api(`mailboxes/${mailboxId}/send/${r.messageId}/cancel`, { method: "POST" }).then(() => toast({ text: "Schedule cancelled — message moved to Drafts" })) } });
+      if (scheduledAt) toast({ text: `Scheduled for ${fmtDate(fromInput(scheduledAt))}`, action: { label: "Cancel", run: () => void api(`mailboxes/${mailboxId}/send/${r.messageId}/cancel`, { method: "POST" }).then(() => toast({ text: "Schedule cancelled — message moved to Drafts" }), (e: Error) => toast({ text: e.message, kind: "error" })) } });
       else if (seconds > 0) {
-        toast({ text: `Sending… (${seconds}s)`, ttl: seconds * 1000, action: { label: "Undo", run: () => void api(`mailboxes/${mailboxId}/send/${r.messageId}/cancel`, { method: "POST" }).then(() => toast({ text: "Sending cancelled — message moved to Drafts" }), (e: Error) => toast({ text: e.message })) } });
+        toast({ text: `Sending… (${seconds}s)`, ttl: seconds * 1000, action: { label: "Undo", run: () => void api(`mailboxes/${mailboxId}/send/${r.messageId}/cancel`, { method: "POST" }).then(() => toast({ text: "Sending cancelled — message moved to Drafts" }), (e: Error) => toast({ text: e.message, kind: "error" })) } });
       } else toast({ text: "Message sent" });
     } catch (e) {
-      toast({ text: e instanceof ApiError ? e.message : "Could not send" });
+      toast({ text: e instanceof ApiError ? e.message : "Could not send", kind: "error" });
     } finally {
+      sending.current = false;
       setBusy(false);
     }
   }
 
   /** Over the attachment limit: upload in chunks and put a download link in the message instead. */
   async function uploadLarge(file: File): Promise<Upload | undefined> {
-    if (!confirm(`“${file.name}” (${formatSize(file.size)}) is larger than 25 MB, so it can't be attached.
+    if (!(await askConfirm(`“${file.name}” (${formatSize(file.size)}) is larger than 25 MB, so it can't be attached.
 
-Send it as a download link instead? Anyone with the link can download it for ${LINK_DAYS} days.`)) return undefined;
+Send it as a download link instead? Anyone with the link can download it for ${LINK_DAYS} days.`, { title: "File too large to attach", ok: "Send as a link" }))) return undefined;
     const entry: Upload = { filename: file.name, sizeBytes: file.size, progress: 0, linkId: "pending" };
     setUploads((u) => [...u, entry]);
     try {
@@ -290,7 +320,7 @@ Download link, available until ${until}.
 
   async function insertImage(file: File) {
     const r = (await uploadFile(file, true)) as (Upload & { contentId?: string }) | undefined;
-    if (!r?.id || !r.contentId) return toast({ text: "Image upload failed" });
+    if (!r?.id || !r.contentId) return toast({ text: "Image upload failed", kind: "error" });
     setUploads((u) => [...u, { ...r, progress: 1, filename: `${r.filename} (inline)` }]);
     editor.current?.focus();
     document.execCommand("insertHTML", false, `<img src="/api/mailboxes/${mailboxId}/attachments/${r.id}" data-cid="${r.contentId}" alt="${r.filename.replace(/"/g, "")}" style="max-width:100%">`);
@@ -313,7 +343,7 @@ Download link, available until ${until}.
         out.push(...r.items.map((i) => ({ ...i, category: f.kind === "templates" ? "" : f.name })));
       }
       setTemplates(out);
-    } catch (e) { toast({ text: e instanceof ApiError ? e.message : "Could not load templates" }); }
+    } catch (e) { toast({ text: e instanceof ApiError ? e.message : "Could not load templates", kind: "error" }); }
   }
 
   async function insertTemplate(id: string) {
@@ -321,7 +351,7 @@ Download link, available until ${until}.
     let t: { subject: string; html: string | null; text: string | null; to: { name?: string; address: string }[]; cc: { name?: string; address: string }[]; bcc: { name?: string; address: string }[];
       attachments: { id: string; filename: string; sizeBytes: number; contentId: string | null; isInline: boolean }[] };
     try { t = await api(`mailboxes/${mailboxId}/templates/${id}/use`, { method: "POST" }); }
-    catch (e) { toast({ text: e instanceof ApiError ? e.message : "Could not insert the template" }); return; }
+    catch (e) { toast({ text: e instanceof ApiError ? e.message : "Could not insert the template", kind: "error" }); return; }
     const fmtList = (l: { name?: string; address: string }[]) => l.map((a) => (a.name ? `"${a.name.replace(/"/g, "")}" <${a.address}>` : a.address)).join(", ");
     if (!subject.trim() && t.subject) setSubject(t.subject);
     if (!to.trim() && t.to.length) setTo(fmtList(t.to));
@@ -399,11 +429,23 @@ Download link, available until ${until}.
     return () => { root?.removeEventListener("mouseup", apply); root?.removeEventListener("keyup", apply); window.removeEventListener("keydown", esc); };
   }, [painter]);
 
+  /** The editor's selection, kept while a dialog has focus so text is inserted where the caret was. */
+  const saveSelection = () => {
+    const sel = window.getSelection();
+    return sel && sel.rangeCount && editor.current?.contains(sel.anchorNode) ? sel.getRangeAt(0).cloneRange() : null;
+  };
+  const restoreSelection = (range: Range | null) => {
+    editor.current?.focus();
+    if (!range) return;
+    const sel = window.getSelection();
+    sel?.removeAllRanges();
+    sel?.addRange(range);
+  };
   const exec = (cmd: string, arg?: string) => { editor.current?.focus(); document.execCommand(cmd, false, arg); dirty.current = true; };
 
-  function togglePlain() {
+  async function togglePlain() {
     if (!plain) {
-      if (!window.confirm("Switching to plain text removes all formatting and inline images. Continue?")) return;
+      if (!(await askConfirm("Switching to plain text removes all formatting and inline images.", { title: "Switch to plain text?", ok: "Switch to plain text", danger: true }))) return;
       setPlainBody(htmlToPlain(editor.current?.innerHTML ?? ""));
       setPlain(true);
     } else {
@@ -412,24 +454,43 @@ Download link, available until ${until}.
     }
   }
 
+  const closing = useRef(false);
   async function close() {
-    if (dirty.current && (to || subject || body().replace(/<[^>]+>/g, "").trim())) await saveDraft();
-    onClose();
+    if (closing.current) return;
+    closing.current = true;
+    try {
+      if (unsaved.current()) {
+        const id = await saveDraft();
+        // Keep the composer open rather than lose the message.
+        if (!id) { toast({ text: "Couldn't save your draft — try again or copy your text", kind: "error" }); return; }
+      }
+      dirty.current = false;
+      onClose();
+    } finally { closing.current = false; }
   }
+  // The parent's tab close button.
+  const closeRef = useRef(close);
+  closeRef.current = close;
+  useEffect(() => { if (closeSignal) void closeRef.current(); }, [closeSignal]);
 
   /** Continue writing in a separate browser window: the draft is saved and opened there. */
   async function popOut() {
     // Opened right away (inside the click) so pop-up blockers allow it; pointed at the draft once saved.
     const win = window.open("", "_blank", "popup,width=920,height=780");
     const id = await saveDraft();
-    if (!id) { win?.close(); toast({ text: "Couldn't save the draft, so it stays here" }); return; }
+    if (!id) { win?.close(); toast({ text: "Couldn't save the draft, so it stays here", kind: "error" }); return; }
     const url = `/mail/compose?mb=${encodeURIComponent(mailboxId)}&draft=${encodeURIComponent(id)}`;
     if (win) win.location.href = url; else window.open(url, "_blank");
+    dirty.current = false;
     onClose();
   }
 
   async function discard() {
-    if (draftId) await api(`mailboxes/${mailboxId}/drafts/${draftId}`, { method: "DELETE" }).catch(() => undefined);
+    if ((draftId || unsaved.current()) && !(await askConfirm("Discard this message? The draft will be deleted.", { title: "Discard draft", ok: "Discard", danger: true }))) return;
+    if (draftId) {
+      try { await api(`mailboxes/${mailboxId}/drafts/${draftId}`, { method: "DELETE" }); }
+      catch (e) { if (!(e instanceof ApiError && e.status === 404)) { toast({ text: `Couldn't delete the draft: ${(e as Error).message}`, kind: "error" }); return; } }
+    }
     dirty.current = false;
     onClose();
     toast({ text: "Draft discarded" });
@@ -441,7 +502,7 @@ Download link, available until ${until}.
       onDragOver={(e) => { if (e.dataTransfer.types.includes("Files")) { e.preventDefault(); setDragging(true); } }}
       onDragLeave={() => setDragging(false)}
       onDrop={(e) => { if (e.dataTransfer.files.length) { e.preventDefault(); setDragging(false); for (const f of e.dataTransfer.files) void uploadFile(f); } }}
-      onKeyDown={(e) => { if ((e.ctrlKey || e.metaKey) && e.key === "Enter") { e.preventDefault(); void send(); } if ((e.ctrlKey || e.metaKey) && e.key === "s") { e.preventDefault(); void saveDraft(true); } }}
+      onKeyDown={(e) => { if ((e.ctrlKey || e.metaKey) && e.key === "Enter") { e.preventDefault(); if (!e.repeat) void send(); } if ((e.ctrlKey || e.metaKey) && e.key === "s") { e.preventDefault(); void saveDraft(true); } }}
     >
       <div className="fields">
         <div className="field">
@@ -489,10 +550,22 @@ Download link, available until ${until}.
           <button title="Left-to-right text" onClick={() => setBlockStyle((b) => { b.dir = "ltr"; })}><PilcrowRight {...I} /></button>
           <button title="Right-to-left text" onClick={() => setBlockStyle((b) => { b.dir = "rtl"; })}><PilcrowLeft {...I} /></button>
           <span className="sep" />
-          <button title="Insert link" onClick={() => { const url = window.prompt("Link URL (https://…)"); if (url && /^(https?:|mailto:)/i.test(url)) exec("createLink", url); }}><Link2 {...I} /></button>
+          <button title="Insert link" onClick={async () => {
+            const range = saveSelection();
+            const url = (await askPrompt("Link address (https://… or mailto:…)", "https://", { title: "Insert link", ok: "Insert" }))?.trim();
+            if (!url) return;
+            if (!/^(https?:|mailto:)/i.test(url)) { toast({ text: "Links must start with https://, http:// or mailto:", kind: "error" }); return; }
+            restoreSelection(range);
+            exec("createLink", url);
+          }}><Link2 {...I} /></button>
           <button title="Insert image" onClick={() => imageInput.current?.click()}><ImageIcon {...I} /></button>
-          <button title="Insert table" onClick={() => {
-            const r = Number(window.prompt("Rows", "2")), c = Number(window.prompt("Columns", "2"));
+          <button title="Insert table" onClick={async () => {
+            const range = saveSelection();
+            const size = await askPrompt("Rows \u00d7 columns, for example 3x2 (up to 50 rows and 20 columns)", "2x2", { title: "Insert table", ok: "Insert" });
+            if (!size) return;
+            const [r, c] = size.toLowerCase().split(/\s*[x\u00d7,]\s*/).map(Number) as [number, number];
+            if (!(r > 0 && c > 0 && r <= 50 && c <= 20)) { toast({ text: "Enter rows and columns like 3x2 (at most 50 rows and 20 columns)", kind: "error" }); return; }
+            restoreSelection(range);
             if (r > 0 && c > 0 && r <= 50 && c <= 20) exec("insertHTML", `<table border="1" cellpadding="4" style="border-collapse:collapse">${Array.from({ length: r }, () => `<tr>${"<td>&nbsp;</td>".repeat(c)}</tr>`).join("")}</table><br>`);
           }}><Table {...I} /></button>
           <button title="Horizontal line" onClick={() => exec("insertHorizontalRule")}><Minus {...I} /></button>
@@ -562,7 +635,7 @@ Download link, available until ${until}.
             const r = await api<{ id: string; filename: string; sizeBytes: number }>(`mailboxes/${mailboxId}/attachments/vcard`, { body: { from } });
             setUploads((u) => [...u, { id: r.id, filename: r.filename, sizeBytes: r.sizeBytes, progress: 1 }]);
             dirty.current = true;
-          } catch (e) { toast({ text: e instanceof ApiError ? e.message : "Couldn't attach the vCard" }); }
+          } catch (e) { toast({ text: e instanceof ApiError ? e.message : "Couldn't attach the vCard", kind: "error" }); }
         }}>vCard</button>
         <span style={{ position: "relative" }}>
           <button className="btn" onMouseDown={(e) => e.preventDefault()} onClick={() => void openTemplates()} aria-expanded={Boolean(templates)} title="Insert a template at the cursor"><FileText {...I} />Template</button>
@@ -589,9 +662,9 @@ Download link, available until ${until}.
           <option value={0}>No reply reminder</option><option value={1}>Remind if no reply in 1 day</option><option value={3}>Remind if no reply in 3 days</option><option value={7}>Remind if no reply in a week</option><option value={14}>Remind if no reply in 2 weeks</option>
         </select>
         <label className="row muted"><input type="checkbox" checked={receipt} onChange={(e) => setReceipt(e.target.checked)} /> Ask receipt</label>
-        <button className="btn" onClick={togglePlain}>{plain ? "Rich text" : "Plain text"}</button>
+        <button className="btn" onClick={() => void togglePlain()}>{plain ? "Rich text" : "Plain text"}</button>
         <button className="btn" onClick={() => void saveDraft(true)} title="Save draft (Ctrl+S)">Save</button>
-        <button className="btn" onClick={async () => { await api(`mailboxes/${mailboxId}/drafts`, { body: { ...payload(), draftId: undefined, saveAsTemplate: true } }); toast({ text: "Saved to Templates" }); }}>Save as template</button>
+        <button className="btn" onClick={() => void api(`mailboxes/${mailboxId}/drafts`, { body: { ...payload(), draftId: undefined, saveAsTemplate: true } }).then(() => toast({ text: "Saved to Templates" }), (e: Error) => toast({ text: `Couldn't save the template: ${e.message}`, kind: "error" }))}>Save as template</button>
         <span className="muted" style={{ marginLeft: "auto" }}>{status}</span>
         {canPopOut && <button className="btn btn-ghost" onClick={() => void popOut()} title="Continue in a separate window">Pop out</button>}
         <button className="btn btn-ghost" onClick={() => void close()} title="Close (saves draft)">Close</button>

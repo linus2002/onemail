@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { CalendarDays, Check, CircleHelp, MapPin, UserRound, Users } from "lucide-react";
 import { AlertTriangle, Archive, ArchiveRestore, ChevronDown, Clock, CornerUpLeft, Download, CornerUpRight, FolderInput, MoreHorizontal, OctagonAlert, Paperclip, Pencil, ReplyAll, RotateCcw, ShieldCheck, Tag as TagIcon, Trash2, X } from "lucide-react";
 import { api } from "../api";
+import { askChoice, askConfirm } from "../apps/dialogs";
 import { LoadingMail, useToast } from "./ui";
 import { ShareToStreams } from "../apps/StreamsApp";
 import { AttachmentViewer, canPreview } from "./AttachmentViewer";
@@ -38,6 +39,10 @@ interface Props {
   snoozeItems: (ids: string[]) => MenuItem[];
   /** Opened from a search: mark what matched. */
   highlight?: Matchers | null;
+  /** Read-only access to the mailbox: no delete, archive, spam, move, tag, flag or snooze. */
+  readOnly?: boolean;
+  /** Hide Snooze (e.g. where no snooze choices are available). */
+  noSnooze?: boolean;
 }
 
 function buildSrcDoc(html: string, allowRemote: boolean): string {
@@ -62,7 +67,7 @@ export function InvitationCard({ mailboxId, messageId }: { mailboxId: string; me
   const answer = async (status: "accepted" | "tentative" | "declined") => {
     setBusy(true);
     try { await api(`mailboxes/${mailboxId}/messages/${messageId}/rsvp`, { body: { status } }); toast({ text: status === "declined" ? "Declined — the organizer has been notified" : "Response sent and saved to your calendar" }); await load(); }
-    catch (e) { toast({ text: (e as Error).message }); } finally { setBusy(false); }
+    catch (e) { toast({ text: (e as Error).message, kind: "error" }); } finally { setBusy(false); }
   };
   const STATUS: Record<string, string> = { accepted: "Going", tentative: "Maybe", declined: "Not going", needs_action: "Not responded" };
   const PS: Record<string, string> = { ACCEPTED: "accepted", DECLINED: "declined", TENTATIVE: "maybe", "NEEDS-ACTION": "awaiting" };
@@ -91,7 +96,7 @@ export function InvitationCard({ mailboxId, messageId }: { mailboxId: string; me
           if (!s || !en || en <= s) { toast({ text: "The end must be after the start" }); return; }
           setBusy(true);
           try { await api(`mailboxes/${mailboxId}/messages/${messageId}/propose`, { body: { startsAt: s.toISOString(), endsAt: en.toISOString(), comment: proposing.comment || undefined } }); toast({ text: "Your proposal was sent to the organizer" }); setProposing(null); }
-          catch (err) { toast({ text: (err as Error).message }); } finally { setBusy(false); }
+          catch (err) { toast({ text: (err as Error).message, kind: "error" }); } finally { setBusy(false); }
         }}>
           <input className="input" style={{ width: "auto" }} type="datetime-local" value={proposing.start} onChange={(e) => setProposing({ ...proposing, start: e.target.value })} />
           <span className="muted">to</span>
@@ -234,14 +239,19 @@ export function Reader(p: Props) {
   const tagById = new Map(p.tags.map((t) => [t.id, t]));
 
   const recall = async (msg: MessageDetail) => {
-    if (!confirm("Recall this message?\n\nUnread copies are removed from the mailboxes of people in your organization. "
-      + "Copies already read, and mail sent outside your organization, can't be recalled.")) return;
-    const notify = confirm("Tell the people in your organization who received it that you recalled it?\n\nOK sends them a short notice; Cancel recalls without one.");
+    const choice = await askChoice("Unread copies are removed from the mailboxes of people in your organization. "
+      + "Copies already read, and mail sent outside your organization, can't be recalled.\n\nShould the people who received it get a short notice that you recalled it?", [
+      { value: "notify", label: "Recall and notify them", primary: true },
+      { value: "quiet", label: "Recall without a notice" },
+      { value: "cancel", label: "Cancel" },
+    ], { title: "Recall this message?" });
+    if (choice !== "notify" && choice !== "quiet") return;
+    const notify = choice === "notify";
     try {
       const r = await api<RecallResult>(`mailboxes/${p.mailboxId}/messages/${msg.id}/recall`, { body: { notify } });
       setMessages((list) => list && list.map((x) => (x.id === msg.id ? { ...x, recalledAt: new Date().toISOString(), recallResult: r } : x)));
       toast({ text: r.recalled.length ? `Recalled from ${r.recalled.length} ${r.recalled.length === 1 ? "person" : "people"}` : "Nothing could be recalled — see the details on the message" });
-    } catch (e) { toast({ text: (e as Error).message }); }
+    } catch (e) { toast({ text: (e as Error).message, kind: "error" }); }
   };
 
   const patch = (id: string, change: Partial<MessageDetail>) => setMessages((list) => list && list.map((x) => (x.id === id ? { ...x, ...change } : x)));
@@ -253,11 +263,15 @@ export function Reader(p: Props) {
       setMessages((list) => list && list.map((x) => ({ ...x, muted: r.muted })));
       toast({ text: r.muted ? "Conversation muted. New replies will skip your Inbox" : "Conversation unmuted" });
       if (r.muted && r.archived) p.onClose();
-    } catch (e) { toast({ text: (e as Error).message }); }
+    } catch (e) { toast({ text: (e as Error).message, kind: "error" }); }
   };
   const canUnsubscribe = (m: MessageDetail) => Boolean(m.unsubscribe && !m.unsubscribe.doneAt && !inSpam);
 
   // Templates move between template categories; other mail between ordinary folders.
+  const ro = Boolean(p.readOnly);
+  const deleteForever = async () => {
+    if (await askConfirm("Permanently delete this message? This can't be undone.", { title: "Delete forever", ok: "Delete forever", danger: true })) p.onAction([primary.id], { op: "delete_forever" }, "Deleted permanently");
+  };
   const moveItems = (copy: boolean): MenuItem[] => (isTemplate ? p.folders.filter((f) => tplFolders.has(f.id) && f.id !== primary.folderId) : mailMoveTargets(p.folders)).map((f) => ({
     label: f.name, onClick: () => p.onAction([primary.id], copy ? { op: "copy", folderId: f.id } : { op: "move", folderId: f.id }, copy ? `Copied to ${f.name}` : `Moved to ${f.name}`),
   }));
@@ -275,35 +289,37 @@ export function Reader(p: Props) {
             <button className="btn" onClick={() => p.onReply(primary.id, "forward")} title="Forward (f)"><CornerUpRight {...I} />Forward</button>
           </>
         )}
-        {!inTrash && <button className="btn" onClick={() => p.onAction(p.conversationMode ? ids : [primary.id], { op: "trash" }, "Moved to Trash")} title="Delete (#)"><Trash2 {...I} />Delete</button>}
-        {inTrash && <button className="btn" onClick={() => p.onAction([primary.id], { op: "restore" }, "Restored")}><RotateCcw {...I} />Restore</button>}
-        {(inTrash || inSpam) && <button className="btn btn-danger" onClick={() => p.onAction([primary.id], { op: "delete_forever" }, "Deleted permanently")}>Delete forever</button>}
-        {!inSpam ? <button className="btn" onClick={() => p.onAction([primary.id], { op: "spam" }, "Marked as spam; sender blocked")}><OctagonAlert {...I} />Spam</button>
-          : <button className="btn" onClick={() => p.onAction([primary.id], { op: "not_spam" }, "Moved to Inbox")}><ShieldCheck {...I} />Not spam</button>}
-        <button className="btn" onClick={() => p.onAction(ids, primary.isArchived ? { op: "unarchive" } : { op: "archive" }, primary.isArchived ? "Unarchived" : "Archived")} title="Archive (e)">{primary.isArchived ? <><ArchiveRestore {...I} />Unarchive</> : <><Archive {...I} />Archive</>}</button>
-        <button className="btn" onClick={(e) => p.openMenu(e.currentTarget, moveItems(false))}><FolderInput {...I} />Move<ChevronDown size={15} /></button>
-        <button className="btn" onClick={(e) => p.openMenu(e.currentTarget, [
+        {!ro && !inTrash && <button className="btn" onClick={() => p.onAction(p.conversationMode ? ids : [primary.id], { op: "trash" }, "Moved to Trash")} title="Delete (#)"><Trash2 {...I} />Delete</button>}
+        {!ro && inTrash && <button className="btn" onClick={() => p.onAction([primary.id], { op: "restore" }, "Restored")}><RotateCcw {...I} />Restore</button>}
+        {!ro && (inTrash || inSpam) && <button className="btn btn-danger" onClick={() => void deleteForever()} title="Delete permanently (#)">Delete forever</button>}
+        {!ro && (!inSpam ? <button className="btn" onClick={() => p.onAction([primary.id], { op: "spam" }, "Marked as spam; sender blocked")}><OctagonAlert {...I} />Spam</button>
+          : <button className="btn" onClick={() => p.onAction([primary.id], { op: "not_spam" }, "Moved to Inbox")}><ShieldCheck {...I} />Not spam</button>)}
+        {!ro && <button className="btn" onClick={() => p.onAction(ids, primary.isArchived ? { op: "unarchive" } : { op: "archive" }, primary.isArchived ? "Unarchived" : "Archived")} title="Archive (e)">{primary.isArchived ? <><ArchiveRestore {...I} />Unarchive</> : <><Archive {...I} />Archive</>}</button>}
+        {!ro && <button className="btn" onClick={(e) => p.openMenu(e.currentTarget, moveItems(false))}><FolderInput {...I} />Move<ChevronDown size={15} /></button>}
+        {!ro && <button className="btn" onClick={(e) => p.openMenu(e.currentTarget, [
           ...p.tags.map((t) => ({ label: `${primary.tagIds.includes(t.id) ? "✓ " : ""}${t.name}`, onClick: () => p.onAction([primary.id], primary.tagIds.includes(t.id) ? { op: "tag_remove", tagId: t.id } : { op: "tag_add", tagId: t.id }, "Tags updated") })),
           ...(p.tags.length ? [] : [{ label: "No tags yet — create one in the folder pane", disabled: true }]),
-        ])}><TagIcon {...I} />Tag<ChevronDown size={15} /></button>
-        <button className="btn" onClick={(e) => p.openMenu(e.currentTarget, p.snoozeItems([primary.id]))}><Clock {...I} />Snooze<ChevronDown size={15} /></button>
+        ])}><TagIcon {...I} />Tag<ChevronDown size={15} /></button>}
+        {!ro && !p.noSnooze && <button className="btn" onClick={(e) => p.openMenu(e.currentTarget, p.snoozeItems([primary.id]))}><Clock {...I} />Snooze<ChevronDown size={15} /></button>}
         <button className="btn" onClick={(e) => p.openMenu(e.currentTarget, [
           { label: "Mark as unread", onClick: () => p.onAction([primary.id], { op: "mark_unread" }, "Marked as unread") },
-          { label: "Flag: Important", onClick: () => p.onAction([primary.id], { op: "flag", flag: "important" }, "Flagged") },
-          { label: "Flag: Info", onClick: () => p.onAction([primary.id], { op: "flag", flag: "info" }, "Flagged") },
-          { label: "Flag: Follow-up", onClick: () => p.onAction([primary.id], { op: "flag", flag: "followup" }, "Flagged") },
-          { label: "Clear flag", onClick: () => p.onAction([primary.id], { op: "flag", flag: "none" }, "Flag cleared") },
-          { divider: true, label: "" },
+          ...(ro ? [] : [
+            { label: "Flag: Important", onClick: () => p.onAction([primary.id], { op: "flag", flag: "important" }, "Flagged") },
+            { label: "Flag: Info", onClick: () => p.onAction([primary.id], { op: "flag", flag: "info" }, "Flagged") },
+            { label: "Flag: Follow-up", onClick: () => p.onAction([primary.id], { op: "flag", flag: "followup" }, "Flagged") },
+            { label: "Clear flag", onClick: () => p.onAction([primary.id], { op: "flag", flag: "none" }, "Flag cleared") },
+            { divider: true, label: "" },
+          ] as MenuItem[]),
           ...(isDraft ? [] : [{ label: "Forward as attachment", onClick: () => p.onForwardAsAttachment([primary.id]) }]),
           ...(!isDraft && primary.direction === "outbound" ? [{ label: primary.replyReminder?.status === "pending" ? "Change reply reminder…" : "Remind me if no reply…", onClick: () => setReminding(primary) }] : []),
-          ...(!isDraft && primary.conversationId ? [{ label: muted ? "Unmute conversation" : "Mute conversation", onClick: () => void toggleMute() }] : []),
+          ...(!ro && !isDraft && primary.conversationId ? [{ label: muted ? "Unmute conversation" : "Mute conversation", onClick: () => void toggleMute() }] : []),
           ...(canUnsubscribe(primary) ? [{ label: "Unsubscribe…", onClick: () => setUnsubscribing(primary) }] : []),
           ...(canRecall(primary, folder?.kind) ? [{ label: "Recall message…", onClick: () => void recall(primary) }] : []),
           ...(isDraft ? [] : [{ label: "Share link…", onClick: () => setShareOpen(true) }]),
-          { label: "Copy to folder…", onClick: () => setTimeout(() => p.openMenu(document.querySelector(".reader-toolbar") as HTMLElement, moveItems(true)), 0) },
-          { label: "Add to ToDo", onClick: () => void api(`mailboxes/${p.mailboxId}/messages/${primary.id}/to-task`, { method: "POST" }).then(() => toast({ text: "Added to ToDo" }), (e: Error) => toast({ text: e.message })) },
+          ...(ro ? [] : [{ label: "Copy to folder…", onClick: () => setTimeout(() => p.openMenu(document.querySelector(".reader-toolbar") as HTMLElement, moveItems(true)), 0) }]),
+          { label: "Add to ToDo", onClick: () => void api(`mailboxes/${p.mailboxId}/messages/${primary.id}/to-task`, { method: "POST" }).then(() => toast({ text: "Added to ToDo" }), (e: Error) => toast({ text: e.message, kind: "error" })) },
           { label: "Share to Streams…", onClick: () => setSharing(true) },
-          { label: "Add as note", onClick: () => void api(`mailboxes/${p.mailboxId}/messages/${primary.id}/to-note`, { method: "POST" }).then(() => toast({ text: "Saved to Notes" }), (e: Error) => toast({ text: e.message })) },
+          { label: "Add as note", onClick: () => void api(`mailboxes/${p.mailboxId}/messages/${primary.id}/to-note`, { method: "POST" }).then(() => toast({ text: "Saved to Notes" }), (e: Error) => toast({ text: e.message, kind: "error" })) },
           { label: "Print", onClick: () => void printPage(`/api/mailboxes/${p.mailboxId}/messages/${primary.id}/printable`) },
           ...(messages.length > 1 ? [{ label: `Print conversation (${messages.length})`, onClick: () => void printPage(`/api/mailboxes/${p.mailboxId}/messages/${primary.id}/printable?conversation=1`) }] : []),
           { label: "Save as HTML", onClick: () => { window.location.href = `/api/mailboxes/${p.mailboxId}/messages/${primary.id}/printable?download=1${messages.length > 1 ? "&conversation=1" : ""}`; } },
@@ -344,7 +360,14 @@ export function Reader(p: Props) {
                 {m.authResults?.dmarc === "fail" && m.authResults.dmarcOverride?.startsWith("arc:") && <div className="banner"><ShieldCheck {...I} />Changed in transit by {m.authResults.dmarcOverride.slice(4)}, a forwarder your organization trusts. It confirmed the original sender was authentic.</div>}
                 {m.authResults?.dmarc === "fail" && !m.authResults.dmarcOverride && <div className="banner error"><AlertTriangle {...I} />This sender failed DMARC authentication — it may be impersonating the domain shown.</div>}
                 {m.deliveries.some((d) => d.state === "bounced" || d.state === "failed") && <div className="banner error">Delivery failed for: {m.deliveries.filter((d) => d.state === "bounced" || d.state === "failed").map((d) => `${d.recipient} (${d.lastError ?? d.state})`).join("; ")}</div>}
-                {m.deliveries.some((d) => d.state === "deferred" || d.state === "queued" || d.state === "sending") && <div className="banner">Delivery in progress for {m.deliveries.filter((d) => ["deferred", "queued", "sending"].includes(d.state)).map((d) => d.recipient).join(", ")}</div>}
+                {m.deliveries.some((d) => d.state === "deferred") && (
+                  <div className="banner" style={{ display: "block" }} role="status">
+                    {m.deliveries.filter((d) => d.state === "deferred").map((d) => (
+                      <div key={d.recipient}><AlertTriangle size={14} strokeWidth={1.6} style={{ verticalAlign: "-2px", marginRight: 6 }} />Delivery delayed for {d.recipient}{d.lastError ? `: ${d.lastError}` : ""} — still retrying.</div>
+                    ))}
+                  </div>
+                )}
+                {m.deliveries.some((d) => d.state === "queued" || d.state === "sending") && <div className="banner">Sending to {m.deliveries.filter((d) => d.state === "queued" || d.state === "sending").map((d) => d.recipient).join(", ")}…</div>}
                 {m.scheduledSendAt && <div className="banner">Scheduled to send {fmtDate(m.scheduledSendAt)}{m.sendRepeat && <> · repeats {REPEAT_LABEL[m.sendRepeat.freq]}{m.sendRepeat.endsOn ? ` until ${m.sendRepeat.endsOn}` : m.sendRepeat.remaining !== undefined ? ` (${m.sendRepeat.remaining} more after this)` : ""}. Cancel sending to stop the series.</>}</div>}
                 {m.recalledAt && m.recallResult && <RecallBanner at={m.recalledAt} r={m.recallResult} />}
                 {m.replyReminder?.status === "pending" && <div className="banner"><BellRing {...I} />If nobody replies by {fmtDate(m.replyReminder.remindAt)}, you'll be reminded. <button className="btn" onClick={() => setReminding(m)}>Change</button></div>}

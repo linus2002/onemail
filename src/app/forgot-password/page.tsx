@@ -20,7 +20,7 @@ export default function ForgotPasswordPage() {
   return (
     <main className="auth-wrap">
       <form className="auth-card" onSubmit={submit}>
-        <div className="brand"><Logo size={24} />Mail</div>
+        <div className="brand"><Logo size={24} />Relaymail</div>
         {sent ? (
           <>
             <h1>Check your recovery email</h1>

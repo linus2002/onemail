@@ -62,7 +62,7 @@ export function ShareLinksDialog({ mailboxId, messageId, subject, canShare, onCl
             <div key={l.id} className="row" style={{ justifyContent: "space-between", fontSize: 12.5, opacity: dead ? 0.6 : 1 }}>
               <span>{l.access === "anyone" ? "Anyone with the link" : "Organization"}{l.includeAttachments ? " · with attachments" : ""}
                 <span className="muted"> · {dead ?? (l.expiresAt ? `until ${fmtDate(l.expiresAt)}` : "no end")} · opened {l.viewCount}×</span></span>
-              {!dead && canShare && <button className="btn btn-ghost btn-danger" onClick={async () => { await api(`mailboxes/${mailboxId}/shares/${l.id}`, { method: "DELETE" }); await load(); }}>Turn off</button>}
+              {!dead && canShare && <button className="btn btn-ghost btn-danger" onClick={async () => { try { await api(`mailboxes/${mailboxId}/shares/${l.id}`, { method: "DELETE" }); await load(); } catch (e) { toast({ text: e instanceof Error ? e.message : String(e) }); } }}>Turn off</button>}
             </div>
           );
         })}

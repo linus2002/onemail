@@ -6,6 +6,34 @@ export class ApiError extends Error {
   }
 }
 
+// ---------------------------------------------------------------- unsaved work and session expiry
+/**
+ * Places with unsaved edits (an open composer) register a check here. While any of them reports
+ * unsaved work, an expired session doesn't navigate to the sign-in page (that would lose the edits):
+ * the session-expired listeners are told instead, and the request fails with a 401 ApiError.
+ */
+const unsavedWork = new Set<() => boolean>();
+export function registerUnsavedWork(check: () => boolean): () => void {
+  unsavedWork.add(check);
+  return () => { unsavedWork.delete(check); };
+}
+export function hasUnsavedWork(): boolean {
+  for (const check of unsavedWork) { try { if (check()) return true; } catch { /* ignore a broken check */ } }
+  return false;
+}
+const expiredListeners = new Set<() => void>();
+export function onSessionExpired(fn: () => void): () => void {
+  expiredListeners.add(fn);
+  return () => { expiredListeners.delete(fn); };
+}
+
+/** The sign-in page, coming back to where the person is now. */
+export function loginUrl(): string {
+  if (typeof window === "undefined") return "/login";
+  const here = window.location.pathname + window.location.search + window.location.hash;
+  return here && here !== "/" && !here.startsWith("/login") ? `/login?returnTo=${encodeURIComponent(here)}` : "/login";
+}
+
 export async function api<T = unknown>(path: string, init: { method?: string; body?: unknown; form?: FormData } = {}): Promise<T> {
   const res = await fetch(`/api/${path}`, {
     method: init.method ?? (init.body !== undefined || init.form ? "POST" : "GET"),
@@ -14,7 +42,11 @@ export async function api<T = unknown>(path: string, init: { method?: string; bo
     credentials: "same-origin",
   });
   if (res.status === 401 && !path.startsWith("auth/")) {
-    window.location.href = "/login";
+    if (hasUnsavedWork() && expiredListeners.size > 0) {
+      for (const fn of expiredListeners) fn();
+      throw new ApiError(401, "unauthenticated", "Your session expired — sign in again in a new tab, then click Retry");
+    }
+    window.location.href = loginUrl();
     throw new ApiError(401, "unauthenticated", "Please sign in");
   }
   const data = res.headers.get("content-type")?.includes("json") ? await res.json() : null;

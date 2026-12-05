@@ -1,46 +1,96 @@
 /**
  * Background worker: polls the jobs table (SKIP LOCKED) and is woken early by
  * NOTIFY. Run one or more instances: `npm run worker`. Safe to scale horizontally.
+ *
+ * Jobs run independently, up to WORKER_CONCURRENCY at a time: a free slot is
+ * filled as soon as any job finishes, so one long job (an import, a slow
+ * remote server) never holds up sending. Running jobs refresh their lock every
+ * minute, so only jobs of a worker that died are taken as stale. On SIGTERM /
+ * SIGINT the worker stops claiming, waits up to WORKER_SHUTDOWN_SECONDS (30)
+ * for running jobs, and hands any still running back to the queue.
  */
 import "../load-env";
 import { hostname } from "node:os";
 import pg from "pg";
-import { claimJobs, enqueue, recoverStaleJobs, runJob } from "../../src/server/platform/jobs";
-import { handlers } from "../../src/server/jobs/handlers";
+import { claimJobs, recoverStaleJobs, releaseJobs, runJob, touchJobs, type ClaimedJob } from "../../src/server/platform/jobs";
+import { ensurePeriodicJobs, handlers } from "../../src/server/jobs/handlers";
 import { getPool } from "../../src/server/db";
+import { env } from "../../src/server/env";
+import { relayConfigProblem } from "../../src/server/mail/delivery";
 
 const workerId = `${hostname()}:${process.pid}`;
 const queues = Object.keys(handlers);
-const CONCURRENCY = Number(process.env.WORKER_CONCURRENCY ?? 8);
+const CONCURRENCY = Math.max(1, Number(process.env.WORKER_CONCURRENCY ?? 8));
+const SHUTDOWN_MS = Number(process.env.WORKER_SHUTDOWN_SECONDS ?? 30) * 1000;
+const HEARTBEAT_MS = 60_000;
 let stopping = false;
 let wake: (() => void) | null = null;
+const inFlight = new Map<string, Promise<void>>();
+
+function startupChecks() {
+  const e = env();
+  const relay = relayConfigProblem();
+  if (relay) console.warn(`[worker] WARNING: ${relay}. Outgoing mail to other servers stays queued (and shows this error) until then.`);
+  const badName = !process.env.SMTP_HOSTNAME || /(^|\.)localhost$/i.test(e.SMTP_HOSTNAME);
+  if (badName && (e.NODE_ENV === "production" || e.OUTBOUND_MODE === "direct")) {
+    console.warn(`[worker] WARNING: SMTP_HOSTNAME is "${e.SMTP_HOSTNAME}"; set it to this server's public host name (used to greet other mail servers and in bounces)`);
+  }
+}
+
+function start(job: ClaimedJob) {
+  const handler = handlers[job.queue];
+  const run = (async () => {
+    if (!handler) return;
+    const outcome = await runJob(job, handler);
+    if (outcome !== "done") console.warn(`[worker] ${job.queue} ${job.id} → ${outcome} (attempt ${job.attempts})`);
+  })()
+    .catch((e: unknown) => console.error(`[worker] ${job.queue} ${job.id} crashed`, e))
+    .finally(() => {
+      inFlight.delete(job.id);
+      wake?.(); // a slot is free
+    });
+  inFlight.set(job.id, run);
+}
 
 async function loop() {
-  await enqueue("maintenance", {}, { dedupeKey: "maintenance" });
-  let lastRecover = 0;
+  let lastRecover = 0, lastEnsure = Date.now(), lastBeat = Date.now();
   while (!stopping) {
-    if (Date.now() - lastRecover > 60_000) {
+    const now = Date.now();
+    if (now - lastRecover > 60_000) {
       await recoverStaleJobs().catch((e: unknown) => console.error("[worker] recover failed", e));
-      lastRecover = Date.now();
+      lastRecover = now;
     }
-    let jobs: Awaited<ReturnType<typeof claimJobs>> = [];
-    try {
-      jobs = await claimJobs(queues, workerId, CONCURRENCY);
-    } catch (e) {
-      console.error("[worker] claim failed", e);
+    if (now - lastEnsure > 10 * 60_000) {
+      // Re-creates the hourly maintenance (and daily blob cleanup) chain if it was ever lost.
+      await ensurePeriodicJobs().catch((e: unknown) => console.error("[worker] periodic job check failed", e));
+      lastEnsure = now;
     }
-    await Promise.all(jobs.map(async (job) => {
-      const handler = handlers[job.queue];
-      if (!handler) return;
-      const outcome = await runJob(job, handler);
-      if (outcome !== "done") console.warn(`[worker] ${job.queue} ${job.id} → ${outcome} (attempt ${job.attempts})`);
-    }));
-    if (jobs.length === 0) await new Promise<void>((resolve) => { wake = resolve; setTimeout(resolve, 2000); });
-    wake = null;
+    if (now - lastBeat > HEARTBEAT_MS) {
+      await touchJobs([...inFlight.keys()], workerId).catch((e: unknown) => console.error("[worker] heartbeat failed", e));
+      lastBeat = now;
+    }
+    const free = CONCURRENCY - inFlight.size;
+    let claimed = 0;
+    if (free > 0) {
+      try {
+        const jobs = await claimJobs(queues, workerId, free);
+        claimed = jobs.length;
+        for (const job of jobs) start(job);
+      } catch (e) {
+        console.error("[worker] claim failed", e);
+      }
+    }
+    // Claim again right away while there was work and room; otherwise sleep until a job is enqueued, a slot frees up, or 2 s pass.
+    if (claimed === 0 || claimed === free) {
+      await new Promise<void>((resolve) => { wake = resolve; setTimeout(resolve, 2000); });
+      wake = null;
+    }
   }
 }
 
 async function main() {
+  startupChecks();
+  await ensurePeriodicJobs();
   // Wake immediately when a job is enqueued (trigger defined in migration 0001).
   // It is only a speed-up (the loop also polls every 2 s), so a dropped connection is logged and re-opened.
   let listener: pg.Client | null = null;
@@ -57,16 +107,28 @@ async function main() {
     listener = c;
   };
   await listen();
-  console.log(`[worker] ${workerId} processing queues: ${queues.join(", ")}`);
+  console.log(`[worker] ${workerId} processing queues: ${queues.join(", ")} (up to ${CONCURRENCY} at a time)`);
+  let looping: Promise<void> = Promise.resolve();
   const shutdown = async () => {
+    if (stopping) return;
     stopping = true;
+    wake?.();
+    console.log(`[worker] stopping: waiting for ${inFlight.size} running job(s)`);
+    await looping.catch(() => undefined);
+    const all = Promise.allSettled([...inFlight.values()]);
+    await Promise.race([all, new Promise((r) => setTimeout(r, SHUTDOWN_MS).unref())]);
+    if (inFlight.size) {
+      console.warn(`[worker] ${inFlight.size} job(s) still running after ${SHUTDOWN_MS / 1000}s; returning them to the queue`);
+      await releaseJobs([...inFlight.keys()], workerId).catch((e: unknown) => console.error("[worker] could not release jobs", e));
+    }
     await (listener as pg.Client | null)?.end().catch(() => undefined);
-    setTimeout(() => process.exit(0), 5000).unref();
     await getPool().end().catch(() => undefined);
+    process.exit(0);
   };
-  process.on("SIGINT", shutdown);
-  process.on("SIGTERM", shutdown);
-  await loop();
+  process.on("SIGINT", () => void shutdown());
+  process.on("SIGTERM", () => void shutdown());
+  looping = loop();
+  await looping;
 }
 
 main().catch((e: unknown) => {

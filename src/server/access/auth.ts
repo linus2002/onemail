@@ -4,8 +4,8 @@
  * - App passwords always work (they are the only option when two-factor is
  *   on, because a mail app can't ask for a code). The account password works
  *   only for accounts without two-factor.
- * - The same protections as the web apply: failed-attempt throttling (shared
- *   with web sign-in), suspended accounts, the organization's allowed IPs,
+ * - The same protections as the web apply: failed-attempt throttling (its own
+ *   counters, separate from web sign-in: auth/throttle.ts), suspended accounts, the organization's allowed IPs,
  *   and "must change password" (finish that on the web first).
  * - The person's own switch (Settings → Mail apps) and the organization's
  *   mail policy decide whether IMAP / POP is allowed. SMTP sending is allowed
@@ -13,7 +13,7 @@
  */
 import { randomInt } from "node:crypto";
 import { hasSecondFactor } from "../auth/mfa";
-import { and, count, desc, eq, gt, sql } from "drizzle-orm";
+import { and, count, desc, eq, sql } from "drizzle-orm";
 import { getDb, schema } from "../db";
 import { AppError } from "../platform/errors";
 import { audit } from "../platform/audit";
@@ -22,12 +22,11 @@ import { ipAllowed, membershipOf, securityForOrg } from "../auth/security-policy
 import { policyForMailbox } from "../mail/policy";
 import { checkDirectoryPassword } from "../directory/sync";
 import { passwordSignInBlocked } from "../sso/saml";
+import { beginSignInAttempt, TOO_MANY_SIGNIN_ATTEMPTS } from "../auth/throttle";
 
 export type Protocol = "imap" | "pop" | "smtp";
 export type ClientUser = { userId: string; email: string; displayName: string; mailboxId: string; orgId: string };
 
-const MAX_FAILED = 8;
-const WINDOW_MS = 15 * 60_000;
 const MAX_APP_PASSWORDS = 20;
 const LETTERS = "abcdefghijklmnopqrstuvwxyz";
 const normalizeAppPassword = (p: string) => p.replace(/[\s-]/g, "").toLowerCase();
@@ -41,12 +40,11 @@ const recordedRecently = new Map<string, number>();
 export async function authenticateClient(login: string, password: string, protocol: Protocol, ip: string | null): Promise<ClientUser> {
   const db = getDb();
   const email = login.trim().toLowerCase();
-  const record = (userId: string | null, success: boolean, reason: string) => db.insert(schema.loginEvents).values({ userId, email, success, reason: `${protocol}:${reason}`, ip, userAgent: `mail app (${protocol.toUpperCase()})` });
-  const [recent] = await db.select({ n: count() }).from(schema.loginEvents).where(and(
-    eq(schema.loginEvents.email, email), eq(schema.loginEvents.success, false), gt(schema.loginEvents.createdAt, new Date(Date.now() - WINDOW_MS)),
-    sql`${schema.loginEvents.createdAt} > coalesce((select max(le.created_at) from login_events le where le.email = ${email} and le.success), '-infinity'::timestamptz)`,
-  ));
-  if ((recent?.n ?? 0) >= MAX_FAILED) throw new ClientAuthError("Too many failed sign-in attempts. Try again in 15 minutes.");
+  // Recorded before the password is checked so parallel guesses count against each other; mail apps
+  // have their own counters, separate from web sign-in (auth/throttle.ts).
+  const attempt = await beginSignInAttempt({ email, ip, channel: "mail", userAgent: `mail app (${protocol.toUpperCase()})` });
+  if (!attempt.allowed) throw new ClientAuthError(TOO_MANY_SIGNIN_ATTEMPTS);
+  const record = (userId: string | null, success: boolean, reason: string, keep = true) => attempt.finish({ userId, success, reason: `${protocol}:${reason}`, keep });
 
   const user = await db.query.users.findFirst({ where: eq(schema.users.email, email) });
   // Check an app password first (fast, high entropy), else the account password (always hashed, so timing doesn't reveal accounts).
@@ -60,14 +58,14 @@ export async function authenticateClient(login: string, password: string, protoc
   if (user.status !== "active") { await record(user.id, false, `status_${user.status}`); throw new ClientAuthError("This account is suspended. Contact your administrator."); }
   if (!app && user.mustChangePassword) { await record(user.id, false, "password_change_required"); throw new ClientAuthError("Sign in on the web and choose a new password first."); }
   const member = await membershipOf(user.id);
-  if (!member) throw new ClientAuthError("Incorrect email address or password");
+  if (!member) { await record(user.id, false, "no_membership"); throw new ClientAuthError("Incorrect email address or password"); }
   if (!app && await passwordSignInBlocked(member.orgId, member.role)) { await record(user.id, false, "sso_required"); throw new ClientAuthError("Your organization uses single sign-on. Create an app password in Settings → Mail apps and use it here."); }
   const security = await securityForOrg(member.orgId);
   if (!ipAllowed(security.ipRestriction, ip)) { await record(user.id, false, "ip_blocked"); throw new ClientAuthError("Your organization doesn't allow sign-in from this network."); }
 
   const mb = (await db.select({ id: schema.mailboxes.id }).from(schema.mailboxAccess).innerJoin(schema.mailboxes, eq(schema.mailboxes.id, schema.mailboxAccess.mailboxId))
     .where(and(eq(schema.mailboxAccess.userId, user.id), eq(schema.mailboxAccess.permission, "owner"), sql`${schema.mailboxes.disabledAt} is null`)).limit(1))[0];
-  if (!mb) throw new ClientAuthError("This account has no mailbox");
+  if (!mb) { await record(user.id, false, "no_mailbox"); throw new ClientAuthError("This account has no mailbox"); }
   const { rules } = await policyForMailbox(mb.id);
   const allowed = protocol === "imap" ? user.imapEnabled && rules.imapAccess
     : protocol === "pop" ? user.popEnabled && rules.popAccess
@@ -81,7 +79,9 @@ export async function authenticateClient(login: string, password: string, protoc
   if (app) await db.update(schema.appPasswords).set({ lastUsedAt: new Date(), lastUsedIp: ip }).where(eq(schema.appPasswords.id, app.id));
   // Mail apps reconnect constantly: log a successful sign-in at most once an hour per protocol.
   const key = `${user.id}:${protocol}`;
-  if ((recordedRecently.get(key) ?? 0) < Date.now() - 3600_000) { recordedRecently.set(key, Date.now()); await record(user.id, true, app ? "app_password" : "password"); }
+  const log = (recordedRecently.get(key) ?? 0) < Date.now() - 3600_000;
+  if (log) recordedRecently.set(key, Date.now());
+  await record(user.id, true, app ? "app_password" : "password", log);
   return { userId: user.id, email: user.email, displayName: user.displayName, mailboxId: mb.id, orgId: member.orgId };
 }
 

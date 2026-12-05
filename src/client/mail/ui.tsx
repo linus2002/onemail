@@ -1,26 +1,56 @@
 "use client";
 import { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
+import { X } from "lucide-react";
+import { api, loginUrl, onSessionExpired } from "../api";
 
 // ---------------------------------------------------------------- context menu / dropdown
 export interface MenuItem { label: string; onClick?: () => void; danger?: boolean; divider?: boolean; disabled?: boolean }
 
+/** Keyboard: focus moves to the first item on open, arrows/Home/End move between items, Esc closes and returns focus. */
 export function Menu({ x, y, items, onClose }: { x: number; y: number; items: MenuItem[]; onClose: () => void }) {
   const ref = useRef<HTMLDivElement>(null);
   const [pos, setPos] = useState({ x, y });
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  // Where focus was when the menu opened (taken at first render, so a re-run effect doesn't see the menu itself).
+  const [opener] = useState(() => (typeof document === "undefined" ? null : document.activeElement as HTMLElement | null));
   useEffect(() => {
     const el = ref.current;
-    if (el) setPos({ x: Math.min(x, window.innerWidth - el.offsetWidth - 8), y: Math.min(y, window.innerHeight - el.offsetHeight - 8) });
+    if (el) setPos({ x: Math.max(8, Math.min(x, window.innerWidth - el.offsetWidth - 8)), y: Math.max(8, Math.min(y, window.innerHeight - el.offsetHeight - 8)) });
     const close = (e: MouseEvent | KeyboardEvent) => {
-      if (e instanceof KeyboardEvent ? e.key === "Escape" : !ref.current?.contains(e.target as Node)) onClose();
+      if (e instanceof KeyboardEvent ? e.key === "Escape" : !ref.current?.contains(e.target as Node)) onCloseRef.current();
     };
     window.addEventListener("mousedown", close);
     window.addEventListener("keydown", close);
     return () => { window.removeEventListener("mousedown", close); window.removeEventListener("keydown", close); };
-  }, [x, y, onClose]);
+  }, [x, y]);
+  // Focus the first item; give focus back to the opener when the menu goes away (unless focus moved elsewhere meanwhile).
+  useEffect(() => {
+    ref.current?.querySelector<HTMLElement>('[role="menuitem"]:not(:disabled)')?.focus({ preventScroll: true });
+    return () => {
+      const now = document.activeElement;
+      if (opener && opener.isConnected && (!now || now === document.body)) opener.focus({ preventScroll: true });
+    };
+  }, [opener]);
+  const onKeyDown = (e: React.KeyboardEvent) => {
+    const list = [...(ref.current?.querySelectorAll<HTMLElement>('[role="menuitem"]:not(:disabled)') ?? [])];
+    if (!list.length) return;
+    const i = list.indexOf(document.activeElement as HTMLElement);
+    let next: number | null = null;
+    if (e.key === "ArrowDown") next = (i + 1) % list.length;
+    else if (e.key === "ArrowUp") next = i <= 0 ? list.length - 1 : i - 1;
+    else if (e.key === "Home") next = 0;
+    else if (e.key === "End") next = list.length - 1;
+    else if (e.key === "Tab") { e.preventDefault(); onClose(); return; }
+    if (next === null) return;
+    e.preventDefault();
+    e.stopPropagation(); // not the mail list's j/k / arrow shortcuts
+    list[next]!.focus();
+  };
   return (
-    <div ref={ref} className="menu" role="menu" style={{ left: pos.x, top: pos.y }}>
+    <div ref={ref} className="menu" role="menu" style={{ left: pos.x, top: pos.y }} onKeyDown={onKeyDown}>
       {items.map((it, i) => it.divider ? <hr key={i} /> : (
-        <button key={i} role="menuitem" disabled={it.disabled} className={it.danger ? "btn-danger" : undefined} onClick={() => { onClose(); it.onClick?.(); }}>{it.label}</button>
+        <button key={i} role="menuitem" tabIndex={-1} disabled={it.disabled} className={it.danger ? "btn-danger" : undefined} onClick={() => { onClose(); it.onClick?.(); }}>{it.label}</button>
       ))}
     </div>
   );
@@ -41,37 +71,111 @@ export function useMenu() {
 }
 
 // ---------------------------------------------------------------- modal
-export function Modal({ title, children, onClose }: { title: string; children: React.ReactNode; onClose: () => void }) {
+/** Open modals, innermost last: only the top one answers Esc. */
+const modalStack: object[] = [];
+/** True while any modal dialog is on screen (global keyboard shortcuts stay quiet then). */
+export const isModalOpen = () => typeof document !== "undefined" && document.querySelector('[aria-modal="true"]') !== null;
+const FOCUSABLE = 'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"]), [contenteditable="true"]';
+const focusables = (root: HTMLElement) => [...root.querySelectorAll<HTMLElement>(FOCUSABLE)].filter((el) => el.offsetParent !== null || el === document.activeElement);
+
+/**
+ * Dialog with focus handling: focus moves into it on open (an autoFocus field keeps it), Tab stays inside,
+ * and focus returns to where it was on close. Esc and a click on the backdrop close it.
+ * `dirty`: the dialog holds unsaved edits, so a backdrop click does nothing and Esc asks before closing
+ * (`confirmClose` is the question; a default is used if omitted).
+ */
+export function Modal({ title, children, onClose, dirty = false, confirmClose }: { title: string; children: React.ReactNode; onClose: () => void; dirty?: boolean; confirmClose?: string }) {
+  const ref = useRef<HTMLDivElement>(null);
+  const [asking, setAsking] = useState(false);
+  const live = useRef({ onClose, dirty });
+  live.current = { onClose, dirty };
+  const [opener] = useState(() => (typeof document === "undefined" ? null : document.activeElement as HTMLElement | null));
   useEffect(() => {
-    const k = (e: KeyboardEvent) => e.key === "Escape" && onClose();
+    const me = {};
+    modalStack.push(me);
+    const el = ref.current;
+    if (el && !el.contains(document.activeElement)) (focusables(el).find((x) => x.tagName !== "A") ?? el).focus({ preventScroll: true });
+    const k = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || modalStack[modalStack.length - 1] !== me) return;
+      e.preventDefault();
+      if (live.current.dirty) setAsking(true); else live.current.onClose();
+    };
     window.addEventListener("keydown", k);
-    return () => window.removeEventListener("keydown", k);
-  }, [onClose]);
+    return () => {
+      window.removeEventListener("keydown", k);
+      const i = modalStack.indexOf(me);
+      if (i >= 0) modalStack.splice(i, 1);
+      const now = document.activeElement;
+      if (opener && opener.isConnected && (!now || now === document.body)) opener.focus({ preventScroll: true });
+    };
+  }, [opener]);
+  const trap = (e: React.KeyboardEvent) => {
+    if (e.key !== "Tab" || !ref.current) return;
+    const list = focusables(ref.current);
+    if (!list.length) { e.preventDefault(); return; }
+    const first = list[0]!, last = list[list.length - 1]!;
+    const active = document.activeElement;
+    if (e.shiftKey && (active === first || active === ref.current)) { e.preventDefault(); last.focus(); }
+    else if (!e.shiftKey && active === last) { e.preventDefault(); first.focus(); }
+  };
   return (
-    <div className="modal-back" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
-      <div className="modal" role="dialog" aria-modal="true" aria-label={title}>
+    <div className="modal-back" onMouseDown={(e) => { if (e.target === e.currentTarget && !dirty) onClose(); }}>
+      <div ref={ref} className="modal" role="dialog" aria-modal="true" aria-label={title} tabIndex={-1} onKeyDown={trap}>
         <h3>{title}</h3>
         {children}
       </div>
+      {asking && (
+        <ConfirmModal title="Discard changes?" message={confirmClose ?? "You have unsaved changes. Close without saving them?"} confirmLabel="Discard changes" cancelLabel="Keep editing" danger
+          onConfirm={() => { setAsking(false); onClose(); }} onClose={() => setAsking(false)} />
+      )}
     </div>
   );
 }
 
-/** Simple prompt dialog returning the entered text. */
+/** Yes/no question with a clearly labelled confirm button (red when it destroys something). */
+export function ConfirmModal({ title, message, confirmLabel = "OK", cancelLabel = "Cancel", danger = false, onConfirm, onClose }: {
+  title: string; message: React.ReactNode; confirmLabel?: string; cancelLabel?: string; danger?: boolean; onConfirm: () => void | Promise<void>; onClose: () => void;
+}) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  return (
+    <Modal title={title} onClose={() => { if (!busy) onClose(); }}>
+      <div style={{ whiteSpace: "pre-wrap" }}>{message}</div>
+      {error && <div className="error" role="alert">{error}</div>}
+      <div className="row" style={{ justifyContent: "flex-end" }}>
+        <button type="button" className="btn" onClick={onClose} disabled={busy}>{cancelLabel}</button>
+        <button type="button" autoFocus className={danger ? "btn btn-danger-solid" : "btn btn-primary"} disabled={busy} onClick={async () => {
+          setBusy(true); setError(null);
+          try { await onConfirm(); } catch (e) { setError(e instanceof Error ? e.message : String(e)); setBusy(false); }
+        }}>{confirmLabel}</button>
+      </div>
+    </Modal>
+  );
+}
+
+/**
+ * Simple prompt dialog returning the entered text. `onSubmit` may be async: the dialog stays open (button
+ * disabled, repeated Enter ignored) until it settles, closes on success and shows the error otherwise.
+ */
 export function PromptModal({ title, label, initial = "", confirm = "Save", onSubmit, onClose }: { title: string; label: string; initial?: string; confirm?: string; onSubmit: (v: string) => Promise<void> | void; onClose: () => void }) {
   const [value, setValue] = useState(initial);
   const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const pending = useRef(false);
   return (
-    <Modal title={title} onClose={onClose}>
+    <Modal title={title} onClose={() => { if (!pending.current) onClose(); }} dirty={value !== initial}>
       <form style={{ display: "grid", gap: 10 }} onSubmit={async (e) => {
         e.preventDefault();
-        try { await onSubmit(value); onClose(); } catch (err) { setError(err instanceof Error ? err.message : String(err)); }
+        if (pending.current) return;
+        pending.current = true; setBusy(true); setError(null);
+        try { await onSubmit(value); pending.current = false; onClose(); }
+        catch (err) { pending.current = false; setBusy(false); setError(err instanceof Error ? err.message : String(err)); }
       }}>
         <label className="muted">{label}<input className="input" autoFocus value={value} onChange={(e) => setValue(e.target.value)} /></label>
-        {error && <div className="error">{error}</div>}
+        {error && <div className="error" role="alert">{error}</div>}
         <div className="row" style={{ justifyContent: "flex-end" }}>
-          <button type="button" className="btn" onClick={onClose}>Cancel</button>
-          <button className="btn btn-primary" type="submit">{confirm}</button>
+          <button type="button" className="btn" onClick={onClose} disabled={busy}>Cancel</button>
+          <button className="btn btn-primary" type="submit" disabled={busy}>{busy ? "Saving…" : confirm}</button>
         </div>
       </form>
     </Modal>
@@ -79,30 +183,56 @@ export function PromptModal({ title, label, initial = "", confirm = "Save", onSu
 }
 
 // ---------------------------------------------------------------- toasts (with undo)
-interface Toast { id: number; text: string; action?: { label: string; run: () => void }; ttl: number }
-const ToastCtx = createContext<(t: Omit<Toast, "id" | "ttl"> & { ttl?: number }) => void>(() => {});
+/** kind "error": announced as an alert, stays 12 s (unless a ttl is given) and has a close button like every toast. */
+interface Toast { id: number; text: string; action?: { label: string; run: () => void }; ttl: number; kind?: "info" | "error" }
+type ToastInput = Omit<Toast, "id" | "ttl"> & { ttl?: number };
+const ToastCtx = createContext<(t: ToastInput) => void>(() => {});
 export const useToast = () => useContext(ToastCtx);
 
 export function ToastProvider({ children }: { children: React.ReactNode }) {
   const [toasts, setToasts] = useState<Toast[]>([]);
-  const push = useCallback((t: Omit<Toast, "id" | "ttl"> & { ttl?: number }) => {
+  const [expired, setExpired] = useState(false);
+  const push = useCallback((t: ToastInput) => {
     const id = Date.now() + Math.random();
-    const ttl = t.ttl ?? 6000;
+    const ttl = t.ttl ?? (t.kind === "error" ? 12_000 : 6000);
     setToasts((cur) => [...cur.slice(-3), { ...t, id, ttl }]);
     setTimeout(() => setToasts((cur) => cur.filter((x) => x.id !== id)), ttl);
   }, []);
+  const dismiss = (id: number) => setToasts((c) => c.filter((x) => x.id !== id));
+  // The session ran out while something was unsaved (see api.ts): ask to sign in elsewhere instead of navigating away.
+  useEffect(() => onSessionExpired(() => setExpired(true)), []);
   return (
     <ToastCtx.Provider value={push}>
       {children}
       <div className="toasts" aria-live="polite">
         {toasts.map((t) => (
-          <div className="toast" key={t.id}>
+          <div className={`toast${t.kind === "error" ? " toast-error" : ""}`} key={t.id} role={t.kind === "error" ? "alert" : undefined}>
             <span>{t.text}</span>
-            {t.action && <button onClick={() => { t.action!.run(); setToasts((c) => c.filter((x) => x.id !== t.id)); }}>{t.action.label}</button>}
+            {t.action && <button onClick={() => { t.action!.run(); dismiss(t.id); }}>{t.action.label}</button>}
+            <button className="toast-x" aria-label="Dismiss" title="Dismiss" onClick={() => dismiss(t.id)}><X size={14} /></button>
           </div>
         ))}
       </div>
+      {expired && <SessionExpired onRestored={() => { setExpired(false); push({ text: "You're signed in again. Your draft will be saved" }); }} />}
     </ToastCtx.Provider>
+  );
+}
+
+function SessionExpired({ onRestored }: { onRestored: () => void }) {
+  const [busy, setBusy] = useState(false);
+  const [still, setStill] = useState(false);
+  return (
+    <Modal title="Your session expired" onClose={() => undefined}>
+      <div role="alert">Your session expired, but your unsaved message is still here. Sign in again in a new tab, then click Retry.</div>
+      {still && <div className="error">You're still signed out. Sign in in the other tab first.</div>}
+      <div className="row" style={{ justifyContent: "flex-end" }}>
+        <a className="btn" href={loginUrl()} target="_blank" rel="noopener">Sign in in a new tab</a>
+        <button className="btn btn-primary" disabled={busy} onClick={async () => {
+          setBusy(true);
+          try { await api("me"); onRestored(); } catch { setStill(true); } finally { setBusy(false); }
+        }}>Retry</button>
+      </div>
+    </Modal>
   );
 }
 

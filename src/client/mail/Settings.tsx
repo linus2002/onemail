@@ -1,7 +1,7 @@
 "use client";
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import { deviceName, TwoFactorSettings } from "./TwoFactor";
-import { ArrowDown, ArrowUp, X } from "lucide-react";
+import { ArrowDown, ArrowUp, Search, X } from "lucide-react";
 import { api, ApiError } from "../api";
 import type { Folder, Preferences, Tag } from "./types";
 import { useToast, LoadingMail } from "./ui";
@@ -16,6 +16,29 @@ import { MailApps } from "./MailApps";
 import { fmt as fmtDate, fromInput, toInput } from "../time";
 import { mailMoveTargets, templateFolderIds } from "./folders";
 import { PasswordStrength } from "../PasswordStrength";
+import { askConfirm, askPassword, errText } from "../apps/dialogs";
+
+/** Extra words the settings search matches, so "password" finds Security. */
+const KEYWORDS: Partial<Record<string, string>> = {
+  appearance: "theme dark night colour color density reading pane font size keyboard shortcuts notifications",
+  region: "time zone language locale date format week",
+  reading: "mark as read images conversation thread snooze",
+  compose: "editor undo send font cc bcc signature placement",
+  signatures: "signature",
+  filters: "rules sort move auto",
+  autoarchive: "archive old mail",
+  moderation: "groups approve",
+  vacation: "out of office auto reply away holiday",
+  antispam: "block allow sender spam junk",
+  sendas: "alias from address",
+  forwarding: "forward redirect",
+  external: "pop gmail fetch accounts",
+  mailapps: "imap pop smtp app password outlook thunderbird",
+  storage: "quota space trash",
+  import: "mbox eml upload",
+  largefiles: "attachments links",
+  security: "password two-factor 2fa passkey sessions recovery email sign out devices login history",
+};
 
 type Section = "appearance" | "region" | "reading" | "compose" | "signatures" | "filters" | "autoarchive" | "moderation" | "vacation" | "antispam" | "sendas" | "forwarding" | "external" | "mailapps" | "storage" | "import" | "largefiles" | "security";
 const SECTIONS: [Section, string][] = [
@@ -37,20 +60,35 @@ interface Props {
   onShowFolder?: (folderId: string) => void;
 }
 
-function Row({ label, children }: { label: string; children: React.ReactNode }) {
-  return <div className="setting"><div>{label}</div><div>{children}</div></div>;
+/** Runs an action and shows a toast if it fails (so a click never fails silently). */
+function useAttempt() {
+  const toast = useToast();
+  return async (fn: () => Promise<unknown>, failPrefix = "") => { try { await fn(); } catch (e) { toast({ text: `${failPrefix}${errText(e)}` }); } };
+}
+
+/**
+ * One setting: a name and its control(s). With `htmlFor` the name is the control's <label>;
+ * otherwise the row is a group named by it (radio buttons, several controls).
+ */
+function Row({ label, htmlFor, children }: { label: string; htmlFor?: string; children: React.ReactNode }) {
+  const id = useId();
+  if (htmlFor) return <div className="setting"><label htmlFor={htmlFor}>{label}</label><div>{children}</div></div>;
+  return <div className="setting" role="group" aria-labelledby={id}><div id={id}>{label}</div><div>{children}</div></div>;
 }
 
 function Radio<T extends string | number>({ value, options, onChange }: { value: T; options: [T, string][]; onChange: (v: T) => void }) {
+  const name = useId();
   return (
-    <div style={{ display: "flex", gap: 14, flexWrap: "wrap" }}>
-      {options.map(([v, l]) => <label key={String(v)} className="row"><input type="radio" checked={value === v} onChange={() => onChange(v)} />{l}</label>)}
+    <div role="radiogroup" style={{ display: "flex", gap: 14, flexWrap: "wrap" }}>
+      {options.map(([v, l]) => <label key={String(v)} className="row"><input type="radio" name={name} checked={value === v} onChange={() => onChange(v)} />{l}</label>)}
     </div>
   );
 }
 
 export function Settings(p: Props) {
   const [section, setSection] = useState<Section>("appearance");
+  const [find, setFind] = useState("");
+  const shown = SECTIONS.filter(([k, l]) => !find.trim() || `${l} ${KEYWORDS[k] ?? ""}`.toLowerCase().includes(find.trim().toLowerCase()));
   const toast = useToast();
   const update = async (patch: Record<string, unknown>) => {
     try {
@@ -62,7 +100,15 @@ export function Settings(p: Props) {
   const pr = p.prefs;
   return (
     <div className="settings">
-      <aside>{SECTIONS.map(([k, l]) => <button key={k} className={`navitem${section === k ? " active" : ""}`} onClick={() => setSection(k)}>{l}</button>)}</aside>
+      <aside aria-label="Settings sections">
+        <div className="search" style={{ margin: "0 10px 8px" }}>
+          <Search size={15} strokeWidth={1.6} aria-hidden />
+          <input type="search" placeholder="Find a setting" aria-label="Find a setting" value={find} onChange={(e) => setFind(e.target.value)}
+            onKeyDown={(e) => { if (e.key === "Enter" && shown[0]) setSection(shown[0][0]); if (e.key === "Escape") setFind(""); }} />
+        </div>
+        {shown.map(([k, l]) => <button key={k} className={`navitem${section === k ? " active" : ""}`} aria-current={section === k ? "page" : undefined} onClick={() => setSection(k)}>{l}</button>)}
+        {shown.length === 0 && <div className="muted" style={{ padding: "4px 16px", fontSize: 12 }}>No settings match “{find}”.</div>}
+      </aside>
       <section>
         {p.sharedMailbox && ["filters", "vacation", "antispam", "sendas", "forwarding", "external"].includes(section) && (
           <div className="banner" style={{ marginBottom: 12 }}>
@@ -91,7 +137,7 @@ export function Settings(p: Props) {
           <>
             <h2>Mail view options</h2>
             <Row label="Mark as read"><Radio value={pr.reading.markRead} options={[["on_open", "When I open the email"], ["after_delay", "After a delay"], ["on_change", "When I move to another email"], ["never", "Never automatically"]]} onChange={(markRead) => update({ reading: { markRead } })} /></Row>
-            {pr.reading.markRead === "after_delay" && <Row label="Delay (seconds)"><input className="input" style={{ width: 80 }} type="number" min={1} max={10} value={pr.reading.markReadDelaySeconds} onChange={(e) => update({ reading: { markReadDelaySeconds: Number(e.target.value) } })} /></Row>}
+            {pr.reading.markRead === "after_delay" && <Row label="Delay (seconds)" htmlFor="set-markread-delay"><input id="set-markread-delay" className="input" style={{ width: 80 }} type="number" min={1} max={10} value={pr.reading.markReadDelaySeconds} onChange={(e) => update({ reading: { markReadDelaySeconds: Number(e.target.value) } })} /></Row>}
             <Row label="Load external images"><Radio value={pr.reading.remoteImages} options={[["ask", "Ask me"], ["always", "Always"]]} onChange={(remoteImages) => update({ reading: { remoteImages } })} /></Row>
             <Row label="Conversation view"><label className="row"><input type="checkbox" checked={pr.conversation.enabled} onChange={(e) => update({ conversation: { enabled: e.target.checked } })} /> Group emails into conversations</label></Row>
             <Row label="Conversation order"><Radio value={pr.conversation.latestOnTop ? "l" : "o"} options={[["l", "Latest on top"], ["o", "Oldest on top"]]} onChange={(v) => update({ conversation: { latestOnTop: v === "l" } })} /></Row>
@@ -105,8 +151,8 @@ export function Settings(p: Props) {
             <Row label="Default editor"><Radio value={pr.compose.editor} options={[["rich", "Rich text"], ["plain", "Plain text"]]} onChange={(editor) => update({ compose: { editor } })} /></Row>
             <Row label="Signature in replies"><Radio value={pr.compose.signaturePlacement} options={[["above_quote", "Above the quoted message"], ["below_quote", "At the end, below the quoted message"]]} onChange={(signaturePlacement) => update({ compose: { signaturePlacement } })} /></Row>
             <Row label="Undo send"><Radio value={pr.compose.undoSendSeconds} options={[[0, "Off"], [5, "5 s"], [10, "10 s"], [20, "20 s"], [30, "30 s"]]} onChange={(undoSendSeconds) => update({ compose: { undoSendSeconds } })} /></Row>
-            <Row label="Default font"><select className="input" style={{ width: 200 }} value={pr.compose.fontFamily} onChange={(e) => update({ compose: { fontFamily: e.target.value } })}>{["Arial", "Verdana", "Georgia", "Times New Roman", "Courier New", "Tahoma"].map((f) => <option key={f}>{f}</option>)}</select></Row>
-            <Row label="Default font size"><select className="input" style={{ width: 120 }} value={pr.compose.fontSize} onChange={(e) => update({ compose: { fontSize: e.target.value } })}>{["9pt", "10pt", "11pt", "12pt", "14pt"].map((f) => <option key={f}>{f}</option>)}</select></Row>
+            <Row label="Default font" htmlFor="set-font"><select id="set-font" className="input" style={{ width: 200 }} value={pr.compose.fontFamily} onChange={(e) => update({ compose: { fontFamily: e.target.value } })}>{["Arial", "Verdana", "Georgia", "Times New Roman", "Courier New", "Tahoma"].map((f) => <option key={f}>{f}</option>)}</select></Row>
+            <Row label="Default font size" htmlFor="set-font-size"><select id="set-font-size" className="input" style={{ width: 120 }} value={pr.compose.fontSize} onChange={(e) => update({ compose: { fontSize: e.target.value } })}>{["9pt", "10pt", "11pt", "12pt", "14pt"].map((f) => <option key={f}>{f}</option>)}</select></Row>
             <Row label="Cc / Bcc fields"><label className="row"><input type="checkbox" checked={pr.compose.showCcBcc} onChange={(e) => update({ compose: { showCcBcc: e.target.checked } })} /> Always show</label></Row>
           </>
         )}
@@ -137,8 +183,9 @@ function Signatures({ address, mailboxId }: { address: string; mailboxId: string
   // Every address this mailbox sends from: primary, aliases, alias-domain spellings, Send mail as.
   const [addresses, setAddresses] = useState<string[]>([address]);
   const toast = useToast();
-  const load = () => api<Sig[]>("signatures").then(setList);
-  useEffect(() => { void load(); }, []);
+  const [saving, setSaving] = useState(false);
+  const load = () => api<Sig[]>("signatures").then(setList, (e) => toast({ text: `Couldn't load signatures: ${errText(e)}` }));
+  useEffect(() => { void load(); }, []); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {
     void api<{ mailboxes: { id: string; address: string; aliases?: string[]; domainAliasAddresses?: string[]; sendAs?: string[] }[] }>("me").then((r) => {
       const m = r.mailboxes.find((x) => x.id === mailboxId);
@@ -147,13 +194,15 @@ function Signatures({ address, mailboxId }: { address: string; mailboxId: string
   }, [mailboxId]);
   const toggle = (list: string[] | undefined, a: string, on: boolean) => (on ? [...new Set([...(list ?? []), a])] : (list ?? []).filter((x) => x !== a));
   async function save() {
-    if (!edit) return;
+    if (!edit || saving) return;
     const body = { name: edit.name ?? "", html: edit.html ?? "", defaultForNew: edit.defaultForNew ?? [], defaultForReply: edit.defaultForReply ?? [] };
+    setSaving(true);
     try {
       await api(edit.id ? `signatures/${edit.id}` : "signatures", { method: edit.id ? "PUT" : "POST", body });
       setEdit(null);
       await load();
     } catch (e) { toast({ text: (e as Error).message }); }
+    finally { setSaving(false); }
   }
   return (
     <>
@@ -169,7 +218,7 @@ function Signatures({ address, mailboxId }: { address: string; mailboxId: string
             </td>
             <td style={{ whiteSpace: "nowrap" }}>
               <button className="btn" onClick={() => setEdit(s)}>Edit</button>{" "}
-              <button className="btn btn-danger" onClick={async () => { await api(`signatures/${s.id}`, { method: "DELETE" }); await load(); }}>Delete</button>
+              <button className="btn btn-danger" onClick={async () => { if (!await askConfirm(`Delete the signature "${s.name}"?`)) return; try { await api(`signatures/${s.id}`, { method: "DELETE" }); await load(); toast({ text: "Signature deleted" }); } catch (e) { toast({ text: `Couldn't delete the signature: ${errText(e)}` }); } }}>Delete</button>
             </td>
           </tr>
         ))}
@@ -177,8 +226,8 @@ function Signatures({ address, mailboxId }: { address: string; mailboxId: string
       </tbody></table>
       {edit ? (
         <div style={{ display: "grid", gap: 8, marginTop: 12 }}>
-          <input className="input" placeholder="Signature name" value={edit.name ?? ""} onChange={(e) => setEdit({ ...edit, name: e.target.value })} />
-          <div className="input editor" contentEditable suppressContentEditableWarning style={{ minHeight: 100 }}
+          <input className="input" placeholder="Signature name" aria-label="Signature name" value={edit.name ?? ""} onChange={(e) => setEdit({ ...edit, name: e.target.value })} />
+          <div className="input editor" contentEditable suppressContentEditableWarning role="textbox" aria-multiline="true" aria-label="Signature" style={{ minHeight: 100 }}
             ref={(el) => { if (el && !el.dataset.init) { el.innerHTML = edit.html ?? ""; el.dataset.init = "1"; } }}
             onInput={(e) => setEdit({ ...edit, html: (e.target as HTMLDivElement).innerHTML })} />
           <table className="table" style={{ fontSize: 12.5 }}>
@@ -194,7 +243,7 @@ function Signatures({ address, mailboxId }: { address: string; mailboxId: string
             </tbody>
           </table>
           <span className="muted" style={{ fontSize: 11.5 }}>An address has one default signature: choosing it here takes it off your other signatures.</span>
-          <div className="row"><button className="btn btn-primary" onClick={() => void save()}>Save</button><button className="btn" onClick={() => setEdit(null)}>Cancel</button></div>
+          <div className="row"><button className="btn btn-primary" disabled={saving} onClick={() => void save()}>{saving ? "Saving…" : "Save"}</button><button className="btn" onClick={() => setEdit(null)}>Cancel</button></div>
         </div>
       ) : <button className="btn" style={{ marginTop: 12 }} onClick={() => setEdit({})}>+ New signature</button>}
     </>
@@ -233,7 +282,9 @@ function Filters({ mailboxId, folders, tags }: { mailboxId: string; folders: Fol
       .then((lists) => setTplOptions(lists.flat())).catch(() => undefined);
   }, [dir, mailboxId, folders]);
   const toast = useToast();
-  const load = () => api<FilterRow[]>(`mailboxes/${mailboxId}/filters`).then(setRows);
+  const attempt = useAttempt();
+  const [saving, setSaving] = useState(false);
+  const load = () => api<FilterRow[]>(`mailboxes/${mailboxId}/filters`).then(setRows, (e) => toast({ text: `Couldn't load filters: ${errText(e)}` }));
   async function runNow() {
     if (!runFor) return;
     setRunFor({ ...runFor, busy: true });
@@ -250,23 +301,24 @@ function Filters({ mailboxId, folders, tags }: { mailboxId: string; folders: Fol
   const custom = mailMoveTargets(folders);
 
   async function save() {
-    if (!edit) return;
+    if (!edit || saving) return;
     setError(null);
     const actions = edit.actions.map((a) => (a.type === "snooze" ? { type: "snooze", minutes: Math.round(Number(a.hours ?? 1) * 60) } : a.type === "delete_after" ? { type: "delete_after", days: Number(a.days ?? 30) } : a));
     const { id, ...body } = { ...edit, actions, conditions: edit.match === "always" ? [] : edit.conditions };
+    setSaving(true);
     try {
       await api(`mailboxes/${mailboxId}/filters${id ? `/${id}` : ""}`, { method: id ? "PUT" : "POST", body });
       setEdit(null);
       await load();
     } catch (e) { setError(e instanceof ApiError ? e.message : String(e)); }
+    finally { setSaving(false); }
   }
   async function move(idx: number, delta: number) {
     const ids = list.map((r) => r.id);
     const j = idx + delta;
     if (j < 0 || j >= ids.length) return;
     [ids[idx], ids[j]] = [ids[j]!, ids[idx]!];
-    await api(`mailboxes/${mailboxId}/filters/reorder`, { body: { ids } });
-    await load();
+    await attempt(async () => { await api(`mailboxes/${mailboxId}/filters/reorder`, { body: { ids } }); await load(); }, "Couldn't reorder: ");
   }
   const setAct = (i: number, patch: Partial<Act>) => edit && setEdit({ ...edit, actions: edit.actions.map((a, k) => (k === i ? { ...a, ...patch } as Act : a)) });
   const setCond = (i: number, patch: Partial<Cond>) => edit && setEdit({ ...edit, conditions: edit.conditions.map((c, k) => (k === i ? { ...c, ...patch } : c)) });
@@ -282,17 +334,17 @@ function Filters({ mailboxId, folders, tags }: { mailboxId: string; folders: Fol
       <table className="table"><tbody>
         {list.map((r, i) => (
           <tr key={r.id}>
-            <td><input type="checkbox" checked={r.enabled} title="Enabled" onChange={async (e) => { await api(`mailboxes/${mailboxId}/filters/${r.id}`, { method: "PUT", body: { ...r, enabled: e.target.checked } }); await load(); }} /></td>
+            <td><input type="checkbox" checked={r.enabled} title="Enabled" aria-label={`Filter "${r.name}" turned on`} onChange={(e) => { const enabled = e.target.checked; void attempt(async () => { await api(`mailboxes/${mailboxId}/filters/${r.id}`, { method: "PUT", body: { ...r, enabled } }); await load(); }); }} /></td>
             <td><strong>{r.name}</strong><div className="muted">{r.match === "always" ? "All messages" : `${r.conditions.length} condition(s), match ${r.match}`} · {r.actions.map((a) => a.type).join(", ")}{r.stopProcessing ? " · stop" : ""}</div></td>
             <td className="muted" style={{ whiteSpace: "nowrap" }}>{r.matchCount} {r.matchCount === 1 ? "match" : "matches"}
-              {r.matchCount > 0 && <button className="btn btn-ghost" style={{ fontSize: 11.5, padding: "0 6px" }} title="Start counting again from zero" onClick={async () => { if (confirm(`Reset the match count of "${r.name}" to 0?`)) { await api(`mailboxes/${mailboxId}/filters/${r.id}/reset-count`, { method: "POST" }); await load(); } }}>Reset</button>}
+              {r.matchCount > 0 && <button className="btn btn-ghost" style={{ fontSize: 11.5, padding: "0 6px" }} title="Start counting again from zero" onClick={async () => { if (await askConfirm(`Reset the match count of "${r.name}" to 0?`)) await attempt(async () => { await api(`mailboxes/${mailboxId}/filters/${r.id}/reset-count`, { method: "POST" }); await load(); }); }}>Reset</button>}
             </td>
             <td style={{ whiteSpace: "nowrap" }}>
               <button className="btn btn-ghost" onClick={() => void move(i, -1)} aria-label="Move up"><ArrowUp size={16} /></button>
               <button className="btn btn-ghost" onClick={() => void move(i, 1)} aria-label="Move down"><ArrowDown size={16} /></button>
               {r.direction === "incoming" && <button className="btn" title="Apply this filter to mail you already have" onClick={() => setRunFor({ id: r.id, name: r.name, folderId: folders.find((f) => f.kind === "inbox")?.id ?? "", busy: false })}>Run now</button>}{" "}
               <button className="btn" onClick={() => setEdit({ ...r, actions: r.actions.map((a) => (a.type === "snooze" ? { ...a, hours: Number(a.minutes) / 60 } : a)) })}>Edit</button>{" "}
-              <button className="btn btn-danger" onClick={async () => { if (confirm(`Delete filter "${r.name}"?`)) { await api(`mailboxes/${mailboxId}/filters/${r.id}`, { method: "DELETE" }); await load(); } }}>Delete</button>
+              <button className="btn btn-danger" onClick={async () => { if (await askConfirm(`Delete filter "${r.name}"?`)) await attempt(async () => { await api(`mailboxes/${mailboxId}/filters/${r.id}`, { method: "DELETE" }); await load(); }, "Couldn't delete the filter: "); }}>Delete</button>
             </td>
           </tr>
         ))}
@@ -370,7 +422,7 @@ function Filters({ mailboxId, folders, tags }: { mailboxId: string; folders: Fol
           <button className="btn" style={{ justifySelf: "start" }} onClick={() => setEdit({ ...edit, actions: [...edit.actions, { type: "mark_read" }] })}>+ Action</button>
           <label className="row"><input type="checkbox" checked={edit.stopProcessing} onChange={(e) => setEdit({ ...edit, stopProcessing: e.target.checked })} /> Do not process other filters when this one matches</label>
           {error && <div className="error">{error}</div>}
-          <div className="row"><button className="btn btn-primary" onClick={() => void save()}>Save filter</button><button className="btn" onClick={() => setEdit(null)}>Cancel</button></div>
+          <div className="row"><button className="btn btn-primary" disabled={saving} onClick={() => void save()}>{saving ? "Saving…" : "Save filter"}</button><button className="btn" onClick={() => setEdit(null)}>Cancel</button></div>
         </div>
       )}
     </>
@@ -382,13 +434,21 @@ type Vac = { enabled: boolean; startsAt: string | null; endsAt: string | null; s
 const toLocal = (iso: string | null) => (iso ? toInput(iso) : ""); // shown and read in the chosen time zone
 function Vacation({ mailboxId }: { mailboxId: string }) {
   const [v, setV] = useState<Vac | null>(null);
+  const [loadErr, setLoadErr] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [tick, setTick] = useState(0);
   const toast = useToast();
   useEffect(() => {
-    api<Vac | null>(`mailboxes/${mailboxId}/vacation`).then((r) => setV(r ?? { enabled: false, startsAt: null, endsAt: null, subject: "Out of office", body: "", externalBody: null, replyToOrg: true, replyToExternal: true, externalScope: "all", intervalDays: 0, directOnly: false, activeDays: null }));
-  }, [mailboxId]);
+    setLoadErr(null);
+    api<Vac | null>(`mailboxes/${mailboxId}/vacation`).then((r) => setV(r ?? { enabled: false, startsAt: null, endsAt: null, subject: "Out of office", body: "", externalBody: null, replyToOrg: true, replyToExternal: true, externalScope: "all", intervalDays: 0, directOnly: false, activeDays: null }), (e) => setLoadErr(errText(e)));
+  }, [mailboxId, tick]);
+  if (loadErr && !v) return <div className="banner" role="alert" style={{ display: "grid", gap: 8, justifyItems: "start" }}>Couldn&apos;t load the vacation reply: {loadErr}<button className="btn" onClick={() => setTick((n) => n + 1)}>Try again</button></div>;
   if (!v) return <LoadingMail compact />;
   const save = async () => {
+    if (saving) return;
+    setSaving(true);
     try { await api(`mailboxes/${mailboxId}/vacation`, { method: "PUT", body: v }); toast({ text: "Vacation reply saved" }); } catch (e) { toast({ text: (e as Error).message }); }
+    finally { setSaving(false); }
   };
   return (
     <>
@@ -420,7 +480,7 @@ function Vacation({ mailboxId }: { mailboxId: string }) {
         </div>
       </Row>
       <Row label="Only direct mail"><label className="row"><input type="checkbox" checked={v.directOnly} onChange={(e) => setV({ ...v, directOnly: e.target.checked })} /> Reply only when I am in the To field</label></Row>
-      <button className="btn btn-primary" style={{ marginTop: 12 }} onClick={() => void save()}>Save</button>
+      <button className="btn btn-primary" style={{ marginTop: 12 }} disabled={saving} onClick={() => void save()}>{saving ? "Saving…" : "Save"}</button>
     </>
   );
 }
@@ -431,7 +491,9 @@ function AntiSpam({ mailboxId }: { mailboxId: string }) {
   const [value, setValue] = useState("");
   const [type, setType] = useState("block");
   const toast = useToast();
-  const load = () => api<typeof rows>(`mailboxes/${mailboxId}/sender-lists`).then(setRows);
+  const attempt = useAttempt();
+  const [adding, setAdding] = useState(false);
+  const load = () => api<typeof rows>(`mailboxes/${mailboxId}/sender-lists`).then(setRows, (e) => toast({ text: `Couldn't load the lists: ${errText(e)}` }));
   useEffect(() => { void load(); }, [mailboxId]); // eslint-disable-line react-hooks/exhaustive-deps
   const labels: Record<string, string> = { allow: "Allowlist (never spam)", block: "Blocklist (to Spam)", trusted: "Trusted (skip all checks)", reject: "Rejected (bounce)" };
   return (
@@ -439,18 +501,21 @@ function AntiSpam({ mailboxId }: { mailboxId: string }) {
       <h2>Anti-spam lists</h2>
       <form className="row" onSubmit={async (e) => {
         e.preventDefault();
+        if (adding) return;
+        setAdding(true);
         try { await api(`mailboxes/${mailboxId}/sender-lists`, { body: { listType: type, value } }); setValue(""); await load(); } catch (err) { toast({ text: (err as Error).message }); }
+        finally { setAdding(false); }
       }}>
-        <select className="input" style={{ width: 230 }} value={type} onChange={(e) => setType(e.target.value)}>{Object.entries(labels).map(([k, l]) => <option key={k} value={k}>{l}</option>)}</select>
-        <input className="input" placeholder="name@example.com or @example.com" value={value} onChange={(e) => setValue(e.target.value)} />
-        <button className="btn btn-primary">Add</button>
+        <select className="input" style={{ width: 230 }} aria-label="List" value={type} onChange={(e) => setType(e.target.value)}>{Object.entries(labels).map(([k, l]) => <option key={k} value={k}>{l}</option>)}</select>
+        <input className="input" placeholder="name@example.com or @example.com" aria-label="Address or domain" value={value} onChange={(e) => setValue(e.target.value)} />
+        <button className="btn btn-primary" disabled={adding || !value.trim()}>Add</button>
       </form>
       {Object.entries(labels).map(([k, l]) => (
         <div key={k} style={{ marginTop: 14 }}>
           <strong>{l}</strong>
           {rows.filter((r) => r.listType === k).map((r) => (
             <div key={r.id} className="row" style={{ justifyContent: "space-between", borderBottom: "1px solid var(--border)", padding: "4px 0" }}>
-              {r.value}<button className="btn btn-ghost" onClick={async () => { await api(`mailboxes/${mailboxId}/sender-lists/${r.id}`, { method: "DELETE" }); await load(); }}>Remove</button>
+              {r.value}<button className="btn btn-ghost" onClick={() => void attempt(async () => { await api(`mailboxes/${mailboxId}/sender-lists/${r.id}`, { method: "DELETE" }); await load(); }, `Couldn't remove ${r.value}: `)}>Remove</button>
             </div>
           ))}
           {rows.every((r) => r.listType !== k) && <div className="muted">Empty</div>}
@@ -467,7 +532,7 @@ function RecoveryEmail() {
   const [editing, setEditing] = useState(false);
   const [f, setF] = useState({ email: "", password: "" });
   const [busy, setBusy] = useState(false);
-  const load = () => { void api<{ email: string | null; verified: boolean }>("me/recovery-email").then(setS); };
+  const load = () => { void api<{ email: string | null; verified: boolean }>("me/recovery-email").then(setS, (e) => toast({ text: `Couldn't load the recovery email: ${errText(e)}` })); };
   useEffect(load, []);
   const run = async (fn: () => Promise<unknown>, ok: string) => {
     setBusy(true);
@@ -484,7 +549,7 @@ function RecoveryEmail() {
             <div className="row">
               {!s.verified && <button className="btn" disabled={busy} onClick={() => void run(() => api("me/recovery-email/resend", { method: "POST" }), `Sent a new link to ${s.email}`)}>Resend link</button>}
               <button className="btn" onClick={() => { setF({ email: "", password: "" }); setEditing(true); }}>Change</button>
-              <button className="btn" onClick={() => { const password = prompt("Enter your current password to remove the recovery email"); if (password) void run(() => api("me/recovery-email", { method: "DELETE", body: { password } }), "Recovery email removed"); }}>Remove</button>
+              <button className="btn" onClick={async () => { const password = await askPassword("Enter your current password to remove the recovery email.", { title: "Remove recovery email", ok: "Remove" }); if (password) void run(() => api("me/recovery-email", { method: "DELETE", body: { password } }), "Recovery email removed"); }}>Remove</button>
             </div>
           </>
         ) : (
@@ -519,7 +584,7 @@ function Security() {
   const [sessions, setSessions] = useState<{ current: string; sessions: { id: string; ip: string | null; userAgent: string | null; createdAt: string; lastSeenAt: string }[] } | null>(null);
   const [history, setHistory] = useState<{ id: string; success: boolean; reason: string | null; ip: string | null; createdAt: string }[]>([]);
   const [pw, setPw] = useState({ current: "", next: "" });
-  const load = () => { void api<typeof sessions>("me/sessions").then(setSessions); void api<typeof history>("me/login-history").then(setHistory); };
+  const load = () => { void api<typeof sessions>("me/sessions").then(setSessions, (e) => toast({ text: `Couldn't load sessions: ${errText(e)}` })); void api<typeof history>("me/login-history").then(setHistory, () => undefined); };
   useEffect(load, []);
   const run = async (fn: () => Promise<unknown>, ok: string) => { try { await fn(); toast({ text: ok }); load(); } catch (e) { toast({ text: (e as Error).message }); } };
   return (
@@ -538,7 +603,7 @@ function Security() {
       <div className="row" style={{ marginTop: 20, justifyContent: "space-between", flexWrap: "wrap" }}>
         <h3 style={{ margin: 0 }}>Where you&apos;re signed in</h3>
         {sessions && sessions.sessions.length > 1 && (
-          <button className="btn" onClick={() => { if (confirm("Sign out of every other device and browser? This one stays signed in.")) void run(() => api("me/sessions/sign-out-others", { method: "POST" }), "Signed out everywhere else"); }}>Sign out all other devices</button>
+          <button className="btn" onClick={async () => { if (await askConfirm("Sign out of every other device and browser? This one stays signed in.")) void run(() => api("me/sessions/sign-out-others", { method: "POST" }), "Signed out everywhere else"); }}>Sign out all other devices</button>
         )}
       </div>
       <table className="table"><tbody>
@@ -607,7 +672,8 @@ function AutoArchive({ mailboxId, folders }: { mailboxId: string; folders: Folde
   const [rules, setRules] = useState<ArchiveRule[]>([]);
   const usable = folders.filter((f) => !["drafts", "outbox", "trash", "spam", "snoozed"].includes(f.kind) && !templateFolderIds(folders).has(f.id));
   const [draft, setDraft] = useState({ folderId: "", olderThanDays: 90, skipUnread: true, skipFlagged: true });
-  const load = () => api<ArchiveRule[]>(`mailboxes/${mailboxId}/auto-archive`).then(setRules);
+  const attempt = useAttempt();
+  const load = () => api<ArchiveRule[]>(`mailboxes/${mailboxId}/auto-archive`).then(setRules, (e) => toast({ text: `Couldn't load auto-archive rules: ${errText(e)}` }));
   useEffect(() => { void load(); }, [mailboxId]); // eslint-disable-line react-hooks/exhaustive-deps
   const save = async (body: typeof draft) => {
     try {
@@ -628,7 +694,7 @@ function AutoArchive({ mailboxId, folders }: { mailboxId: string; folders: Folde
             <td className="muted">{r.lastRunAt ? `Last run ${fmtDate(r.lastRunAt)}` : "Not run yet"}</td>
             <td style={{ whiteSpace: "nowrap" }}>
               <button className="btn" onClick={() => setDraft({ folderId: r.folderId, olderThanDays: r.olderThanDays, skipUnread: r.skipUnread, skipFlagged: r.skipFlagged })}>Edit</button>{" "}
-              <button className="btn btn-danger" onClick={async () => { if (confirm(`Stop auto-archiving ${r.folderName}?`)) { await api(`mailboxes/${mailboxId}/auto-archive/${r.id}`, { method: "DELETE" }); await load(); } }}>Remove</button>
+              <button className="btn btn-danger" onClick={async () => { if (await askConfirm(`Stop auto-archiving ${r.folderName}?`)) await attempt(async () => { await api(`mailboxes/${mailboxId}/auto-archive/${r.id}`, { method: "DELETE" }); await load(); }); }}>Remove</button>
             </td>
           </tr>
         ))}

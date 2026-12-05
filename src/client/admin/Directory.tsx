@@ -4,6 +4,8 @@ import { FolderSync, Play, Plug, Search, Trash2 } from "lucide-react";
 import { api, ApiError } from "../api";
 import { useToast, LoadingMail } from "../mail/ui";
 import { fmt as fmtDate } from "../time";
+import { askConfirm, askPrompt } from "../apps/dialogs";
+import { LoadError } from "./LoadError";
 
 const I = { size: 16, strokeWidth: 1.6 } as const;
 const errText = (e: unknown) => (e instanceof ApiError ? e.message : String(e));
@@ -51,6 +53,7 @@ export function DirectorySection() {
   const [busy, setBusy] = useState<string | null>(null);
   const [test, setTest] = useState<{ count: number; sample: { email: string; name: string; disabled: boolean; dn: string }[] } | null>(null);
   const [report, setReport] = useState<Report | null>(null);
+  const [loadErr, setLoadErr] = useState<string | null>(null);
   const load = useCallback(() => {
     void api<Overview>("admin/directory").then((o) => {
       setD(o);
@@ -61,9 +64,10 @@ export function DirectorySection() {
         syncGroups: c?.syncGroups ?? false, groupFilter: c?.groupFilter ?? "",
         createUsers: c?.createUsers ?? true, linkExisting: c?.linkExisting ?? true, onRemoved: c?.onRemoved ?? "suspend", intervalHours: c?.intervalHours ?? 6,
       });
-    }, (e) => toast({ text: errText(e) }));
+    }, (e) => setLoadErr(errText(e)));
   }, [toast]);
   useEffect(load, [load]);
+  if (loadErr && (!d || !f)) return <LoadError error={loadErr} onRetry={() => { setLoadErr(null); load(); }} />;
   if (!d || !f) return <LoadingMail />;
   const c = d.config;
   const act = async (key: string, fn: () => Promise<unknown>, ok?: string) => { setBusy(key); try { await fn(); if (ok) toast({ text: ok }); } catch (e) { toast({ text: errText(e) }); } finally { setBusy(null); } };
@@ -126,7 +130,7 @@ export function DirectorySection() {
           {c && <button className="btn" disabled={busy !== null} onClick={() => void act("sync", async () => { setReport(await api<Report>("admin/directory/sync", { method: "POST", body: {} })); load(); })}><FolderSync {...I} />{busy === "sync" ? "Syncing…" : "Sync now"}</button>}
           {c && !c.enabled && <button className="btn" disabled={busy !== null} onClick={() => void save(true)}><Play {...I} />Turn on automatic sync</button>}
           {c?.enabled && <button className="btn" disabled={busy !== null} onClick={() => void save(false)}>Turn off automatic sync</button>}
-          {c && <button className="btn btn-danger" disabled={busy !== null} onClick={() => { if (confirm(`Disconnect the directory? The ${d.managedUsers} synced people keep their accounts and mail, but can't sign in until they get a Relaymail password (send reset links from Users).`)) void act("remove", async () => { await api("admin/directory", { method: "DELETE" }); load(); setReport(null); setTest(null); }, "Directory disconnected"); }}><Trash2 {...I} />Disconnect</button>}
+          {c && <button className="btn btn-danger" disabled={busy !== null} onClick={async () => { if (await askConfirm(`Disconnect the directory? The ${d.managedUsers} synced people keep their accounts and mail, but can't sign in until they get a Relaymail password (send reset links from Users).`)) void act("remove", async () => { await api("admin/directory", { method: "DELETE" }); load(); setReport(null); setTest(null); }, "Directory disconnected"); }}><Trash2 {...I} />Disconnect</button>}
         </div>
         <div className="muted" style={{ fontSize: 11.5 }}>Use a read-only service account. Its password is stored encrypted and never shown again. Always preview before the first sync.</div>
       </div>
@@ -138,7 +142,7 @@ export function DirectorySection() {
         </div>
       )}
       {report && <ReportView r={report} />}
-      {report?.removalSkipped && !report.dryRun && <button className="btn btn-danger" style={{ justifySelf: "start" }} disabled={busy !== null} onClick={() => { if (confirm("Suspend everyone the directory no longer lists? Check the preview first.")) void act("force", async () => { setReport(await api<Report>("admin/directory/sync", { method: "POST", body: { force: true } })); load(); }); }}>Run anyway</button>}
+      {report?.removalSkipped && !report.dryRun && <button className="btn btn-danger" style={{ justifySelf: "start" }} disabled={busy !== null} onClick={async () => { if (await askConfirm("Suspend everyone the directory no longer lists? Check the preview first.")) void act("force", async () => { setReport(await api<Report>("admin/directory/sync", { method: "POST", body: { force: true } })); load(); }); }}>Run anyway</button>}
       {!report && c?.lastReport && <ReportView r={c.lastReport} />}
       {c?.lastRunAt && <div className="muted" style={{ fontSize: 11.5 }}>Last run {fmtDate(c.lastRunAt)} · {d.managedUsers} people synced{c.lastStatus === "error" && c.lastError ? <span className="error"> · {c.lastError}</span> : ""}</div>}
       <ScimSection />
@@ -153,18 +157,22 @@ function ScimSection() {
   const toast = useToast();
   const [tokens, setTokens] = useState<ScimToken[]>([]);
   const [created, setCreated] = useState<{ token: string; baseUrl: string } | null>(null);
-  const load = useCallback(() => api<ScimToken[]>("admin/directory/scim-tokens").then(setTokens, () => undefined), []);
+  const [creating, setCreating] = useState(false);
+  const load = useCallback(() => api<ScimToken[]>("admin/directory/scim-tokens").then(setTokens, (e) => toast({ text: `Couldn't load SCIM tokens: ${e instanceof ApiError ? e.message : String(e)}` })), [toast]);
   useEffect(() => { void load(); }, [load]);
   const baseUrl = `${typeof window !== "undefined" ? window.location.origin : ""}/api/scim/v2`;
-  const copy = (v: string) => void navigator.clipboard?.writeText(v).then(() => toast({ text: "Copied" }), () => undefined);
+  const copy = (v: string) => void navigator.clipboard?.writeText(v).then(() => toast({ text: "Copied" }), () => toast({ text: "Couldn't copy; select it and copy it yourself" }));
   const create = async () => {
-    const name = prompt("Name this token (for example, the identity provider it's for)", "Okta");
+    if (creating) return;
+    const name = await askPrompt("Name this token (for example, the identity provider it's for)", "Okta", { title: "New SCIM token", ok: "Create token" });
     if (!name?.trim()) return;
+    setCreating(true);
     try { setCreated(await api<{ token: string; baseUrl: string }>("admin/directory/scim-tokens", { body: { name: name.trim() } })); void load(); }
     catch (e) { toast({ text: e instanceof ApiError ? e.message : String(e) }); }
+    finally { setCreating(false); }
   };
   const revoke = async (t: ScimToken) => {
-    if (!confirm(`Revoke “${t.name}”? The identity provider using it stops provisioning at once.`)) return;
+    if (!await askConfirm(`Revoke “${t.name}”? The identity provider using it stops provisioning at once.`)) return;
     try { await api(`admin/directory/scim-tokens/${t.id}`, { method: "DELETE" }); void load(); toast({ text: "Token revoked" }); }
     catch (e) { toast({ text: e instanceof ApiError ? e.message : String(e) }); }
   };
@@ -197,7 +205,7 @@ function ScimSection() {
           ))}
         </tbody>
       </table>
-      <div><button className="btn btn-primary" onClick={() => void create()}>Create token</button></div>
+      <div><button className="btn btn-primary" disabled={creating} onClick={() => void create()}>{creating ? "Creating…" : "Create token"}</button></div>
     </div>
   );
 }

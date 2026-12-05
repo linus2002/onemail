@@ -4,6 +4,7 @@ import { Copy, Heart, LayoutList, Mail, MessageCircle, MoreHorizontal, Paperclip
 import { api, ApiError } from "../api";
 import { Modal, useMenu, useToast } from "../mail/ui";
 import { dayKey, fmt as fmtDate } from "../time";
+import { askConfirm, askPrompt, errText } from "./dialogs";
 
 interface Group { id: string; name: string; description: string; color: string; role: "moderator" | "member"; memberCount: number; unread: number; postAddress: string | null }
 interface Member { userId: string; displayName: string; email: string; role: "moderator" | "member" }
@@ -138,8 +139,10 @@ export function StreamsApp({ tick, focusGroupId }: { tick: number; focusGroupId:
   }, [groupId, tick]);
   useEffect(() => { if (!postGroup && groups[0]) setPostGroup(groups[0].id); }, [groups, postGroup]);
 
+  const [posting, setPosting] = useState(false);
   async function publishPost() {
-    if ((!draft.trim() && !pending.length) || !target) return;
+    if ((!draft.trim() && !pending.length) || !target || posting) return;
+    setPosting(true);
     try {
       const post = await api<{ id: string }>("streams/posts", { body: { groupId: target, text: draft, mentions, withFiles: pending.length > 0 } });
       const failed: string[] = [];
@@ -153,6 +156,7 @@ export function StreamsApp({ tick, focusGroupId }: { tick: number; focusGroupId:
       setDraft(""); setMentions([]); setPending([]);
       await loadFeed(false);
     } catch (e) { toast({ text: e instanceof ApiError ? e.message : String(e) }); }
+    finally { setPosting(false); }
   }
   const pickFiles = (list: FileList | null) => {
     const files = [...(list ?? [])];
@@ -186,13 +190,13 @@ export function StreamsApp({ tick, focusGroupId }: { tick: number; focusGroupId:
               <button className="btn" onClick={() => setManaging(true)}><Users {...I} />{group.memberCount} {group.memberCount === 1 ? "member" : "members"}</button>
               <button className="icon-btn" title="Group options" onClick={(e) => menu.openAt(e.currentTarget, [
                 ...(group.role === "moderator" ? [
-                  { label: "Rename group…", onClick: async () => { const name = prompt("Group name", group.name); if (name) { await api(`streams/groups/${group.id}`, { method: "PATCH", body: { name } }); await loadGroups(); } } },
-                  { label: "Edit description…", onClick: async () => { const description = prompt("Description", group.description); if (description !== null) { await api(`streams/groups/${group.id}`, { method: "PATCH", body: { description } }); await loadGroups(); } } },
-                  { label: "Delete group", danger: true, onClick: async () => { if (confirm(`Delete "${group.name}" and all its posts?`)) { await api(`streams/groups/${group.id}`, { method: "DELETE" }); setGroupId(null); await loadGroups(); } } },
+                  { label: "Rename group…", onClick: async () => { const name = (await askPrompt("Group name", group.name))?.trim(); if (name) { try { await api(`streams/groups/${group.id}`, { method: "PATCH", body: { name } }); await loadGroups(); } catch (err) { toast({ text: errText(err) }); } } } },
+                  { label: "Edit description…", onClick: async () => { const description = await askPrompt("Description", group.description, { required: false }); if (description !== null) { try { await api(`streams/groups/${group.id}`, { method: "PATCH", body: { description } }); await loadGroups(); } catch (err) { toast({ text: errText(err) }); } } } },
+                  { label: "Delete group", danger: true, onClick: async () => { if (await askConfirm(`Delete "${group.name}" and all its posts?`)) { try { await api(`streams/groups/${group.id}`, { method: "DELETE" }); setGroupId(null); await loadGroups(); } catch (err) { toast({ text: errText(err) }); } } } },
                 ] : []),
                 { label: "Post by email…", onClick: () => setEmailing(true) },
                 { label: "Leave group", danger: true, onClick: async () => {
-                  if (!confirm(`Leave "${group.name}"?`)) return;
+                  if (!await askConfirm(`Leave "${group.name}"?`)) return;
                   try { await api(`streams/groups/${group.id}/members/${meId}`, { method: "DELETE" }); setGroupId(null); await loadGroups(); }
                   catch (err) { toast({ text: (err as Error).message }); }
                 } },
@@ -216,7 +220,7 @@ export function StreamsApp({ tick, focusGroupId }: { tick: number; focusGroupId:
                 <div className="row" style={{ justifyContent: "space-between" }}>
                   <label className="icon-btn sm" title="Attach files (up to 25 MB each)"><Paperclip size={16} strokeWidth={1.6} /><input type="file" multiple hidden onChange={(e) => { pickFiles(e.target.files); e.target.value = ""; }} /></label>
                   <span className="muted" style={{ fontSize: 11 }} title={"**bold**  *italic*  ~~strike~~  `code`\n- list   1. numbered   > quote   # heading\n``` code block ```\n[text](https://link)"}>Ctrl+Enter to post · **bold**, *italic*, `code`, - lists, &gt; quotes</span>
-                  <button className="btn btn-primary" disabled={!draft.trim() && !pending.length} onClick={() => void publishPost()}><Send size={16} strokeWidth={1.6} />Post</button>
+                  <button className="btn btn-primary" disabled={posting || (!draft.trim() && !pending.length)} onClick={() => void publishPost()}><Send size={16} strokeWidth={1.6} />{posting ? "Posting…" : "Post"}</button>
                 </div>
               </div>
             )}
@@ -243,15 +247,19 @@ function PostCard({ post, showGroup, members, onChanged, onEdit, openMenu }: {
   const [mentions, setMentions] = useState<string[]>([]);
   const [showComments, setShowComments] = useState(post.comments.length > 0 && post.comments.length <= 3);
   const [open, setOpen] = useState(false);
+  const fail = useCallback((e: unknown) => toast({ text: errText(e) }), [toast]);
   const items = useMemo(() => [
-    ...(post.canModerate ? [{ label: post.pinned ? "Unpin post" : "Pin to top", onClick: () => void api(`streams/posts/${post.id}/pin`, { body: { pinned: !post.pinned } }).then(onChanged) }] : []),
+    ...(post.canModerate ? [{ label: post.pinned ? "Unpin post" : "Pin to top", onClick: () => void api(`streams/posts/${post.id}/pin`, { body: { pinned: !post.pinned } }).then(onChanged, fail) }] : []),
     ...(post.mine ? [{ label: "Edit post", onClick: onEdit }] : []),
-    ...(post.mine || post.canModerate ? [{ label: "Delete post", danger: true, onClick: () => { if (confirm("Delete this post?")) void api(`streams/posts/${post.id}`, { method: "DELETE" }).then(onChanged); } }] : []),
-  ], [post, onChanged, onEdit]);
+    ...(post.mine || post.canModerate ? [{ label: "Delete post", danger: true, onClick: async () => { if (await askConfirm("Delete this post?")) void api(`streams/posts/${post.id}`, { method: "DELETE" }).then(onChanged, fail); } }] : []),
+  ], [post, onChanged, onEdit, fail]);
+  const [sending, setSending] = useState(false);
   const send = async () => {
-    if (!comment.trim()) return;
+    if (!comment.trim() || sending) return;
+    setSending(true);
     try { await api(`streams/posts/${post.id}/comments`, { body: { text: comment, mentions } }); setComment(""); setMentions([]); setShowComments(true); await onChanged(); }
     catch (e) { toast({ text: (e as Error).message }); }
+    finally { setSending(false); }
   };
   return (
     <article className={`post-card${open ? " open" : ""}`} onClick={(e) => { if (!open && (e.currentTarget.closest(".compact")) && !(e.target as HTMLElement).closest("a,button,textarea,input")) setOpen(true); }}>
@@ -275,7 +283,7 @@ function PostCard({ post, showGroup, members, onChanged, onEdit, openMenu }: {
             : <a key={f.id} className="tag-pill" href={`${href}?download=1`} title="Download"><Paperclip size={12} strokeWidth={1.6} /> {f.filename} · {fileSize(f.sizeBytes)}</a>;
       })}</div>}
       <div className="row post-actions">
-        <button className={`btn btn-ghost${post.likedByMe ? " liked" : ""}`} title={post.likes.join(", ") || "Like"} onClick={() => void api(`streams/posts/${post.id}/like`, { method: "POST" }).then(onChanged)}>
+        <button className={`btn btn-ghost${post.likedByMe ? " liked" : ""}`} title={post.likes.join(", ") || "Like"} onClick={() => void api(`streams/posts/${post.id}/like`, { method: "POST" }).then(onChanged, fail)}>
           <Heart size={17} strokeWidth={1.6} fill={post.likedByMe ? "currentColor" : "none"} />{post.likes.length || ""} Like
         </button>
         <button className="btn btn-ghost" onClick={() => { setOpen(true); setShowComments(!showComments); }}><MessageCircle size={17} strokeWidth={1.6} />{post.comments.length || ""} Comment</button>
@@ -289,7 +297,7 @@ function PostCard({ post, showGroup, members, onChanged, onEdit, openMenu }: {
                 <div><strong>{c.authorName ?? "Former member"}</strong> <span className="muted" style={{ fontSize: 11 }}>{ago(c.createdAt)}</span></div>
                 <div className="post-body" dangerouslySetInnerHTML={{ __html: c.html }} />
               </div>
-              {(c.mine || post.canModerate) && <button className="icon-btn sm" title="Delete comment" onClick={() => void api(`streams/comments/${c.id}`, { method: "DELETE" }).then(onChanged)}><X size={15} /></button>}
+              {(c.mine || post.canModerate) && <button className="icon-btn sm" title="Delete comment" onClick={async () => { if (await askConfirm("Delete this comment?")) void api(`streams/comments/${c.id}`, { method: "DELETE" }).then(onChanged, fail); }}><X size={15} /></button>}
             </div>
           ))}
           <div className="row" style={{ alignItems: "flex-start" }}>
@@ -318,11 +326,11 @@ function PostByEmail({ group, onClose, onChanged }: { group: Group; onClose: () 
         {group.postAddress ? <>
           <p style={{ margin: 0 }}>Send an email to this address from your own mailbox and it becomes your post in this group. The subject is its first line; attachments become its files; quoted replies and your signature are left out.</p>
           <div className="row"><input className="input" readOnly value={group.postAddress} onFocus={(e) => e.target.select()} aria-label="Posting address" />
-            <button className="btn" onClick={() => void navigator.clipboard.writeText(group.postAddress!).then(() => toast({ text: "Address copied" }))}><Copy size={15} strokeWidth={1.6} />Copy</button></div>
+            <button className="btn" onClick={() => void navigator.clipboard.writeText(group.postAddress!).then(() => toast({ text: "Address copied" }), () => toast({ text: "Couldn't copy; select the address and copy it" }))}><Copy size={15} strokeWidth={1.6} />Copy</button></div>
           <p className="muted" style={{ margin: 0, fontSize: 12 }}>Only members of the group can post this way; mail from anyone else is refused.</p>
           {mod && <div className="row" style={{ justifyContent: "flex-end" }}>
-            <button className="btn" disabled={busy} onClick={() => { if (confirm("Make a new address? The current one stops working.")) void set(true); }}>New address</button>
-            <button className="btn btn-danger" disabled={busy} onClick={() => void set(false)}>Turn off</button>
+            <button className="btn" disabled={busy} onClick={async () => { if (await askConfirm("Make a new address? The current one stops working.")) void set(true); }}>New address</button>
+            <button className="btn btn-danger" disabled={busy} onClick={async () => { if (await askConfirm("Turn off posting by email? Mail sent to the address is refused.", { ok: "Turn off", danger: true })) void set(false); }}>Turn off</button>
           </div>}
         </> : <>
           <p style={{ margin: 0 }}>{mod ? "Give this group an email address: members can then post by sending an email to it, with attachments as the post's files." : "Posting by email is off for this group. A moderator can turn it on."}</p>
@@ -340,16 +348,20 @@ function CreateGroup({ onClose, onCreated }: { onClose: () => void; onCreated: (
   const [q, setQ] = useState("");
   const [people, setPeople] = useState<{ id: string; displayName: string; email: string }[]>([]);
   const [picked, setPicked] = useState<{ id: string; displayName: string; email: string }[]>([]);
-  useEffect(() => { const t = setTimeout(() => void api<typeof people>(`streams/org-users?q=${encodeURIComponent(q)}`).then(setPeople), 150); return () => clearTimeout(t); }, [q]);
+  const [busy, setBusy] = useState(false);
+  useEffect(() => { const t = setTimeout(() => void api<typeof people>(`streams/org-users?q=${encodeURIComponent(q)}`).then(setPeople, () => setPeople([])), 150); return () => clearTimeout(t); }, [q]);
   return (
     <Modal title="New group" onClose={onClose}>
       <form style={{ display: "grid", gap: 10 }} onSubmit={async (e) => {
         e.preventDefault();
+        if (busy) return;
+        setBusy(true);
         try {
           const r = await api<{ group: { id: string }; missing: string[] }>("streams/groups", { body: { name, description, memberEmails: picked.map((p) => p.email) } });
           if (r.missing.length) toast({ text: `Not added (not in your organization): ${r.missing.join(", ")}` });
           onCreated(r.group.id);
         } catch (err) { toast({ text: (err as Error).message }); }
+        finally { setBusy(false); }
       }}>
         <input className="input" placeholder="Group name" required value={name} onChange={(e) => setName(e.target.value)} autoFocus />
         <input className="input" placeholder="Description (optional)" value={description} onChange={(e) => setDescription(e.target.value)} />
@@ -362,7 +374,7 @@ function CreateGroup({ onClose, onCreated }: { onClose: () => void; onCreated: (
           ))}
         </div>
         <div className="muted" style={{ fontSize: 11 }}>You will be the group moderator.</div>
-        <div className="row" style={{ justifyContent: "flex-end" }}><button type="button" className="btn" onClick={onClose}>Cancel</button><button className="btn btn-primary" disabled={!name.trim()}>Create group</button></div>
+        <div className="row" style={{ justifyContent: "flex-end" }}><button type="button" className="btn" onClick={onClose}>Cancel</button><button className="btn btn-primary" disabled={busy || !name.trim()}>{busy ? "Creating…" : "Create group"}</button></div>
       </form>
     </Modal>
   );
@@ -372,7 +384,8 @@ function ManageMembers({ group, members, onClose, onChanged }: { group: Group; m
   const toast = useToast();
   const [email, setEmail] = useState("");
   const mod = group.role === "moderator";
-  const run = async (fn: () => Promise<unknown>) => { try { await fn(); await onChanged(); } catch (e) { toast({ text: (e as Error).message }); } };
+  const [busy, setBusy] = useState(false);
+  const run = async (fn: () => Promise<unknown>) => { if (busy) return; setBusy(true); try { await fn(); await onChanged(); } catch (e) { toast({ text: (e as Error).message }); } finally { setBusy(false); } };
   return (
     <Modal title={`Members of ${group.name}`} onClose={onClose}>
       <div style={{ display: "grid", gap: 4, maxHeight: 360, overflowY: "auto" }}>
@@ -382,7 +395,7 @@ function ManageMembers({ group, members, onClose, onChanged }: { group: Group; m
             <div className="row">
               <span className="muted" style={{ fontSize: 11 }}>{m.role === "moderator" ? "Moderator" : "Member"}</span>
               {mod && m.role === "member" && <button className="btn btn-ghost" onClick={() => void run(() => api(`streams/groups/${group.id}/members`, { body: { emails: [m.email], role: "moderator" } }))}>Make moderator</button>}
-              {mod && <button className="icon-btn sm" title="Remove from group" onClick={() => void run(() => api(`streams/groups/${group.id}/members/${m.userId}`, { method: "DELETE" }))}><X size={15} /></button>}
+              {mod && <button className="icon-btn sm" title="Remove from group" disabled={busy} onClick={async () => { if (await askConfirm(`Remove ${m.displayName} from ${group.name}?`)) void run(() => api(`streams/groups/${group.id}/members/${m.userId}`, { method: "DELETE" })); }}><X size={15} /></button>}
             </div>
           </div>
         ))}
@@ -390,7 +403,7 @@ function ManageMembers({ group, members, onClose, onChanged }: { group: Group; m
       {mod && (
         <form className="row" onSubmit={(e) => { e.preventDefault(); void run(async () => { const r = await api<{ added: number; missing: string[] }>(`streams/groups/${group.id}/members`, { body: { emails: email.split(/[,\s]+/).filter(Boolean) } }); setEmail(""); if (r.missing.length) toast({ text: `Not in your organization: ${r.missing.join(", ")}` }); }); }}>
           <input className="input" placeholder="Add people by email" value={email} onChange={(e) => setEmail(e.target.value)} />
-          <button className="btn btn-primary" disabled={!email.trim()}>Add</button>
+          <button className="btn btn-primary" disabled={busy || !email.trim()}>Add</button>
         </form>
       )}
     </Modal>
@@ -401,12 +414,13 @@ function EditPost({ post, members, onClose, onSaved }: { post: Post; members: Me
   const toast = useToast();
   const [text, setText] = useState(post.text);
   const [mentions, setMentions] = useState<string[]>(members.filter((m) => post.text.includes(`@${m.displayName}`)).map((m) => m.userId));
+  const [busy, setBusy] = useState(false);
   return (
     <Modal title="Edit post" onClose={onClose}>
       <MentionInput value={text} onChange={setText} members={members} onMentions={(ids) => setMentions((cur) => [...new Set([...cur.filter((id) => text.includes(`@${members.find((m) => m.userId === id)?.displayName}`)), ...ids])])} placeholder="" rows={5} />
       <div className="row" style={{ justifyContent: "flex-end" }}>
         <button className="btn" onClick={onClose}>Cancel</button>
-        <button className="btn btn-primary" onClick={async () => { try { await api(`streams/posts/${post.id}`, { method: "PATCH", body: { text, mentions } }); onSaved(); } catch (e) { toast({ text: (e as Error).message }); } }}>Save</button>
+        <button className="btn btn-primary" disabled={busy} onClick={async () => { if (busy) return; setBusy(true); try { await api(`streams/posts/${post.id}`, { method: "PATCH", body: { text, mentions } }); onSaved(); } catch (e) { toast({ text: (e as Error).message }); } finally { setBusy(false); } }}>{busy ? "Saving…" : "Save"}</button>
       </div>
     </Modal>
   );
@@ -418,20 +432,24 @@ export function ShareToStreams({ mailboxId, messageId, subject, onClose }: { mai
   const [groups, setGroups] = useState<Group[]>([]);
   const [groupId, setGroupId] = useState("");
   const [text, setText] = useState("");
-  useEffect(() => { api<Group[]>("streams/groups").then((g) => { setGroups(g); setGroupId(g[0]?.id ?? ""); }); }, []);
+  const [busy, setBusy] = useState(false);
+  useEffect(() => { api<Group[]>("streams/groups").then((g) => { setGroups(g); setGroupId(g[0]?.id ?? ""); }, (e: Error) => toast({ text: e.message })); }, [toast]);
   return (
     <Modal title="Share to Streams" onClose={onClose}>
       {groups.length === 0 ? <div className="muted">You are not in any Streams group yet. Create one in Streams first.</div> : (
         <form style={{ display: "grid", gap: 10 }} onSubmit={async (e) => {
           e.preventDefault();
+          if (busy) return;
+          setBusy(true);
           try { await api("streams/posts", { body: { groupId, text, mentions: [], share: { mailboxId, messageId } } }); toast({ text: "Shared to Streams" }); onClose(); }
           catch (err) { toast({ text: (err as Error).message }); }
+          finally { setBusy(false); }
         }}>
           <div className="banner"><Mail size={16} strokeWidth={1.6} />{subject || "(no subject)"}</div>
           <select className="input" value={groupId} onChange={(e) => setGroupId(e.target.value)}>{groups.map((g) => <option key={g.id} value={g.id}>{g.name}</option>)}</select>
           <textarea className="input" rows={3} placeholder="Add a note for the group (optional)" value={text} onChange={(e) => setText(e.target.value)} />
           <div className="muted" style={{ fontSize: 11 }}>Group members will see a copy of this email. Remote images stay blocked.</div>
-          <div className="row" style={{ justifyContent: "flex-end" }}><button type="button" className="btn" onClick={onClose}>Cancel</button><button className="btn btn-primary">Share</button></div>
+          <div className="row" style={{ justifyContent: "flex-end" }}><button type="button" className="btn" onClick={onClose}>Cancel</button><button className="btn btn-primary" disabled={busy}>{busy ? "Sharing…" : "Share"}</button></div>
         </form>
       )}
     </Modal>

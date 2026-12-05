@@ -5,6 +5,7 @@ import { api } from "../api";
 import { useToast, LoadingMail } from "./ui";
 import { formatSize } from "./types";
 import { fmt as fmtDate } from "../time";
+import { askConfirm } from "../apps/dialogs";
 
 type Row = { id: string; filename: string; sizeBytes: number; receivedBytes: number; status: "uploading" | "ready" | "revoked" | "expired" | "used_up"; expiresAt: string; maxDownloads: number | null; downloadCount: number; lastDownloadAt: string | null; scanStatus: string; createdAt: string };
 const STATUS: Record<Row["status"], string> = { uploading: "Uploading", ready: "Active", revoked: "Revoked", expired: "Expired", used_up: "Download limit reached" };
@@ -15,7 +16,7 @@ export function LargeFiles({ mailboxId }: { mailboxId: string }) {
   const load = useCallback(() => api<Row[]>(`mailboxes/${mailboxId}/large-files`).then(setRows, (e: Error) => { toast({ text: e.message }); setRows([]); }), [mailboxId, toast]);
   useEffect(() => { void load(); }, [load]);
   const revoke = async (r: Row) => {
-    if (!confirm(`Revoke the link to “${r.filename}”? People who haven't downloaded it yet won't be able to.`)) return;
+    if (!await askConfirm(`Revoke the link to “${r.filename}”? People who haven't downloaded it yet won't be able to.`)) return;
     try { await api(`mailboxes/${mailboxId}/large-files/${r.id}`, { method: "DELETE" }); toast({ text: "Link revoked and file deleted" }); void load(); } catch (e) { toast({ text: (e as Error).message }); }
   };
   return (

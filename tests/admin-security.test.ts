@@ -1,4 +1,6 @@
 import "./helpers";
+// These tests send X-Forwarded-For as a proxy would; trust one proxy hop (the default, 0, ignores the header).
+process.env.TRUST_PROXY = "1";
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { NextRequest } from "next/server";
 import { eq } from "drizzle-orm";

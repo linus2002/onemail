@@ -15,6 +15,7 @@ import { sanitizeEmailHtml, htmlToText } from "../mail/sanitize";
 import { expand, parseRRule } from "./recurrence";
 import { parseCsv, parseIcs, parseVcf, toCsv, toIcs, toVcf, type CardContact, parseLdif } from "./formats";
 import type { RouteRegistrar } from "../api/router";
+import { readFormLimited } from "../api/http";
 import { scheduleTaskReminder, scheduleNoteReminder } from "./task-service";
 import { createEvent, deleteEvent, getInvitation, rsvp, updateEvent, detachOccurrence, proposeTime, acceptProposal, declineProposal } from "./calendar-service";
 import { messageToNote, messageToTask } from "./mail-to-app";
@@ -372,7 +373,8 @@ export function registerAppRoutes(route: RouteRegistrar) {
   for (const k of ["notes", "tasks", "streams/posts"] as const) {
     route("GET", `${k}/:id/files`, ({ user, params }) => listFiles(user.userId, fileKind(k), uuid.parse(params.id)));
     route("POST", `${k}/:id/files`, async ({ user, params, req }) => {
-      const file = (await req.formData()).get("file");
+      // Room for the multipart framing around the file itself.
+      const file = (await readFormLimited(req, MAX_APP_FILE_BYTES + 64 * 1024, `Files are limited to ${MAX_APP_FILE_BYTES / 1024 / 1024} MB`)).get("file");
       if (!(file instanceof File)) throw new AppError("invalid_input", "No file uploaded");
       if (file.size > MAX_APP_FILE_BYTES) throw new AppError("quota_exceeded", `Files are limited to ${MAX_APP_FILE_BYTES / 1024 / 1024} MB`);
       return addFile(user, fileKind(k), uuid.parse(params.id), { name: file.name, type: file.type, data: Buffer.from(await file.arrayBuffer()) });
@@ -453,7 +455,7 @@ export function registerAppRoutes(route: RouteRegistrar) {
     return { ok: true };
   });
   route("PUT", "contacts/:id/photo", async ({ user, params, req }) => {
-    const file = (await req.formData()).get("file");
+    const file = (await readFormLimited(req, 600 * 1024, "A contact photo can be at most 512 KB")).get("file");
     if (!(file instanceof File)) throw new AppError("invalid_input", "No file uploaded");
     const buf = Buffer.from(await file.arrayBuffer());
     if (buf.length > 512 * 1024) throw new AppError("invalid_input", "A contact photo can be at most 512 KB");
