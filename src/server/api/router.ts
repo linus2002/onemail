@@ -13,6 +13,7 @@ import * as push from "../platform/web-push";
 import { createApiToken, listApiTokens, revokeApiToken, tokenUser } from "./tokens";
 import * as webhooks from "../platform/webhooks";
 import * as smime from "../mail/smime";
+import * as merge from "../mail/mail-merge";
 import { AppError, notFound } from "../platform/errors";
 import { blobStore } from "../platform/storage";
 import * as auth from "../auth/service";
@@ -370,6 +371,12 @@ route("POST", "mailboxes/:mb/messages/:id/handled", async (c) => {
   const { handled } = z.object({ handled: z.boolean() }).parse(c.body);
   return assignment.setHandled(await mb(c, "write"), c.user.userId, uuid.parse(c.params.id), handled);
 });
+// ---------------------------------------------------------------- mail merge (mail/mail-merge.ts)
+route("POST", "mailboxes/:mb/merges/preview", async (c) => { await mb(c, "send"); return merge.previewMerge(c.body); });
+route("POST", "mailboxes/:mb/merges", async (c) => merge.startMerge(await mb(c, "send"), c.user.userId, c.body));
+route("GET", "mailboxes/:mb/merges", async (c) => merge.listMerges(await mb(c, "read")));
+route("GET", "mailboxes/:mb/merges/:id", async (c) => merge.mergeReport(await mb(c, "read"), uuid.parse(c.params.id)));
+route("POST", "mailboxes/:mb/merges/:id/cancel", async (c) => merge.cancelMerge(await mb(c, "send"), uuid.parse(c.params.id)));
 route("GET", "mailboxes/:mb/messages/:id/notes", async (c) => assignment.listNotes(await mb(c, "read"), uuid.parse(c.params.id)));
 route("POST", "mailboxes/:mb/messages/:id/notes", async (c) => assignment.addNote(await mb(c, "read"), c.user.userId, uuid.parse(c.params.id), z.object({ body: z.string().max(10_000) }).parse(c.body).body));
 route("DELETE", "mailboxes/:mb/notes/:id", async (c) => { await assignment.deleteNote(await mb(c, "read"), c.user.userId, uuid.parse(c.params.id)); return { ok: true }; });

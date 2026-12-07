@@ -7,6 +7,7 @@ import {
 
 const I = { size: 18, strokeWidth: 1.6 } as const;
 import { api, ApiError, registerUnsavedWork } from "../api";
+import { MailMergeDialog } from "./MailMerge";
 import { askConfirm, askPrompt } from "../apps/dialogs";
 import { formatSize, type Folder, type Preferences } from "./types";
 import { useToast } from "./ui";
@@ -112,6 +113,7 @@ export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTit
   const [plainBody, setPlainBody] = useState("");
   const [priority, setPriority] = useState<"high" | "normal" | "low">("normal");
   const [receipt, setReceipt] = useState(false);
+  const [mergeOpen, setMergeOpen] = useState(false);
   /** S/MIME (Settings → S/MIME): offered when the From address has a certificate. */
   const [smime, setSmime] = useState({ sign: false, encrypt: false });
   const [smimeAddresses, setSmimeAddresses] = useState<string[]>([]);
@@ -505,6 +507,13 @@ Download link, available until ${until}.
     onClose();
   }
 
+  /** A mail merge took over this message: the draft goes away quietly. */
+  async function closeAfterMerge() {
+    if (draftId) await api(`mailboxes/${mailboxId}/drafts/${draftId}`, { method: "DELETE" }).catch(() => undefined);
+    dirty.current = false;
+    onClose();
+  }
+
   async function discard() {
     if ((draftId || unsaved.current()) && !(await askConfirm("Discard this message? The draft will be deleted.", { title: "Discard draft", ok: "Discard", danger: true }))) return;
     if (draftId) {
@@ -689,6 +698,9 @@ Download link, available until ${until}.
         </>}
         <button className="btn" onClick={() => void togglePlain()}>{plain ? "Rich text" : "Plain text"}</button>
         <button className="btn" onClick={() => void saveDraft(true)} title="Save draft (Ctrl+S)">Save</button>
+        <button className="btn" title="Send this message to everyone in a spreadsheet, personalized" onClick={() => setMergeOpen(true)}>Mail merge…</button>
+        {mergeOpen && <MailMergeDialog mailboxId={mailboxId} from={from} subject={subject} html={body()} attachmentIds={uploads.filter((u) => u.id && !u.linkId).map((u) => u.id!)}
+          onClose={() => setMergeOpen(false)} onStarted={() => { setMergeOpen(false); void closeAfterMerge(); }} />}
         <button className="btn" onClick={() => void api(`mailboxes/${mailboxId}/drafts`, { body: { ...payload(), draftId: undefined, saveAsTemplate: true } }).then(() => toast({ text: "Saved to Templates" }), (e: Error) => toast({ text: `Couldn't save the template: ${e.message}`, kind: "error" }))}>Save as template</button>
         <span className="muted" style={{ marginLeft: "auto" }}>{status}</span>
         {canPopOut && <button className="btn btn-ghost" onClick={() => void popOut()} title="Continue in a separate window">Pop out</button>}

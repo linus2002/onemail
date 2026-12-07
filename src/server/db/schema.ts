@@ -1232,6 +1232,35 @@ export const webhookDeliveries = pgTable("webhook_deliveries", {
   deliveredAt: ts("delivered_at"),
 }, (t) => [index("webhook_deliveries_hook_idx").on(t.webhookId, t.createdAt)]);
 
+/** Mail merge (mail/mail-merge.ts): one message, personalized for each row of a spreadsheet. */
+export const mailMerges = pgTable("mail_merges", {
+  id: id(),
+  mailboxId: uuid("mailbox_id").notNull().references(() => mailboxes.id, { onDelete: "cascade" }),
+  userId: uuid("user_id").references(() => users.id, { onDelete: "set null" }),
+  name: text("name").notNull(),
+  fromAddress: citext("from_address").notNull(),
+  subject: text("subject").notNull(),
+  html: text("html").notNull(),
+  attachmentIds: jsonb("attachment_ids").$type<string[]>().notNull().default([]),
+  /** queued, sending, paused (sending limit reached; resumes by itself), done, cancelled */
+  status: text("status").notNull().default("queued"),
+  note: text("note"),
+  createdAt: createdAt(),
+  finishedAt: ts("finished_at"),
+}, (t) => [index("mail_merges_mailbox_idx").on(t.mailboxId, t.createdAt)]);
+
+export const mailMergeRecipients = pgTable("mail_merge_recipients", {
+  id: id(),
+  mergeId: uuid("merge_id").notNull().references(() => mailMerges.id, { onDelete: "cascade" }),
+  position: integer("position").notNull(),
+  email: citext("email").notNull(),
+  fields: jsonb("fields").$type<Record<string, string>>().notNull(),
+  /** The sent message (its deliveries say whether it arrived). */
+  messageId: uuid("message_id").references(() => messages.id, { onDelete: "set null" }),
+  error: text("error"),
+  sentAt: ts("sent_at"),
+}, (t) => [index("mail_merge_recipients_merge_idx").on(t.mergeId, t.position)]);
+
 /** Shared mailboxes: internal notes on a conversation, visible to the mailbox's members only (mail/assignment.ts). */
 export const messageNotes = pgTable("message_notes", {
   id: id(),
