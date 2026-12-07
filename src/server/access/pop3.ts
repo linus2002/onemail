@@ -7,6 +7,7 @@
  */
 import net from "node:net";
 import tls from "node:tls";
+import { limitConnections } from "./limits";
 import { and, eq, inArray } from "drizzle-orm";
 import { getDb, schema } from "../db";
 import { publish } from "../platform/realtime";
@@ -56,6 +57,8 @@ class PopSession {
         if (line.length > 512) { this.send("-ERR Line too long"); continue; }
         await this.handle(line).catch((e: unknown) => { console.error("[pop3]", e); this.send("-ERR Something went wrong"); });
       }
+      // A line that never ends: close rather than keep buffering it.
+      if (this.buf.length > 8192) { this.buf = ""; this.socket.end("-ERR Line too long\r\n"); this.socket.destroy(); }
     } finally { this.busy = false; }
   }
 
@@ -163,7 +166,7 @@ export function createPop3Server(opts: Pop3Options): net.Server {
   const handler = (socket: net.Socket) => new PopSession(socket, opts);
   if (opts.implicitTls) {
     if (!opts.tls) throw new Error("Implicit TLS needs a key and certificate");
-    return tls.createServer({ key: opts.tls.key, cert: opts.tls.cert }, handler);
+    return limitConnections(tls.createServer({ key: opts.tls.key, cert: opts.tls.cert }, handler));
   }
-  return net.createServer(handler);
+  return limitConnections(net.createServer(handler));
 }

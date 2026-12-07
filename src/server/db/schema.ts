@@ -75,6 +75,8 @@ export const users = pgTable("users", {
   emailVerifiedAt: ts("email_verified_at"),
   totpSecretEnc: text("totp_secret_enc"),
   totpEnabledAt: ts("totp_enabled_at"),
+  /** The last authenticator time step used to sign in: each code works once. */
+  totpLastStep: bigint("totp_last_step", { mode: "number" }),
   recoveryCodesHash: jsonb("recovery_codes_hash").$type<string[]>(),
   passwordChangedAt: ts("password_changed_at"),
   /** Hashes of recent previous passwords (newest first) for the "prevent reuse" security policy. */

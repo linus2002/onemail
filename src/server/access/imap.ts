@@ -11,6 +11,7 @@
  */
 import net from "node:net";
 import tls from "node:tls";
+import { limitConnections } from "./limits";
 import { AppError } from "../platform/errors";
 import { subscribe, type StampedEvent } from "../platform/realtime";
 import { authenticateClient, ClientAuthError, type ClientUser } from "./auth";
@@ -201,7 +202,7 @@ class Session {
         // IDLE and AUTHENTICATE continuations are plain lines.
         if (this.idle || this.authWait) {
           const nl = this.buf.indexOf("\n");
-          if (nl < 0) break;
+          if (nl < 0) { if (this.buf.length > MAX_LINE) { this.write("* BYE Line too long\r\n"); this.socket.destroy(); this.close(); } break; }
           const line = this.buf.subarray(0, nl).toString("utf8").replace(/\r$/, "");
           this.buf = this.buf.subarray(nl + 1);
           if (this.idle) { if (line.toUpperCase() === "DONE") { const t = this.idle.tag; this.idle.stop(); this.idle = null; this.write(`${t} OK IDLE terminated\r\n`); } }
@@ -216,6 +217,8 @@ class Session {
           const tag = /^(\S+)/.exec(this.buf.subarray(0, Math.max(0, nl)).toString("latin1"))?.[1] ?? "*";
           this.buf = nl >= 0 ? this.buf.subarray(nl + 1) : Buffer.alloc(0);
           this.write(`${tag} BAD ${(e as Error).message}\r\n`);
+          // A refused literal's bytes may already be on their way: reading them as commands would be wrong (RFC 7888).
+          if (/Literal too large|Line too long/.test((e as Error).message)) { this.write("* BYE Closing the connection\r\n"); this.socket.destroy(); this.close(); break; }
           continue;
         }
         if (r instanceof NeedMore) {
@@ -764,7 +767,7 @@ export function createImapServer(opts: ImapOptions): net.Server {
   const handler = (socket: net.Socket) => { socket.setKeepAlive(true, 60_000); new Session(socket, opts); };
   if (opts.implicitTls) {
     if (!opts.tls) throw new Error("Implicit TLS needs a key and certificate");
-    return tls.createServer({ key: opts.tls.key, cert: opts.tls.cert }, handler);
+    return limitConnections(tls.createServer({ key: opts.tls.key, cert: opts.tls.cert }, handler));
   }
-  return net.createServer(handler);
+  return limitConnections(net.createServer(handler));
 }

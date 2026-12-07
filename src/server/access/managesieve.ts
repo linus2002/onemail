@@ -9,6 +9,7 @@ import tls from "node:tls";
 import { authenticateClient, type ClientUser } from "./auth";
 import { compileSieve, deleteScript, getScript, listScripts, MAX_SCRIPT_BYTES, putScript, renameScript, setActive, SIEVE_EXTENSIONS, SieveError } from "../mail/sieve";
 import { AppError } from "../platform/errors";
+import { limitConnections, MAX_COMMAND_LINE } from "./limits";
 
 export interface ManageSieveOptions { tls?: { key: Buffer; cert: Buffer }; implicitTls?: boolean; allowPlaintext?: boolean; hostname?: string }
 
@@ -16,6 +17,7 @@ const quote = (s: string) => `"${s.replace(/[\\"]/g, "\\$&")}"`;
 const literal = (s: string) => `{${Buffer.byteLength(s)}}\r\n${s}`;
 
 type Token = string;
+const CRLF = "\r\n";
 
 class SieveSession {
   private buf = Buffer.alloc(0);
@@ -47,8 +49,18 @@ class SieveSession {
     this.send(`"VERSION" "1.0"`);
   }
 
-  /** One complete command (tokens), or null when more input is needed. Literals {n} / {n+} are binary-safe. */
+  /**
+   * One complete command (tokens), or null when more input is needed. Throws when the command can't be
+   * accepted (too long, literal too large): the connection is then closed, since what follows can't be trusted.
+   */
   private nextCommand(): Token[] | null {
+    const cmd = this.parseCommand();
+    // Before sign-in only short commands; after it, a script plus room for its command.
+    if (!cmd && this.buf.length > (this.user ? MAX_SCRIPT_BYTES + MAX_COMMAND_LINE : MAX_COMMAND_LINE)) throw new Error("Line too long");
+    return cmd;
+  }
+
+  private parseCommand(): Token[] | null {
     const b = this.buf;
     const out: Token[] = [];
     let i = 0;
@@ -67,7 +79,7 @@ class SieveSession {
         const close = b.indexOf(0x7d, i);
         if (close < 0) return null;
         const n = parseInt(b.subarray(i + 1, close).toString().replace("+", ""), 10);
-        if (!Number.isFinite(n) || n > MAX_SCRIPT_BYTES + 1024) { this.buf = Buffer.alloc(0); throw new AppError("invalid_input", "Script too large"); }
+        if (!Number.isFinite(n) || n > (this.user ? MAX_SCRIPT_BYTES + 1024 : 8192)) throw new Error("Script too large");
         let start = close + 1;
         if (b[start] === 0x0d) start++;
         if (b[start] === 0x0a) start++; else if (start >= b.length) return null;
@@ -87,7 +99,11 @@ class SieveSession {
     try {
       for (;;) {
         let cmd: Token[] | null;
-        try { cmd = this.nextCommand(); } catch (e) { this.send(`NO ${quote((e as Error).message)}`); continue; }
+        try { cmd = this.nextCommand(); } catch (e) {
+          this.buf = Buffer.alloc(0);
+          this.socket.end(`BYE ${quote((e as Error).message)}${CRLF}`);
+          break;
+        }
         if (!cmd) break;
         if (this.authPending) { this.authPending = false; await this.finishAuth(cmd[0] ?? ""); continue; }
         if (!cmd.length) continue;
@@ -180,7 +196,7 @@ export function createManageSieveServer(opts: ManageSieveOptions): net.Server {
   const handler = (socket: net.Socket) => new SieveSession(socket, opts);
   if (opts.implicitTls) {
     if (!opts.tls) throw new Error("Implicit TLS needs a key and certificate");
-    return tls.createServer({ key: opts.tls.key, cert: opts.tls.cert }, handler);
+    return limitConnections(tls.createServer({ key: opts.tls.key, cert: opts.tls.cert }, handler));
   }
-  return net.createServer(handler);
+  return limitConnections(net.createServer(handler));
 }

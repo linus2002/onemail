@@ -24,7 +24,7 @@ import { getDb, schema, type Tx } from "../db";
 import { env } from "../env";
 import { AppError, notFound } from "../platform/errors";
 import { audit } from "../platform/audit";
-import { decryptSecret, hashToken, keyedHash, verifyPassword, verifyTotp } from "../security/crypto";
+import { decryptSecret, hashToken, keyedHash, matchTotpStep, verifyPassword, verifyTotp } from "../security/crypto";
 import { checkDirectoryPassword } from "../directory/sync";
 import { enforceSessionCap, membershipOf, mfaRequired, securityForOrg } from "./security-policy";
 import type { AdminCtx } from "../admin/admin";
@@ -264,8 +264,22 @@ async function pendingSession(token: string) {
   return s;
 }
 
+/**
+ * Wrong second factors across every sign-in of one person. The per-sign-in limit alone could be reset by
+ * signing in again with a known password; this one can't: after 10 in 15 minutes the account waits.
+ */
+export const MAX_MFA_FAILURES_PER_USER = 10;
+async function assertMfaNotLocked(userId: string) {
+  // Wrong answers in the last 15 minutes since the person last completed the second step.
+  const [row] = await getDb().select({ n: count() }).from(schema.loginEvents).where(and(eq(schema.loginEvents.userId, userId), eq(schema.loginEvents.success, false),
+    sql`${schema.loginEvents.reason} in ('bad_totp', 'bad_recovery_code', 'bad_passkey', 'totp_reused')`, sql`${schema.loginEvents.createdAt} > now() - interval '15 minutes'`,
+    sql`${schema.loginEvents.createdAt} > coalesce((select max(created_at) from login_events where user_id = ${userId} and success and reason like 'mfa\_%'), '-infinity')`));
+  if ((row?.n ?? 0) >= MAX_MFA_FAILURES_PER_USER) throw new AppError("rate_limited", "Too many incorrect verification attempts. Wait 15 minutes and try again.");
+}
+
 /** Uses up one of the 5 attempts before checking anything; at the limit the sign-in is cancelled. */
-async function reserveAttempt(sessionId: string) {
+async function reserveAttempt(sessionId: string, userId: string) {
+  await assertMfaNotLocked(userId);
   const rows = await getDb().update(schema.sessions).set({ mfaFailures: sql`${schema.sessions.mfaFailures} + 1` })
     .where(and(eq(schema.sessions.id, sessionId), eq(schema.sessions.mfaPending, true), isNull(schema.sessions.revokedAt), sql`${schema.sessions.mfaFailures} < ${MAX_MFA_ATTEMPTS}`))
     .returning({ n: schema.sessions.mfaFailures });
@@ -296,16 +310,21 @@ async function succeeded(s: Pending, email: string, method: "totp" | "passkey" |
 
 export async function completeWithCode(token: string, code: string) {
   const s = await pendingSession(token);
-  const used = await reserveAttempt(s.id);
+  const used = await reserveAttempt(s.id, s.userId);
   const user = await loadUser(s.userId);
   if (!user.totpEnabledAt || !user.totpSecretEnc) return failed(s, used, user.email, "bad_totp", "Use another way to verify");
-  if (!verifyTotp(decryptSecret(user.totpSecretEnc), code.trim())) return failed(s, used, user.email, "bad_totp", "Invalid verification code");
+  const step = matchTotpStep(decryptSecret(user.totpSecretEnc), code.trim());
+  if (step === null) return failed(s, used, user.email, "bad_totp", "Invalid verification code");
+  // Each code works once: a code someone saw over your shoulder is already spent.
+  const fresh = await getDb().update(schema.users).set({ totpLastStep: step })
+    .where(and(eq(schema.users.id, user.id), sql`(${schema.users.totpLastStep} is null or ${schema.users.totpLastStep} < ${step})`)).returning({ id: schema.users.id });
+  if (!fresh.length) return failed(s, used, user.email, "totp_reused", "That code was already used. Wait for the next one");
   await succeeded(s, user.email, "totp");
 }
 
 export async function completeWithRecoveryCode(token: string, code: string) {
   const s = await pendingSession(token);
-  const used = await reserveAttempt(s.id);
+  const used = await reserveAttempt(s.id, s.userId);
   const user = await loadUser(s.userId);
   const normalized = normalizeRecoveryCode(code);
   if (!normalized) return failed(s, used, user.email, "bad_recovery_code", "That isn't a recovery code");
@@ -341,7 +360,7 @@ export async function passkeySignInOptions(token: string) {
 
 export async function completeWithPasskey(token: string, response: AuthenticationResponseJSON) {
   const s = await pendingSession(token);
-  const used = await reserveAttempt(s.id);
+  const used = await reserveAttempt(s.id, s.userId);
   const user = await loadUser(s.userId);
   const challenge = await takeChallenge(s.id, "authenticate");
   if (!challenge) return failed(s, used, user.email, "bad_passkey", "That took too long. Try again");

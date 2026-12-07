@@ -177,7 +177,7 @@ async function ownAddresses(userId: string): Promise<Set<string>> {
   const out = new Set<string>();
   for (const { mb } of own) for (const a of await mailboxAddressSet(mb)) out.add(a.toLowerCase());
   const sendAs = await db.select({ address: schema.sendAsAddresses.address }).from(schema.sendAsAddresses)
-    .innerJoin(schema.mailboxAccess, and(eq(schema.mailboxAccess.mailboxId, schema.sendAsAddresses.mailboxId), eq(schema.mailboxAccess.userId, userId)))
+    .innerJoin(schema.mailboxAccess, and(eq(schema.mailboxAccess.mailboxId, schema.sendAsAddresses.mailboxId), eq(schema.mailboxAccess.userId, userId), eq(schema.mailboxAccess.permission, "owner")))
     .where(sql`${schema.sendAsAddresses.verifiedAt} is not null`).catch(() => []);
   for (const s of sendAs) out.add(s.address.toLowerCase());
   return out;
@@ -190,7 +190,9 @@ export async function importCertificate(userId: string, file: Buffer, password: 
   const s = certSummary(p12.cert);
   if (!s.emails.length) throw new AppError("invalid_input", "This certificate isn't for an email address, so it can't be used for S/MIME");
   const mine = await ownAddresses(userId);
-  if (!s.emails.some((e) => mine.has(e))) throw new AppError("invalid_input", `This certificate is for ${s.emails.join(", ")}, which isn't one of your addresses`);
+  // Every address on it must be the person's own: otherwise mail encrypted for a colleague would be sent to this key.
+  const foreign = s.emails.filter((e) => !mine.has(e));
+  if (foreign.length) throw new AppError("invalid_input", `This certificate is also for ${foreign.join(", ")}, which ${foreign.length === 1 ? "isn't one of your addresses" : "aren't your addresses"}`);
   if (s.notAfter < new Date()) throw new AppError("invalid_input", `This certificate expired on ${s.notAfter.toISOString().slice(0, 10)}`);
   if (!usableFor(p12.cert, "sign")) throw new AppError("invalid_input", "This certificate isn't allowed for email protection");
   const db = getDb();
@@ -248,7 +250,7 @@ export async function recipientCertificate(orgId: string, address: string): Prom
     .where(and(eq(schema.orgMembers.orgId, orgId), gt(schema.smimeCertificates.notAfter, new Date()), sql`${schema.smimeCertificates.emails} ? ${a}`))
     .orderBy(desc(schema.smimeCertificates.notAfter)).limit(1);
   const pem = own[0]?.certPem ?? (await db.select({ certPem: schema.smimePublicCerts.certPem }).from(schema.smimePublicCerts)
-    .where(and(eq(schema.smimePublicCerts.orgId, orgId), eq(schema.smimePublicCerts.email, a), gt(schema.smimePublicCerts.notAfter, new Date())))
+    .where(and(eq(schema.smimePublicCerts.orgId, orgId), eq(schema.smimePublicCerts.email, a), eq(schema.smimePublicCerts.trusted, true), gt(schema.smimePublicCerts.notAfter, new Date())))
     .orderBy(desc(schema.smimePublicCerts.notAfter)).limit(1))[0]?.certPem;
   if (!pem) return null;
   const c = new X509Certificate(pem);
@@ -424,7 +426,9 @@ export async function unwrapIncoming(raw: Buffer, opts: { userIds: string[]; org
 
 async function signedStatus(v: ReturnType<typeof verifySignedData>, ctx: { orgIds: string[]; from: string | null }): Promise<NonNullable<SmimeStatus["signed"]>> {
   const signer = v.signer ? certSummary(v.signer) : null;
-  const at = v.signingTime && v.signingTime < new Date() ? v.signingTime : new Date();
+  // Checked as of now (when the mail arrives): the signing time is chosen by the signer, so a backdated
+  // signature can't make an expired or replaced certificate look valid.
+  const at = new Date();
   const fromMatches = Boolean(signer && ctx.from && signer.emails.includes(ctx.from.toLowerCase()));
   const chain = v.valid && v.signer ? trustedChain(v.signer, v.certificates, at, await orgAnchors(ctx.orgIds)) : null;
   // Revocation is checked only for certificates from a trusted authority (its CRL address can then be trusted too).
@@ -432,8 +436,9 @@ async function signedStatus(v: ReturnType<typeof verifySignedData>, ctx: { orgId
   const trusted = Boolean(chain) && revocation !== "revoked";
   let reason = v.reason;
   if (revocation === "revoked") reason = "The signer's certificate was revoked by its authority";
-  // Remember the sender's certificate, so replies can be encrypted to them.
-  if (v.valid && v.signer && fromMatches && revocation !== "revoked" && usableFor(v.signer, "encrypt") && new Date(v.signer.validTo) > new Date()) {
+  // Remember the sender's certificate, so replies can be encrypted to them. Only one from a trusted
+  // authority: anyone can sign a forged From with a self-made certificate and catch mail meant for that person.
+  if (v.valid && v.signer && fromMatches && trusted && usableFor(v.signer, "encrypt") && new Date(v.signer.validTo) > new Date()) {
     const s = certSummary(v.signer);
     for (const orgId of ctx.orgIds) {
       await getDb().insert(schema.smimePublicCerts).values({ orgId, email: ctx.from!.toLowerCase(), name: s.name, issuer: s.issuer, fingerprint: s.fingerprint, notAfter: s.notAfter, certPem: pemOf(v.signer), trusted })

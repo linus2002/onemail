@@ -51,7 +51,8 @@ beforeAll(async () => {
 
 beforeEach(async () => {
   await updateSecurity(ctx, {}, client.ip);
-  await getPool().query("update users set totp_enabled_at = null, totp_secret_enc = null, recovery_codes_hash = null");
+  await getPool().query("update users set totp_enabled_at = null, totp_secret_enc = null, recovery_codes_hash = null, totp_last_step = null");
+  await getPool().query("delete from login_events where not success"); // each test starts below the per-person two-factor limit
   await getPool().query("delete from webauthn_credentials");
   await getPool().query("update sessions set revoked_at = now() where revoked_at is null");
 });
@@ -238,7 +239,7 @@ describe("devices and sessions", () => {
     const first = await signedInAfterMfa("ben@vault.test", secret);
     const p = await pending("ben@vault.test"); // password only: the first device stays signed in
     expect(await resolveSession(first.token)).not.toBeNull();
-    await completeMfa(p.token, totp(secret));
+    await completeMfa(p.token, totp(secret, Date.now() + 30_000)); // the next code: each one works once
     expect(await resolveSession(first.token)).toBeNull();
     expect(await resolveSession(p.token)).not.toBeNull();
   });

@@ -53,11 +53,15 @@ export function unzip(buf: Buffer, maxBytes = MAX_REPORT_BYTES): { name: string;
     p += 46 + nameLen + extraLen + commentLen;
     if (buf.readUInt32LE(local) !== 0x04034b50) throw new Error("corrupt zip entry");
     if (name.endsWith("/")) continue;
-    if (rawSize > maxBytes || (total += rawSize) > maxBytes) throw new Error("report too large");
+    // The sizes in the directory are the sender's claim: the budget counts what actually comes out.
+    if (rawSize > maxBytes - total) throw new Error("report too large");
     const start = local + 30 + buf.readUInt16LE(local + 26) + buf.readUInt16LE(local + 28);
     const body = buf.subarray(start, start + size);
-    const data = method === 0 ? Buffer.from(body) : method === 8 ? inflateRawSync(body, { maxOutputLength: maxBytes }) : null;
-    if (data) out.push({ name, data });
+    const data = method === 0 ? Buffer.from(body) : method === 8 ? inflateRawSync(body, { maxOutputLength: maxBytes - total }) : null;
+    if (!data) continue;
+    total += data.length;
+    if (total > maxBytes) throw new Error("report too large");
+    out.push({ name, data });
   }
   return out;
 }
@@ -68,12 +72,14 @@ const isZip = (b: Buffer) => b.length > 4 && b.readUInt32LE(0) === 0x04034b50;
 /** The report documents in a message: its attachments, uncompressed (zip archives expanded). */
 function documents(parsed: ParsedMail): Buffer[] {
   const out: Buffer[] = [];
+  // One budget for the whole message: ten attachments can't each expand to the limit.
+  let left = MAX_REPORT_BYTES;
   for (const a of parsed.attachments.slice(0, 10)) {
+    if (left <= 0) break;
     try {
       const b = a.content;
-      if (isZip(b)) out.push(...unzip(b).map((f) => f.data));
-      else if (isGzip(b)) out.push(gunzipSync(b, { maxOutputLength: MAX_REPORT_BYTES }));
-      else if (b.length <= MAX_REPORT_BYTES) out.push(b);
+      const got = isZip(b) ? unzip(b, left).map((f) => f.data) : isGzip(b) ? [gunzipSync(b, { maxOutputLength: left })] : b.length <= left ? [b] : [];
+      for (const d of got) { left -= d.length; out.push(d); }
     } catch (e) {
       console.warn(`[reports] couldn't unpack ${a.filename ?? "an attachment"}: ${(e as Error).message}`);
     }

@@ -104,3 +104,13 @@ describe("sending and receiving", () => {
     expect((await inbox(bobMbId, "Encrypted (OAEP)"))!.smime?.status).toMatchObject({ encrypted: { decrypted: false, reason: "The message wasn't encrypted for any of your certificates" } });
   });
 });
+
+describe("each recipient's copy is opened with that recipient's keys only", () => {
+  it("adding yourself to the envelope of mail encrypted for someone else gets you nothing", async () => {
+    // Encrypted for Alice alone; Bob puts himself next to her in the envelope.
+    const raw = Buffer.from(fixture("to-alice-oaep.mime").toString("latin1").replace(/^Subject: .*$/m, "Subject: Resent secret"), "latin1");
+    await ingestRaw(raw, { mailFrom: "bob@smime.test", rcptTo: ["alice@smime.test", "bob@smime.test"], remoteIp: "198.51.100.20" }, { authenticator: async () => ({ spf: "pass", dkim: "pass", dmarc: "pass" }) });
+    expect((await inbox(aliceMb.mailboxId, "Resent secret"))!.smime?.status?.encrypted).toEqual({ decrypted: true });
+    expect((await inbox(bobMbId, "Resent secret"))!.smime?.status?.encrypted).toMatchObject({ decrypted: false });
+  });
+});

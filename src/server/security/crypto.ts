@@ -152,14 +152,19 @@ export function totp(secretB32: string, at = Date.now(), step = 30): string {
 
 /** Accepts the current code and ±1 time step for clock drift. */
 export function verifyTotp(secretB32: string, code: string, at = Date.now()): boolean {
-  if (!/^\d{6}$/.test(code)) return false;
+  return matchTotpStep(secretB32, code, at) !== null;
+}
+
+/** The time step a code belongs to (current ±1), or null: callers that remember it can refuse a code used before. */
+export function matchTotpStep(secretB32: string, code: string, at = Date.now()): number | null {
+  if (!/^\d{6}$/.test(code)) return null;
   const key = base32Decode(secretB32);
   const counter = Math.floor(at / 1000 / 30);
   for (const delta of [-1, 0, 1]) {
     const candidate = Buffer.from(hotp(key, counter + delta));
-    if (timingSafeEqual(candidate, Buffer.from(code))) return true;
+    if (timingSafeEqual(candidate, Buffer.from(code))) return counter + delta;
   }
-  return false;
+  return null;
 }
 
 export function totpUri(secretB32: string, account: string, issuer = "Relaymail"): string {

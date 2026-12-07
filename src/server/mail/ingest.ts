@@ -294,7 +294,10 @@ async function smimeRecipients(envelope: Envelope, opts: IngestOptions): Promise
   const rows = await getDb().select({ userId: schema.mailboxAccess.userId, orgId: schema.mailboxes.orgId }).from(schema.mailboxAccess)
     .innerJoin(schema.mailboxes, eq(schema.mailboxes.id, schema.mailboxAccess.mailboxId))
     .where(and(inArray(schema.mailboxAccess.mailboxId, [...mailboxIds]), eq(schema.mailboxAccess.permission, "owner")));
-  return { userIds: [...new Set(rows.map((r) => r.userId))], orgIds: [...new Set(rows.map((r) => r.orgId))] };
+  const userIds = [...new Set(rows.map((r) => r.userId))];
+  // Only one person's keys may open a message: with several owners (a group address) nobody's are used, so one
+  // recipient can never read what was encrypted for another.
+  return { userIds: userIds.length === 1 ? userIds : [], orgIds: [...new Set(rows.map((r) => r.orgId))] };
 }
 
 export async function ingestRaw(raw: Buffer, envelope: Envelope, opts: IngestOptions = {}): Promise<RecipientResult[]> {
@@ -302,6 +305,13 @@ export async function ingestRaw(raw: Buffer, envelope: Envelope, opts: IngestOpt
   // The original bytes are what is stored (raw blob) and what mail apps get.
   let smimeStatus: SmimeStatus | null = null;
   let parseRaw = raw;
+  // Each recipient's copy is decrypted with that recipient's keys alone: adding yourself to the envelope of
+  // mail encrypted for someone else must not hand you the plaintext.
+  if (looksLikeSmime(raw) && !opts.importMailboxId && envelope.rcptTo.length > 1) {
+    const out: RecipientResult[] = [];
+    for (const rcpt of envelope.rcptTo) out.push(...await ingestRaw(raw, { ...envelope, rcptTo: [rcpt] }, opts));
+    return out;
+  }
   if (looksLikeSmime(raw)) {
     const r = await unwrapIncoming(raw, await smimeRecipients(envelope, opts)).catch((e: unknown) => { console.error("[smime] unwrapping failed", e); return null; });
     if (r) { parseRaw = r.parseRaw; smimeStatus = r.status; }

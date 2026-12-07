@@ -4,7 +4,7 @@
  * delayed job), MIME generation, and dispatch to local or remote delivery.
  */
 import { sendAsFor, verifiedSendAs } from "./send-as";
-import { and, eq, inArray, ne, sql } from "drizzle-orm";
+import { and, eq, inArray, ne, notInArray, sql } from "drizzle-orm";
 import MailComposer from "nodemailer/lib/mail-composer";
 import { z } from "zod";
 import { getDb, schema, type Tx } from "../db";
@@ -111,6 +111,9 @@ export async function saveDraft(ctx: MailboxContext, raw: ComposeInput): Promise
       const [row] = await tx.insert(m).values({ ...values, inReplyTo, references: refs, conversationId }).returning({ id: m.id });
       id = row!.id;
     }
+    // Attachments removed in the editor leave the draft (otherwise they would still be sent with it).
+    await tx.update(schema.attachments).set({ messageId: null })
+      .where(and(eq(schema.attachments.messageId, id), ...(input.attachmentIds.length ? [notInArray(schema.attachments.id, input.attachmentIds)] : [])));
     if (input.attachmentIds.length) {
       await tx.update(schema.attachments).set({ messageId: id })
         .where(and(eq(schema.attachments.mailboxId, ctx.mailboxId), inArray(schema.attachments.id, input.attachmentIds), sql`(${schema.attachments.messageId} is null or ${schema.attachments.messageId} = ${id})`));
