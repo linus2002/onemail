@@ -31,3 +31,8 @@
   - an MX TCP probe
 - **Backups:** Postgres PITR plus blob storage snapshots. Restore the DB and blobs to the same point in time; blobs are immutable and content-addressed, so a newer blob set is safe.
 - **Housekeeping:** the hourly `maintenance` job purges Trash older than 30 days, finished jobs older than 7 days, and expired sessions.
+
+## Backups
+- **Mailbox backups (built in).** The worker backs up every mailbox nightly into `BACKUP_DIR` (`src/server/admin/backups.ts`): message files are copied once, plus a snapshot per mailbox of its folders, flags, contacts and calendars. Everything is encrypted with a key derived from `APP_ENCRYPTION_KEY`, kept `BACKUP_KEEP_DAYS` (30). Admins restore missing mail, contacts and events, and bring back deleted people, in Admin console → Backups.
+- **Keep the key.** Store a copy of `APP_ENCRYPTION_KEY` apart from the server; without it the backups (and stored secrets) can't be read.
+- **Whole-server recovery.** Mailbox backups don't replace a database backup. Also run `pg_dump` (or your provider's PostgreSQL backups with point-in-time recovery) and copy `STORAGE_LOCAL_DIR`, ideally to another site. Restore order: database, then storage, then start the services.

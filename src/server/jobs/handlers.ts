@@ -52,6 +52,7 @@ import { purgeOldReports } from "../admin/mail-reports";
 import { pruneStsCache } from "../mail/mta-sts";
 import { pruneDavChanges } from "../dav/server";
 import { PUSH_QUEUE, pushJob } from "../platform/web-push";
+import { BACKUP_QUEUE, backupJob, RESTORE_QUEUE, restoreJob } from "../admin/backups";
 import { messageSummary, pruneDeliveries, queueWebhooks, WEBHOOK_QUEUE, webhookJob } from "../platform/webhooks";
 import { purgeExpiredTokens } from "../api/tokens";
 
@@ -352,6 +353,8 @@ const blobGc: JobHandler = async () => {
 export async function ensurePeriodicJobs() {
   await enqueue("maintenance", {}, { dedupeKey: "maintenance" });
   await enqueue(BLOB_GC_QUEUE, {}, { dedupeKey: BLOB_GC_QUEUE, runAt: new Date(Date.now() + 3600_000) });
+  // Nightly mailbox backups (admin/backups.ts), first one 10 minutes after the worker starts.
+  await enqueue(BACKUP_QUEUE, {}, { dedupeKey: BACKUP_QUEUE, runAt: new Date(Date.now() + 10 * 60_000) });
 }
 
 export const handlers: Record<string, JobHandler> = {
@@ -382,6 +385,8 @@ export const handlers: Record<string, JobHandler> = {
   [DIRECTORY_QUEUE]: directoryJob,
   [REDIRECT_QUEUE]: (p, ctx) => deliverRedirect({ mailboxId: str(p.mailboxId), messageId: str(p.messageId), to: Array.isArray(p.to) ? p.to.map(String) : [], tries: Number(p.tries ?? 0) }, ctx.attempt),
   [PUSH_QUEUE]: pushJob,
+  [BACKUP_QUEUE]: backupJob,
+  [RESTORE_QUEUE]: restoreJob,
   [WEBHOOK_QUEUE]: webhookJob,
   [ACCOUNT_EMAIL_QUEUE]: (p, ctx) => deliverAccountEmail({ from: str(p.from), to: str(p.to), orgId: str(p.orgId) || null, rawEnc: str(p.rawEnc) }, ctx.attempt),
 };

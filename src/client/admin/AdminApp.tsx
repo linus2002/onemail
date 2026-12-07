@@ -2,7 +2,7 @@
 import { Suspense, useCallback, useEffect, useState } from "react";
 import { useSearchParams } from "next/navigation";
 import { SideToggle } from "../SideDrawer";
-import { FolderSync, LogIn, LogOut, Download, Upload, Archive, ArrowLeft, Inbox, ArrowLeftRight, FileSearch, AtSign, BarChart3, Building2, FileLock2, LockKeyhole, ShieldAlert, Check, Copy, Globe, KeyRound, LayoutDashboard, MailPlus, RefreshCw, ScrollText, ShieldCheck, Trash2, UserPlus, Users, UsersRound, X } from "lucide-react";
+import { DatabaseBackup, FolderSync, LogIn, LogOut, Download, Upload, Archive, ArrowLeft, Inbox, ArrowLeftRight, FileSearch, AtSign, BarChart3, Building2, FileLock2, LockKeyhole, ShieldAlert, Check, Copy, Globe, KeyRound, LayoutDashboard, MailPlus, RefreshCw, ScrollText, ShieldCheck, Trash2, UserPlus, Users, UsersRound, X } from "lucide-react";
 import { AliasesModal, AliasesSection, GroupsSection } from "./GroupsAliases";
 import { MailPoliciesSection, SpamControlSection } from "./PoliciesSpam";
 import { SecuritySection } from "./Security";
@@ -10,6 +10,7 @@ import { Logo } from "../Logo";
 import { ReportsSection, RetentionSection, TrafficChart, type Counts } from "./ReportsRetention";
 import { EdiscoverySection, MigrationSection } from "./MigrationDiscovery";
 import { SharedMailboxesSection } from "./SharedMailboxes";
+import { BackupsSection } from "./Backups";
 import { api, ApiError } from "../api";
 import { Modal, ToastProvider, useMenu, useToast, LoadingMail } from "../mail/ui";
 import { formatSize } from "../mail/types";
@@ -22,7 +23,7 @@ import { askConfirm, askPrompt, errText, showAlert } from "../apps/dialogs";
 import { LoadError } from "./LoadError";
 import { clearAllHistory } from "../mail/search-history";
 
-type Section = "directory" | "sso" | "roles" | "dashboard" | "users" | "groups" | "shared" | "aliases" | "policies" | "spam" | "security" | "reports" | "retention" | "ediscovery" | "migration" | "domains" | "audit" | "org";
+type Section = "backups" | "directory" | "sso" | "roles" | "dashboard" | "users" | "groups" | "shared" | "aliases" | "policies" | "spam" | "security" | "reports" | "retention" | "ediscovery" | "migration" | "domains" | "audit" | "org";
 interface UserRow { id: string; email: string; displayName: string; role: "super_admin" | "admin" | "user"; customRoleId: string | null; customRoleName: string | null; status: "active" | "suspended" | "deleted"; mfa: boolean; lastLogin: string | null; usedBytes: number; quotaBytes: number; isSelf: boolean; mailboxId: string | null; aliases: string[]; recovery: boolean; forwarding: boolean; directory: boolean }
 interface Invite { id: string; address: string; displayName: string; role: string; notifyEmail: string | null; createdAt: string; expiresAt: string; expired: boolean }
 type RecordKey = "ownership" | "mx" | "spf" | "dkim" | "dkimNext" | "dmarc" | "tlsrpt" | "mtaSts" | "mtaStsHost" | "bimi";
@@ -69,7 +70,7 @@ const ACTION: Record<string, string> = {
   "admin.shared.member_remove": "Removed a shared mailbox member",
   "mail.forwarding_add": "Added a forwarding address", "mail.forwarding_confirm": "Forwarding address confirmed", "mail.forwarding_remove": "Removed a forwarding address",
   "user.mail_apps_update": "Changed mail app (IMAP/POP) settings", "user.app_password_create": "Created an app password", "user.app_password_revoke": "Revoked an app password",
-  "user.api_token_create": "Created an API token", "user.api_token_revoke": "Revoked an API token", "user.webhook_create": "Added a webhook", "user.webhook_delete": "Deleted a webhook", "user.smime_import": "Imported an S/MIME certificate", "user.smime_remove": "Removed an S/MIME certificate",
+  "user.api_token_create": "Created an API token", "user.api_token_revoke": "Revoked an API token", "user.webhook_create": "Added a webhook", "user.webhook_delete": "Deleted a webhook", "user.smime_import": "Imported an S/MIME certificate", "user.smime_remove": "Removed an S/MIME certificate", "admin.backup.snapshot": "Backed up a mailbox", "admin.backup.restore": "Restored from a backup", "admin.user.restore": "Restored a deleted user",
   "mail.send_as_add": "Added a Send mail as address", "mail.send_as_verify": "Verified a Send mail as address", "mail.send_as_update": "Changed a Send mail as address", "mail.send_as_remove": "Removed a Send mail as address",
   "mail.forwarding_on": "Turned on forwarding", "mail.forwarding_off": "Turned off forwarding", "mail.forwarding_update": "Changed forwarding settings",
   "admin.migration.create": "Created a migration", "admin.migration.update": "Changed migration settings", "admin.migration.delete": "Deleted a migration",
@@ -96,7 +97,7 @@ export default function AdminApp() {
   return <ToastProvider><Suspense fallback={<LoadingMail />}><Console /></Suspense></ToastProvider>;
 }
 
-const SECTIONS: Section[] = ["directory", "sso", "roles", "dashboard", "users", "groups", "shared", "aliases", "policies", "spam", "security", "reports", "retention", "ediscovery", "migration", "domains", "audit", "org"];
+const SECTIONS: Section[] = ["backups", "directory", "sso", "roles", "dashboard", "users", "groups", "shared", "aliases", "policies", "spam", "security", "reports", "retention", "ediscovery", "migration", "domains", "audit", "org"];
 
 function Console() {
   // The open section lives in the URL (?section=users), so a refresh keeps it and Back/Forward move between sections.
@@ -121,10 +122,10 @@ function Console() {
       window.location.href = r.redirect ?? (r.next ? "/mail" : "/login");
     } catch (e) { setSigningOut(false); toast({ text: `Couldn't sign out: ${errText(e)}` }); }
   };
-  const ALL: [Section, string, typeof Users][] = [["dashboard", "Dashboard", LayoutDashboard], ["users", "Users", Users], ["groups", "Groups", UsersRound], ["shared", "Shared mailboxes", Inbox], ["aliases", "Email aliases", AtSign], ["policies", "Mail policies", FileLock2], ["spam", "Spam control", ShieldAlert], ["security", "Security policies", LockKeyhole], ["reports", "Reports", BarChart3], ["retention", "Retention", Archive], ["ediscovery", "eDiscovery", FileSearch], ["migration", "Migration", ArrowLeftRight], ["domains", "Domains", Globe], ["audit", "Audit log", ScrollText], ["org", "Organization", Building2], ["directory", "Directory sync", FolderSync], ["sso", "Single sign-on", LogIn], ["roles", "Admin roles", KeyRound]];
+  const ALL: [Section, string, typeof Users][] = [["dashboard", "Dashboard", LayoutDashboard], ["users", "Users", Users], ["groups", "Groups", UsersRound], ["shared", "Shared mailboxes", Inbox], ["aliases", "Email aliases", AtSign], ["policies", "Mail policies", FileLock2], ["spam", "Spam control", ShieldAlert], ["security", "Security policies", LockKeyhole], ["reports", "Reports", BarChart3], ["retention", "Retention", Archive], ["ediscovery", "eDiscovery", FileSearch], ["migration", "Migration", ArrowLeftRight], ["backups", "Backups", DatabaseBackup], ["domains", "Domains", Globe], ["audit", "Audit log", ScrollText], ["org", "Organization", Building2], ["directory", "Directory sync", FolderSync], ["sso", "Single sign-on", LogIn], ["roles", "Admin roles", KeyRound]];
   // Each section needs a permission; the server checks the same table for every request.
   const NEED: Record<Section, string | null> = { dashboard: null, users: "users", groups: "groups", aliases: "groups", shared: "shared", policies: "policies", spam: "spam", security: "security",
-    reports: "reports", retention: "retention", ediscovery: "ediscovery", migration: "migration", domains: "domains", audit: "audit", org: "org", roles: "__full", directory: "directory", sso: "__full" };
+    reports: "reports", retention: "retention", ediscovery: "ediscovery", migration: "migration", backups: "backups", domains: "domains", audit: "audit", org: "org", roles: "__full", directory: "directory", sso: "__full" };
   const NAV = ALL.filter(([k]) => { const n = NEED[k]; return n === null || (n === "__full" ? accessNow().full : can(n)); });
   useEffect(() => { const l = ALL.find(([k]) => k === section)?.[1]; document.title = `${l ? `${l} · ` : ""}Admin console · Relaymail`; }, [section]); // eslint-disable-line react-hooks/exhaustive-deps
   return (
@@ -152,6 +153,7 @@ function Console() {
           {section === "retention" && <RetentionSection />}
           {section === "ediscovery" && <EdiscoverySection />}
           {section === "migration" && <MigrationSection />}
+          {section === "backups" && <BackupsSection />}
           {section === "domains" && <DomainsSection />}
           {section === "audit" && <AuditSection />}
           {section === "org" && <OrgSection onName={setOrgName} />}

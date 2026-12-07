@@ -1232,6 +1232,40 @@ export const webhookDeliveries = pgTable("webhook_deliveries", {
   deliveredAt: ts("delivered_at"),
 }, (t) => [index("webhook_deliveries_hook_idx").on(t.webhookId, t.createdAt)]);
 
+/**
+ * Mailbox backups (admin/backups.ts): one row per snapshot file in BACKUP_DIR. mailboxId has no
+ * foreign key on purpose: a snapshot outlives its mailbox.
+ */
+export const backupSnapshots = pgTable("backup_snapshots", {
+  id: id(),
+  orgId: uuid("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+  mailboxId: uuid("mailbox_id").notNull(),
+  address: citext("address").notNull(),
+  displayName: text("display_name").notNull(),
+  file: text("file").notNull(),
+  messageCount: integer("message_count").notNull(),
+  contactCount: integer("contact_count").notNull().default(0),
+  eventCount: integer("event_count").notNull().default(0),
+  sizeBytes: bigint("size_bytes", { mode: "number" }).notNull(),
+  createdAt: createdAt(),
+}, (t) => [index("backup_snapshots_mailbox_idx").on(t.orgId, t.mailboxId, t.createdAt)]);
+
+export const backupRestores = pgTable("backup_restores", {
+  id: id(),
+  orgId: uuid("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+  snapshotId: uuid("snapshot_id").notNull().references(() => backupSnapshots.id, { onDelete: "cascade" }),
+  mailboxId: uuid("mailbox_id").notNull().references(() => mailboxes.id, { onDelete: "cascade" }),
+  requestedBy: uuid("requested_by").references(() => users.id, { onDelete: "set null" }),
+  /** What to restore: mail (missing messages), contacts, calendar. */
+  parts: jsonb("parts").$type<{ mail: boolean; contacts: boolean; calendar: boolean }>().notNull(),
+  status: text("status").notNull().default("pending"),
+  restored: jsonb("restored").$type<{ messages: number; contacts: number; events: number; skipped: number }>().notNull().default({ messages: 0, contacts: 0, events: 0, skipped: 0 }),
+  folderName: text("folder_name"),
+  error: text("error"),
+  createdAt: createdAt(),
+  finishedAt: ts("finished_at"),
+}, (t) => [index("backup_restores_org_idx").on(t.orgId, t.createdAt)]);
+
 /** A person's S/MIME certificates with their private keys (mail/smime.ts), the key encrypted with APP_ENCRYPTION_KEY. */
 export const smimeCertificates = pgTable("smime_certificates", {
   id: id(),

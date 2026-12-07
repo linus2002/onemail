@@ -36,6 +36,7 @@ import { previewImport, runImport } from "./user-import";
 import { exportUsers } from "./user-export";
 import { cancelDkimRotation, dkimState, generateDkim, recordsFor, setMtaSts, verifyDomain } from "./domain-dns";
 import { reportSummary } from "./mail-reports";
+import * as backups from "./backups";
 import { registerDirectoryRoutes } from "../directory/routes";
 import { bimiLogoUrl } from "../mail/bimi";
 import { registerSsoRoutes } from "../sso/routes";
@@ -373,6 +374,15 @@ export function registerAdminRoutes(baseRoute: RouteRegistrar) {
   route("POST", "admin/domains/:id/verify", async ({ user, params }) => verifyDomain(await adminContext(user.userId), uuid.parse(params.id)));
   route("POST", "admin/domains/:id/dkim", async ({ user, params }) => generateDkim(await adminContext(user.userId), uuid.parse(params.id)));
   route("DELETE", "admin/domains/:id/dkim/next", async ({ user, params }) => { await cancelDkimRotation(await adminContext(user.userId), uuid.parse(params.id)); return { ok: true }; });
+  // ---------------- backups and restore (./backups.ts)
+  route("GET", "admin/backups", async ({ user }) => backups.backupOverview(await adminContext(user.userId)));
+  route("GET", "admin/backups/:mailboxId/snapshots", async ({ user, params }) => backups.listSnapshots(await adminContext(user.userId), uuid.parse(params.mailboxId)));
+  route("POST", "admin/backups/:mailboxId/now", async ({ user, params }) => backups.backupNow(await adminContext(user.userId), uuid.parse(params.mailboxId)));
+  route("POST", "admin/backups/restore", async ({ user, body }) => {
+    const v = z.object({ snapshotId: uuid, parts: z.object({ mail: z.boolean(), contacts: z.boolean(), calendar: z.boolean() }) }).parse(body);
+    return backups.startRestore(await adminContext(user.userId), v.snapshotId, v.parts);
+  });
+  route("POST", "admin/backups/deleted-users/:id/restore", async ({ user, params }) => backups.restoreDeletedUser(await adminContext(user.userId), uuid.parse(params.id)));
   route("PUT", "admin/domains/:id/mta-sts", async ({ user, params, body }) => setMtaSts(await adminContext(user.userId), uuid.parse(params.id), z.object({ mode: z.enum(["off", "testing", "enforce"]) }).parse(body).mode));
   /** DMARC aggregate and TLS reports received for the domain (admin/mail-reports.ts). */
   route("GET", "admin/domains/:id/reports", async ({ user, params, query }) => {

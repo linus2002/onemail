@@ -65,6 +65,25 @@ export function encryptSecret(plaintext: string): string {
 }
 
 /**
+ * Encrypts bytes (backups): AES-256-GCM with a key derived from APP_ENCRYPTION_KEY for `purpose`.
+ * Format: "RMB1" | iv (12) | tag (16) | ciphertext.
+ */
+export function sealBuffer(purpose: string, data: Buffer): Buffer {
+  const key = createHmac("sha256", masterKey()).update(`seal\0${purpose}`).digest();
+  const iv = randomBytes(12);
+  const cipher = createCipheriv("aes-256-gcm", key, iv);
+  const enc = Buffer.concat([cipher.update(data), cipher.final()]);
+  return Buffer.concat([Buffer.from("RMB1"), iv, cipher.getAuthTag(), enc]);
+}
+export function openBuffer(purpose: string, sealed: Buffer): Buffer {
+  if (sealed.subarray(0, 4).toString() !== "RMB1") throw new Error("Not a Relaymail sealed file");
+  const key = createHmac("sha256", masterKey()).update(`seal\0${purpose}`).digest();
+  const decipher = createDecipheriv("aes-256-gcm", key, sealed.subarray(4, 16));
+  decipher.setAuthTag(sealed.subarray(16, 32));
+  return Buffer.concat([decipher.update(sealed.subarray(32)), decipher.final()]);
+}
+
+/**
  * Keyed hash for short secrets (two-factor recovery codes): unlike a plain SHA-256, a copy of the
  * database alone is not enough to guess them offline. `purpose` keeps hashes for different uses apart.
  */

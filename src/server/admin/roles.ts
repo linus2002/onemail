@@ -38,6 +38,7 @@ export const PERMISSIONS = [
   { key: "audit", label: "Audit log", help: "The history of admin and security actions." },
   { key: "retention", label: "Retention & legal hold", help: "Rules that permanently delete old mail, minimum retention, legal holds.", sensitive: true },
   { key: "ediscovery", label: "eDiscovery", help: "Search, read and export anyone's mail. Only the super admin can grant this.", sensitive: true },
+  { key: "backups", label: "Backups & restore", help: "See mailbox backups, restore lost mail, contacts and calendars, bring back deleted people." },
   { key: "migration", label: "Migration", help: "Copy mail from other servers into people's mailboxes." },
   { key: "org", label: "Organization", help: "Organization name." },
   { key: "directory", label: "Directory sync", help: "Connect LDAP / Active Directory; creates, links and suspends accounts from the directory.", sensitive: true },
@@ -86,6 +87,7 @@ const RULES: { method?: string; re: RegExp; need: Need }[] = [
   { re: /^admin\/retention(\/|$)/, need: ["retention"] },
   { re: /^admin\/ediscovery(\/|$)/, need: ["ediscovery"] },
   { re: /^admin\/migrations(\/|$)/, need: ["migration"] },
+  { re: /^admin\/backups(\/|$)/, need: ["backups"] },
   { re: /^admin\/org(\/|$)/, need: ["org"] },
   { re: /^admin\/directory(\/|$)/, need: ["directory"] },
   // Whoever controls the identity provider can sign in as anyone, so only the super admin changes SSO.
