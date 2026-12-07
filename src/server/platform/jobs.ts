@@ -19,7 +19,21 @@ export type JobContext = {
   maxAttempts?: number;
   /** This is the last attempt: an error thrown now fails the job for good, so handlers settle their state first. */
   final?: boolean;
+  /** Aborted when the job runs past its time limit; long handlers can check it to stop early. */
+  signal?: AbortSignal;
 };
+
+/**
+ * How long a job may run before its worker slot is freed and it is retried (JOB_TIMEOUT_MINUTES, 30 by
+ * default). Imports, exports, migrations, syncs and backups legitimately run for hours: LONG_JOB_TIMEOUT_HOURS (6).
+ */
+const LONG_QUEUES = new Set(["migration.account", "mail.import_pst", "ediscovery.export", "external.sync", "directory.sync", "backup.run", "backup.restore", "blob.gc"]);
+export function jobTimeoutMs(queue: string): number {
+  return LONG_QUEUES.has(queue)
+    ? Number(process.env.LONG_JOB_TIMEOUT_HOURS ?? 6) * 3600_000
+    : Number(process.env.JOB_TIMEOUT_MINUTES ?? 30) * 60_000;
+}
+export class JobTimeoutError extends Error {}
 export type JobHandler = (payload: Record<string, unknown>, ctx: JobContext) => Promise<JobResult>;
 
 /** Throw to fail a job immediately without further retries. */
@@ -68,7 +82,18 @@ export async function runJob(job: ClaimedJob, handler: JobHandler): Promise<"don
   // meanwhile, the slower run must not overwrite the other's result.
   const mine = and(eq(schema.jobs.id, job.id), eq(schema.jobs.status, "running"), ...(job.locked_by ? [eq(schema.jobs.lockedBy, job.locked_by)] : []));
   try {
-    const result = await handler(job.payload, { attempt: job.attempts, jobId: job.id, maxAttempts: job.max_attempts, final: job.attempts >= job.max_attempts });
+    // A handler that never finishes would hold its worker slot (and keep its lock fresh) forever: past the
+    // limit the job is given up for this attempt and retried. Its late outcome can't overwrite anything
+    // (outcomes need this run's claim), and the signal lets handlers that check it stop.
+    const ctl = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const limit = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => { ctl.abort(); reject(new JobTimeoutError(`Ran longer than ${Math.round(jobTimeoutMs(job.queue) / 60_000)} minutes`)); }, jobTimeoutMs(job.queue));
+    });
+    let result: JobResult;
+    try {
+      result = await Promise.race([handler(job.payload, { attempt: job.attempts, jobId: job.id, maxAttempts: job.max_attempts, final: job.attempts >= job.max_attempts, signal: ctl.signal }), limit]);
+    } finally { clearTimeout(timer); }
     // Done and the next run of a periodic job commit together, so a crash in between can't end the chain.
     await db.transaction(async (tx) => {
       const done = await tx.update(schema.jobs).set({ status: "done", finishedAt: new Date(), lockedAt: null }).where(mine).returning({ id: schema.jobs.id });

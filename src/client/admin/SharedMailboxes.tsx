@@ -7,6 +7,7 @@ import { formatSize } from "../mail/types";
 import { AddressInput, PeoplePicker, toggleIn, useDomains, usePeople } from "./GroupsAliases";
 import { askConfirm, askPrompt } from "../apps/dialogs";
 import { LoadError } from "./LoadError";
+import { t } from "../i18n";
 
 const I = { size: 16, strokeWidth: 1.6 } as const;
 const errText = (e: unknown) => (e instanceof ApiError ? e.message : String(e));
@@ -23,7 +24,7 @@ interface Member { userId: string; access: Access; displayName: string; email: s
 interface Detail extends Omit<Row, "members" | "senders"> { members: Member[] }
 
 function AccessSelect({ value, onChange }: { value: Access; onChange: (a: Access) => void }) {
-  return <select className="input" style={{ width: "auto" }} value={value} onChange={(e) => onChange(e.target.value as Access)}>{(Object.keys(ACCESS_LABEL) as Access[]).map((a) => <option key={a} value={a}>{ACCESS_LABEL[a]}</option>)}</select>;
+  return <select className="input" style={{ width: "auto" }} value={value} onChange={(e) => onChange(e.target.value as Access)}>{(Object.keys(ACCESS_LABEL) as Access[]).map((a) => <option key={a} value={a}>{t(ACCESS_LABEL[a])}</option>)}</select>;
 }
 
 export function SharedMailboxesSection() {
@@ -36,17 +37,17 @@ export function SharedMailboxesSection() {
   if (open) return <SharedDetail id={open} onBack={() => setOpen(null)} />;
   return (
     <div className="admin-page">
-      <div className="row" style={{ justifyContent: "space-between" }}><h2>Shared mailboxes</h2><button className="btn btn-primary" onClick={() => setCreating(true)}><Plus {...I} />Create shared mailbox</button></div>
-      <div className="muted">A shared mailbox, such as support@ or sales@, has its own address, folders and storage. No one signs in to it; members open it from their own Mail, under Mailboxes. Unlike a group, which sends a copy to each member, everyone works on the same messages.</div>
-      {!rows ? <LoadingMail /> : rows.length === 0 ? <div className="muted">No shared mailboxes yet.</div> : (
+      <div className="row" style={{ justifyContent: "space-between" }}><h2>{t("Shared mailboxes")}</h2><button className="btn btn-primary" onClick={() => setCreating(true)}><Plus {...I} />{t("Create shared mailbox")}</button></div>
+      <div className="muted">{t("A shared mailbox, such as support@ or sales@, has its own address, folders and storage. No one signs in to it; members open it from their own Mail, under Mailboxes. Unlike a group, which sends a copy to each member, everyone works on the same messages.")}</div>
+      {!rows ? <LoadingMail /> : rows.length === 0 ? <div className="muted">{t("No shared mailboxes yet.")}</div> : (
         <table className="table">
-          <thead><tr><th>Mailbox</th><th className="num">Members</th><th>Storage</th><th>Status</th></tr></thead>
+          <thead><tr><th>{t("Mailbox")}</th><th className="num">{t("Members")}</th><th>{t("Storage")}</th><th>{t("Status")}</th></tr></thead>
           <tbody>{rows.map((r) => (
             <tr key={r.id} style={{ cursor: "pointer", ...(r.disabled ? { opacity: 0.6 } : {}) }} onClick={() => setOpen(r.id)}>
               <td><button className="link-btn" onClick={() => setOpen(r.id)}>{r.displayName}</button><div className="muted" style={{ fontSize: 11.5 }}>{r.address}</div></td>
-              <td className="num">{r.members}{r.senders > 0 && <div className="muted" style={{ fontSize: 11 }}>{r.senders} can send</div>}</td>
+              <td className="num">{r.members}{r.senders > 0 && <div className="muted" style={{ fontSize: 11 }}>{t("{n} can send", { n: r.senders })}</div>}</td>
               <td className="muted">{formatSize(r.usedBytes)} / {formatSize(r.quotaBytes)}</td>
-              <td>{r.disabled ? <span className="att-status">Turned off</span> : <span className="att-status accepted">Active</span>}</td>
+              <td>{r.disabled ? <span className="att-status">{t("Turned off")}</span> : <span className="att-status accepted">{t("Active")}</span>}</td>
             </tr>
           ))}</tbody>
         </table>
@@ -65,21 +66,21 @@ function CreateShared({ onClose, onCreated }: { onClose: () => void; onCreated: 
   const [busy, setBusy] = useState(false);
   const onAddr = useCallback((v: { localPart?: string; domainId?: string }) => setF((x) => ({ ...x, ...v })), []);
   return (
-    <Modal title="Create shared mailbox" onClose={onClose}>
+    <Modal title={t("Create shared mailbox")} onClose={onClose}>
       <form style={{ display: "grid", gap: 10 }} onSubmit={async (e) => {
         e.preventDefault(); setError(null); setBusy(true);
         const members = people.filter((p) => selected.has(p.mailboxId!)).map((p) => ({ userId: p.id, access: f.access }));
         try { onCreated((await api<{ id: string }>("admin/shared-mailboxes", { body: { displayName: f.displayName, localPart: f.localPart, domainId: f.domainId, members } })).id); }
         catch (err) { setError(errText(err)); } finally { setBusy(false); }
       }}>
-        <label className="muted">Name<input className="input" required autoFocus value={f.displayName} onChange={(e) => setF({ ...f, displayName: e.target.value, localPart: f.localPart || "" })} placeholder="Customer support" /></label>
-        <label className="muted">Address<AddressInput domains={domains} localPart={f.localPart} domainId={f.domainId} onChange={onAddr} placeholder="support" /></label>
-        <div className="muted">Members (you can change this later)</div>
+        <label className="muted">{t("Name")}<input className="input" required autoFocus value={f.displayName} onChange={(e) => setF({ ...f, displayName: e.target.value, localPart: f.localPart || "" })} placeholder={t("Customer support")} /></label>
+        <label className="muted">{t("Address")}<AddressInput domains={domains} localPart={f.localPart} domainId={f.domainId} onChange={onAddr} placeholder="support" /></label>
+        <div className="muted">{t("Members (you can change this later)")}</div>
         <PeoplePicker people={people} selected={selected} onToggle={(id) => setSelected((s) => toggleIn(s, id))} />
-        <label className="muted">Their access<AccessSelect value={f.access} onChange={(access) => setF({ ...f, access })} /></label>
-        <div className="muted" style={{ fontSize: 11.5 }}>{ACCESS_HELP[f.access]}</div>
+        <label className="muted">{t("Their access")}<AccessSelect value={f.access} onChange={(access) => setF({ ...f, access })} /></label>
+        <div className="muted" style={{ fontSize: 11.5 }}>{t(ACCESS_HELP[f.access])}</div>
         {error && <div className="error">{error}</div>}
-        <div className="row" style={{ justifyContent: "flex-end" }}><button type="button" className="btn" onClick={onClose}>Cancel</button><button className="btn btn-primary" disabled={busy}><Inbox {...I} />Create</button></div>
+        <div className="row" style={{ justifyContent: "flex-end" }}><button type="button" className="btn" onClick={onClose}>{t("Cancel")}</button><button className="btn btn-primary" disabled={busy}><Inbox {...I} />{t("Create")}</button></div>
       </form>
     </Modal>
   );
@@ -101,41 +102,41 @@ function SharedDetail({ id, onBack }: { id: string; onBack: () => void }) {
   return (
     <div className="admin-page">
       <div className="row" style={{ justifyContent: "space-between", flexWrap: "wrap" }}>
-        <div className="row"><button className="btn" onClick={onBack}><ArrowLeft {...I} />All shared mailboxes</button><h2 style={{ margin: 0 }}>{d.displayName}</h2></div>
+        <div className="row"><button className="btn" onClick={onBack}><ArrowLeft {...I} />{t("All shared mailboxes")}</button><h2 style={{ margin: 0 }}>{d.displayName}</h2></div>
         <div className="row">
-          <button className="btn" onClick={async () => { const name = await askPrompt("Name", d.displayName, { title: `Rename ${d.address}` }); if (name?.trim()) void run(() => api(base, { method: "PATCH", body: { displayName: name.trim() } }), "Renamed"); }}>Rename</button>
-          <button className="btn" onClick={async () => { const gb = await askPrompt("Storage quota in GB", String(Math.round(d.quotaBytes / 1024 ** 3)), { title: `Storage quota for ${d.address}` }); if (gb && !(Number(gb) > 0)) { toast({ text: "Enter a number of GB greater than 0" }); return; } if (gb && Number(gb) > 0) void run(() => api(base, { method: "PATCH", body: { quotaGb: Number(gb) } }), "Quota updated"); }}>Change quota</button>
+          <button className="btn" onClick={async () => { const name = await askPrompt(t("Name"), d.displayName, { title: t("Rename {address}", { address: d.address }) }); if (name?.trim()) void run(() => api(base, { method: "PATCH", body: { displayName: name.trim() } }), t("Renamed")); }}>{t("Rename")}</button>
+          <button className="btn" onClick={async () => { const gb = await askPrompt(t("Storage quota in GB"), String(Math.round(d.quotaBytes / 1024 ** 3)), { title: t("Storage quota for {address}", { address: d.address }) }); if (gb && !(Number(gb) > 0)) { toast({ text: t("Enter a number of GB greater than 0") }); return; } if (gb && Number(gb) > 0) void run(() => api(base, { method: "PATCH", body: { quotaGb: Number(gb) } }), t("Quota updated")); }}>{t("Change quota")}</button>
           {d.disabled && <button className="btn btn-danger" onClick={async () => {
-            const typed = await askPrompt(`Delete ${d.address} and all its mail for good? This can't be undone.\n\nType the address to confirm:`, "", { title: "Delete shared mailbox", ok: "Delete for good" });
-            if (typed !== null) void api(base, { method: "DELETE", body: { confirm: typed } }).then(() => { toast({ text: "Shared mailbox deleted" }); onBack(); }, (e) => toast({ text: errText(e), kind: "error" }));
-          }}>Delete for good</button>}
-          <button className={d.disabled ? "btn btn-primary" : "btn btn-danger"} onClick={async () => { if (d.disabled || await askConfirm(`Turn off ${d.address}? It stops receiving mail (senders get a bounce) and members can no longer open it. Its mail is kept, and you can turn it back on.`)) void run(() => api(base, { method: "PATCH", body: { disabled: !d.disabled } }), d.disabled ? "Turned on" : "Turned off"); }}>{d.disabled ? "Turn on" : "Turn off"}</button>
+            const typed = await askPrompt(t("Delete {address} and all its mail for good? This can't be undone.\n\nType the address to confirm:", { address: d.address }), "", { title: t("Delete shared mailbox"), ok: t("Delete for good") });
+            if (typed !== null) void api(base, { method: "DELETE", body: { confirm: typed } }).then(() => { toast({ text: t("Shared mailbox deleted") }); onBack(); }, (e) => toast({ text: errText(e), kind: "error" }));
+          }}>{t("Delete for good")}</button>}
+          <button className={d.disabled ? "btn btn-primary" : "btn btn-danger"} onClick={async () => { if (d.disabled || await askConfirm(t("Turn off {address}? It stops receiving mail (senders get a bounce) and members can no longer open it. Its mail is kept, and you can turn it back on.", { address: d.address }))) void run(() => api(base, { method: "PATCH", body: { disabled: !d.disabled } }), d.disabled ? t("Turned on") : t("Turned off")); }}>{d.disabled ? t("Turn on") : t("Turn off")}</button>
         </div>
       </div>
-      <div className="muted">{d.address} · {formatSize(d.usedBytes)} of {formatSize(d.quotaBytes)} used{d.disabled ? " · turned off" : ""}</div>
-      <label className="row muted" style={{ fontSize: 12.5, margin: "8px 0", flexWrap: "wrap" }}>Members who can send
-        <select className="input" style={{ width: "auto" }} value={(d as { sendMode?: string }).sendMode ?? "as"} onChange={(e) => void run(() => api(base, { method: "PATCH", body: { sendMode: e.target.value } }), e.target.value === "on_behalf" ? "Mail now shows who sent it" : "Mail now comes from the mailbox only")}>
-          <option value="as">send as {d.address}</option>
-          <option value="on_behalf">send on behalf of {d.address} (recipients see who sent it)</option>
+      <div className="muted">{d.address} · {t("{used} of {quota} used", { used: formatSize(d.usedBytes), quota: formatSize(d.quotaBytes) })}{d.disabled ? ` · ${t("turned off")}` : ""}</div>
+      <label className="row muted" style={{ fontSize: 12.5, margin: "8px 0", flexWrap: "wrap" }}>{t("Members who can send")}
+        <select className="input" style={{ width: "auto" }} value={(d as { sendMode?: string }).sendMode ?? "as"} onChange={(e) => void run(() => api(base, { method: "PATCH", body: { sendMode: e.target.value } }), e.target.value === "on_behalf" ? t("Mail now shows who sent it") : t("Mail now comes from the mailbox only"))}>
+          <option value="as">{t("send as {address}", { address: d.address })}</option>
+          <option value="on_behalf">{t("send on behalf of {address} (recipients see who sent it)", { address: d.address })}</option>
         </select>
       </label>
 
-      <div className="row" style={{ justifyContent: "space-between" }}><h3>Members ({d.members.length})</h3><button className="btn btn-primary" onClick={() => setAdding(true)}><UserPlus {...I} />Add members</button></div>
-      {d.members.length === 0 ? <div className="muted">No one can open this mailbox yet. Add members to give them access.</div> : (
+      <div className="row" style={{ justifyContent: "space-between" }}><h3>{t("Members ({n})", { n: d.members.length })}</h3><button className="btn btn-primary" onClick={() => setAdding(true)}><UserPlus {...I} />{t("Add members")}</button></div>
+      {d.members.length === 0 ? <div className="muted">{t("No one can open this mailbox yet. Add members to give them access.")}</div> : (
         <table className="table">
-          <thead><tr><th>Person</th><th>Access</th><th /></tr></thead>
+          <thead><tr><th>{t("Person")}</th><th>{t("Access")}</th><th /></tr></thead>
           <tbody>{d.members.map((m) => (
             <tr key={m.userId} style={m.status !== "active" ? { opacity: 0.55 } : undefined}>
               <td><div>{m.displayName}</div><div className="muted" style={{ fontSize: 11.5 }}>{m.email}{m.status !== "active" && ` · ${m.status}`}</div></td>
-              <td><AccessSelect value={m.access} onChange={(access) => void run(() => api(`${base}/members/${m.userId}`, { method: "PATCH", body: { access } }), `${m.displayName}: ${ACCESS_LABEL[access]}`)} /></td>
-              <td style={{ width: 1 }}><button className="icon-btn sm" title="Remove" onClick={async () => { if (await askConfirm(`Remove ${m.displayName}? They lose access right away.`)) void run(() => api(`${base}/members/${m.userId}`, { method: "DELETE" }), "Member removed"); }}><X size={15} /></button></td>
+              <td><AccessSelect value={m.access} onChange={(access) => void run(() => api(`${base}/members/${m.userId}`, { method: "PATCH", body: { access } }), `${m.displayName}: ${t(ACCESS_LABEL[access])}`)} /></td>
+              <td style={{ width: 1 }}><button className="icon-btn sm" title={t("Remove")} onClick={async () => { if (await askConfirm(t("Remove {name}? They lose access right away.", { name: m.displayName }))) void run(() => api(`${base}/members/${m.userId}`, { method: "DELETE" }), t("Member removed")); }}><X size={15} /></button></td>
             </tr>
           ))}</tbody>
         </table>
       )}
-      <div className="muted" style={{ fontSize: 11.5 }}>{(Object.keys(ACCESS_LABEL) as Access[]).map((a) => <div key={a}><strong>{ACCESS_LABEL[a]}:</strong> {ACCESS_HELP[a]}</div>)}</div>
+      <div className="muted" style={{ fontSize: 11.5 }}>{(Object.keys(ACCESS_LABEL) as Access[]).map((a) => <div key={a}><strong>{t(ACCESS_LABEL[a])}:</strong> {t(ACCESS_HELP[a])}</div>)}</div>
       {adding && <AddMembers people={people.filter((p) => !memberIds.has(p.id))} onClose={() => setAdding(false)}
-        onAdd={(userIds, access) => void run(() => api(`${base}/members`, { body: { userIds, access } }), `Added ${userIds.length} member${userIds.length === 1 ? "" : "s"}`).then(() => setAdding(false))} />}
+        onAdd={(userIds, access) => void run(() => api(`${base}/members`, { body: { userIds, access } }), t(userIds.length === 1 ? "Added {n} member" : "Added {n} members", { n: userIds.length })).then(() => setAdding(false))} />}
     </div>
   );
 }
@@ -144,13 +145,13 @@ function AddMembers({ people, onClose, onAdd }: { people: ReturnType<typeof useP
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [access, setAccess] = useState<Access>("delegate");
   return (
-    <Modal title="Add members" onClose={onClose}>
+    <Modal title={t("Add members")} onClose={onClose}>
       <PeoplePicker people={people} selected={selected} onToggle={(id) => setSelected((s) => toggleIn(s, id))} />
-      <label className="muted">Access<AccessSelect value={access} onChange={setAccess} /></label>
-      <div className="muted" style={{ fontSize: 11.5 }}>{ACCESS_HELP[access]}</div>
+      <label className="muted">{t("Access")}<AccessSelect value={access} onChange={setAccess} /></label>
+      <div className="muted" style={{ fontSize: 11.5 }}>{t(ACCESS_HELP[access])}</div>
       <div className="row" style={{ justifyContent: "flex-end" }}>
-        <button className="btn" onClick={onClose}>Cancel</button>
-        <button className="btn btn-primary" disabled={!selected.size} onClick={() => onAdd(people.filter((p) => selected.has(p.mailboxId!)).map((p) => p.id), access)}><UserPlus {...I} />Add {selected.size || ""}</button>
+        <button className="btn" onClick={onClose}>{t("Cancel")}</button>
+        <button className="btn btn-primary" disabled={!selected.size} onClick={() => onAdd(people.filter((p) => selected.has(p.mailboxId!)).map((p) => p.id), access)}><UserPlus {...I} />{selected.size ? t("Add {n}", { n: selected.size }) : t("Add")}</button>
       </div>
     </Modal>
   );

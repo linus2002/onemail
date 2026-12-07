@@ -9,6 +9,7 @@ import { fmt as fmtDate, num } from "../time";
 import { readSpreadsheet } from "../spreadsheet";
 import { askConfirm, askPassword, showAlert } from "../apps/dialogs";
 import { LoadError } from "./LoadError";
+import { t as tr } from "../i18n";
 
 const I = { size: 16, strokeWidth: 1.6 } as const;
 const errText = (e: unknown) => (e instanceof ApiError ? e.message : String(e));
@@ -23,6 +24,7 @@ interface Options { skipSpamTrash: boolean; since: string | null; excludeFolders
 interface MigrationDetail { id: string; name: string; host: string; port: number; secure: boolean; options: Options; accounts: Account[] }
 interface TestResult { ok: boolean; error: string | null; folders: { path: string; copy: boolean; note: string }[] }
 
+// Labels are English here and translated where shown.
 const STATUS: Record<AccountStatus, [string, string]> = {
   pending: ["Not started", ""], queued: ["Waiting", "tentative"], running: ["Copying", "tentative"], done: ["Finished", "accepted"], failed: ["Failed", "declined"], stopped: ["Stopped", ""],
 };
@@ -32,7 +34,7 @@ function Progress({ done, total }: { done: number; total: number }) {
   return (
     <div style={{ display: "grid", gap: 3, minWidth: 120 }}>
       <div className="meter" role="progressbar" aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100}><span style={{ width: `${pct}%` }} /></div>
-      <span className="muted" style={{ fontSize: 11 }}>{total ? `${fmt(done)} of ${fmt(total)} (${pct}%)` : done ? fmt(done) : "No mail counted yet"}</span>
+      <span className="muted" style={{ fontSize: 11 }}>{total ? tr("{done} of {total} ({pct}%)", { done: fmt(done), total: fmt(total), pct }) : done ? fmt(done) : tr("No mail counted yet")}</span>
     </div>
   );
 }
@@ -53,20 +55,20 @@ export function MigrationSection() {
   if (open) return <MigrationDetailView id={open} onBack={() => setOpen(null)} />;
   return (
     <div className="admin-page">
-      <div className="row" style={{ justifyContent: "space-between" }}><h2>Migration</h2><button className="btn btn-primary" onClick={() => setCreating(true)}><Plus {...I} />New migration</button></div>
-      <div className="muted">Copy existing mail into people's mailboxes from another provider over IMAP (Gmail, Microsoft 365, Yahoo, another Relaymail or any IMAP server). Folders, read and flagged state, and original dates are kept. You can run it again before switching over; it only copies mail that arrived since.</div>
+      <div className="row" style={{ justifyContent: "space-between" }}><h2>{tr("Migration")}</h2><button className="btn btn-primary" onClick={() => setCreating(true)}><Plus {...I} />{tr("New migration")}</button></div>
+      <div className="muted">{tr("Copy existing mail into people's mailboxes from another provider over IMAP (Gmail, Microsoft 365, Yahoo, another Relaymail or any IMAP server). Folders, read and flagged state, and original dates are kept. You can run it again before switching over; it only copies mail that arrived since.")}</div>
       {!rows ? <LoadingMail /> : rows.length === 0 ? (
-        <div className="admin-card"><strong>No migrations yet</strong><div className="muted">Create a migration for the server you're moving from, add each person's sign-in for that server, then start it. Mail is copied in the background; people can keep working.</div></div>
+        <div className="admin-card"><strong>{tr("No migrations yet")}</strong><div className="muted">{tr("Create a migration for the server you're moving from, add each person's sign-in for that server, then start it. Mail is copied in the background; people can keep working.")}</div></div>
       ) : (
         <table className="table">
-          <thead><tr><th>Migration</th><th>Server</th><th className="num">Accounts</th><th>Progress</th><th>Status</th></tr></thead>
+          <thead><tr><th>{tr("Migration")}</th><th>{tr("Server")}</th><th className="num">{tr("Accounts")}</th><th>{tr("Progress")}</th><th>{tr("Status")}</th></tr></thead>
           <tbody>{rows.map((r) => (
             <tr key={r.id} style={{ cursor: "pointer" }} onClick={() => setOpen(r.id)}>
-              <td><button className="link-btn" onClick={() => setOpen(r.id)}>{r.name}</button><div className="muted" style={{ fontSize: 11.5 }}>Created {fmtDate(r.createdAt, "dateLong")}</div></td>
+              <td><button className="link-btn" onClick={() => setOpen(r.id)}>{r.name}</button><div className="muted" style={{ fontSize: 11.5 }}>{tr("Created {date}", { date: fmtDate(r.createdAt, "dateLong") })}</div></td>
               <td className="muted">{r.host}:{r.port}</td>
               <td className="num">{r.accounts}</td>
               <td><Progress done={r.messagesImported} total={r.messagesTotal} /></td>
-              <td className="muted">{r.accounts === 0 ? "No accounts" : r.active ? `${r.active} copying` : r.failed ? <span className="error">{r.failed} failed</span> : r.done === r.accounts ? "Finished" : `${r.done} of ${r.accounts} finished`}</td>
+              <td className="muted">{r.accounts === 0 ? tr("No accounts") : r.active ? tr("{n} copying", { n: r.active }) : r.failed ? <span className="error">{tr("{n} failed", { n: r.failed })}</span> : r.done === r.accounts ? tr("Finished") : tr("{done} of {total} finished", { done: r.done, total: r.accounts })}</td>
             </tr>
           ))}</tbody>
         </table>
@@ -84,7 +86,7 @@ function MigrationModal({ existing, onClose, onSaved }: { existing?: MigrationDe
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   return (
-    <Modal title={existing ? "Migration settings" : "New migration"} onClose={onClose}>
+    <Modal title={existing ? tr("Migration settings") : tr("New migration")} onClose={onClose}>
       <form style={{ display: "grid", gap: 10 }} onSubmit={async (e) => {
         e.preventDefault(); setError(null); setBusy(true);
         const body = { name: f.name, host: f.host.trim(), port: Number(f.port), secure: f.secure, options: { skipSpamTrash: f.skipSpamTrash, since: f.since || null, excludeFolders: f.exclude.split(",").map((s) => s.trim()).filter(Boolean) } };
@@ -93,19 +95,19 @@ function MigrationModal({ existing, onClose, onSaved }: { existing?: MigrationDe
           else onSaved((await api<{ id: string }>("admin/migrations", { body })).id);
         } catch (err) { setError(errText(err)); } finally { setBusy(false); }
       }}>
-        <label className="muted">Name<input className="input" required autoFocus value={f.name} onChange={(e) => setF({ ...f, name: e.target.value })} placeholder="Move from Gmail" /></label>
-        {!existing && <div className="row" style={{ flexWrap: "wrap", gap: 6 }}><span className="muted">Common servers:</span>{PRESETS.map(([l, host, port, secure]) => <button type="button" key={l} className="btn" onClick={() => setF({ ...f, host, port, secure, name: f.name || `Move from ${l.split(" /")[0]}` })}>{l}</button>)}</div>}
+        <label className="muted">{tr("Name")}<input className="input" required autoFocus value={f.name} onChange={(e) => setF({ ...f, name: e.target.value })} placeholder={tr("Move from Gmail")} /></label>
+        {!existing && <div className="row" style={{ flexWrap: "wrap", gap: 6 }}><span className="muted">{tr("Common servers:")}</span>{PRESETS.map(([l, host, port, secure]) => <button type="button" key={l} className="btn" onClick={() => setF({ ...f, host, port, secure, name: f.name || tr("Move from {name}", { name: l.split(" /")[0]! }) })}>{l}</button>)}</div>}
         <div className="row" style={{ alignItems: "end" }}>
-          <label className="muted" style={{ flex: 1 }}>IMAP server<input className="input" required value={f.host} onChange={(e) => setF({ ...f, host: e.target.value })} placeholder="imap.example.com" /></label>
-          <label className="muted" style={{ width: 90 }}>Port<input className="input" type="number" min={1} max={65535} required value={f.port} onChange={(e) => setF({ ...f, port: Number(e.target.value) })} /></label>
+          <label className="muted" style={{ flex: 1 }}>{tr("IMAP server")}<input className="input" required value={f.host} onChange={(e) => setF({ ...f, host: e.target.value })} placeholder="imap.example.com" /></label>
+          <label className="muted" style={{ width: 90 }}>{tr("Port")}<input className="input" type="number" min={1} max={65535} required value={f.port} onChange={(e) => setF({ ...f, port: Number(e.target.value) })} /></label>
         </div>
-        <label className="row" style={{ display: "flex" }}><input type="checkbox" className="check" checked={f.secure} onChange={(e) => setF({ ...f, secure: e.target.checked, port: e.target.checked && f.port === 143 ? 993 : !e.target.checked && f.port === 993 ? 143 : f.port })} />Use SSL/TLS (port 993). Turn off for STARTTLS on port 143.</label>
-        <label className="row" style={{ display: "flex" }}><input type="checkbox" className="check" checked={f.skipSpamTrash} onChange={(e) => setF({ ...f, skipSpamTrash: e.target.checked })} />Skip Spam and Trash</label>
-        <label className="muted">Only copy mail since (optional)<input className="input" type="date" value={f.since} onChange={(e) => setF({ ...f, since: e.target.value })} style={{ maxWidth: 200 }} /></label>
-        <label className="muted">Folders to leave out (optional, comma-separated)<input className="input" value={f.exclude} onChange={(e) => setF({ ...f, exclude: e.target.value })} placeholder="Notes, Old/Receipts" /></label>
-        <div className="muted" style={{ fontSize: 11.5 }}>Drafts and views that repeat other folders (such as Gmail's All Mail, Starred and Important) are never copied. Gmail and Microsoft accounts with two-step verification need an app password.</div>
+        <label className="row" style={{ display: "flex" }}><input type="checkbox" className="check" checked={f.secure} onChange={(e) => setF({ ...f, secure: e.target.checked, port: e.target.checked && f.port === 143 ? 993 : !e.target.checked && f.port === 993 ? 143 : f.port })} />{tr("Use SSL/TLS (port 993). Turn off for STARTTLS on port 143.")}</label>
+        <label className="row" style={{ display: "flex" }}><input type="checkbox" className="check" checked={f.skipSpamTrash} onChange={(e) => setF({ ...f, skipSpamTrash: e.target.checked })} />{tr("Skip Spam and Trash")}</label>
+        <label className="muted">{tr("Only copy mail since (optional)")}<input className="input" type="date" value={f.since} onChange={(e) => setF({ ...f, since: e.target.value })} style={{ maxWidth: 200 }} /></label>
+        <label className="muted">{tr("Folders to leave out (optional, comma-separated)")}<input className="input" value={f.exclude} onChange={(e) => setF({ ...f, exclude: e.target.value })} placeholder={tr("Notes, Old/Receipts")} /></label>
+        <div className="muted" style={{ fontSize: 11.5 }}>{tr("Drafts and views that repeat other folders (such as Gmail's All Mail, Starred and Important) are never copied. Gmail and Microsoft accounts with two-step verification need an app password.")}</div>
         {error && <div className="error">{error}</div>}
-        <div className="row" style={{ justifyContent: "flex-end" }}><button type="button" className="btn" onClick={onClose}>Cancel</button><button className="btn btn-primary" disabled={busy}>{existing ? "Save" : "Create migration"}</button></div>
+        <div className="row" style={{ justifyContent: "flex-end" }}><button type="button" className="btn" onClick={onClose}>{tr("Cancel")}</button><button className="btn btn-primary" disabled={busy}>{existing ? tr("Save") : tr("Create migration")}</button></div>
       </form>
     </Modal>
   );
@@ -134,77 +136,87 @@ function MigrationDetailView({ id, onBack }: { id: string; onBack: () => void })
   if (!d) return <LoadingMail />;
   const totals = d.accounts.reduce((t, a) => ({ done: t.done + a.messagesImported, total: t.total + a.messagesTotal }), { done: 0, total: 0 });
   const startable = d.accounts.filter((a) => !["queued", "running"].includes(a.status));
+  const summary = [
+    `${d.host}:${d.port}`, d.secure ? "SSL/TLS" : "STARTTLS",
+    d.options.skipSpamTrash ? tr("Spam and Trash skipped") : "",
+    d.options.since ? tr("mail since {date}", { date: d.options.since }) : "",
+    d.options.excludeFolders.length ? tr("leaving out {folders}", { folders: d.options.excludeFolders.join(", ") }) : "",
+  ].filter(Boolean).join(" · ");
 
   return (
     <div className="admin-page">
       <div className="row" style={{ justifyContent: "space-between", flexWrap: "wrap" }}>
-        <div className="row"><button className="btn" onClick={onBack}><ArrowLeft {...I} />All migrations</button><h2 style={{ margin: 0 }}>{d.name}</h2></div>
+        <div className="row"><button className="btn" onClick={onBack}><ArrowLeft {...I} />{tr("All migrations")}</button><h2 style={{ margin: 0 }}>{d.name}</h2></div>
         <div className="row">
-          <button className="btn" onClick={() => setEditing(true)}>Settings</button>
-          <button className="btn btn-danger" onClick={async () => { if (await askConfirm(`Delete "${d.name}"? Copying stops and saved passwords are deleted. Mail already copied stays in people's mailboxes.`)) void api(`admin/migrations/${id}`, { method: "DELETE" }).then(onBack, (e) => toast({ text: errText(e), kind: "error" })); }}><Trash2 {...I} />Delete</button>
+          <button className="btn" onClick={() => setEditing(true)}>{tr("Settings")}</button>
+          <button className="btn btn-danger" onClick={async () => { if (await askConfirm(tr("Delete \"{name}\"? Copying stops and saved passwords are deleted. Mail already copied stays in people's mailboxes.", { name: d.name }))) void api(`admin/migrations/${id}`, { method: "DELETE" }).then(onBack, (e) => toast({ text: errText(e), kind: "error" })); }}><Trash2 {...I} />{tr("Delete")}</button>
         </div>
       </div>
-      <div className="muted">{d.host}:{d.port} · {d.secure ? "SSL/TLS" : "STARTTLS"}{d.options.skipSpamTrash ? " · Spam and Trash skipped" : ""}{d.options.since ? ` · mail since ${d.options.since}` : ""}{d.options.excludeFolders.length ? ` · leaving out ${d.options.excludeFolders.join(", ")}` : ""}</div>
+      <div className="muted">{summary}</div>
 
       <div className="tiles">
-        <div className="stat-tile"><span className="muted">Accounts</span><span className="v">{d.accounts.length}</span></div>
-        <div className="stat-tile"><span className="muted">Messages copied</span><span className="v">{fmt(totals.done)}</span><span className="muted" style={{ fontSize: 11 }}>{totals.total ? `of ${fmt(totals.total)} found` : "Start to count"}</span></div>
-        <div className="stat-tile"><span className="muted">Data copied</span><span className="v">{formatSize(d.accounts.reduce((t, a) => t + a.bytesImported, 0))}</span></div>
+        <div className="stat-tile"><span className="muted">{tr("Accounts")}</span><span className="v">{d.accounts.length}</span></div>
+        <div className="stat-tile"><span className="muted">{tr("Messages copied")}</span><span className="v">{fmt(totals.done)}</span><span className="muted" style={{ fontSize: 11 }}>{totals.total ? tr("of {n} found", { n: fmt(totals.total) }) : tr("Start to count")}</span></div>
+        <div className="stat-tile"><span className="muted">{tr("Data copied")}</span><span className="v">{formatSize(d.accounts.reduce((t, a) => t + a.bytesImported, 0))}</span></div>
       </div>
 
       <div className="row" style={{ justifyContent: "space-between", flexWrap: "wrap" }}>
-        <h3>Accounts</h3>
+        <h3>{tr("Accounts")}</h3>
         <div className="row">
-          {active && <button className="btn" onClick={() => void run(() => api(`admin/migrations/${id}/stop`, { body: {} }), (r) => `Stopped ${(r as { stopped: number }).stopped}`)}><Square {...I} />Stop all</button>}
-          {startable.length > 0 && <button className="btn" onClick={() => void run(() => api(`admin/migrations/${id}/start`, { body: {} }), (r) => `Started ${(r as { started: number }).started} account${(r as { started: number }).started === 1 ? "" : "s"}`)}><Play {...I} />{startable.every((a) => a.status === "pending") ? "Start all" : "Start or sync all"}</button>}
-          <button className="btn btn-primary" onClick={() => setAdding(true)}><Plus {...I} />Add accounts</button>
+          {active && <button className="btn" onClick={() => void run(() => api(`admin/migrations/${id}/stop`, { body: {} }), (r) => tr("Stopped {n}", { n: (r as { stopped: number }).stopped }))}><Square {...I} />{tr("Stop all")}</button>}
+          {startable.length > 0 && <button className="btn" onClick={() => void run(() => api(`admin/migrations/${id}/start`, { body: {} }), (r) => { const n = (r as { started: number }).started; return tr(n === 1 ? "Started {n} account" : "Started {n} accounts", { n }); })}><Play {...I} />{startable.every((a) => a.status === "pending") ? tr("Start all") : tr("Start or sync all")}</button>}
+          <button className="btn btn-primary" onClick={() => setAdding(true)}><Plus {...I} />{tr("Add accounts")}</button>
         </div>
       </div>
-      {d.accounts.length === 0 ? <div className="muted">Add the people to migrate and their sign-in for {d.host}.</div> : (
+      {d.accounts.length === 0 ? <div className="muted">{tr("Add the people to migrate and their sign-in for {host}.", { host: d.host })}</div> : (
         <table className="table">
-          <thead><tr><th>Person</th><th>Source account</th><th>Status</th><th>Progress</th><th /></tr></thead>
+          <thead><tr><th>{tr("Person")}</th><th>{tr("Source account")}</th><th>{tr("Status")}</th><th>{tr("Progress")}</th><th /></tr></thead>
           <tbody>{d.accounts.map((a) => (
             <tr key={a.id}>
               <td><div>{a.displayName}</div><div className="muted" style={{ fontSize: 11.5 }}>{a.address}</div></td>
               <td className="muted" style={{ wordBreak: "break-all" }}>{a.username}</td>
-              <td><span className={`att-status ${STATUS[a.status][1]}`}>{STATUS[a.status][0]}</span>
+              <td><span className={`att-status ${STATUS[a.status][1]}`}>{tr(STATUS[a.status][0])}</span>
                 {a.lastError && <div className={a.status === "failed" ? "error" : "muted"} style={{ fontSize: 11.5, maxWidth: 260 }}>{a.lastError}</div>}
                 {a.status === "done" && a.finishedAt && <div className="muted" style={{ fontSize: 11 }}>{when(a.finishedAt)}</div>}</td>
-              <td><Progress done={a.messagesImported} total={a.messagesTotal} />{a.messagesSkipped > 0 && <div className="muted" style={{ fontSize: 11 }}>{fmt(a.messagesSkipped)} skipped</div>}</td>
+              <td><Progress done={a.messagesImported} total={a.messagesTotal} />{a.messagesSkipped > 0 && <div className="muted" style={{ fontSize: 11 }}>{tr("{n} skipped", { n: fmt(a.messagesSkipped) })}</div>}</td>
               <td style={{ width: 1 }}><button className="btn" onClick={(e) => menu.openAt(e.currentTarget, [
                 ...(["queued", "running"].includes(a.status)
-                  ? [{ label: "Stop", onClick: () => void run(() => api(`admin/migrations/${id}/stop`, { body: { accountIds: [a.id] } }), "Stopping") }]
-                  : [{ label: a.status === "pending" ? "Start" : a.status === "done" ? "Sync again (new mail only)" : "Resume", onClick: () => void run(() => api(`admin/migrations/${id}/start`, { body: { accountIds: [a.id] } }), "Started") }]),
-                { label: "Test connection", onClick: () => void runTest(a.username, { accountId: a.id }) },
-                ...(a.folders.length ? [{ label: "Folder details…", onClick: () => setDetail(a) }] : []),
-                ...(["queued", "running"].includes(a.status) ? [] : [{ label: "Change password…", onClick: async () => { const pw = await askPassword(`Password for ${a.username} on the old mail server (or an app password)`, { title: "Change password", ok: "Save", autoComplete: "off" }); if (pw) void run(() => api(`admin/migrations/${id}/accounts/${a.id}`, { method: "PATCH", body: { password: pw } }), "Password updated"); } }]),
+                  ? [{ label: tr("Stop"), onClick: () => void run(() => api(`admin/migrations/${id}/stop`, { body: { accountIds: [a.id] } }), tr("Stopping")) }]
+                  : [{ label: a.status === "pending" ? tr("Start") : a.status === "done" ? tr("Sync again (new mail only)") : tr("Resume"), onClick: () => void run(() => api(`admin/migrations/${id}/start`, { body: { accountIds: [a.id] } }), tr("Started")) }]),
+                { label: tr("Test connection"), onClick: () => void runTest(a.username, { accountId: a.id }) },
+                ...(a.folders.length ? [{ label: tr("Folder details…"), onClick: () => setDetail(a) }] : []),
+                ...(["queued", "running"].includes(a.status) ? [] : [{ label: tr("Change password…"), onClick: async () => { const pw = await askPassword(tr("Password for {user} on the old mail server (or an app password)", { user: a.username }), { title: tr("Change password"), ok: tr("Save"), autoComplete: "off" }); if (pw) void run(() => api(`admin/migrations/${id}/accounts/${a.id}`, { method: "PATCH", body: { password: pw } }), tr("Password updated")); } }]),
                 { divider: true, label: "" },
-                { label: "Remove from migration", danger: true, onClick: async () => { if (await askConfirm(`Remove ${a.username}? Mail already copied is kept.`)) void run(() => api(`admin/migrations/${id}/accounts/${a.id}`, { method: "DELETE" }), "Account removed"); } },
-              ])}>Manage</button></td>
+                { label: tr("Remove from migration"), danger: true, onClick: async () => { if (await askConfirm(tr("Remove {user}? Mail already copied is kept.", { user: a.username }))) void run(() => api(`admin/migrations/${id}/accounts/${a.id}`, { method: "DELETE" }), tr("Account removed")); } },
+              ])}>{tr("Manage")}</button></td>
             </tr>
           ))}</tbody>
         </table>
       )}
 
-      {adding && <AddAccountsModal migrationId={id} people={people} onTest={(u, p) => void runTest(u, { username: u, password: p })} onClose={() => setAdding(false)} onAdded={(n, dup) => { setAdding(false); toast({ text: `Added ${n} account${n === 1 ? "" : "s"}${dup ? ` (${dup} already listed)` : ""}` }); load(); }} />}
+      {adding && <AddAccountsModal migrationId={id} people={people} onTest={(u, p) => void runTest(u, { username: u, password: p })} onClose={() => setAdding(false)} onAdded={(n, dup) => {
+        setAdding(false);
+        toast({ text: dup ? tr(n === 1 ? "Added {n} account ({dup} already listed)" : "Added {n} accounts ({dup} already listed)", { n, dup }) : tr(n === 1 ? "Added {n} account" : "Added {n} accounts", { n }) });
+        load();
+      }} />}
       {editing && <MigrationModal existing={d} onClose={() => setEditing(false)} onSaved={() => { setEditing(false); load(); }} />}
       {test && (
-        <Modal title={`Test connection · ${test.title}`} onClose={() => setTest(null)}>
-          {!test.r ? <div className="muted">Signing in to {d.host}…</div> : !test.r.ok ? <div className="error">{test.r.error}</div> : (
+        <Modal title={`${tr("Test connection")} · ${test.title}`} onClose={() => setTest(null)}>
+          {!test.r ? <div className="muted">{tr("Signing in to {host}…", { host: d.host })}</div> : !test.r.ok ? <div className="error">{test.r.error}</div> : (
             <>
-              <div>Signed in. These folders would be copied:</div>
-              <div className="picker-list">{test.r.folders.map((f) => <div key={f.path} className="picker-row" style={f.copy ? undefined : { opacity: 0.55 }}><span>{f.path}<span className="muted" style={{ fontSize: 11.5 }}> · {f.copy ? `into ${f.note}` : f.note}</span></span></div>)}</div>
+              <div>{tr("Signed in. These folders would be copied:")}</div>
+              <div className="picker-list">{test.r.folders.map((f) => <div key={f.path} className="picker-row" style={f.copy ? undefined : { opacity: 0.55 }}><span>{f.path}<span className="muted" style={{ fontSize: 11.5 }}> · {f.copy ? tr("into {folder}", { folder: f.note }) : f.note}</span></span></div>)}</div>
             </>
           )}
-          <div className="row" style={{ justifyContent: "flex-end" }}><button className="btn btn-primary" onClick={() => setTest(null)}>Close</button></div>
+          <div className="row" style={{ justifyContent: "flex-end" }}><button className="btn btn-primary" onClick={() => setTest(null)}>{tr("Close")}</button></div>
         </Modal>
       )}
       {detail && (
-        <Modal title={`Folders · ${detail.username}`} onClose={() => setDetail(null)}>
-          <table className="table" style={{ fontSize: 12 }}><thead><tr><th>Source folder</th><th className="num">Copied</th><th className="num">Skipped</th><th className="num">Found</th></tr></thead>
+        <Modal title={`${tr("Folders")} · ${detail.username}`} onClose={() => setDetail(null)}>
+          <table className="table" style={{ fontSize: 12 }}><thead><tr><th>{tr("Source folder")}</th><th className="num">{tr("Copied")}</th><th className="num">{tr("Skipped")}</th><th className="num">{tr("Found")}</th></tr></thead>
             <tbody>{detail.folders.map((f) => <tr key={f.path}><td style={{ wordBreak: "break-all" }}>{f.path}</td><td className="num">{fmt(f.imported)}</td><td className="num">{fmt(f.skipped)}</td><td className="num">{fmt(f.total)}</td></tr>)}</tbody></table>
-          <div className="muted" style={{ fontSize: 11.5 }}>Skipped messages were already in the mailbox, larger than 50 MB, or could not be read.</div>
-          <div className="row" style={{ justifyContent: "flex-end" }}><button className="btn btn-primary" onClick={() => setDetail(null)}>Close</button></div>
+          <div className="muted" style={{ fontSize: 11.5 }}>{tr("Skipped messages were already in the mailbox, larger than 50 MB, or could not be read.")}</div>
+          <div className="row" style={{ justifyContent: "flex-end" }}><button className="btn btn-primary" onClick={() => setDetail(null)}>{tr("Close")}</button></div>
         </Modal>
       )}
       {menu.node}
@@ -227,8 +239,8 @@ function AddAccountsModal({ migrationId, people, onTest, onClose, onAdded }: { m
       if (!line.trim() || /^\s*(destination|email|relaymail)/i.test(line)) return;
       const [dest, username, ...pw] = line.split(",");
       const mailboxId = byEmail.get((dest ?? "").trim().toLowerCase());
-      if (!mailboxId) problems.push(`Line ${i + 1}: no one here uses ${(dest ?? "").trim() || "(blank)"}`);
-      else if (!username?.trim() || !pw.join(",")) problems.push(`Line ${i + 1}: needs a source username and password`);
+      if (!mailboxId) problems.push(tr("Line {line}: no one here uses {email}", { line: i + 1, email: (dest ?? "").trim() || tr("(blank)") }));
+      else if (!username?.trim() || !pw.join(",")) problems.push(tr("Line {line}: needs a source username and password", { line: i + 1 }));
       else rows.push({ mailboxId, username: username.trim(), password: pw.join(",").trim() });
     });
     return { rows, problems };
@@ -239,34 +251,35 @@ function AddAccountsModal({ migrationId, people, onTest, onClose, onAdded }: { m
     try { const r = await api<{ added: number; duplicates: number }>(`admin/migrations/${migrationId}/accounts`, { body: { accounts } }); onAdded(r.added, r.duplicates); }
     catch (e) { setError(errText(e)); } finally { setBusy(false); }
   };
+  const count = parsed.rows.length;
   return (
-    <Modal title="Add accounts" onClose={onClose}>
-      <div className="seg" style={{ justifySelf: "start" }}><button className={mode === "one" ? "on" : ""} onClick={() => setMode("one")}>One person</button><button className={mode === "csv" ? "on" : ""} onClick={() => setMode("csv")}>Many (CSV)</button></div>
+    <Modal title={tr("Add accounts")} onClose={onClose}>
+      <div className="seg" style={{ justifySelf: "start" }}><button className={mode === "one" ? "on" : ""} onClick={() => setMode("one")}>{tr("One person")}</button><button className={mode === "csv" ? "on" : ""} onClick={() => setMode("csv")}>{tr("Many (CSV)")}</button></div>
       {mode === "one" ? (
         <form style={{ display: "grid", gap: 10 }} onSubmit={(e) => { e.preventDefault(); void submit([one]); }}>
-          <label className="muted">Copy into the mailbox of<select className="input" required value={one.mailboxId} onChange={(e) => {
+          <label className="muted">{tr("Copy into the mailbox of")}<select className="input" required value={one.mailboxId} onChange={(e) => {
             const p = people.find((x) => x.mailboxId === e.target.value);
             setOne({ ...one, mailboxId: e.target.value, username: one.username || (p?.email ?? "") });
-          }}><option value="">Choose a person</option>{people.map((p) => <option key={p.mailboxId} value={p.mailboxId!}>{p.displayName} · {p.email}</option>)}</select></label>
-          <label className="muted">Username on the old server (usually their old email address)<input className="input" required value={one.username} onChange={(e) => setOne({ ...one, username: e.target.value })} autoComplete="off" /></label>
-          <label className="muted">Password or app password<input className="input" type="password" required value={one.password} onChange={(e) => setOne({ ...one, password: e.target.value })} autoComplete="new-password" /></label>
-          <div className="muted" style={{ fontSize: 11.5 }}>Passwords are stored encrypted, are never shown again, and are deleted with the migration.</div>
+          }}><option value="">{tr("Choose a person")}</option>{people.map((p) => <option key={p.mailboxId} value={p.mailboxId!}>{p.displayName} · {p.email}</option>)}</select></label>
+          <label className="muted">{tr("Username on the old server (usually their old email address)")}<input className="input" required value={one.username} onChange={(e) => setOne({ ...one, username: e.target.value })} autoComplete="off" /></label>
+          <label className="muted">{tr("Password or app password")}<input className="input" type="password" required value={one.password} onChange={(e) => setOne({ ...one, password: e.target.value })} autoComplete="new-password" /></label>
+          <div className="muted" style={{ fontSize: 11.5 }}>{tr("Passwords are stored encrypted, are never shown again, and are deleted with the migration.")}</div>
           {error && <div className="error">{error}</div>}
           <div className="row" style={{ justifyContent: "flex-end" }}>
-            <button type="button" className="btn" disabled={!one.username || !one.password} onClick={() => onTest(one.username, one.password)}><Plug {...I} />Test</button>
-            <button className="btn btn-primary" disabled={busy}><Plus {...I} />Add</button>
+            <button type="button" className="btn" disabled={!one.username || !one.password} onClick={() => onTest(one.username, one.password)}><Plug {...I} />{tr("Test")}</button>
+            <button className="btn btn-primary" disabled={busy}><Plus {...I} />{tr("Add")}</button>
           </div>
         </form>
       ) : (
         <div style={{ display: "grid", gap: 10 }}>
-          <div className="muted">One account per line: <code>email here, username on old server, password</code></div>
+          <div className="muted">{tr("One account per line:")} <code>{tr("email here, username on old server, password")}</code></div>
           <textarea className="input" rows={8} value={csv} onChange={(e) => setCsv(e.target.value)} placeholder={"ann@yourcompany.com, ann@oldmail.com, app-password\nben@yourcompany.com, ben@oldmail.com, app-password"} style={{ fontFamily: "monospace", fontSize: 12 }} />
-          <div className="row"><input ref={fileRef} type="file" accept=".csv,.xlsx,.txt,text/csv,text/plain,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" hidden onChange={(e) => { const f = e.target.files?.[0]; if (f) void readSpreadsheet(f).then(setCsv, (err: Error) => void showAlert(err.message, { title: "Couldn't read the file" })); e.target.value = ""; }} />
-            <button className="btn" onClick={() => fileRef.current?.click()}><Upload {...I} />Load a CSV or Excel file</button>
-            <span className="muted">{parsed.rows.length} ready</span></div>
-          {parsed.problems.length > 0 && <div className="error" style={{ fontSize: 11.5 }}>{parsed.problems.slice(0, 6).map((p) => <div key={p}>{p}</div>)}{parsed.problems.length > 6 && <div>…and {parsed.problems.length - 6} more</div>}</div>}
+          <div className="row"><input ref={fileRef} type="file" accept=".csv,.xlsx,.txt,text/csv,text/plain,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" hidden onChange={(e) => { const f = e.target.files?.[0]; if (f) void readSpreadsheet(f).then(setCsv, (err: Error) => void showAlert(err.message, { title: tr("Couldn't read the file") })); e.target.value = ""; }} />
+            <button className="btn" onClick={() => fileRef.current?.click()}><Upload {...I} />{tr("Load a CSV or Excel file")}</button>
+            <span className="muted">{tr("{n} ready", { n: count })}</span></div>
+          {parsed.problems.length > 0 && <div className="error" style={{ fontSize: 11.5 }}>{parsed.problems.slice(0, 6).map((p) => <div key={p}>{p}</div>)}{parsed.problems.length > 6 && <div>{tr("…and {n} more", { n: parsed.problems.length - 6 })}</div>}</div>}
           {error && <div className="error">{error}</div>}
-          <div className="row" style={{ justifyContent: "flex-end" }}><button className="btn" onClick={onClose}>Cancel</button><button className="btn btn-primary" disabled={busy || !parsed.rows.length || parsed.problems.length > 0} onClick={() => void submit(parsed.rows)}><Plus {...I} />Add {parsed.rows.length || ""} accounts</button></div>
+          <div className="row" style={{ justifyContent: "flex-end" }}><button className="btn" onClick={onClose}>{tr("Cancel")}</button><button className="btn btn-primary" disabled={busy || !count || parsed.problems.length > 0} onClick={() => void submit(parsed.rows)}><Plus {...I} />{!count ? tr("Add accounts") : tr(count === 1 ? "Add {n} account" : "Add {n} accounts", { n: count })}</button></div>
         </div>
       )}
     </Modal>
@@ -289,23 +302,23 @@ export function EdiscoverySection() {
   const load = useCallback(() => { void api<Case[]>("admin/ediscovery/cases").then(setCases, (e) => { if (e instanceof ApiError && e.status === 403) setDenied(true); else toast({ text: errText(e), kind: "error" }); }); }, [toast]);
   useEffect(() => { if (!open) load(); }, [open, load]);
 
-  if (denied) return <div className="admin-page"><h2>eDiscovery</h2><div className="admin-card"><strong>Super admin access needed</strong><div className="muted">eDiscovery lets you search and export anyone's mail, so only super admins can use it.</div></div></div>;
+  if (denied) return <div className="admin-page"><h2>{tr("eDiscovery")}</h2><div className="admin-card"><strong>{tr("Super admin access needed")}</strong><div className="muted">{tr("eDiscovery lets you search and export anyone's mail, so only super admins can use it.")}</div></div></div>;
   if (open) return <CaseView id={open} onBack={() => setOpen(null)} />;
   return (
     <div className="admin-page">
-      <div className="row" style={{ justifyContent: "space-between" }}><h2>eDiscovery</h2><button className="btn btn-primary" onClick={() => setCreating(true)}><Plus {...I} />New case</button></div>
-      <div className="muted">Search everyone's mail for legal, HR or compliance requests, review what you find, and export it. Each case keeps its searches and exports together, and every message you open or download is recorded in the audit log.</div>
+      <div className="row" style={{ justifyContent: "space-between" }}><h2>{tr("eDiscovery")}</h2><button className="btn btn-primary" onClick={() => setCreating(true)}><Plus {...I} />{tr("New case")}</button></div>
+      <div className="muted">{tr("Search everyone's mail for legal, HR or compliance requests, review what you find, and export it. Each case keeps its searches and exports together, and every message you open or download is recorded in the audit log.")}</div>
       {!cases ? <LoadingMail /> : cases.length === 0 ? (
-        <div className="admin-card"><strong>No cases yet</strong><div className="muted">Create a case for each matter, then add searches to it.</div></div>
+        <div className="admin-card"><strong>{tr("No cases yet")}</strong><div className="muted">{tr("Create a case for each matter, then add searches to it.")}</div></div>
       ) : (
         <table className="table">
-          <thead><tr><th>Case</th><th className="num">Searches</th><th>Created</th><th>Status</th></tr></thead>
+          <thead><tr><th>{tr("Case")}</th><th className="num">{tr("Searches")}</th><th>{tr("Created")}</th><th>{tr("Status")}</th></tr></thead>
           <tbody>{cases.map((c) => (
             <tr key={c.id} style={{ cursor: "pointer", ...(c.status === "closed" ? { opacity: 0.65 } : {}) }} onClick={() => setOpen(c.id)}>
               <td><button className="link-btn" onClick={() => setOpen(c.id)}>{c.name}</button>{c.description && <div className="muted" style={{ fontSize: 11.5 }}>{c.description.slice(0, 140)}</div>}</td>
               <td className="num">{c.searches}</td>
               <td className="muted">{fmtDate(c.createdAt, "dateLong")}{c.createdByName ? ` · ${c.createdByName}` : ""}</td>
-              <td><span className={`att-status ${c.status === "open" ? "accepted" : ""}`}>{c.status === "open" ? "Open" : "Closed"}</span></td>
+              <td><span className={`att-status ${c.status === "open" ? "accepted" : ""}`}>{c.status === "open" ? tr("Open") : tr("Closed")}</span></td>
             </tr>
           ))}</tbody>
         </table>
@@ -324,18 +337,18 @@ function PreservedMail() {
   return (
     <div className="admin-card" style={{ marginTop: 16 }}>
       <div className="row" style={{ justifyContent: "space-between", flexWrap: "wrap" }}>
-        <h3 style={{ margin: 0 }}>Preserved mail</h3>
-        <input className="input" style={{ maxWidth: 280 }} placeholder="Subject, sender or mailbox" value={q} onChange={(e) => setQ(e.target.value)} />
+        <h3 style={{ margin: 0 }}>{tr("Preserved mail")}</h3>
+        <input className="input" style={{ maxWidth: 280 }} placeholder={tr("Subject, sender or mailbox")} value={q} onChange={(e) => setQ(e.target.value)} />
       </div>
-      <div className="muted" style={{ fontSize: 11.5 }}>Copies of mail people deleted for good, kept while Retention → &quot;Keep copies of deleted mail&quot; is on. Every download is recorded in the audit log.</div>
-      {!rows ? <LoadingMail /> : rows.length === 0 ? <div className="muted">Nothing preserved{q ? " matches" : " yet"}.</div> : (
+      <div className="muted" style={{ fontSize: 11.5 }}>{tr("Copies of mail people deleted for good, kept while Retention → \"Keep copies of deleted mail\" is on. Every download is recorded in the audit log.")}</div>
+      {!rows ? <LoadingMail /> : rows.length === 0 ? <div className="muted">{q ? tr("Nothing preserved matches.") : tr("Nothing preserved yet.")}</div> : (
         <table className="table" style={{ fontSize: 12 }}>
-          <thead><tr><th>Mailbox</th><th>Message</th><th>Received</th><th>Deleted</th><th>Kept until</th><th /></tr></thead>
+          <thead><tr><th>{tr("Mailbox")}</th><th>{tr("Message")}</th><th>{tr("Received")}</th><th>{tr("Deleted")}</th><th>{tr("Kept until")}</th><th /></tr></thead>
           <tbody>{rows.map((r) => (
             <tr key={r.id}>
-              <td>{r.mailbox}</td><td><div>{r.subject || "(no subject)"}</div><div className="muted">{r.from}</div></td>
+              <td>{r.mailbox}</td><td><div>{r.subject || tr("(no subject)")}</div><div className="muted">{r.from}</div></td>
               <td className="muted">{fmtDate(r.receivedAt, "dateLong")}</td><td className="muted">{fmtDate(r.deletedAt, "dateLong")}</td><td className="muted">{fmtDate(r.expiresAt, "dateLong")}</td>
-              <td><a className="btn btn-ghost" href={`/api/admin/ediscovery/preserved/${r.id}/eml`}>Download .eml</a></td>
+              <td><a className="btn btn-ghost" href={`/api/admin/ediscovery/preserved/${r.id}/eml`}>{tr("Download .eml")}</a></td>
             </tr>
           ))}</tbody>
         </table>
@@ -349,7 +362,7 @@ function CaseModal({ existing, onClose, onSaved }: { existing?: Case; onClose: (
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   return (
-    <Modal title={existing ? "Edit case" : "New case"} onClose={onClose}>
+    <Modal title={existing ? tr("Edit case") : tr("New case")} onClose={onClose}>
       <form style={{ display: "grid", gap: 10 }} onSubmit={async (e) => {
         e.preventDefault(); if (busy) return; setError(null); setBusy(true);
         try {
@@ -357,10 +370,10 @@ function CaseModal({ existing, onClose, onSaved }: { existing?: Case; onClose: (
           else onSaved((await api<{ id: string }>("admin/ediscovery/cases", { body: f })).id);
         } catch (err) { setError(errText(err)); } finally { setBusy(false); }
       }}>
-        <label className="muted">Case name<input className="input" required autoFocus maxLength={120} value={f.name} onChange={(e) => setF({ ...f, name: e.target.value })} placeholder="Vendor contract dispute" /></label>
-        <label className="muted">Description (optional)<textarea className="input" rows={3} maxLength={2000} value={f.description} onChange={(e) => setF({ ...f, description: e.target.value })} placeholder="Matter number, requester, scope" /></label>
+        <label className="muted">{tr("Case name")}<input className="input" required autoFocus maxLength={120} value={f.name} onChange={(e) => setF({ ...f, name: e.target.value })} placeholder={tr("Vendor contract dispute")} /></label>
+        <label className="muted">{tr("Description (optional)")}<textarea className="input" rows={3} maxLength={2000} value={f.description} onChange={(e) => setF({ ...f, description: e.target.value })} placeholder={tr("Matter number, requester, scope")} /></label>
         {error && <div className="error">{error}</div>}
-        <div className="row" style={{ justifyContent: "flex-end" }}><button type="button" className="btn" onClick={onClose}>Cancel</button><button className="btn btn-primary" disabled={busy}>{existing ? "Save" : "Create case"}</button></div>
+        <div className="row" style={{ justifyContent: "flex-end" }}><button type="button" className="btn" onClick={onClose}>{tr("Cancel")}</button><button className="btn btn-primary" disabled={busy}>{existing ? tr("Save") : tr("Create case")}</button></div>
       </form>
     </Modal>
   );
@@ -385,44 +398,44 @@ function CaseView({ id, onBack }: { id: string; onBack: () => void }) {
   if (!d) return <LoadingMail />;
   const c = d.case, isOpen = c.status === "open";
   const search = d.searches.find((s) => s.id === selected) ?? null;
-  const nameOf = (mid: string) => people.find((p) => p.mailboxId === mid)?.displayName ?? "1 person";
+  const nameOf = (mid: string) => people.find((p) => p.mailboxId === mid)?.displayName ?? tr("1 person");
   const base = `/api/admin/ediscovery/cases/${id}`;
 
   return (
     <div className="admin-page">
       <div className="row" style={{ justifyContent: "space-between", flexWrap: "wrap" }}>
-        <div className="row"><button className="btn" onClick={onBack}><ArrowLeft {...I} />All cases</button><h2 style={{ margin: 0 }}>{c.name}</h2><span className={`att-status ${isOpen ? "accepted" : ""}`}>{isOpen ? "Open" : "Closed"}</span></div>
+        <div className="row"><button className="btn" onClick={onBack}><ArrowLeft {...I} />{tr("All cases")}</button><h2 style={{ margin: 0 }}>{c.name}</h2><span className={`att-status ${isOpen ? "accepted" : ""}`}>{isOpen ? tr("Open") : tr("Closed")}</span></div>
         <div className="row">
-          {isOpen && <button className="btn" onClick={() => setHolding(true)}><Gavel {...I} />Place people on hold</button>}
+          {isOpen && <button className="btn" onClick={() => setHolding(true)}><Gavel {...I} />{tr("Place people on hold")}</button>}
           <button className="btn" onClick={(e) => menu.openAt(e.currentTarget, [
-            { label: "Edit name and description…", onClick: () => setEditingCase(true) },
-            isOpen ? { label: "Close case", onClick: async () => { if (await askConfirm("Close this case? Searches, viewing and downloads are turned off until it is reopened. Legal holds stay in place; release them under Retention.")) void run(() => api(`admin/ediscovery/cases/${id}`, { method: "PATCH", body: { status: "closed" } }), "Case closed"); } }
-              : { label: "Reopen case", onClick: () => void run(() => api(`admin/ediscovery/cases/${id}`, { method: "PATCH", body: { status: "open" } }), "Case reopened") },
-            ...(!isOpen ? [{ divider: true, label: "" }, { label: "Delete case", danger: true, onClick: async () => { if (await askConfirm(`Delete "${c.name}" with its searches and exports? The audit log keeps its history. Mail itself is not affected.`)) void api(`admin/ediscovery/cases/${id}`, { method: "DELETE" }).then(onBack, (e) => toast({ text: errText(e), kind: "error" })); } }] : []),
-          ])}>Case</button>
+            { label: tr("Edit name and description…"), onClick: () => setEditingCase(true) },
+            isOpen ? { label: tr("Close case"), onClick: async () => { if (await askConfirm(tr("Close this case? Searches, viewing and downloads are turned off until it is reopened. Legal holds stay in place; release them under Retention."))) void run(() => api(`admin/ediscovery/cases/${id}`, { method: "PATCH", body: { status: "closed" } }), tr("Case closed")); } }
+              : { label: tr("Reopen case"), onClick: () => void run(() => api(`admin/ediscovery/cases/${id}`, { method: "PATCH", body: { status: "open" } }), tr("Case reopened")) },
+            ...(!isOpen ? [{ divider: true, label: "" }, { label: tr("Delete case"), danger: true, onClick: async () => { if (await askConfirm(tr("Delete \"{name}\" with its searches and exports? The audit log keeps its history. Mail itself is not affected.", { name: c.name }))) void api(`admin/ediscovery/cases/${id}`, { method: "DELETE" }).then(onBack, (e) => toast({ text: errText(e), kind: "error" })); } }] : []),
+          ])}>{tr("Case")}</button>
         </div>
       </div>
       {c.description && <div className="muted" style={{ whiteSpace: "pre-wrap" }}>{c.description}</div>}
-      {!isOpen && <div className="banner">This case is closed{c.closedAt ? ` since ${fmtDate(c.closedAt, "dateLong")}` : ""}. Reopen it to search, view or export mail.</div>}
+      {!isOpen && <div className="banner">{c.closedAt ? tr("This case is closed since {date}. Reopen it to search, view or export mail.", { date: fmtDate(c.closedAt, "dateLong") }) : tr("This case is closed. Reopen it to search, view or export mail.")}</div>}
 
-      <div className="row" style={{ justifyContent: "space-between" }}><h3>Searches</h3>{isOpen && <button className="btn btn-primary" onClick={() => setEditingSearch("new")}><Plus {...I} />New search</button>}</div>
-      {d.searches.length === 0 ? <div className="muted">No searches yet.</div> : (
+      <div className="row" style={{ justifyContent: "space-between" }}><h3>{tr("Searches")}</h3>{isOpen && <button className="btn btn-primary" onClick={() => setEditingSearch("new")}><Plus {...I} />{tr("New search")}</button>}</div>
+      {d.searches.length === 0 ? <div className="muted">{tr("No searches yet.")}</div> : (
         <table className="table">
-          <thead><tr><th>Search</th><th>Mailboxes</th><th className="num">Matches</th><th /></tr></thead>
+          <thead><tr><th>{tr("Search")}</th><th>{tr("Mailboxes")}</th><th className="num">{tr("Matches")}</th><th /></tr></thead>
           <tbody>{d.searches.map((s) => (
             <tr key={s.id} style={selected === s.id ? { background: "var(--accent-soft)" } : undefined}>
-              <td><div>{s.name}</div><code style={{ fontSize: 11 }}>{s.query || "(all mail)"}</code>{!s.includeSpamTrash && <span className="muted" style={{ fontSize: 11 }}> · excludes Spam and Trash</span>}</td>
-              <td className="muted">{s.allMailboxes ? "Everyone" : s.mailboxIds.length === 1 ? nameOf(s.mailboxIds[0]!) : `${s.mailboxIds.length} people`}</td>
+              <td><div>{s.name}</div><code style={{ fontSize: 11 }}>{s.query || tr("(all mail)")}</code>{!s.includeSpamTrash && <span className="muted" style={{ fontSize: 11 }}> · {tr("excludes Spam and Trash")}</span>}</td>
+              <td className="muted">{s.allMailboxes ? tr("Everyone") : s.mailboxIds.length === 1 ? nameOf(s.mailboxIds[0]!) : tr("{n} people", { n: s.mailboxIds.length })}</td>
               <td className="num">{s.lastCount === null ? "—" : fmt(s.lastCount)}{s.lastRunAt && <div className="muted" style={{ fontSize: 10.5 }}>{when(s.lastRunAt)}</div>}</td>
               <td style={{ whiteSpace: "nowrap", width: 1 }}>
-                {isOpen && <button className="btn" onClick={() => setSelected(s.id)}><Search {...I} />Results</button>}{" "}
+                {isOpen && <button className="btn" onClick={() => setSelected(s.id)}><Search {...I} />{tr("Results")}</button>}{" "}
                 <button className="btn" onClick={(e) => menu.openAt(e.currentTarget, [
                   ...(isOpen ? [
-                    { label: "Export results (mbox)", onClick: () => void api<{ messages: number }>(`admin/ediscovery/cases/${id}/searches/${s.id}/export`, { method: "POST" }).then((r) => { toast({ text: `Preparing an export of ${fmt(r.messages)} messages` }); load(); }, (e) => toast({ text: errText(e), kind: "error" })) },
-                    { label: "Edit search…", onClick: () => setEditingSearch(s) },
+                    { label: tr("Export results (mbox)"), onClick: () => void api<{ messages: number }>(`admin/ediscovery/cases/${id}/searches/${s.id}/export`, { method: "POST" }).then((r) => { toast({ text: tr("Preparing an export of {n} messages", { n: fmt(r.messages) }) }); load(); }, (e) => toast({ text: errText(e), kind: "error" })) },
+                    { label: tr("Edit search…"), onClick: () => setEditingSearch(s) },
                   ] : []),
-                  { label: "Delete search", danger: true, onClick: async () => { if (await askConfirm(`Delete the search "${s.name}"? Exports made from it are kept.`)) void run(() => api(`admin/ediscovery/cases/${id}/searches/${s.id}`, { method: "DELETE" }), "Search deleted").then(() => selected === s.id && setSelected(null)); } },
-                ])}>More</button>
+                  { label: tr("Delete search"), danger: true, onClick: async () => { if (await askConfirm(tr("Delete the search \"{name}\"? Exports made from it are kept.", { name: s.name }))) void run(() => api(`admin/ediscovery/cases/${id}/searches/${s.id}`, { method: "DELETE" }), tr("Search deleted")).then(() => selected === s.id && setSelected(null)); } },
+                ])}>{tr("More")}</button>
               </td>
             </tr>
           ))}</tbody>
@@ -431,34 +444,35 @@ function CaseView({ id, onBack }: { id: string; onBack: () => void }) {
 
       {search && isOpen && <Results key={`${search.id}:${search.query}:${search.mailboxIds.join()}:${search.includeSpamTrash}:${search.allMailboxes}`} caseId={id} search={search} onRan={load} />}
 
-      <h3>Exports</h3>
-      {d.exports.length === 0 ? <div className="muted">Exports appear here. Choose "Export results" on a search to make one.</div> : (
+      <h3>{tr("Exports")}</h3>
+      {d.exports.length === 0 ? <div className="muted">{tr("Exports appear here. Choose \"Export results\" on a search to make one.")}</div> : (
         <table className="table">
-          <thead><tr><th>From search</th><th>Status</th><th className="num">Messages</th><th>Size</th><th /></tr></thead>
+          <thead><tr><th>{tr("From search")}</th><th>{tr("Status")}</th><th className="num">{tr("Messages")}</th><th>{tr("Size")}</th><th /></tr></thead>
           <tbody>{d.exports.map((e) => (
             <tr key={e.id}>
-              <td><div>{e.criteria.name ?? "Search"}</div><div className="muted" style={{ fontSize: 11 }}>{when(e.createdAt)}{e.createdByName ? ` · ${e.createdByName}` : ""}</div></td>
-              <td>{e.status === "done" ? <span className="att-status accepted">Ready</span> : e.status === "failed" ? <><span className="att-status declined">Failed</span><div className="error" style={{ fontSize: 11.5 }}>{e.error}</div></> : <span className="att-status tentative">Preparing…</span>}</td>
+              <td><div>{e.criteria.name ?? tr("Search")}</div><div className="muted" style={{ fontSize: 11 }}>{when(e.createdAt)}{e.createdByName ? ` · ${e.createdByName}` : ""}</div></td>
+              <td>{e.status === "done" ? <span className="att-status accepted">{tr("Ready")}</span> : e.status === "failed" ? <><span className="att-status declined">{tr("Failed")}</span><div className="error" style={{ fontSize: 11.5 }}>{e.error}</div></> : <span className="att-status tentative">{tr("Preparing…")}</span>}</td>
               <td className="num">{e.status === "done" ? fmt(e.messageCount) : "—"}</td>
               <td className="muted">{e.status === "done" ? formatSize(e.sizeBytes) : "—"}</td>
               <td style={{ whiteSpace: "nowrap", width: 1 }}>
-                {e.status === "done" && isOpen && <><a className="btn" href={`${base}/exports/${e.id}/zip`} title="One .eml file per message, by mailbox and folder, with the list. Drag .eml files into Outlook, or load the ZIP into a review tool."><Download {...I} />Mail (.eml in .zip)</a>{" "}<a className="btn" href={`${base}/exports/${e.id}/mbox`}><Download {...I} />Mail (.mbox)</a>{" "}<a className="btn" href={`${base}/exports/${e.id}/manifest`}><Download {...I} />List (.csv)</a>{" "}</>}
-                <button className="icon-btn sm" title="Delete export" onClick={async () => { if (await askConfirm("Delete this export file?")) void run(() => api(`admin/ediscovery/cases/${id}/exports/${e.id}`, { method: "DELETE" }), "Export deleted"); }}><Trash2 size={15} /></button>
+                {e.status === "done" && isOpen && <><a className="btn" href={`${base}/exports/${e.id}/zip`} title={tr("One .eml file per message, by mailbox and folder, with the list. Drag .eml files into Outlook, or load the ZIP into a review tool.")}><Download {...I} />{tr("Mail (.eml in .zip)")}</a>{" "}<a className="btn" href={`${base}/exports/${e.id}/mbox`}><Download {...I} />{tr("Mail (.mbox)")}</a>{" "}<a className="btn" href={`${base}/exports/${e.id}/manifest`}><Download {...I} />{tr("List (.csv)")}</a>{" "}</>}
+                <button className="icon-btn sm" title={tr("Delete export")} onClick={async () => { if (await askConfirm(tr("Delete this export file?"))) void run(() => api(`admin/ediscovery/cases/${id}/exports/${e.id}`, { method: "DELETE" }), tr("Export deleted")); }}><Trash2 size={15} /></button>
               </td>
             </tr>
           ))}</tbody>
         </table>
       )}
-      <div className="muted" style={{ fontSize: 11.5 }}>Exports contain the original messages in mbox format, which opens in Thunderbird, Apple Mail and most review tools. The CSV lists each message with a SHA-256 fingerprint so you can show the copy is unchanged. Exports hold up to 10,000 messages or 500 MB; split larger searches.</div>
+      <div className="muted" style={{ fontSize: 11.5 }}>{tr("Exports contain the original messages in mbox format, which opens in Thunderbird, Apple Mail and most review tools. The CSV lists each message with a SHA-256 fingerprint so you can show the copy is unchanged. Exports hold up to 10,000 messages or 500 MB; split larger searches.")}</div>
 
       {editingSearch && <SearchModal caseId={id} search={editingSearch === "new" ? null : editingSearch} people={people} onClose={() => setEditingSearch(null)} onSaved={(sid) => { setEditingSearch(null); setSelected(sid); load(); }} />}
       {editingCase && <CaseModal existing={c} onClose={() => setEditingCase(false)} onSaved={() => { setEditingCase(false); load(); }} />}
-      {holding && <HoldPeopleModal people={people} onClose={() => setHolding(false)} onHold={(ids) => void run(() => api(`admin/ediscovery/cases/${id}/holds`, { body: { mailboxIds: ids } }), `Placed ${ids.length} mailbox${ids.length === 1 ? "" : "es"} on legal hold`).then(() => setHolding(false))} />}
+      {holding && <HoldPeopleModal people={people} onClose={() => setHolding(false)} onHold={(ids) => void run(() => api(`admin/ediscovery/cases/${id}/holds`, { body: { mailboxIds: ids } }), tr(ids.length === 1 ? "Placed {n} mailbox on legal hold" : "Placed {n} mailboxes on legal hold", { n: ids.length })).then(() => setHolding(false))} />}
       {menu.node}
     </div>
   );
 }
 
+// Search-syntax examples stay as they are; the labels are translated where shown.
 const HINTS: [string, string][] = [["from:ann@example.com", "Sender"], ["to:legal@", "Recipient"], ['subject:"quarterly report"', "Subject"], ["after:2025-01-01 before:2025-07-01", "Date range"], ["has:attachment", "With attachments"], ["filename:contract", "Attachment name"], ["-word", "Leave out a word"]];
 
 function SearchModal({ caseId, search, people, onClose, onSaved }: { caseId: string; search: SavedSearch | null; people: ReturnType<typeof usePeople>; onClose: () => void; onSaved: (id: string) => void }) {
@@ -467,7 +481,7 @@ function SearchModal({ caseId, search, people, onClose, onSaved }: { caseId: str
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   return (
-    <Modal title={search ? "Edit search" : "New search"} onClose={onClose}>
+    <Modal title={search ? tr("Edit search") : tr("New search")} onClose={onClose}>
       <form style={{ display: "grid", gap: 10 }} onSubmit={async (e) => {
         e.preventDefault(); if (busy) return; setError(null); setBusy(true);
         const body = { ...f, mailboxIds: f.allMailboxes ? [] : [...members] };
@@ -476,15 +490,15 @@ function SearchModal({ caseId, search, people, onClose, onSaved }: { caseId: str
           else onSaved((await api<{ id: string }>(`admin/ediscovery/cases/${caseId}/searches`, { body })).id);
         } catch (err) { setError(errText(err)); } finally { setBusy(false); }
       }}>
-        <label className="muted">Search name<input className="input" required autoFocus maxLength={120} value={f.name} onChange={(e) => setF({ ...f, name: e.target.value })} placeholder="Messages with the vendor" /></label>
-        <label className="muted">Look for<input className="input" value={f.query} maxLength={1000} onChange={(e) => setF({ ...f, query: e.target.value })} placeholder='invoice from:vendor.com after:2025-01-01' style={{ fontFamily: "monospace" }} /></label>
-        <div className="row" style={{ flexWrap: "wrap", gap: 6 }}>{HINTS.map(([q, l]) => <button key={q} type="button" className="chip" title={q} onClick={() => setF({ ...f, query: `${f.query} ${q}`.trim() })}>{l}</button>)}</div>
-        <div className="muted" style={{ fontSize: 11.5 }}>Words match the subject, sender and message text. Leave it empty to find all mail in the chosen mailboxes.</div>
-        <label className="muted">Search in<select className="input" value={f.allMailboxes ? "all" : "some"} onChange={(e) => setF({ ...f, allMailboxes: e.target.value === "all" })}><option value="all">Everyone's mailbox</option><option value="some">Selected people</option></select></label>
+        <label className="muted">{tr("Search name")}<input className="input" required autoFocus maxLength={120} value={f.name} onChange={(e) => setF({ ...f, name: e.target.value })} placeholder={tr("Messages with the vendor")} /></label>
+        <label className="muted">{tr("Look for")}<input className="input" value={f.query} maxLength={1000} onChange={(e) => setF({ ...f, query: e.target.value })} placeholder='invoice from:vendor.com after:2025-01-01' style={{ fontFamily: "monospace" }} /></label>
+        <div className="row" style={{ flexWrap: "wrap", gap: 6 }}>{HINTS.map(([q, l]) => <button key={q} type="button" className="chip" title={q} onClick={() => setF({ ...f, query: `${f.query} ${q}`.trim() })}>{tr(l)}</button>)}</div>
+        <div className="muted" style={{ fontSize: 11.5 }}>{tr("Words match the subject, sender and message text. Leave it empty to find all mail in the chosen mailboxes.")}</div>
+        <label className="muted">{tr("Search in")}<select className="input" value={f.allMailboxes ? "all" : "some"} onChange={(e) => setF({ ...f, allMailboxes: e.target.value === "all" })}><option value="all">{tr("Everyone's mailbox")}</option><option value="some">{tr("Selected people")}</option></select></label>
         {!f.allMailboxes && <PeoplePicker people={people} selected={members} onToggle={(mid) => setMembers((s) => toggleIn(s, mid))} />}
-        <label className="row" style={{ display: "flex" }}><input type="checkbox" className="check" checked={f.includeSpamTrash} onChange={(e) => setF({ ...f, includeSpamTrash: e.target.checked })} />Include Spam and Trash</label>
+        <label className="row" style={{ display: "flex" }}><input type="checkbox" className="check" checked={f.includeSpamTrash} onChange={(e) => setF({ ...f, includeSpamTrash: e.target.checked })} />{tr("Include Spam and Trash")}</label>
         {error && <div className="error">{error}</div>}
-        <div className="row" style={{ justifyContent: "flex-end" }}><button type="button" className="btn" onClick={onClose}>Cancel</button><button className="btn btn-primary" disabled={busy}><FileSearch {...I} />{search ? "Save and search" : "Search"}</button></div>
+        <div className="row" style={{ justifyContent: "flex-end" }}><button type="button" className="btn" onClick={onClose}>{tr("Cancel")}</button><button className="btn btn-primary" disabled={busy}><FileSearch {...I} />{search ? tr("Save and search") : tr("Search")}</button></div>
       </form>
     </Modal>
   );
@@ -515,34 +529,34 @@ function Results({ caseId, search, onRan }: { caseId: string; search: SavedSearc
   };
   return (
     <div className="admin-card">
-      <div className="row" style={{ justifyContent: "space-between", flexWrap: "wrap" }}><strong>Results · {search.name}</strong>
+      <div className="row" style={{ justifyContent: "space-between", flexWrap: "wrap" }}><strong>{tr("Results")} · {search.name}</strong>
         <span className="row">
-          <select className="input" style={{ width: "auto" }} value={tagFilter} onChange={(e) => setTagFilter(e.target.value)} title="Show only messages with this review tag (among those loaded)">
-            <option value="">All loaded</option><option value="untagged">Not reviewed</option>{Object.entries(REVIEW).map(([k, l]) => <option key={k} value={k}>{l}</option>)}
+          <select className="input" style={{ width: "auto" }} value={tagFilter} onChange={(e) => setTagFilter(e.target.value)} title={tr("Show only messages with this review tag (among those loaded)")}>
+            <option value="">{tr("All loaded")}</option><option value="untagged">{tr("Not reviewed")}</option>{Object.entries(REVIEW).map(([k, l]) => <option key={k} value={k}>{tr(l)}</option>)}
           </select>
-          {total && <span className="muted">{fmt(total.count)} message{total.count === 1 ? "" : "s"} · {formatSize(total.bytes)}</span>}
+          {total && <span className="muted">{tr(total.count === 1 ? "{n} message" : "{n} messages", { n: fmt(total.count) })} · {formatSize(total.bytes)}</span>}
         </span>
       </div>
-      {!items ? <div className="muted">Searching…</div> : items.length === 0 ? <div className="muted">No mail matches this search.</div> : (
+      {!items ? <div className="muted">{tr("Searching…")}</div> : items.length === 0 ? <div className="muted">{tr("No mail matches this search.")}</div> : (
         <>
           <table className="table" style={{ fontSize: 12.5 }}>
-            <thead><tr><th>Date</th><th>Mailbox</th><th>From</th><th>Subject</th><th>Folder</th><th>Review</th></tr></thead>
+            <thead><tr><th>{tr("Date")}</th><th>{tr("Mailbox")}</th><th>{tr("From")}</th><th>{tr("Subject")}</th><th>{tr("Folder")}</th><th>{tr("Review")}</th></tr></thead>
             <tbody>{items.filter((h) => !tagFilter || (tagFilter === "untagged" ? !h.reviewTag : h.reviewTag === tagFilter)).map((h) => (
               <tr key={h.id} style={{ cursor: "pointer" }} {...pressable(() => setViewing(h.id))}>
                 <td className="muted" style={{ whiteSpace: "nowrap" }}>{fmtDate(h.receivedAt, "dateLong")}</td>
                 <td>{h.owner}<div className="muted" style={{ fontSize: 11 }}>{h.address}</div></td>
                 <td style={{ wordBreak: "break-all" }}>{h.fromName || h.fromAddress}</td>
-                <td><button className="link-btn" style={{ textAlign: "left" }} onClick={() => setViewing(h.id)}>{h.subject || "(no subject)"}</button>{h.hasAttachments && <Paperclip size={12} style={{ marginLeft: 4 }} />}<div className="muted" style={{ fontSize: 11 }}>{h.snippet.slice(0, 120)}</div></td>
+                <td><button className="link-btn" style={{ textAlign: "left" }} onClick={() => setViewing(h.id)}>{h.subject || tr("(no subject)")}</button>{h.hasAttachments && <Paperclip size={12} style={{ marginLeft: 4 }} />}<div className="muted" style={{ fontSize: 11 }}>{h.snippet.slice(0, 120)}</div></td>
                 <td className="muted">{h.folder}</td>
                 <td onClick={(e) => e.stopPropagation()}>
                   <select className="input" style={{ width: "auto", padding: "2px 6px" }} value={h.reviewTag ?? ""} onChange={(e) => void setTag(h.id, e.target.value)}>
-                    <option value="">—</option>{Object.entries(REVIEW).map(([k, l]) => <option key={k} value={k}>{l}</option>)}
+                    <option value="">—</option>{Object.entries(REVIEW).map(([k, l]) => <option key={k} value={k}>{tr(l)}</option>)}
                   </select>
                 </td>
               </tr>
             ))}</tbody>
           </table>
-          {cursor && <button className="btn" disabled={busy} onClick={() => void more()} style={{ justifySelf: "start" }}><RefreshCw {...I} />Load more</button>}
+          {cursor && <button className="btn" disabled={busy} onClick={() => void more()} style={{ justifySelf: "start" }}><RefreshCw {...I} />{tr("Load more")}</button>}
         </>
       )}
       {viewing && <MessageViewer caseId={caseId} messageId={viewing} onClose={() => setViewing(null)} />}
@@ -571,24 +585,24 @@ function MessageViewer({ caseId, messageId, onClose }: { caseId: string; message
   }, [m, base]);
   const list = (l: { name?: string; address: string }[]) => l.map((a) => (a.name ? `${a.name} <${a.address}>` : a.address)).join(", ");
   return (
-    <Modal title={m?.subject || "Message"} onClose={onClose}>
-      {!m ? <div className="muted">Opening…</div> : (
+    <Modal title={m?.subject || tr("Message")} onClose={onClose}>
+      {!m ? <div className="muted">{tr("Opening…")}</div> : (
         <div style={{ display: "grid", gap: 8, minWidth: "min(720px, 82vw)" }}>
           <div className="muted" style={{ fontSize: 12, display: "grid", gap: 2 }}>
-            <div><strong>From</strong> {m.fromName ? `${m.fromName} <${m.fromAddress}>` : m.fromAddress}</div>
-            <div><strong>To</strong> {list(m.toList) || "—"}</div>
-            {m.ccList.length > 0 && <div><strong>Cc</strong> {list(m.ccList)}</div>}
-            {m.bccList.length > 0 && <div><strong>Bcc</strong> {list(m.bccList)}</div>}
-            <div><strong>Date</strong> {fmtDate(m.sentAt ?? m.receivedAt)} · <strong>Mailbox</strong> {m.owner} ({m.address}) · <strong>Folder</strong> {m.folder}</div>
+            <div><strong>{tr("From")}</strong> {m.fromName ? `${m.fromName} <${m.fromAddress}>` : m.fromAddress}</div>
+            <div><strong>{tr("To")}</strong> {list(m.toList) || "—"}</div>
+            {m.ccList.length > 0 && <div><strong>{tr("Cc")}</strong> {list(m.ccList)}</div>}
+            {m.bccList.length > 0 && <div><strong>{tr("Bcc")}</strong> {list(m.bccList)}</div>}
+            <div><strong>{tr("Date")}</strong> {fmtDate(m.sentAt ?? m.receivedAt)} · <strong>{tr("Mailbox")}</strong> {m.owner} ({m.address}) · <strong>{tr("Folder")}</strong> {m.folder}</div>
           </div>
-          <iframe ref={frame} className="bodyframe" title="Message content" sandbox="allow-same-origin allow-popups allow-popups-to-escape-sandbox" srcDoc={srcDoc(html)} style={{ height, maxHeight: "55vh", border: "1px solid var(--border)", borderRadius: 8 }}
+          <iframe ref={frame} className="bodyframe" title={tr("Message content")} sandbox="allow-same-origin allow-popups allow-popups-to-escape-sandbox" srcDoc={srcDoc(html)} style={{ height, maxHeight: "55vh", border: "1px solid var(--border)", borderRadius: 8 }}
             onLoad={() => { const doc = frame.current?.contentDocument; if (doc?.body) setHeight(Math.max(80, doc.documentElement.scrollHeight + 8)); }} />
           {m.attachments.filter((a) => !a.isInline).length > 0 && (
             <div className="row" style={{ flexWrap: "wrap" }}>{m.attachments.filter((a) => !a.isInline).map((a) => <a key={a.id} className="btn" href={`${base}/attachments/${a.id}`}><Paperclip {...I} />{a.filename} <span className="muted">{formatSize(a.sizeBytes)}</span></a>)}</div>
           )}
           <div className="row" style={{ justifyContent: "space-between" }}>
-            <span className="muted" style={{ fontSize: 11 }}>Opening this message was recorded in the audit log.</span>
-            <div className="row"><a className="btn" href={`${base}/source`}><Download {...I} />Original (.eml)</a><button className="btn btn-primary" onClick={onClose}>Close</button></div>
+            <span className="muted" style={{ fontSize: 11 }}>{tr("Opening this message was recorded in the audit log.")}</span>
+            <div className="row"><a className="btn" href={`${base}/source`}><Download {...I} />{tr("Original (.eml)")}</a><button className="btn btn-primary" onClick={onClose}>{tr("Close")}</button></div>
           </div>
         </div>
       )}
@@ -599,12 +613,13 @@ function MessageViewer({ caseId, messageId, onClose }: { caseId: string; message
 function HoldPeopleModal({ people, onClose, onHold }: { people: ReturnType<typeof usePeople>; onClose: () => void; onHold: (ids: string[]) => void }) {
   const [selected, setSelected] = useState<Set<string>>(new Set());
   return (
-    <Modal title="Place people on legal hold" onClose={onClose}>
-      <div className="muted" style={{ fontSize: 11.5 }}>Nothing in a held mailbox can be permanently deleted until the hold is released under Retention. The hold reason names this case.</div>
+    <Modal title={tr("Place people on legal hold")} onClose={onClose}>
+      <div className="muted" style={{ fontSize: 11.5 }}>{tr("Nothing in a held mailbox can be permanently deleted until the hold is released under Retention. The hold reason names this case.")}</div>
       <PeoplePicker people={people} selected={selected} onToggle={(mid) => setSelected((s) => toggleIn(s, mid))} />
-      <div className="row" style={{ justifyContent: "flex-end" }}><button className="btn" onClick={onClose}>Cancel</button><button className="btn btn-primary" disabled={!selected.size} onClick={() => onHold([...selected])}><Gavel {...I} />Place {selected.size || ""} on hold</button></div>
+      <div className="row" style={{ justifyContent: "flex-end" }}><button className="btn" onClick={onClose}>{tr("Cancel")}</button><button className="btn btn-primary" disabled={!selected.size} onClick={() => onHold([...selected])}><Gavel {...I} />{selected.size ? tr("Place {n} on hold", { n: selected.size }) : tr("Place on hold")}</button></div>
     </Modal>
   );
 }
 
+// Review tags: keys are stored, labels are translated where shown.
 const REVIEW: Record<string, string> = { relevant: "Relevant", not_relevant: "Not relevant", privileged: "Privileged", follow_up: "Needs follow-up" };

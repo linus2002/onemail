@@ -231,6 +231,10 @@ describe("mail policies", () => {
     await handlers["mail.forward"]!({ mailboxId: ann.mailboxId, messageId: msg!.id, to: "me@home.example" }, { attempt: 1 } as never);
     expect(await forwarded()).toBe(0);
     await updatePolicy(ctx, defaultPolicyId, { rules: { externalForwarding: true } });
+    // Allowed by policy, but filters forward outside the organization only to addresses the owner confirmed.
+    await handlers["mail.forward"]!({ mailboxId: ann.mailboxId, messageId: msg!.id, to: "me@home.example" }, { attempt: 1 } as never);
+    expect(await forwarded()).toBe(0);
+    await getDb().insert(schema.forwardingAddresses).values({ mailboxId: ann.mailboxId, address: "me@home.example", verifiedAt: new Date() });
     await handlers["mail.forward"]!({ mailboxId: ann.mailboxId, messageId: msg!.id, to: "me@home.example" }, { attempt: 1 } as never);
     expect(await forwarded()).toBe(1);
   });

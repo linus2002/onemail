@@ -5,6 +5,7 @@ import { api, ApiError } from "../api";
 import { Modal, useMenu, useToast, pressable } from "../mail/ui";
 import { fmt as fmtDate, fromInput, fromWallDate, hourLabel, overrideZone, toInput, toWallDate, weekStart, zone } from "../time";
 import { askChoice, askConfirm, askPrompt, errText } from "./dialogs";
+import { t as tr } from "../i18n";
 
 interface Calendar { id: string; name: string; color: string; isDefault: boolean; visible: boolean; access?: "owner" | "edit" | "view" | "free_busy"; owner?: { name: string; email: string }; group?: boolean; feed?: { detail: "full" | "busy" } | null }
 interface Occ {
@@ -44,8 +45,11 @@ function range(view: ViewKind, cursor: Date): { from: Date; to: Date; days: Date
   return { from: f, to: addDays(f, 42), days: Array.from({ length: 42 }, (_, i) => addDays(f, i)) };
 }
 
+/** Option labels are English keys, translated where shown. */
 const REPEAT: [string, string][] = [["", "Does not repeat"], ["FREQ=DAILY", "Daily"], ["FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR", "Every weekday (Mon–Fri)"], ["FREQ=WEEKLY", "Weekly"], ["FREQ=MONTHLY", "Monthly"], ["FREQ=YEARLY", "Yearly"]];
 const REMIND: [string, string][] = [["", "No reminder"], ["0", "At start time"], ["5", "5 minutes before"], ["15", "15 minutes before"], ["30", "30 minutes before"], ["60", "1 hour before"], ["1440", "1 day before"]];
+const ATTENDEE_STATUS: Record<string, string> = { accepted: "Going", tentative: "Maybe", declined: "Not going", needs_action: "Awaiting" };
+const VIEW_LABEL: Record<ViewKind, string> = { day: "Day", workweek: "Work week", week: "Week", month: "Month", year: "Year", agenda: "Agenda" };
 
 /**
  * `openEventId` (or `?event=<id>` in the page URL) opens that event's editor once loaded, e.g. from
@@ -70,7 +74,7 @@ export function CalendarApp({ openEventId, openAt, onOpenedEvent }: { openEventI
   const [sharing, setSharing] = useState<Calendar | null>(null);
   const [feedFor, setFeedFor] = useState<Calendar | null>(null);
   const setEdit = (e: (Partial<Occ> & { startsAt: string; endsAt: string }) | null) => {
-    if (e?.access === "free_busy") { toast({ text: `Busy ${fmtDate(e.startsAt, "time")}–${fmtDate(e.endsAt, "time")}` }); return; }
+    if (e?.access === "free_busy") { toast({ text: tr("Busy {start}–{end}", { start: fmtDate(e.startsAt, "time"), end: fmtDate(e.endsAt, "time") }) }); return; }
     setEditRaw(e);
   };
   const fileRef = useRef<HTMLInputElement>(null);
@@ -98,7 +102,7 @@ export function CalendarApp({ openEventId, openAt, onOpenedEvent }: { openEventI
       const mine = list.filter((e) => e.id === wantedId);
       const pick = openAt ? mine.find((e) => e.occurrence === openAt || e.startsAt === openAt) ?? mine[0]
         : mine.find((e) => new Date(e.endsAt).getTime() >= Date.now()) ?? mine[mine.length - 1];
-      if (!pick) { toast({ text: "That event wasn't found. It may have been deleted." }); return; }
+      if (!pick) { toast({ text: tr("That event wasn't found. It may have been deleted.") }); return; }
       setCursor(toWallDate(pick.startsAt));
       setEdit(pick);
     }, (e: Error) => toast({ text: e.message, kind: "error" })).finally(() => {
@@ -110,7 +114,7 @@ export function CalendarApp({ openEventId, openAt, onOpenedEvent }: { openEventI
   const title = view === "day" ? `${fmtWall(cursor, "weekday")}, ${fmtWall(cursor, "dateLong")}`
     : view === "week" || view === "workweek" ? `${fmtWall(days[0]!, "dayMonth")} – ${fmtWall(days[days.length - 1]!, "dateLong")}`
       : view === "year" ? String(cursor.getFullYear())
-      : view === "agenda" ? "Next 60 days" : fmtWall(cursor, "monthYear");
+      : view === "agenda" ? tr("Next 60 days") : fmtWall(cursor, "monthYear");
   const step = (dir: number) => setCursor((c) => view === "month" ? new Date(c.getFullYear(), c.getMonth() + dir, 1)
     : view === "year" ? new Date(c.getFullYear() + dir, c.getMonth(), 1)
     : addDays(c, dir * (view === "week" || view === "workweek" ? 7 : view === "agenda" ? 60 : 1)));
@@ -131,7 +135,7 @@ export function CalendarApp({ openEventId, openAt, onOpenedEvent }: { openEventI
   async function onImport(file: File) {
     try {
       const r = await api<{ imported: number }>(`calendars/${importTarget.current}/import`, { body: { text: await file.text() } });
-      toast({ text: `Imported ${r.imported} events` });
+      toast({ text: tr(r.imported === 1 ? "Imported {n} event" : "Imported {n} events", { n: r.imported }) });
       load();
     } catch (e) { toast({ text: (e as Error).message, kind: "error" }); }
   }
@@ -139,9 +143,9 @@ export function CalendarApp({ openEventId, openAt, onOpenedEvent }: { openEventI
   return (
     <div className="app-layout">
       <aside className="app-side">
-        <button className="btn btn-primary primary" onClick={() => { const w = toWallDate(new Date()); w.setHours(w.getHours() + 1, 0, 0, 0); newEvent(w); }}><CalendarPlus size={16} strokeWidth={1.6} />New Event</button>
-        <div className="section-title">My calendars<button className="icon-btn sm" title="New calendar" onClick={async () => {
-          const name = await askPrompt("Calendar name");
+        <button className="btn btn-primary primary" onClick={() => { const w = toWallDate(new Date()); w.setHours(w.getHours() + 1, 0, 0, 0); newEvent(w); }}><CalendarPlus size={16} strokeWidth={1.6} />{tr("New Event")}</button>
+        <div className="section-title">{tr("My calendars")}<button className="icon-btn sm" title={tr("New calendar")} onClick={async () => {
+          const name = await askPrompt(tr("Calendar name"));
           if (!name) return;
           const colors = ["#16a34a", "#d92d20", "#9334e6", "#e8710a", "#0891b2", "#2563eb"];
           try { await api("calendars", { body: { name, color: colors[calendars.length % colors.length] } }); await loadCalendars(); } catch (e) { toast({ text: (e as Error).message, kind: "error" }); }
@@ -151,34 +155,34 @@ export function CalendarApp({ openEventId, openAt, onOpenedEvent }: { openEventI
             <label key={c.id}>
               <input type="checkbox" className="check" checked={c.visible} style={{ accentColor: c.color }} onChange={async (e) => { try { await api(`calendars/${c.id}`, { method: "PATCH", body: { visible: e.target.checked } }); await loadCalendars(); } catch (err) { toast({ text: errText(err), kind: "error" }); } }} />
               <span className="grow ellipsis" style={{ flex: 1 }}>{c.name}</span>
-              <button className="icon-btn sm" title="Calendar options" onClick={(e) => { e.preventDefault(); menu.openAt(e.currentTarget, [
-                { label: "Export as .ics", onClick: () => { window.location.href = `/api/calendars/${c.id}/export`; } },
-                { label: "Import .ics file…", onClick: () => { importTarget.current = c.id; fileRef.current?.click(); } },
-                { label: "Rename…", onClick: async () => { const name = (await askPrompt("Calendar name", c.name))?.trim(); if (name) { try { await api(`calendars/${c.id}`, { method: "PATCH", body: { name } }); await loadCalendars(); } catch (err) { toast({ text: errText(err), kind: "error" }); } } } },
-                { label: "Share…", onClick: () => setSharing(c) },
-                { label: c.feed ? "Subscription link (on)…" : "Subscription link…", onClick: () => setFeedFor(c) },
-                ...(c.isDefault ? [] : [{ label: "Delete calendar", danger: true, onClick: async () => { if (await askConfirm(`Delete "${c.name}" and all its events?`)) { await api(`calendars/${c.id}`, { method: "DELETE" }).then(loadCalendars, (err) => toast({ text: errText(err), kind: "error" })); } } }]),
+              <button className="icon-btn sm" title={tr("Calendar options")} onClick={(e) => { e.preventDefault(); menu.openAt(e.currentTarget, [
+                { label: tr("Export as .ics"), onClick: () => { window.location.href = `/api/calendars/${c.id}/export`; } },
+                { label: tr("Import .ics file…"), onClick: () => { importTarget.current = c.id; fileRef.current?.click(); } },
+                { label: tr("Rename…"), onClick: async () => { const name = (await askPrompt(tr("Calendar name"), c.name))?.trim(); if (name) { try { await api(`calendars/${c.id}`, { method: "PATCH", body: { name } }); await loadCalendars(); } catch (err) { toast({ text: errText(err), kind: "error" }); } } } },
+                { label: tr("Share…"), onClick: () => setSharing(c) },
+                { label: c.feed ? tr("Subscription link (on)…") : tr("Subscription link…"), onClick: () => setFeedFor(c) },
+                ...(c.isDefault ? [] : [{ label: tr("Delete calendar"), danger: true, onClick: async () => { if (await askConfirm(tr("Delete \"{name}\" and all its events?", { name: c.name }))) { await api(`calendars/${c.id}`, { method: "DELETE" }).then(loadCalendars, (err) => toast({ text: errText(err), kind: "error" })); } } }]),
               ]); }}><MoreVertical size={17} strokeWidth={1.6} /></button>
             </label>
           ))}
         </div>
-        {calendars.some((c) => c.group) && <div className="section-title">Group calendars</div>}
+        {calendars.some((c) => c.group) && <div className="section-title">{tr("Group calendars")}</div>}
         <div className="cal-list">
           {calendars.filter((c) => c.group).map((c) => (
-            <label key={c.id} title={`Calendar of the group ${c.owner?.email ?? ""} · ${c.access === "edit" ? "you can add and change events" : "you can view it"}`}>
+            <label key={c.id} title={tr(c.access === "edit" ? "Calendar of the group {email} · you can add and change events" : "Calendar of the group {email} · you can view it", { email: c.owner?.email ?? "" })}>
               <input type="checkbox" className="check" checked={c.visible} style={{ accentColor: c.color }} onChange={async (e) => { try { await api(`calendars/${c.id}/shared-visibility`, { method: "PATCH", body: { visible: e.target.checked } }); await loadCalendars(); load(); } catch (err) { toast({ text: errText(err), kind: "error" }); } }} />
               <span className="grow ellipsis" style={{ flex: 1 }}>{c.name}</span>
             </label>
           ))}
         </div>
-        {calendars.some((c) => c.access && c.access !== "owner" && !c.group) && <div className="section-title">Shared with me</div>}
+        {calendars.some((c) => c.access && c.access !== "owner" && !c.group) && <div className="section-title">{tr("Shared with me")}</div>}
         <div className="cal-list">
           {calendars.filter((c) => c.access && c.access !== "owner" && !c.group).map((c) => (
-            <label key={c.id} title={`${c.owner?.name ?? ""} <${c.owner?.email ?? ""}> · ${c.access === "free_busy" ? "busy times only" : c.access === "edit" ? "can edit" : "can view"}`}>
+            <label key={c.id} title={tr(c.access === "free_busy" ? "{owner} · busy times only" : c.access === "edit" ? "{owner} · can edit" : "{owner} · can view", { owner: `${c.owner?.name ?? ""} <${c.owner?.email ?? ""}>` })}>
               <input type="checkbox" className="check" checked={c.visible} style={{ accentColor: c.color }} onChange={async (e) => { try { await api(`calendars/${c.id}/shared-visibility`, { method: "PATCH", body: { visible: e.target.checked } }); await loadCalendars(); } catch (err) { toast({ text: errText(err), kind: "error" }); } }} />
               <span className="grow ellipsis" style={{ flex: 1 }}>{c.owner?.name}: {c.name}</span>
-              <button className="icon-btn sm" title="Options" onClick={(e) => { e.preventDefault(); menu.openAt(e.currentTarget, [
-                { label: "Remove from my list", onClick: async () => { if (await askConfirm(`Stop seeing "${c.name}"?`)) { await api(`calendars/${c.id}/shares/me`, { method: "DELETE" }).catch((err) => toast({ text: errText(err), kind: "error" })); await loadCalendars(); load(); } } },
+              <button className="icon-btn sm" title={tr("Options")} onClick={(e) => { e.preventDefault(); menu.openAt(e.currentTarget, [
+                { label: tr("Remove from my list"), onClick: async () => { if (await askConfirm(tr("Stop seeing \"{name}\"?", { name: c.name }))) { await api(`calendars/${c.id}/shares/me`, { method: "DELETE" }).catch((err) => toast({ text: errText(err), kind: "error" })); await loadCalendars(); load(); } } },
               ]); }}><MoreVertical size={17} strokeWidth={1.6} /></button>
             </label>
           ))}
@@ -190,17 +194,17 @@ export function CalendarApp({ openEventId, openAt, onOpenedEvent }: { openEventI
 
       <div className="app-main">
         <div className="app-toolbar">
-          <button className="btn" onClick={() => setCursor(toWallDate(new Date()))}>Today</button>
-          <span className="muted" style={{ fontSize: 11 }} title="Change it in Settings → Language & region">{zone()}</span>
-          <button className="icon-btn" onClick={() => step(-1)} aria-label="Previous"><ChevronLeft size={16} strokeWidth={1.6} /></button>
-          <button className="icon-btn" onClick={() => step(1)} aria-label="Next"><ChevronRight size={16} strokeWidth={1.6} /></button>
+          <button className="btn" onClick={() => setCursor(toWallDate(new Date()))}>{tr("Today")}</button>
+          <span className="muted" style={{ fontSize: 11 }} title={tr("Change it in Settings → Language & region")}>{zone()}</span>
+          <button className="icon-btn" onClick={() => step(-1)} aria-label={tr("Previous")}><ChevronLeft size={16} strokeWidth={1.6} /></button>
+          <button className="icon-btn" onClick={() => step(1)} aria-label={tr("Next")}><ChevronRight size={16} strokeWidth={1.6} /></button>
           <h2>{title}</h2>
-          <select className="input" style={{ width: "auto", marginLeft: "auto", maxWidth: 200 }} title="View the calendar in another time zone (just here)" value={viewZone ?? ""} onChange={(e) => setViewZone(e.target.value || null)}>
-            <option value="">{homeZone} (yours)</option>
+          <select className="input" style={{ width: "auto", marginLeft: "auto", maxWidth: 200 }} title={tr("View the calendar in another time zone (just here)")} value={viewZone ?? ""} onChange={(e) => setViewZone(e.target.value || null)}>
+            <option value="">{tr("{zone} (yours)", { zone: homeZone })}</option>
             {zoneList().filter((z) => z !== homeZone).map((z) => <option key={z} value={z}>{z}</option>)}
           </select>
           <div className="seg">
-            {(["day", "workweek", "week", "month", "year", "agenda"] as ViewKind[]).map((v) => <button key={v} className={view === v ? "on" : ""} onClick={() => setView(v)}>{v === "workweek" ? "Work week" : v[0]!.toUpperCase() + v.slice(1)}</button>)}
+            {(["day", "workweek", "week", "month", "year", "agenda"] as ViewKind[]).map((v) => <button key={v} className={view === v ? "on" : ""} onClick={() => setView(v)}>{tr(VIEW_LABEL[v])}</button>)}
           </div>
         </div>
         <div className="app-body">
@@ -212,13 +216,14 @@ export function CalendarApp({ openEventId, openAt, onOpenedEvent }: { openEventI
                   const list = dayEvents(d);
                   return (
                     <div key={d.toISOString()} className={`cal-cell${d.getMonth() !== cursor.getMonth() ? " other" : ""}${sameDay(d, toWallDate(new Date())) ? " today" : ""}`} onClick={() => newEvent(addDays(d, 0), true)}>
-                      <div className="num">{d.getDate()}</div>
+                      {/* The day number is the keyboard way in (the cell itself stays a plain container, so its event buttons are announced). */}
+                      <button type="button" className="num" aria-label={tr("New event on {date}", { date: fmtWall(d, "dateLong") })} onClick={(ev) => { ev.stopPropagation(); newEvent(addDays(d, 0), true); }}>{d.getDate()}</button>
                       {list.slice(0, 4).map((e) => (
                         <button key={e.id + e.occurrence} className={`ev-chip${e.allDay ? "" : " timed"}`} style={{ background: e.color, ["--dot" as string]: e.color }} onClick={(ev) => { ev.stopPropagation(); setEdit(e); }}>
                           {!e.allDay && fmtDate(e.startsAt, "time") + " "}{e.title}
                         </button>
                       ))}
-                      {list.length > 4 && <button className="ev-chip timed" style={{ ["--dot" as string]: "transparent" }} onClick={(ev) => { ev.stopPropagation(); setCursor(d); setView("day"); }}>+{list.length - 4} more</button>}
+                      {list.length > 4 && <button className="ev-chip timed" style={{ ["--dot" as string]: "transparent" }} onClick={(ev) => { ev.stopPropagation(); setCursor(d); setView("day"); }}>{tr("+{n} more", { n: list.length - 4 })}</button>}
                     </div>
                   );
                 })}
@@ -238,14 +243,14 @@ export function CalendarApp({ openEventId, openAt, onOpenedEvent }: { openEventI
                     {list.map((e) => (
                       <div key={e.id + e.occurrence} className="item-row" {...pressable(() => setEdit(e))}>
                         <span className="dot" style={{ width: 10, height: 10, borderRadius: 5, background: e.color }} />
-                        <span style={{ width: 160 }} className="muted">{e.allDay ? "All day" : `${fmtDate(e.startsAt, "time")} – ${fmtDate(e.endsAt, "time")}`}</span>
+                        <span style={{ width: 160 }} className="muted">{e.allDay ? tr("All day") : `${fmtDate(e.startsAt, "time")} – ${fmtDate(e.endsAt, "time")}`}</span>
                         <span className="grow ellipsis">{e.title}{e.location && <span className="muted"> · {e.location}</span>}</span>
                       </div>
                     ))}
                   </div>
                 );
               })}
-              {events.length === 0 && <div className="empty">No events in the next 60 days.</div>}
+              {events.length === 0 && <div className="empty">{tr("No events in the next 60 days.")}</div>}
             </div>
           )}
         </div>
@@ -268,6 +273,7 @@ function TimeGrid({ days, events, onSlot, onAllDay, onOpen }: { days: Date[]; ev
           <div key={d.toISOString()} className={sameDay(d, now) ? "today" : ""}>
             <div className="muted" style={{ fontSize: 11 }}>{dowName(d)}</div><div className="d">{d.getDate()}</div>
             <div style={{ minHeight: 24 }} onClick={() => onAllDay(d)}>
+              <button type="button" className="sr-only-focusable" onClick={(ev) => { ev.stopPropagation(); onAllDay(d); }}>{tr("New all-day event on {date}", { date: fmtWall(d, "dateLong") })}</button>
               {events.filter((e) => e.allDay && e.ws < addDays(d, 1) && e.we > d).map((e) => (
                 <button key={e.id + e.occurrence} className="ev-chip" style={{ background: e.color }} onClick={(ev) => { ev.stopPropagation(); onOpen(e); }}>{e.title}</button>
               ))}
@@ -336,10 +342,10 @@ function EventEditor({ calendars, initial, onClose, onSaved }: { calendars: Cale
     // A repeating event: change only this date, or the whole series?
     let onlyThis = false;
     if (!isNew && initial.rrule && initial.occurrence) {
-      const which = await askChoice("This event repeats. Which events do you want to change?", [
-        { value: "one", label: "Only this event" },
-        { value: "all", label: "All events in the series", primary: true },
-      ], { title: "Change repeating event" });
+      const which = await askChoice(tr("This event repeats. Which events do you want to change?"), [
+        { value: "one", label: tr("Only this event") },
+        { value: "all", label: tr("All events in the series"), primary: true },
+      ], { title: tr("Change repeating event") });
       if (!which) return;
       onlyThis = which === "one";
       if (onlyThis) {
@@ -354,78 +360,79 @@ function EventEditor({ calendars, initial, onClose, onSaved }: { calendars: Cale
     try {
       await api(isNew ? "calendar/events" : `calendar/events/${initial.id}${onlyThis ? `?occurrence=${encodeURIComponent(initial.occurrence!)}` : ""}`, { method: isNew ? "POST" : "PUT", body });
       onSaved();
-      toast({ text: isNew ? "Event created" : "Event updated" });
+      toast({ text: isNew ? tr("Event created") : tr("Event updated") });
     } catch (e) { setError(e instanceof ApiError ? e.message : String(e)); }
     finally { setBusy(false); }
   }
   async function remove(onlyThis: boolean) {
     if (busy) return;
-    const what = onlyThis ? `this occurrence of "${initial.title || "(no title)"}"` : initial.rrule ? `every event in the series "${initial.title || "(no title)"}"` : `"${initial.title || "(no title)"}"`;
-    const guests = (initial.attendees ?? []).length > 0 && !initial.organizer ? " Guests are told it's cancelled." : "";
-    if (!await askConfirm(`Delete ${what}?${guests}`, { ok: onlyThis ? "Delete occurrence" : initial.rrule ? "Delete series" : "Delete", danger: true })) return;
+    const name = initial.title || tr("(no title)");
+    const question = onlyThis ? tr("Delete this occurrence of \"{title}\"?", { title: name }) : initial.rrule ? tr("Delete every event in the series \"{title}\"?", { title: name }) : tr("Delete \"{title}\"?", { title: name });
+    const guests = (initial.attendees ?? []).length > 0 && !initial.organizer ? ` ${tr("Guests are told it's cancelled.")}` : "";
+    if (!await askConfirm(question + guests, { ok: onlyThis ? tr("Delete occurrence") : initial.rrule ? tr("Delete series") : tr("Delete"), danger: true })) return;
     setBusy(true);
     setError(null);
     try {
       await api(`calendar/events/${initial.id}${onlyThis ? `?occurrence=${encodeURIComponent(initial.occurrence!)}` : ""}`, { method: "DELETE" });
       onSaved();
-      toast({ text: "Event deleted" });
-    } catch (e) { setError(errText(e)); toast({ text: `Couldn't delete the event: ${errText(e)}`, kind: "error" }); }
+      toast({ text: tr("Event deleted") });
+    } catch (e) { setError(errText(e)); toast({ text: tr("Couldn't delete the event: {error}", { error: errText(e) }), kind: "error" }); }
     finally { setBusy(false); }
   }
   const setDate = (key: "start" | "end", v: string) => { const d = fromInput(f.allDay ? `${v}T00:00` : v); if (d) setF((x) => ({ ...x, [key]: d, ...(key === "start" && d >= x.end ? { end: new Date(d.getTime() + 3600_000) } : {}) })); };
 
   return (
-    <Modal title={isNew ? "New event" : "Edit event"} onClose={onClose}>
+    <Modal title={isNew ? tr("New event") : tr("Edit event")} onClose={onClose}>
       <form style={{ display: "grid", gap: 10 }} onSubmit={(e) => { e.preventDefault(); void save(); }}>
-        {ro && <div className="banner">Invitation from {initial.organizer}. You can change the calendar and your reminder; to change your response, use the invitation email.</div>}
-        <input className="input" disabled={ro} placeholder="Add title" value={f.title} onChange={(e) => setF({ ...f, title: e.target.value })} autoFocus style={{ fontSize: 14 }} />
-        <label className="row muted"><input type="checkbox" disabled={ro} className="check" checked={f.allDay} onChange={(e) => setF({ ...f, allDay: e.target.checked })} /> All day</label>
+        {ro && <div className="banner">{tr("Invitation from {organizer}. You can change the calendar and your reminder; to change your response, use the invitation email.", { organizer: initial.organizer ?? "" })}</div>}
+        <input className="input" disabled={ro} placeholder={tr("Add title")} value={f.title} onChange={(e) => setF({ ...f, title: e.target.value })} autoFocus style={{ fontSize: 14 }} />
+        <label className="row muted"><input type="checkbox" disabled={ro} className="check" checked={f.allDay} onChange={(e) => setF({ ...f, allDay: e.target.checked })} /> {tr("All day")}</label>
         <div className="row">
           <input className="input" disabled={ro} type={f.allDay ? "date" : "datetime-local"} value={toInput(f.start, !f.allDay)} onChange={(e) => setDate("start", e.target.value)} />
-          <span className="muted">to</span>
+          <span className="muted">{tr("to")}</span>
           <input className="input" disabled={ro} type={f.allDay ? "date" : "datetime-local"} value={toInput(f.end, !f.allDay)} onChange={(e) => setDate("end", e.target.value)} />
         </div>
-        {!isNew && initial.rrule && <div className="muted" style={{ fontSize: 11 }}>Editing the whole series (dates shown are the first occurrence).</div>}
+        {!isNew && initial.rrule && <div className="muted" style={{ fontSize: 11 }}>{tr("Editing the whole series (dates shown are the first occurrence).")}</div>}
         <div className="row">
           <select className="input" disabled={ro} value={f.rrule} onChange={(e) => setF({ ...f, rrule: e.target.value })}>
-            {REPEAT.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
-            {f.rrule && !REPEAT.some(([v]) => v === f.rrule) && <option value={f.rrule}>Custom ({f.rrule})</option>}
+            {REPEAT.map(([v, l]) => <option key={v} value={v}>{tr(l)}</option>)}
+            {f.rrule && !REPEAT.some(([v]) => v === f.rrule) && <option value={f.rrule}>{tr("Custom ({rule})", { rule: f.rrule })}</option>}
           </select>
-          <select className="input" value={f.reminder} onChange={(e) => setF({ ...f, reminder: e.target.value })}>{REMIND.map(([v, l]) => <option key={v} value={v}>{l}</option>)}</select>
-          <select className="input" disabled={viewOnly} value={f.showAs} title="How this time shows. Out of office can turn on your vacation reply (Settings → Vacation reply)." aria-label="Show as"
+          <select className="input" value={f.reminder} onChange={(e) => setF({ ...f, reminder: e.target.value })}>{REMIND.map(([v, l]) => <option key={v} value={v}>{tr(l)}</option>)}</select>
+          <select className="input" disabled={viewOnly} value={f.showAs} title={tr("How this time shows. Out of office can turn on your vacation reply (Settings → Vacation reply).")} aria-label={tr("Show as")}
             onChange={(e) => setF({ ...f, showAs: e.target.value as typeof f.showAs })}>
-            <option value="busy">Show as busy</option><option value="free">Show as free</option><option value="out_of_office">Out of office</option>
+            <option value="busy">{tr("Show as busy")}</option><option value="free">{tr("Show as free")}</option><option value="out_of_office">{tr("Out of office")}</option>
           </select>
         </div>
-        <select className="input" disabled={viewOnly} value={f.calendarId} onChange={(e) => setF({ ...f, calendarId: e.target.value })}>{(viewOnly ? calendars.filter((c) => c.id === f.calendarId) : writable).map((c) => <option key={c.id} value={c.id}>{c.group ? `${c.name} (group)` : c.owner ? `${c.owner.name}: ${c.name}` : c.name}</option>)}</select>
-        <input className="input" disabled={ro} placeholder="Location" value={f.location} onChange={(e) => setF({ ...f, location: e.target.value })} />
+        <select className="input" disabled={viewOnly} value={f.calendarId} onChange={(e) => setF({ ...f, calendarId: e.target.value })}>{(viewOnly ? calendars.filter((c) => c.id === f.calendarId) : writable).map((c) => <option key={c.id} value={c.id}>{c.group ? tr("{name} (group)", { name: c.name }) : c.owner ? `${c.owner.name}: ${c.name}` : c.name}</option>)}</select>
+        <input className="input" disabled={ro} placeholder={tr("Location")} value={f.location} onChange={(e) => setF({ ...f, location: e.target.value })} />
         {calendars.find((c) => c.id === f.calendarId)?.group
-          ? <div className="muted" style={{ fontSize: 11.5 }}>Every member of the group sees this event. Group calendars don&apos;t invite guests or send reminders.</div>
+          ? <div className="muted" style={{ fontSize: 11.5 }}>{tr("Every member of the group sees this event. Group calendars don't invite guests or send reminders.")}</div>
           : calendars.find((c) => c.id === f.calendarId)?.access === "edit"
-          ? <div className="muted" style={{ fontSize: 11.5 }}>Guests can only be invited by the calendar&apos;s owner.</div>
-          : <input className="input" disabled={ro} placeholder="Invite guests (email addresses) — they receive an email invitation" value={f.attendees} onChange={(e) => setF({ ...f, attendees: e.target.value })} />}
+          ? <div className="muted" style={{ fontSize: 11.5 }}>{tr("Guests can only be invited by the calendar's owner.")}</div>
+          : <input className="input" disabled={ro} placeholder={tr("Invite guests (email addresses) — they receive an email invitation")} value={f.attendees} onChange={(e) => setF({ ...f, attendees: e.target.value })} />}
         {!ro && f.attendees.trim() && <Availability emails={f.attendees.split(/[,;\s]+/).filter(Boolean)} start={f.start} end={f.end} />}
-        <textarea className="input" disabled={ro} rows={4} placeholder="Description" value={f.description} onChange={(e) => setF({ ...f, description: e.target.value })} />
+        <textarea className="input" disabled={ro} rows={4} placeholder={tr("Description")} value={f.description} onChange={(e) => setF({ ...f, description: e.target.value })} />
         {!isNew && (initial.attendees ?? []).length > 0 && (
           <div style={{ display: "grid", gap: 4 }}>
-            <span className="muted" style={{ fontSize: 11 }}>Guest responses</span>
+            <span className="muted" style={{ fontSize: 11 }}>{tr("Guest responses")}</span>
             {(initial.attendees ?? []).map((a) => (
               <div key={a.email} className="row" style={{ justifyContent: "space-between" }}>
                 <span className="ellipsis">{a.name ? `${a.name} <${a.email}>` : a.email}</span>
-                <span className={`att-status ${a.status}`}>{({ accepted: "Going", tentative: "Maybe", declined: "Not going", needs_action: "Awaiting" } as Record<string, string>)[a.status] ?? a.status}</span>
+                <span className={`att-status ${a.status}`}>{a.status in ATTENDEE_STATUS ? tr(ATTENDEE_STATUS[a.status]!) : a.status}</span>
               </div>
             ))}
           </div>
         )}
         {!isNew && !ro && (initial.proposals ?? []).length > 0 && (
           <div className="banner" style={{ display: "grid", gap: 6 }}>
-            <strong>Proposed new times</strong>
+            <strong>{tr("Proposed new times")}</strong>
             {(initial.proposals ?? []).map((pr) => (
               <div key={pr.email} className="row" style={{ flexWrap: "wrap", justifyContent: "space-between" }}>
                 <span>{pr.name ?? pr.email}: {fmtDate(pr.startsAt)} – {fmtDate(pr.endsAt, "time")}{pr.comment ? ` · “${pr.comment}”` : ""}</span>
                 <span className="row">
-                  <button type="button" className="btn btn-primary" disabled={busy} onClick={async () => { setBusy(true); try { await api(`calendar/events/${initial.id}/proposals/accept`, { body: { email: pr.email } }); toast({ text: "Moved; everyone gets the update" }); onSaved(); } catch (e) { setError((e as Error).message); } finally { setBusy(false); } }}>Accept</button>
-                  <button type="button" className="btn" disabled={busy} onClick={async () => { setBusy(true); try { await api(`calendar/events/${initial.id}/proposals/decline`, { body: { email: pr.email } }); toast({ text: "Kept the time; they've been told" }); onSaved(); } catch (e) { setError((e as Error).message); } finally { setBusy(false); } }}>Decline</button>
+                  <button type="button" className="btn btn-primary" disabled={busy} onClick={async () => { setBusy(true); try { await api(`calendar/events/${initial.id}/proposals/accept`, { body: { email: pr.email } }); toast({ text: tr("Moved; everyone gets the update") }); onSaved(); } catch (e) { setError((e as Error).message); } finally { setBusy(false); } }}>{tr("Accept")}</button>
+                  <button type="button" className="btn" disabled={busy} onClick={async () => { setBusy(true); try { await api(`calendar/events/${initial.id}/proposals/decline`, { body: { email: pr.email } }); toast({ text: tr("Kept the time; they've been told") }); onSaved(); } catch (e) { setError((e as Error).message); } finally { setBusy(false); } }}>{tr("Decline")}</button>
                 </span>
               </div>
             ))}
@@ -434,10 +441,10 @@ function EventEditor({ calendars, initial, onClose, onSaved }: { calendars: Cale
         {error && <div className="error">{error}</div>}
         <div className="row" style={{ justifyContent: "space-between" }}>
           <div className="row">
-            {!isNew && !viewOnly && <button type="button" className="btn btn-danger" disabled={busy} onClick={() => void remove(false)}>{initial.rrule ? "Delete series" : "Delete"}</button>}
-            {!isNew && !viewOnly && initial.rrule && <button type="button" className="btn btn-danger" disabled={busy} onClick={() => void remove(true)}>Delete this occurrence</button>}
+            {!isNew && !viewOnly && <button type="button" className="btn btn-danger" disabled={busy} onClick={() => void remove(false)}>{initial.rrule ? tr("Delete series") : tr("Delete")}</button>}
+            {!isNew && !viewOnly && initial.rrule && <button type="button" className="btn btn-danger" disabled={busy} onClick={() => void remove(true)}>{tr("Delete this occurrence")}</button>}
           </div>
-          <div className="row"><button type="button" className="btn" onClick={onClose}>{viewOnly ? "Close" : "Cancel"}</button>{!viewOnly && <button className="btn btn-primary" disabled={busy}>{busy ? "Saving…" : "Save"}</button>}</div>
+          <div className="row"><button type="button" className="btn" onClick={onClose}>{viewOnly ? tr("Close") : tr("Cancel")}</button>{!viewOnly && <button className="btn btn-primary" disabled={busy}>{busy ? tr("Saving…") : tr("Save")}</button>}</div>
         </div>
       </form>
     </Modal>
@@ -471,7 +478,7 @@ function YearView({ year, events, onDay }: { year: number; events: WOcc[]; onDay
                 const d = new Date(year, m, i + 1);
                 const n = busy.get(d.toDateString()) ?? 0;
                 return (
-                  <button key={i} className={`day${n ? " busy" : ""}${sameDay(d, today) ? " today" : ""}`} title={n ? `${n} event${n === 1 ? "" : "s"}` : undefined} onClick={() => onDay(d)}>{i + 1}</button>
+                  <button key={i} className={`day${n ? " busy" : ""}${sameDay(d, today) ? " today" : ""}`} title={n ? tr(n === 1 ? "{n} event" : "{n} events", { n }) : undefined} onClick={() => onDay(d)}>{i + 1}</button>
                 );
               })}
             </div>
@@ -493,36 +500,36 @@ function ShareCalendar({ calendar, onClose }: { calendar: Calendar; onClose: () 
   useEffect(() => { void load(); }, [load]);
   const LABEL = { free_busy: "Busy times only", view: "See all details", edit: "Make changes" } as const;
   return (
-    <Modal title={`Share "${calendar.name}"`} onClose={onClose}>
+    <Modal title={tr("Share \"{name}\"", { name: calendar.name })} onClose={onClose}>
       <form className="row" style={{ flexWrap: "wrap" }} onSubmit={async (e) => {
         e.preventDefault();
         if (busy) return;
         setBusy(true);
-        try { await api(`calendars/${calendar.id}/shares`, { body: { email, permission } }); setEmail(""); await load(); toast({ text: "Shared" }); }
+        try { await api(`calendars/${calendar.id}/shares`, { body: { email, permission } }); setEmail(""); await load(); toast({ text: tr("Shared") }); }
         catch (err) { toast({ text: err instanceof ApiError ? err.message : String(err) }); }
         finally { setBusy(false); }
       }}>
-        <input className="input" style={{ flex: 1, minWidth: 200 }} type="email" required placeholder="Colleague's email" value={email} onChange={(e) => setEmail(e.target.value)} />
+        <input className="input" style={{ flex: 1, minWidth: 200 }} type="email" required placeholder={tr("Colleague's email")} value={email} onChange={(e) => setEmail(e.target.value)} />
         <select className="input" style={{ width: "auto" }} value={permission} onChange={(e) => setPermission(e.target.value as typeof permission)}>
-          {(Object.keys(LABEL) as (keyof typeof LABEL)[]).map((k) => <option key={k} value={k}>{LABEL[k]}</option>)}
+          {(Object.keys(LABEL) as (keyof typeof LABEL)[]).map((k) => <option key={k} value={k}>{tr(LABEL[k])}</option>)}
         </select>
-        <button className="btn btn-primary" disabled={busy}>{busy ? "Sharing…" : "Share"}</button>
+        <button className="btn btn-primary" disabled={busy}>{busy ? tr("Sharing…") : tr("Share")}</button>
       </form>
       <div style={{ display: "grid", gap: 6, marginTop: 12 }}>
-        {list.length === 0 && <div className="muted">Not shared with anyone.</div>}
+        {list.length === 0 && <div className="muted">{tr("Not shared with anyone.")}</div>}
         {list.map((s) => (
           <div key={s.userId} className="row" style={{ justifyContent: "space-between" }}>
             <span>{s.displayName} <span className="muted">{s.email}</span></span>
             <span className="row">
               <select className="input" style={{ width: "auto" }} value={s.permission} onChange={async (e) => { try { await api(`calendars/${calendar.id}/shares`, { body: { email: s.email, permission: e.target.value } }); await load(); } catch (err) { toast({ text: errText(err), kind: "error" }); } }}>
-                {(Object.keys(LABEL) as (keyof typeof LABEL)[]).map((k) => <option key={k} value={k}>{LABEL[k]}</option>)}
+                {(Object.keys(LABEL) as (keyof typeof LABEL)[]).map((k) => <option key={k} value={k}>{tr(LABEL[k])}</option>)}
               </select>
-              <button className="btn btn-ghost" onClick={async () => { if (!await askConfirm(`Stop sharing "${calendar.name}" with ${s.displayName}?`, { ok: "Stop sharing" })) return; try { await api(`calendars/${calendar.id}/shares/${s.userId}`, { method: "DELETE" }); await load(); } catch (err) { toast({ text: errText(err), kind: "error" }); } }}>Remove</button>
+              <button className="btn btn-ghost" onClick={async () => { if (!await askConfirm(tr("Stop sharing \"{name}\" with {person}?", { name: calendar.name, person: s.displayName }), { ok: tr("Stop sharing") })) return; try { await api(`calendars/${calendar.id}/shares/${s.userId}`, { method: "DELETE" }); await load(); } catch (err) { toast({ text: errText(err), kind: "error" }); } }}>{tr("Remove")}</button>
             </span>
           </div>
         ))}
       </div>
-      <p className="muted" style={{ fontSize: 11.5 }}>Only people in your organization. &quot;Make changes&quot; lets them add, edit and delete events, but only you can invite guests.</p>
+      <p className="muted" style={{ fontSize: 11.5 }}>{tr("Only people in your organization. \"Make changes\" lets them add, edit and delete events, but only you can invite guests.")}</p>
     </Modal>
   );
 }
@@ -537,15 +544,15 @@ function Availability({ emails, start, end }: { emails: string[]; start: Date; e
     const t = setTimeout(() => { void api<Record<string, { start: string; end: string }[] | null>>(`calendar/freebusy?emails=${encodeURIComponent(emails.join(","))}&from=${from.toISOString()}&to=${to.toISOString()}`).then(setData).catch(() => setData({})); }, 400);
     return () => clearTimeout(t);
   }, [key]); // eslint-disable-line react-hooks/exhaustive-deps
-  if (!data) return <div className="muted" style={{ fontSize: 11.5 }}>Checking availability…</div>;
+  if (!data) return <div className="muted" style={{ fontSize: 11.5 }}>{tr("Checking availability…")}</div>;
   return (
     <div style={{ display: "grid", gap: 2, fontSize: 11.5 }}>
       {Object.entries(data).map(([email, busy]) => {
-        if (busy === null) return <div key={email} className="muted">{email}: availability not shared (outside your organization)</div>;
+        if (busy === null) return <div key={email} className="muted">{tr("{email}: availability not shared (outside your organization)", { email })}</div>;
         const clash = busy.some((b) => new Date(b.start) < end && new Date(b.end) > start);
         return (
           <div key={email} style={{ color: clash ? "#d92d20" : undefined }}>
-            {email}: {busy.length ? busy.map((b) => `${fmtDate(b.start, "time")}–${fmtDate(b.end, "time")}`).join(", ") : "free all day"}{clash ? " · busy at this time" : ""}
+            {email}: {busy.length ? busy.map((b) => `${fmtDate(b.start, "time")}–${fmtDate(b.end, "time")}`).join(", ") : tr("free all day")}{clash ? ` · ${tr("busy at this time")}` : ""}
           </div>
         );
       })}
@@ -566,25 +573,25 @@ function FeedLink({ calendar, onClose }: { calendar: Calendar; onClose: () => vo
   const [url, setUrl] = useState<string | null>(null);
   const [on, setOn] = useState(Boolean(calendar.feed));
   const make = async () => {
-    if (on && !await askConfirm("Make a new link? The current link stops working, and apps subscribed to it need the new one.")) return;
+    if (on && !await askConfirm(tr("Make a new link? The current link stops working, and apps subscribed to it need the new one."))) return;
     try { const r = await api<{ url: string }>(`calendars/${calendar.id}/feed`, { body: { detail } }); setUrl(r.url); setOn(true); } catch (e) { toast({ text: (e as Error).message, kind: "error" }); }
   };
   const off = async () => {
-    if (!await askConfirm("Turn the link off? Apps subscribed to it stop getting updates.")) return;
-    try { await api(`calendars/${calendar.id}/feed`, { method: "DELETE" }); setOn(false); setUrl(null); toast({ text: "Subscription link turned off" }); } catch (e) { toast({ text: errText(e), kind: "error" }); }
+    if (!await askConfirm(tr("Turn the link off? Apps subscribed to it stop getting updates."))) return;
+    try { await api(`calendars/${calendar.id}/feed`, { method: "DELETE" }); setOn(false); setUrl(null); toast({ text: tr("Subscription link turned off") }); } catch (e) { toast({ text: errText(e), kind: "error" }); }
   };
   return (
-    <Modal title={`Subscription link: ${calendar.name}`} onClose={onClose}>
+    <Modal title={tr("Subscription link: {name}", { name: calendar.name })} onClose={onClose}>
       <div style={{ display: "grid", gap: 10, fontSize: 13 }}>
-        <div className="muted">Add this calendar to Google Calendar, Outlook or Apple Calendar (&quot;Add calendar from URL&quot; / &quot;Subscribe&quot;). They check it for changes every few hours. Anyone with the link can see what it shows, so keep it private.</div>
-        <label className="muted">The link shows<select className="input" value={detail} onChange={(e) => setDetail(e.target.value as "full" | "busy")}><option value="full">All event details</option><option value="busy">Busy times only</option></select></label>
-        {url && <div className="row"><input className="input" readOnly value={url} onFocus={(e) => e.target.select()} style={{ flex: 1 }} /><button className="btn" onClick={() => void navigator.clipboard.writeText(url).then(() => toast({ text: "Link copied" }), () => toast({ text: "Couldn't copy; select the link and copy it" }))}>Copy</button></div>}
-        {url && <div className="muted" style={{ fontSize: 11.5 }}>Copy it now: for safety it isn&apos;t shown again. You can always make a new one.</div>}
-        {on && !url && <div className="muted" style={{ fontSize: 11.5 }}>A link is on ({calendar.feed?.detail === "busy" ? "busy times only" : "all details"}). Make a new one to see a link again; the old one then stops working.</div>}
+        <div className="muted">{tr("Add this calendar to Google Calendar, Outlook or Apple Calendar (\"Add calendar from URL\" / \"Subscribe\"). They check it for changes every few hours. Anyone with the link can see what it shows, so keep it private.")}</div>
+        <label className="muted">{tr("The link shows")}<select className="input" value={detail} onChange={(e) => setDetail(e.target.value as "full" | "busy")}><option value="full">{tr("All event details")}</option><option value="busy">{tr("Busy times only")}</option></select></label>
+        {url && <div className="row"><input className="input" readOnly value={url} onFocus={(e) => e.target.select()} style={{ flex: 1 }} /><button className="btn" onClick={() => void navigator.clipboard.writeText(url).then(() => toast({ text: tr("Link copied") }), () => toast({ text: tr("Couldn't copy; select the link and copy it") }))}>{tr("Copy")}</button></div>}
+        {url && <div className="muted" style={{ fontSize: 11.5 }}>{tr("Copy it now: for safety it isn't shown again. You can always make a new one.")}</div>}
+        {on && !url && <div className="muted" style={{ fontSize: 11.5 }}>{calendar.feed?.detail === "busy" ? tr("A link is on (busy times only). Make a new one to see a link again; the old one then stops working.") : tr("A link is on (all details). Make a new one to see a link again; the old one then stops working.")}</div>}
         <div className="row">
-          <button className="btn btn-primary" onClick={() => void make()}>{on ? "Make a new link" : "Make a link"}</button>
-          {on && <button className="btn" onClick={() => void off()}>Turn off</button>}
-          <button className="btn btn-ghost" onClick={onClose} style={{ marginLeft: "auto" }}>Done</button>
+          <button className="btn btn-primary" onClick={() => void make()}>{on ? tr("Make a new link") : tr("Make a link")}</button>
+          {on && <button className="btn" onClick={() => void off()}>{tr("Turn off")}</button>}
+          <button className="btn btn-ghost" onClick={onClose} style={{ marginLeft: "auto" }}>{tr("Done")}</button>
         </div>
       </div>
     </Modal>

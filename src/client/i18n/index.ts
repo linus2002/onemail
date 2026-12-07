@@ -19,7 +19,15 @@ import fil from "./fil";
 
 export { LANGUAGES, type Lang } from "../../lib/languages";
 
-export const CATALOGS: Record<Exclude<Lang, "en">, Record<string, string>> = { es, fr, de, pt, fil };
+import { AREAS } from "./areas";
+
+/**
+ * The core catalogs (es.ts …) plus one file per area of the interface (areas/*.ts: calendar, admin …), each
+ * holding all five languages for its own texts. Areas may repeat a core text; the core wording wins.
+ */
+type Catalog = Record<string, string>;
+const merge = (lang: Exclude<Lang, "en">, core: Catalog): Catalog => Object.assign({}, ...AREAS.map((a) => a[lang]), core);
+export const CATALOGS: Record<Exclude<Lang, "en">, Catalog> = { es: merge("es", es), fr: merge("fr", fr), de: merge("de", de), pt: merge("pt", pt), fil: merge("fil", fil) };
 const STORE = "rm.lang";
 
 const browserLanguages = (): string[] => (typeof navigator === "undefined" ? [] : [...(navigator.languages ?? []), navigator.language].filter(Boolean));

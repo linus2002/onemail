@@ -7,6 +7,7 @@ import { useToast, pressable } from "../mail/ui";
 import { fmt as fmtDate, fromInput, fromWallDate, toInput, toWallDate } from "../time";
 import { askConfirm, askPrompt, errText } from "./dialogs";
 import { useEmptyNames } from "./emptyNames";
+import { t as tr } from "../i18n";
 
 interface Task {
   id: string; parentId: string | null; list: string; title: string; notes: string; priority: "high" | "medium" | "low" | "none";
@@ -18,6 +19,14 @@ interface Task {
 type Filter = { kind: "all" | "today" | "upcoming" | "overdue" | "completed" | "assigned" } | { kind: "list"; list: string };
 const REPEAT_LABEL = { daily: "Every day", weekdays: "Every weekday", weekly: "Every week", monthly: "Every month", yearly: "Every year" } as const;
 const PRIO_LABEL = { high: "High", medium: "Medium", low: "Low", none: "None" } as const;
+const PRIO_ARIA = { high: "High priority", medium: "Medium priority", low: "Low priority", none: "" } as const;
+/** "Open" as a task status (the shared "Open" text is the verb). */
+const openLabel = () => { const s = tr("Open (task status)"); return s === "Open (task status)" ? "Open" : s; };
+const STATUS_LABEL = { in_progress: "In progress", completed: "Completed" } as const;
+const statusLabel = (s: Task["status"]) => (s === "open" ? openLabel() : tr(STATUS_LABEL[s]));
+/** The default list is named "Personal" on the server; show it in the interface language. */
+const listName = (l: string) => (l === "Personal" ? tr("Personal") : l);
+const lowerFirst = (s: string) => s.charAt(0).toLowerCase() + s.slice(1);
 const I = { size: 19, strokeWidth: 1.6 } as const;
 
 export function TodoApp() {
@@ -66,7 +75,7 @@ export function TodoApp() {
   };
   const toggle = (t: Task) => void patch(t.id, { status: t.status === "completed" ? "open" : "completed" });
   const open = tasks.find((t) => t.id === openId) ?? null;
-  const filterTitle = filter.kind === "list" ? filter.list : { all: "All tasks", today: "Due today", upcoming: "Upcoming", overdue: "Overdue", completed: "Completed", assigned: "Assigned" }[filter.kind];
+  const filterTitle = filter.kind === "list" ? listName(filter.list) : tr({ all: "All tasks", today: "Due today", upcoming: "Upcoming", overdue: "Overdue", completed: "Completed", assigned: "Assigned" }[filter.kind]);
   const nav = (f: Filter, label: string) => (
     <button key={label} className={`navitem${JSON.stringify(f) === JSON.stringify(filter) ? " active" : ""}`} onClick={() => { setFilter(f); setOpenId(null); }}>
       <span>{label}</span>{f.kind !== "completed" && count(f) > 0 && <span className="count">{count(f)}</span>}
@@ -76,15 +85,15 @@ export function TodoApp() {
   return (
     <div className="app-layout">
       <aside className="app-side">
-        <button className="btn btn-primary primary" onClick={() => document.getElementById("todo-quick")?.focus()}><Plus {...I} />New Task</button>
-        <div className="section-title">My tasks</div>
-        {nav({ kind: "all" }, "All tasks")}{nav({ kind: "today" }, "Due today")}{nav({ kind: "upcoming" }, "Upcoming")}{nav({ kind: "overdue" }, "Overdue")}{nav({ kind: "assigned" }, "Assigned")}{nav({ kind: "completed" }, "Completed")}
-        <div className="section-title">Lists<button className="icon-btn sm" title="New list" onClick={async () => { const n = (await askPrompt("List name"))?.trim(); if (n) { setExtraLists((l) => [...l, n.slice(0, 60)]); setFilter({ kind: "list", list: n.slice(0, 60) }); } }}><ListPlus size={16} strokeWidth={1.6} /></button></div>
-        {lists.map((l) => nav({ kind: "list", list: l }, l))}
+        <button className="btn btn-primary primary" onClick={() => document.getElementById("todo-quick")?.focus()}><Plus {...I} />{tr("New Task")}</button>
+        <div className="section-title">{tr("My tasks")}</div>
+        {nav({ kind: "all" }, tr("All tasks"))}{nav({ kind: "today" }, tr("Due today"))}{nav({ kind: "upcoming" }, tr("Upcoming"))}{nav({ kind: "overdue" }, tr("Overdue"))}{nav({ kind: "assigned" }, tr("Assigned"))}{nav({ kind: "completed" }, tr("Completed"))}
+        <div className="section-title">{tr("Lists")}<button className="icon-btn sm" title={tr("New list")} onClick={async () => { const n = (await askPrompt(tr("List name")))?.trim(); if (n) { setExtraLists((l) => [...l, n.slice(0, 60)]); setFilter({ kind: "list", list: n.slice(0, 60) }); } }}><ListPlus size={16} strokeWidth={1.6} /></button></div>
+        {lists.map((l) => nav({ kind: "list", list: l }, listName(l)))}
       </aside>
       <div className="app-main">
-        <div className="app-toolbar"><h2>{filterTitle}</h2><span className="muted">{shown.length} {shown.length === 1 ? "task" : "tasks"}</span>
-          <span className="seg" style={{ marginLeft: "auto" }}><button className={board ? "" : "on"} onClick={() => setBoard(false)}>List</button><button className={board ? "on" : ""} onClick={() => setBoard(true)}>Board</button></span>
+        <div className="app-toolbar"><h2>{filterTitle}</h2><span className="muted">{tr(shown.length === 1 ? "{n} task" : "{n} tasks", { n: shown.length })}</span>
+          <span className="seg" style={{ marginLeft: "auto" }}><button className={board ? "" : "on"} onClick={() => setBoard(false)}>{tr("List")}</button><button className={board ? "on" : ""} onClick={() => setBoard(true)}>{tr("Board")}</button></span>
         </div>
         <div className={open ? "split-view" : ""} style={{ flex: 1, minHeight: 0 }}>
           {board ? (
@@ -93,11 +102,11 @@ export function TodoApp() {
                 const col = (filter.kind === "completed" || st !== "completed" ? shown : top.filter((t) => t.status === "completed" && (filter.kind !== "list" || t.list === filter.list))).filter((t) => t.status === st);
                 return (
                   <div key={st} className="todo-col" onDragOver={(e) => e.preventDefault()} onDrop={(e) => { const id = e.dataTransfer.getData("text/task"); if (id) void patch(id, { status: st }); }}>
-                    <div className="todo-col-title">{st === "open" ? "Open" : st === "in_progress" ? "In progress" : "Completed"} <span className="muted">{col.length}</span></div>
+                    <div className="todo-col-title">{statusLabel(st)} <span className="muted">{col.length}</span></div>
                     {col.map((t) => (
                       <div key={t.id} className="card" draggable onDragStart={(e) => e.dataTransfer.setData("text/task", t.id)} onClick={() => setOpenId(t.id)}>
                         <div className={t.status === "completed" ? "done" : undefined}>{t.title}</div>
-                        <div className="muted" style={{ fontSize: 11 }}>{t.list}{t.dueAt ? ` · ${fmtDate(t.dueAt, "dayMonth")}` : ""}{t.assignee ? ` · ${t.assignee.name}` : t.mine === false && t.owner ? ` · from ${t.owner.name}` : ""}{t.repeat ? " · repeats" : ""}</div>
+                        <div className="muted" style={{ fontSize: 11 }}>{listName(t.list)}{t.dueAt ? ` · ${fmtDate(t.dueAt, "dayMonth")}` : ""}{t.assignee ? ` · ${t.assignee.name}` : t.mine === false && t.owner ? ` · ${tr("from {name}", { name: t.owner.name })}` : ""}{t.repeat ? ` · ${tr("repeats")}` : ""}</div>
                       </div>
                     ))}
                   </div>
@@ -109,7 +118,7 @@ export function TodoApp() {
             {filter.kind !== "completed" && (
               <form className="item-row" style={{ cursor: "default" }} onSubmit={(e) => { e.preventDefault(); if (adding) return; void add(quick); setQuick(""); }}>
                 <Plus {...I} className="muted" />
-                <input id="todo-quick" className="input" style={{ border: 0, padding: 0 }} placeholder={`Add a task to ${filter.kind === "list" ? filter.list : "Personal"} — press Enter`} value={quick} onChange={(e) => setQuick(e.target.value)} />
+                <input id="todo-quick" className="input" style={{ border: 0, padding: 0 }} placeholder={tr("Add a task to {list} — press Enter", { list: listName(filter.kind === "list" ? filter.list : "Personal") })} value={quick} onChange={(e) => setQuick(e.target.value)} />
               </form>
             )}
             {shown.map((t) => {
@@ -117,27 +126,27 @@ export function TodoApp() {
               const overdue = t.dueAt && t.status !== "completed" && new Date(t.dueAt) < today;
               return (
                 <div key={t.id} className={`item-row${openId === t.id ? " on" : ""}`} {...pressable(() => setOpenId(t.id))}>
-                  <button className="icon-btn sm" title={t.status === "completed" ? "Mark as open" : "Mark as completed"} onClick={(e) => { e.stopPropagation(); toggle(t); }}>
+                  <button className="icon-btn sm" title={t.status === "completed" ? tr("Mark as open") : tr("Mark as completed")} onClick={(e) => { e.stopPropagation(); toggle(t); }}>
                     {t.status === "completed" ? <CheckCircle2 {...I} color="var(--flag-followup)" /> : t.status === "in_progress" ? <CircleDot {...I} color="var(--accent)" /> : <Circle {...I} />}
                   </button>
                   <div className="grow">
                     <div className={`ellipsis${t.status === "completed" ? " done" : ""}`}>{t.title}</div>
                     <div className="muted" style={{ fontSize: 11 }}>
-                      {t.list}{subs.length > 0 && ` · ${subs.filter((s) => s.status === "completed").length}/${subs.length} subtasks`}{t.sourceMessageId && " · from email"}
-                      {t.assignee && ` · assigned to ${t.assignee.name}`}{t.mine === false && t.owner && ` · from ${t.owner.name}`}{t.repeat && ` · ${REPEAT_LABEL[t.repeat].toLowerCase()}`}
+                      {listName(t.list)}{subs.length > 0 && ` · ${tr("{done}/{total} subtasks", { done: subs.filter((s) => s.status === "completed").length, total: subs.length })}`}{t.sourceMessageId && ` · ${tr("from email")}`}
+                      {t.assignee && ` · ${tr("assigned to {name}", { name: t.assignee.name })}`}{t.mine === false && t.owner && ` · ${tr("from {name}", { name: t.owner.name })}`}{t.repeat && ` · ${lowerFirst(tr(REPEAT_LABEL[t.repeat]))}`}
                     </div>
                   </div>
-                  {t.reminderAt && t.status !== "completed" && new Date(t.reminderAt).getTime() > Date.now() && <span className="muted" title={`Reminder ${fmtDate(t.reminderAt)}`} style={{ display: "flex", gap: 4, alignItems: "center", fontSize: 10 }}><Bell size={14} strokeWidth={1.6} />{fmtDate(t.reminderAt, "dateTimeLong")}</span>}
-                  {t.priority !== "none" && <Flag size={16} strokeWidth={1.6} className={`prio-${t.priority}`} aria-label={`${t.priority} priority`} />}
+                  {t.reminderAt && t.status !== "completed" && new Date(t.reminderAt).getTime() > Date.now() && <span className="muted" title={tr("Reminder {date}", { date: fmtDate(t.reminderAt) })} style={{ display: "flex", gap: 4, alignItems: "center", fontSize: 10 }}><Bell size={14} strokeWidth={1.6} />{fmtDate(t.reminderAt, "dateTimeLong")}</span>}
+                  {t.priority !== "none" && <Flag size={16} strokeWidth={1.6} className={`prio-${t.priority}`} aria-label={tr(PRIO_ARIA[t.priority])} />}
                   {t.dueAt && <span className={overdue ? "error" : "muted"} style={{ fontSize: 11, display: "flex", gap: 4, alignItems: "center" }}><CalendarDays size={15} strokeWidth={1.6} />{fmtDate(t.dueAt, "dayMonth")}</span>}
                 </div>
               );
             })}
-            {shown.length === 0 && <div className="empty"><ListTodo size={34} strokeWidth={1.4} /><div>No tasks here.</div></div>}
+            {shown.length === 0 && <div className="empty"><ListTodo size={34} strokeWidth={1.4} /><div>{tr("No tasks here.")}</div></div>}
           </div>
           )}
           {open && <TaskDetail key={open.id} task={open} subs={tasks.filter((s) => s.parentId === open.id)} lists={lists} onPatch={patch} onAddSub={(title) => add(title, open.id)} onToggle={toggle}
-            onDelete={async () => { try { await api(`tasks/${open.id}`, { method: "DELETE" }); setOpenId(null); await load(); toast({ text: "Task deleted" }); } catch (e) { toast({ text: `Couldn't delete the task: ${errText(e)}`, kind: "error" }); } }} onClose={() => setOpenId(null)} />}
+            onDelete={async () => { try { await api(`tasks/${open.id}`, { method: "DELETE" }); setOpenId(null); await load(); toast({ text: tr("Task deleted") }); } catch (e) { toast({ text: tr("Couldn't delete the task: {error}", { error: errText(e) }), kind: "error" }); } }} onClose={() => setOpenId(null)} />}
         </div>
       </div>
     </div>
@@ -156,45 +165,45 @@ function TaskDetail({ task, subs, lists, onPatch, onAddSub, onToggle, onDelete, 
   return (
     <div className="detail">
       <div className="row" style={{ justifyContent: "space-between" }}>
-        <span className="muted">Task details</span>
-        <button className="icon-btn" onClick={onClose} aria-label="Close"><X size={17} strokeWidth={1.6} /></button>
+        <span className="muted">{tr("Task details")}</span>
+        <button className="icon-btn" onClick={onClose} aria-label={tr("Close")}><X size={17} strokeWidth={1.6} /></button>
       </div>
-      {ro && task.owner && <div className="banner" style={{ margin: 0 }}>Assigned to you by {task.owner.name}. You can change its status.</div>}
+      {ro && task.owner && <div className="banner" style={{ margin: 0 }}>{tr("Assigned to you by {name}. You can change its status.", { name: task.owner.name })}</div>}
       <input className="input" style={{ fontSize: 14 }} disabled={ro} value={title} onChange={(e) => setTitle(e.target.value)} onBlur={() => title.trim() && title !== task.title && void onPatch(task.id, { title })} />
-      <label>Status
+      <label>{tr("Status")}
         <select className="input" value={task.status} onChange={(e) => void onPatch(task.id, { status: e.target.value as Task["status"] })}>
-          <option value="open">Open</option><option value="in_progress">In progress</option><option value="completed">Completed</option>
+          <option value="open">{statusLabel("open")}</option><option value="in_progress">{statusLabel("in_progress")}</option><option value="completed">{statusLabel("completed")}</option>
         </select>
       </label>
       <div className="row">
-        <label style={{ flex: 1 }}>Priority
+        <label style={{ flex: 1 }}>{tr("Priority")}
           <select className="input" value={task.priority} onChange={(e) => void onPatch(task.id, { priority: e.target.value as Task["priority"] })}>
-            {(Object.keys(PRIO_LABEL) as Task["priority"][]).map((p) => <option key={p} value={p}>{PRIO_LABEL[p]}</option>)}
+            {(Object.keys(PRIO_LABEL) as Task["priority"][]).map((p) => <option key={p} value={p}>{tr(PRIO_LABEL[p])}</option>)}
           </select>
         </label>
-        <label style={{ flex: 1 }}>Due date
+        <label style={{ flex: 1 }}>{tr("Due date")}
           <input className="input" type="date" value={dueValue} onChange={(e) => void onPatch(task.id, { dueAt: e.target.value ? fromInput(`${e.target.value}T17:00`)?.toISOString() ?? null : null })} />
         </label>
       </div>
       {!ro && <ReminderField task={task} onPatch={onPatch} />}
       {!ro && !task.parentId && (
         <div className="row">
-          <label style={{ flex: 1 }}>Repeat
+          <label style={{ flex: 1 }}>{tr("Repeat")}
             <select className="input" value={task.repeat ?? ""} onChange={(e) => void onPatch(task.id, { repeat: (e.target.value || null) as Task["repeat"] })}>
-              <option value="">Doesn&apos;t repeat</option>{(Object.keys(REPEAT_LABEL) as (keyof typeof REPEAT_LABEL)[]).map((k) => <option key={k} value={k}>{REPEAT_LABEL[k]}</option>)}
+              <option value="">{tr("Doesn't repeat")}</option>{(Object.keys(REPEAT_LABEL) as (keyof typeof REPEAT_LABEL)[]).map((k) => <option key={k} value={k}>{tr(REPEAT_LABEL[k])}</option>)}
             </select>
           </label>
-          <label style={{ flex: 1 }}>Assigned to
-            <input className="input" type="email" placeholder="Colleague's email" value={assignee} onChange={(e) => setAssignee(e.target.value)}
+          <label style={{ flex: 1 }}>{tr("Assigned to")}
+            <input className="input" type="email" placeholder={tr("Colleague's email")} value={assignee} onChange={(e) => setAssignee(e.target.value)}
               onBlur={() => { if (assignee.trim() !== (task.assignee?.email ?? "")) void onPatch(task.id, { assignee: assignee.trim() || null } as unknown as Partial<Task>); }} />
           </label>
         </div>
       )}
-      <label>List<select className="input" disabled={ro} value={task.list} onChange={(e) => void onPatch(task.id, { list: e.target.value })}>{lists.map((l) => <option key={l}>{l}</option>)}</select></label>
-      <label>Notes<textarea className="input" rows={6} disabled={ro} value={notes} onChange={(e) => setNotes(e.target.value)} onBlur={() => notes !== task.notes && void onPatch(task.id, { notes })} /></label>
+      <label>{tr("List")}<select className="input" disabled={ro} value={task.list} onChange={(e) => void onPatch(task.id, { list: e.target.value })}>{lists.map((l) => <option key={l} value={l}>{listName(l)}</option>)}</select></label>
+      <label>{tr("Notes")}<textarea className="input" rows={6} disabled={ro} value={notes} onChange={(e) => setNotes(e.target.value)} onBlur={() => notes !== task.notes && void onPatch(task.id, { notes })} /></label>
       <AppFiles kind="tasks" id={task.id} />
       <div>
-        <div className="muted" style={{ fontSize: 11.5, marginBottom: 4 }}>Subtasks</div>
+        <div className="muted" style={{ fontSize: 11.5, marginBottom: 4 }}>{tr("Subtasks")}</div>
         {subs.map((s) => (
           <div key={s.id} className="row" style={{ padding: "4px 0" }}>
             <button className="icon-btn sm" onClick={() => onToggle(s)}>{s.status === "completed" ? <CheckCircle2 size={16} strokeWidth={1.6} color="var(--flag-followup)" /> : <Circle size={16} strokeWidth={1.6} />}</button>
@@ -202,11 +211,11 @@ function TaskDetail({ task, subs, lists, onPatch, onAddSub, onToggle, onDelete, 
           </div>
         ))}
         {!ro ? <form className="row" onSubmit={(e) => { e.preventDefault(); void onAddSub(sub); setSub(""); }}>
-          <input className="input" placeholder="Add a subtask" value={sub} onChange={(e) => setSub(e.target.value)} />
-        </form> : subs.length === 0 && <div className="muted" style={{ fontSize: 11.5 }}>None.</div>}
+          <input className="input" placeholder={tr("Add a subtask")} value={sub} onChange={(e) => setSub(e.target.value)} />
+        </form> : subs.length === 0 && <div className="muted" style={{ fontSize: 11.5 }}>{tr("None.")}</div>}
       </div>
-      <div className="muted" style={{ fontSize: 11 }}>Created {fmtDate(task.createdAt)}{task.completedAt && ` · completed ${fmtDate(task.completedAt)}`}</div>
-      {!ro && <button className="btn btn-danger" style={{ justifySelf: "start" }} onClick={async () => { if (await askConfirm("Delete this task and its subtasks?")) onDelete(); }}><Trash2 size={17} strokeWidth={1.6} />Delete task</button>}
+      <div className="muted" style={{ fontSize: 11 }}>{tr("Created {date}", { date: fmtDate(task.createdAt) })}{task.completedAt && ` · ${tr("completed {date}", { date: fmtDate(task.completedAt) })}`}</div>
+      {!ro && <button className="btn btn-danger" style={{ justifySelf: "start" }} onClick={async () => { if (await askConfirm(tr("Delete this task and its subtasks?"), { ok: "Delete", danger: true })) onDelete(); }}><Trash2 size={17} strokeWidth={1.6} />{tr("Delete task")}</button>}
     </div>
   );
 }
@@ -222,28 +231,28 @@ function ReminderField({ task, onPatch }: { task: Task; onPatch: (id: string, b:
   const past = reminder !== null && reminder.getTime() < Date.now();
   return (
     <div style={{ display: "grid", gap: 6 }}>
-      <span className="muted" style={{ fontSize: 10.5 }}>Reminder</span>
+      <span className="muted" style={{ fontSize: 10.5 }}>{tr("Reminder")}</span>
       <div className="row">
         <input className="input" type="datetime-local" value={reminder ? toInput(reminder) : ""} min={toInput(new Date())}
           onChange={(e) => { const d = fromInput(e.target.value); if (d) set(d); }} />
-        {reminder && <button className="icon-btn" title="Remove reminder" onClick={() => set(null)}><BellOff size={16} strokeWidth={1.6} /></button>}
+        {reminder && <button className="icon-btn" title={tr("Remove reminder")} onClick={() => set(null)}><BellOff size={16} strokeWidth={1.6} /></button>}
       </div>
       {!reminder && (
         <div className="row" style={{ flexWrap: "wrap" }}>
-          <button className="btn" onClick={() => set(inHour())}>In 1 hour</button>
-          {toWallDate(new Date()).getHours() < 17 && <button className="btn" onClick={() => set(at(18))}>This evening</button>}
-          <button className="btn" onClick={() => set(at(9, 0, 1))}>Tomorrow morning</button>
-          {task.dueAt && new Date(task.dueAt).getTime() - 3600_000 > Date.now() && <button className="btn" onClick={() => set(new Date(new Date(task.dueAt!).getTime() - 3600_000))}>1 hour before due</button>}
+          <button className="btn" onClick={() => set(inHour())}>{tr("In 1 hour")}</button>
+          {toWallDate(new Date()).getHours() < 17 && <button className="btn" onClick={() => set(at(18))}>{tr("This evening")}</button>}
+          <button className="btn" onClick={() => set(at(9, 0, 1))}>{tr("Tomorrow morning")}</button>
+          {task.dueAt && new Date(task.dueAt).getTime() - 3600_000 > Date.now() && <button className="btn" onClick={() => set(new Date(new Date(task.dueAt!).getTime() - 3600_000))}>{tr("1 hour before due")}</button>}
         </div>
       )}
       {reminder && (
         <select className="input" value={task.reminderVia} onChange={(e) => void onPatch(task.id, { reminderVia: e.target.value as Task["reminderVia"] })}>
-          <option value="both">Notify me by notification and email</option>
-          <option value="notification">Notification only</option>
-          <option value="email">Email only</option>
+          <option value="both">{tr("Notify me by notification and email")}</option>
+          <option value="notification">{tr("Notification only")}</option>
+          <option value="email">{tr("Email only")}</option>
         </select>
       )}
-      {past && <span className="muted" style={{ fontSize: 10.5 }}>This reminder time has passed.</span>}
+      {past && <span className="muted" style={{ fontSize: 10.5 }}>{tr("This reminder time has passed.")}</span>}
     </div>
   );
 }

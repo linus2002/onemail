@@ -81,6 +81,20 @@ describe("jobs", () => {
     expect(row.status).toBe("failed");
   });
 
+  it("a job that never finishes gives its slot back and is retried", async () => {
+    process.env.JOB_TIMEOUT_MINUTES = "0.002"; // about 120 ms
+    try {
+      await enqueue("audit.hang", { n: 1 });
+      const [job] = await claimJobs(["audit.hang"], "w1", 1);
+      let aborted = false;
+      const outcome = await runJob(job!, (_p, ctx) => new Promise(() => { ctx.signal?.addEventListener("abort", () => { aborted = true; }); }));
+      expect(outcome).toBe("retry");
+      expect(aborted).toBe(true);
+      const row = (await getDb().query.jobs.findFirst({ where: eq(schema.jobs.id, job!.id) }))!;
+      expect(row).toMatchObject({ status: "pending", lastError: expect.stringMatching(/Ran longer than/) });
+    } finally { delete process.env.JOB_TIMEOUT_MINUTES; }
+  });
+
   it("a run that lost its claim doesn't overwrite the outcome", async () => {
     await enqueue("audit.slow", { n: 1 });
     const [job] = await claimJobs(["audit.slow"], "w1", 1);

@@ -6,6 +6,7 @@ import { useToast, LoadingMail } from "../mail/ui";
 import { fmt as fmtDate } from "../time";
 import { LoadError } from "./LoadError";
 import { askConfirm } from "../apps/dialogs";
+import { t as tr } from "../i18n";
 
 const I = { size: 16, strokeWidth: 1.6 } as const;
 const errText = (e: unknown) => (e instanceof ApiError ? e.message : String(e));
@@ -45,6 +46,13 @@ const REASON: Record<string, string> = {
   sso_other_org: "Single sign-on: account in another organization", sso_no_account: "Single sign-on: no account", sso_suspended: "Single sign-on: account suspended",
   sso_ip_blocked: "Single sign-on: blocked network", sso_no_email: "Single sign-on: no email address sent", sso_address_taken: "Single sign-on: address used by a mailbox or group",
 };
+/** A sign-in reason code in words (codes the interface doesn't know yet are shown as they are). */
+const reasonText = (code: string) => label(REASON, code);
+/** A table entry in the current language, or the raw key when the table doesn't know it. */
+function label(table: Record<string, string>, key: string): string {
+  const en = table[key];
+  return en ? tr(en) : key;
+}
 
 function Select<T extends string | number | null>({ value, options, onChange }: { value: T; options: [string, T][]; onChange: (v: T) => void }) {
   const idx = Math.max(0, options.findIndex(([, v]) => v === value));
@@ -52,7 +60,7 @@ function Select<T extends string | number | null>({ value, options, onChange }: 
   return (
     <select className="input" value={known ? idx : "custom"} onChange={(e) => onChange(options[Number(e.target.value)]![1])}>
       {!known && <option value="custom">{String(value)}</option>}
-      {options.map(([l], i) => <option key={l} value={i}>{l}</option>)}
+      {options.map(([l], i) => <option key={l} value={i}>{tr(l)}</option>)}
     </select>
   );
 }
@@ -66,14 +74,14 @@ function TrustedCas() {
   useEffect(load, [load]);
   return (
     <div className="admin-card">
-      <h3 style={{ margin: 0 }}>S/MIME certificate authorities</h3>
-      <div className="muted" style={{ fontSize: 12 }}>Signed mail is shown as trusted when its certificate comes from a well-known authority. Add your organization&apos;s own authority (or a partner&apos;s) here to trust certificates it issues too.</div>
+      <h3 style={{ margin: 0 }}>{tr("S/MIME certificate authorities")}</h3>
+      <div className="muted" style={{ fontSize: 12 }}>{tr("Signed mail is shown as trusted when its certificate comes from a well-known authority. Add your organization's own authority (or a partner's) here to trust certificates it issues too.")}</div>
       {list.map((c) => (
-        <div key={c.id} className="row" style={{ fontSize: 12.5 }}><strong>{c.name}</strong><span className="muted">valid until {new Date(c.notAfter).toLocaleDateString()} · {c.fingerprint.slice(0, 16)}…</span>
-          <button type="button" className="icon-btn sm" title="Stop trusting" onClick={async () => { if (await askConfirm(`Stop trusting ${c.name}?`)) void api(`admin/security/smime-cas/${c.id}`, { method: "DELETE" }).then(load, (e) => toast({ text: errText(e), kind: "error" })); }}><Trash2 size={14} /></button></div>
+        <div key={c.id} className="row" style={{ fontSize: 12.5 }}><strong>{c.name}</strong><span className="muted">{tr("valid until {date}", { date: new Date(c.notAfter).toLocaleDateString() })} · {c.fingerprint.slice(0, 16)}…</span>
+          <button type="button" className="icon-btn sm" title={tr("Stop trusting")} onClick={async () => { if (await askConfirm(tr("Stop trusting {name}?", { name: c.name }))) void api(`admin/security/smime-cas/${c.id}`, { method: "DELETE" }).then(load, (e) => toast({ text: errText(e), kind: "error" })); }}><Trash2 size={14} /></button></div>
       ))}
       <textarea className="input" rows={3} placeholder="-----BEGIN CERTIFICATE-----" value={pem} onChange={(e) => setPem(e.target.value)} style={{ fontFamily: "monospace", fontSize: 11 }} />
-      <div><button type="button" className="btn" disabled={!pem.trim()} onClick={() => void api("admin/security/smime-cas", { body: { pem } }).then(() => { setPem(""); toast({ text: "Authority added" }); load(); }, (e) => toast({ text: errText(e), kind: "error" }))}>Trust this authority</button></div>
+      <div><button type="button" className="btn" disabled={!pem.trim()} onClick={() => void api("admin/security/smime-cas", { body: { pem } }).then(() => { setPem(""); toast({ text: tr("Authority added") }); load(); }, (e) => toast({ text: errText(e), kind: "error" }))}>{tr("Trust this authority")}</button></div>
     </div>
   );
 }
@@ -101,93 +109,96 @@ export function SecuritySection() {
 
   async function save(e: React.FormEvent) {
     e.preventDefault(); setBusy(true);
-    try { await api("admin/security", { method: "PUT", body: next }); toast({ text: "Security policies saved" }); load(); }
+    try { await api("admin/security", { method: "PUT", body: next }); toast({ text: tr("Security policies saved") }); load(); }
     catch (err) { toast({ text: errText(err), kind: "error" }); } finally { setBusy(false); }
   }
 
   return (
     <div className="admin-page">
-      <h2>Security policies</h2>
-      <div className="muted">These rules apply to everyone in the organization. People who need to change their password or set up two-factor authentication are asked to do it the next time they open Mail, before they can continue.</div>
+      <h2>{tr("Security policies")}</h2>
+      <div className="muted">{tr("These rules apply to everyone in the organization. People who need to change their password or set up two-factor authentication are asked to do it the next time they open Mail, before they can continue.")}</div>
 
       <form style={{ display: "grid", gap: 14 }} onSubmit={save}>
         <div className="admin-card">
-          <h3 style={{ margin: 0 }}>Password policy</h3>
+          <h3 style={{ margin: 0 }}>{tr("Password policy")}</h3>
           <div className="row" style={{ flexWrap: "wrap", alignItems: "flex-end" }}>
-            <label className="muted">Minimum length<input className="input" type="number" min={8} max={64} required value={pw.minLength} onChange={(e) => setPw({ minLength: Number(e.target.value) })} style={{ width: 110 }} /></label>
-            <label className="muted">Password expires<Select value={pw.expiryDays} options={EXPIRY} onChange={(v) => setPw({ expiryDays: v })} /></label>
-            <label className="muted">Reusing old passwords<Select value={pw.preventReuse} options={REUSE} onChange={(v) => setPw({ preventReuse: v })} /></label>
+            <label className="muted">{tr("Minimum length")}<input className="input" type="number" min={8} max={64} required value={pw.minLength} onChange={(e) => setPw({ minLength: Number(e.target.value) })} style={{ width: 110 }} /></label>
+            <label className="muted">{tr("Password expires")}<Select value={pw.expiryDays} options={EXPIRY} onChange={(v) => setPw({ expiryDays: v })} /></label>
+            <label className="muted">{tr("Reusing old passwords")}<Select value={pw.preventReuse} options={REUSE} onChange={(v) => setPw({ preventReuse: v })} /></label>
           </div>
-          <div className="muted">Passwords must include</div>
+          <div className="muted">{tr("Passwords must include")}</div>
           <div className="row" style={{ flexWrap: "wrap", gap: 16 }}>
             {([["requireUpper", "An uppercase letter"], ["requireLower", "A lowercase letter"], ["requireNumber", "A number"], ["requireSymbol", "A symbol"]] as const).map(([k, l]) => (
-              <label key={k} className="row" style={{ display: "flex" }}><input type="checkbox" className="check" checked={pw[k]} onChange={(e) => setPw({ [k]: e.target.checked })} />{l}</label>
+              <label key={k} className="row" style={{ display: "flex" }}><input type="checkbox" className="check" checked={pw[k]} onChange={(e) => setPw({ [k]: e.target.checked })} />{tr(l)}</label>
             ))}
           </div>
-          <div className="muted" style={{ fontSize: 11.5 }}>New rules apply when people next choose a password. Expiry counts from each person&apos;s last password change.</div>
+          <div className="muted" style={{ fontSize: 11.5 }}>{tr("New rules apply when people next choose a password. Expiry counts from each person's last password change.")}</div>
         </div>
 
         <div className="admin-card">
-          <h3 style={{ margin: 0 }}>Two-factor authentication</h3>
-          <label className="muted">Two-factor authentication is<select className="input" value={s.mfa.enforce} onChange={(e) => setS({ ...s, mfa: { enforce: e.target.value as Settings["mfa"]["enforce"] } })}>
-            {(Object.keys(MFA) as Settings["mfa"]["enforce"][]).map((k) => <option key={k} value={k}>{MFA[k]}</option>)}</select></label>
+          <h3 style={{ margin: 0 }}>{tr("Two-factor authentication")}</h3>
+          <label className="muted">{tr("Two-factor authentication is")}<select className="input" value={s.mfa.enforce} onChange={(e) => setS({ ...s, mfa: { enforce: e.target.value as Settings["mfa"]["enforce"] } })}>
+            {(Object.keys(MFA) as Settings["mfa"]["enforce"][]).map((k) => <option key={k} value={k}>{tr(MFA[k])}</option>)}</select></label>
           <div className="muted" style={{ fontSize: 11.5 }}>
-            When it is required, people without it are walked through adding a passkey or an authenticator app, and cannot remove their last method. Someone who loses every method can be reset under Users → Manage → Reset two-factor.
-            {needMfa > 0 && ` ${needMfa} ${needMfa === 1 ? "person still needs" : "people still need"} to set it up under the saved policy.`}
+            {tr("When it is required, people without it are walked through adding a passkey or an authenticator app, and cannot remove their last method. Someone who loses every method can be reset under Users → Manage → Reset two-factor.")}
+            {needMfa > 0 && ` ${tr(needMfa === 1 ? "{n} person still needs to set it up under the saved policy." : "{n} people still need to set it up under the saved policy.", { n: needMfa })}`}
           </div>
         </div>
 
         <div className="admin-card">
-          <h3 style={{ margin: 0 }}>Sessions</h3>
+          <h3 style={{ margin: 0 }}>{tr("Sessions")}</h3>
           <div className="row" style={{ flexWrap: "wrap", alignItems: "flex-end" }}>
-            <label className="muted">Sign out when inactive<Select value={s.sessions.idleTimeoutMinutes} options={IDLE} onChange={(v) => setS({ ...s, sessions: { ...s.sessions, idleTimeoutMinutes: v } })} /></label>
-            <label className="muted">Longest time signed in<Select value={s.sessions.maxLifetimeHours} options={LIFE} onChange={(v) => setS({ ...s, sessions: { ...s.sessions, maxLifetimeHours: v } })} /></label>
-            <label className="muted">Devices per person at once<Select value={s.sessions.maxPerUser} options={DEVICES} onChange={(v) => setS({ ...s, sessions: { ...s.sessions, maxPerUser: v } })} /></label>
+            <label className="muted">{tr("Sign out when inactive")}<Select value={s.sessions.idleTimeoutMinutes} options={IDLE} onChange={(v) => setS({ ...s, sessions: { ...s.sessions, idleTimeoutMinutes: v } })} /></label>
+            <label className="muted">{tr("Longest time signed in")}<Select value={s.sessions.maxLifetimeHours} options={LIFE} onChange={(v) => setS({ ...s, sessions: { ...s.sessions, maxLifetimeHours: v } })} /></label>
+            <label className="muted">{tr("Devices per person at once")}<Select value={s.sessions.maxPerUser} options={DEVICES} onChange={(v) => setS({ ...s, sessions: { ...s.sessions, maxPerUser: v } })} /></label>
           </div>
-          <div className="muted" style={{ fontSize: 11.5 }}>Inactivity is measured to within about 5 minutes. Shortening these limits also ends existing sessions that are already past them. With a device limit, signing in on one more device signs out the one used least recently (mail apps using app passwords don&apos;t count).</div>
+          <div className="muted" style={{ fontSize: 11.5 }}>{tr("Inactivity is measured to within about 5 minutes. Shortening these limits also ends existing sessions that are already past them. With a device limit, signing in on one more device signs out the one used least recently (mail apps using app passwords don't count).")}</div>
         </div>
 
         <div className="admin-card">
-          <h3 style={{ margin: 0 }}>Allowed IP addresses</h3>
-          <label className="row" style={{ display: "flex" }}><input type="checkbox" className="check" checked={s.ipRestriction.enabled} onChange={(e) => setS({ ...s, ipRestriction: { ...s.ipRestriction, enabled: e.target.checked } })} />Only allow sign-in and access from these addresses</label>
-          <label className="muted">One address or range per line, such as 203.0.113.5 or 203.0.113.0/24
+          <h3 style={{ margin: 0 }}>{tr("Allowed IP addresses")}</h3>
+          <label className="row" style={{ display: "flex" }}><input type="checkbox" className="check" checked={s.ipRestriction.enabled} onChange={(e) => setS({ ...s, ipRestriction: { ...s.ipRestriction, enabled: e.target.checked } })} />{tr("Only allow sign-in and access from these addresses")}</label>
+          <label className="muted">{tr("One address or range per line, such as 203.0.113.5 or 203.0.113.0/24")}
             <textarea className="input" rows={4} value={ipText} onChange={(e) => setIpText(e.target.value)} placeholder={"203.0.113.0/24\n2001:db8::/32"} style={{ fontFamily: "inherit", resize: "vertical" }} />
           </label>
           <div className="row" style={{ flexWrap: "wrap" }}>
-            <span className="muted" style={{ fontSize: 11.5 }}>Your current IP address: {data.currentIp ?? "unknown"}</span>
-            {data.currentIp && !ipList.includes(data.currentIp) && <button type="button" className="btn" onClick={() => setIpText((t) => `${t.trim() ? `${t.trim()}\n` : ""}${data.currentIp}`)}><Plus {...I} />Add my address</button>}
+            <span className="muted" style={{ fontSize: 11.5 }}>{tr("Your current IP address: {ip}", { ip: data.currentIp ?? tr("unknown") })}</span>
+            {data.currentIp && !ipList.includes(data.currentIp) && <button type="button" className="btn" onClick={() => setIpText((t) => `${t.trim() ? `${t.trim()}\n` : ""}${data.currentIp}`)}><Plus {...I} />{tr("Add my address")}</button>}
           </div>
-          <div className="muted" style={{ fontSize: 11.5 }}>To keep you from locking yourself out, the restriction can only be turned on when your current address is in the list. Mail delivery is not affected.</div>
+          <div className="muted" style={{ fontSize: 11.5 }}>{tr("To keep you from locking yourself out, the restriction can only be turned on when your current address is in the list. Mail delivery is not affected.")}</div>
         </div>
 
         <div className="admin-card">
-          <h3 style={{ margin: 0 }}>Apps and integrations</h3>
+          <h3 style={{ margin: 0 }}>{tr("Apps and integrations")}</h3>
           {INTEGRATIONS.map(([k, l, help]) => (
             <label key={k} className="row" style={{ display: "flex", alignItems: "flex-start" }}><input type="checkbox" className="check" checked={s.integrations[k]} onChange={(e) => setS({ ...s, integrations: { ...s.integrations, [k]: e.target.checked } })} />
-              <span><strong>{l}</strong><span className="muted" style={{ display: "block", fontSize: 11.5 }}>{help}</span></span></label>
+              <span><strong>{tr(l)}</strong><span className="muted" style={{ display: "block", fontSize: 11.5 }}>{tr(help)}</span></span></label>
           ))}
-          <div className="muted" style={{ fontSize: 11.5 }}>Turning one off stops it at once for everyone (existing tokens, webhooks, devices and certificates stop working); turning it back on restores them.</div>
+          <div className="muted" style={{ fontSize: 11.5 }}>{tr("Turning one off stops it at once for everyone (existing tokens, webhooks, devices and certificates stop working); turning it back on restores them.")}</div>
         </div>
 
         <div className="row" style={{ justifyContent: "flex-end" }}>
-          <button type="button" className="btn" disabled={!dirty} onClick={() => { setS(data.settings); setIpText(data.settings.ipRestriction.allowed.join("\n")); }}>Discard changes</button>
-          <button className="btn btn-primary" disabled={!dirty || busy}><CheckCircle2 {...I} />Save policies</button>
+          <button type="button" className="btn" disabled={!dirty} onClick={() => { setS(data.settings); setIpText(data.settings.ipRestriction.allowed.join("\n")); }}>{tr("Discard changes")}</button>
+          <button className="btn btn-primary" disabled={!dirty || busy}><CheckCircle2 {...I} />{tr("Save policies")}</button>
         </div>
       </form>
 
       <TrustedCas />
-      <h3>People</h3>
+      <h3>{tr("People")}</h3>
       <table className="table">
-        <thead><tr><th>Name</th><th>Role</th><th>Two-factor</th><th>Password last changed</th></tr></thead>
+        <thead><tr><th>{tr("Name")}</th><th>{tr("Role")}</th><th>{tr("Two-factor")}</th><th>{tr("Password last changed")}</th></tr></thead>
         <tbody>
-          {data.people.map((p) => (
-            <tr key={p.userId}>
-              <td><div>{p.displayName}</div><div className="muted" style={{ fontSize: 11.5 }}>{p.email}</div></td>
-              <td>{ROLE[p.role] ?? p.role}</td>
-              <td className={!p.mfa && p.mfaRequired ? "error" : p.mfa ? "" : "muted"}>{p.mfa ? "On" : p.mfaRequired ? "Off, set-up required" : "Off"}</td>
-              <td className={p.passwordExpired || p.mustChangePassword ? "error" : "muted"}>{fmtDate(p.passwordChangedAt, "dateLong")}{p.passwordExpired ? " (expired)" : p.mustChangePassword ? " (change required)" : ""}</td>
-            </tr>
-          ))}
+          {data.people.map((p) => {
+            const changed = fmtDate(p.passwordChangedAt, "dateLong");
+            return (
+              <tr key={p.userId}>
+                <td><div>{p.displayName}</div><div className="muted" style={{ fontSize: 11.5 }}>{p.email}</div></td>
+                <td>{label(ROLE, p.role)}</td>
+                <td className={!p.mfa && p.mfaRequired ? "error" : p.mfa ? "" : "muted"}>{p.mfa ? tr("On") : p.mfaRequired ? tr("Off, set-up required") : tr("Off")}</td>
+                <td className={p.passwordExpired || p.mustChangePassword ? "error" : "muted"}>{p.passwordExpired ? tr("{date} (expired)", { date: changed }) : p.mustChangePassword ? tr("{date} (change required)", { date: changed }) : changed}</td>
+              </tr>
+            );
+          })}
         </tbody>
       </table>
       <SignInActivity />
@@ -202,14 +213,14 @@ function VirusDetections() {
   useEffect(() => { void api<NonNullable<typeof rows>>("admin/security/virus-detections").then(setRows, () => setRows([])); }, []);
   return (
     <>
-      <h3 style={{ marginTop: 24 }}>Virus detections</h3>
-      {!rows ? <LoadingMail /> : rows.length === 0 ? <div className="muted">No viruses found. (Scanning runs when the ClamAV scanner is configured.)</div> : (
+      <h3 style={{ marginTop: 24 }}>{tr("Virus detections")}</h3>
+      {!rows ? <LoadingMail /> : rows.length === 0 ? <div className="muted">{tr("No viruses found. (Scanning runs when the ClamAV scanner is configured.)")}</div> : (
         <table className="table" style={{ fontSize: 12 }}>
-          <thead><tr><th>When</th><th>Where</th><th>Virus</th><th>File</th><th>Mailbox</th><th>Sender / subject</th></tr></thead>
+          <thead><tr><th>{tr("When")}</th><th>{tr("Where")}</th><th>{tr("Virus")}</th><th>{tr("File")}</th><th>{tr("Mailbox")}</th><th>{tr("Sender / subject")}</th></tr></thead>
           <tbody>
             {rows.map((r) => (
               <tr key={r.id}>
-                <td style={{ whiteSpace: "nowrap" }}>{fmtDate(r.createdAt)}</td><td>{SOURCE[r.source] ?? r.source}</td><td><code>{r.signature}</code></td>
+                <td style={{ whiteSpace: "nowrap" }}>{fmtDate(r.createdAt)}</td><td>{label(SOURCE, r.source)}</td><td><code>{r.signature}</code></td>
                 <td>{r.filename ?? ""}</td><td>{r.mailbox ?? ""}</td><td className="muted">{[r.sender, r.subject].filter(Boolean).join(" · ")}</td>
               </tr>
             ))}
@@ -229,22 +240,22 @@ function SignInActivity() {
   return (
     <>
       <div className="row" style={{ justifyContent: "space-between", flexWrap: "wrap" }}>
-        <h3>Sign-in activity</h3>
+        <h3>{tr("Sign-in activity")}</h3>
         <div className="row">
-          <div className="seg"><button className={failed ? "" : "on"} onClick={() => setFailed(false)}>All</button><button className={failed ? "on" : ""} onClick={() => setFailed(true)}>Failed only</button></div>
-          <button className="btn" onClick={load}><RefreshCw {...I} />Refresh</button>
+          <div className="seg"><button className={failed ? "" : "on"} onClick={() => setFailed(false)}>{tr("All")}</button><button className={failed ? "on" : ""} onClick={() => setFailed(true)}>{tr("Failed only")}</button></div>
+          <button className="btn" onClick={load}><RefreshCw {...I} />{tr("Refresh")}</button>
         </div>
       </div>
-      {!rows ? <LoadingMail /> : rows.length === 0 ? <div className="muted">No sign-ins to show.</div> : (
+      {!rows ? <LoadingMail /> : rows.length === 0 ? <div className="muted">{tr("No sign-ins to show.")}</div> : (
         <table className="table">
-          <thead><tr><th>When</th><th>Person</th><th>IP address</th><th>Result</th></tr></thead>
+          <thead><tr><th>{tr("When")}</th><th>{tr("Person")}</th><th>{tr("IP address")}</th><th>{tr("Result")}</th></tr></thead>
           <tbody>
             {rows.map((r) => (
               <tr key={r.id}>
                 <td className="muted" style={{ whiteSpace: "nowrap" }}>{when(r.createdAt)}</td>
                 <td><div>{r.displayName}</div><div className="muted" style={{ fontSize: 11.5 }}>{r.email}</div></td>
-                <td className="muted">{r.ip ?? "Unknown"}</td>
-                <td className={r.success ? "" : "error"}>{r.success ? (r.reason ? REASON[r.reason] ?? "Signed in" : "Signed in") : `Failed: ${r.reason ? REASON[r.reason] ?? r.reason : "unknown reason"}`}</td>
+                <td className="muted">{r.ip ?? tr("Unknown")}</td>
+                <td className={r.success ? "" : "error"}>{r.success ? (r.reason && REASON[r.reason] ? reasonText(r.reason) : tr("Signed in")) : tr("Failed: {reason}", { reason: r.reason ? reasonText(r.reason) : tr("unknown reason") })}</td>
               </tr>
             ))}
           </tbody>

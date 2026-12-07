@@ -23,6 +23,7 @@ import { SingleSignOnSection } from "./SingleSignOn";
 import { askConfirm, askPrompt, errText, showAlert } from "../apps/dialogs";
 import { LoadError } from "./LoadError";
 import { clearAllHistory } from "../mail/search-history";
+import { t as tr } from "../i18n";
 
 type Section = "status" | "backups" | "directory" | "sso" | "roles" | "dashboard" | "users" | "groups" | "shared" | "aliases" | "policies" | "spam" | "security" | "reports" | "retention" | "ediscovery" | "migration" | "domains" | "audit" | "org";
 interface UserRow { id: string; email: string; displayName: string; role: "super_admin" | "admin" | "user"; customRoleId: string | null; customRoleName: string | null; status: "active" | "suspended" | "deleted"; mfa: boolean; lastLogin: string | null; usedBytes: number; quotaBytes: number; isSelf: boolean; mailboxId: string | null; aliases: string[]; recovery: boolean; forwarding: boolean; directory: boolean }
@@ -43,6 +44,8 @@ interface Domain {
 interface MailboxTarget { id: string; address: string; displayName: string; kind: string }
 interface AuditRow { id: string; action: string; targetType: string | null; targetId: string | null; meta: Record<string, unknown> | null; createdAt: string; actor: string | null; actorEmail: string | null }
 const I = { size: 18, strokeWidth: 1.6 } as const;
+/** A translated text with `value` shown in bold where `token` (e.g. "{address}") is. */
+const boldIn = (text: string, token: string, value: React.ReactNode) => { const i = text.indexOf(token); return i < 0 ? <>{text} <strong>{value}</strong></> : <>{text.slice(0, i)}<strong>{value}</strong>{text.slice(i + token.length)}</>; };
 const ROLE: Record<string, string> = { super_admin: "Super admin", admin: "Admin", user: "User" };
 const ACTION: Record<string, string> = {
   "org.create": "Created the organization", "admin.user.invite": "Invited a user", "user.invite_accept": "Accepted an invitation", "admin.user.update": "Updated a user",
@@ -122,25 +125,25 @@ function Console() {
       clearAllHistory();
       const r = await api<{ next: { email: string } | null; redirect?: string | null }>("auth/logout", { method: "POST" });
       window.location.href = r.redirect ?? (r.next ? "/mail" : "/login");
-    } catch (e) { setSigningOut(false); toast({ text: `Couldn't sign out: ${errText(e)}`, kind: "error" }); }
+    } catch (e) { setSigningOut(false); toast({ text: tr("Couldn't sign out: {error}", { error: errText(e) }), kind: "error" }); }
   };
   const ALL: [Section, string, typeof Users][] = [["dashboard", "Dashboard", LayoutDashboard], ["users", "Users", Users], ["groups", "Groups", UsersRound], ["shared", "Shared mailboxes", Inbox], ["aliases", "Email aliases", AtSign], ["policies", "Mail policies", FileLock2], ["spam", "Spam control", ShieldAlert], ["security", "Security policies", LockKeyhole], ["reports", "Reports", BarChart3], ["status", "Status", Activity], ["retention", "Retention", Archive], ["ediscovery", "eDiscovery", FileSearch], ["migration", "Migration", ArrowLeftRight], ["backups", "Backups", DatabaseBackup], ["domains", "Domains", Globe], ["audit", "Audit log", ScrollText], ["org", "Organization", Building2], ["directory", "Directory sync", FolderSync], ["sso", "Single sign-on", LogIn], ["roles", "Admin roles", KeyRound]];
   // Each section needs a permission; the server checks the same table for every request.
   const NEED: Record<Section, string | null> = { dashboard: null, users: "users", groups: "groups", aliases: "groups", shared: "shared", policies: "policies", spam: "spam", security: "security",
     reports: "reports", status: "reports", retention: "retention", ediscovery: "ediscovery", migration: "migration", backups: "backups", domains: "domains", audit: "audit", org: "org", roles: "__full", directory: "directory", sso: "__full" };
   const NAV = ALL.filter(([k]) => { const n = NEED[k]; return n === null || (n === "__full" ? accessNow().full : can(n)); });
-  useEffect(() => { const l = ALL.find(([k]) => k === section)?.[1]; document.title = `${l ? `${l} · ` : ""}Admin console · Relaymail`; }, [section]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { const l = ALL.find(([k]) => k === section)?.[1]; document.title = `${l ? `${tr(l)} · ` : ""}${tr("Admin console")} · Relaymail`; }, [section]); // eslint-disable-line react-hooks/exhaustive-deps
   return (
     <div className="admin-shell">
       <header className="admin-head">
         <SideToggle layout=".admin-shell .app-layout" />
-        <Logo size={22} /><span style={{ fontSize: 17 }}>Admin console</span><span className="muted">{orgName}</span>{accessNow().roleName && <span className="tag-pill">{accessNow().roleName}</span>}
-        <a className="btn" style={{ marginLeft: "auto" }} href="/mail"><ArrowLeft {...I} />Back to Mail</a>
-        <button className="btn" onClick={() => void signOut()} disabled={signingOut} title="Sign out of Relaymail"><LogOut {...I} />{signingOut ? "Signing out…" : "Sign out"}</button>
+        <Logo size={22} /><span style={{ fontSize: 17 }}>{tr("Admin console")}</span><span className="muted">{orgName}</span>{accessNow().roleName && <span className="tag-pill">{accessNow().roleName}</span>}
+        <a className="btn" style={{ marginLeft: "auto" }} href="/mail"><ArrowLeft {...I} />{tr("Back to Mail")}</a>
+        <button className="btn" onClick={() => void signOut()} disabled={signingOut} title={tr("Sign out of Relaymail")}><LogOut {...I} />{signingOut ? tr("Signing out…") : tr("Sign out")}</button>
       </header>
       <div className="app-layout" style={{ minHeight: 0 }}>
         <aside className="app-side" style={{ paddingTop: 10 }}>
-          {NAV.map(([k, l, Icon]) => <button key={k} className={`navitem${section === k ? " active" : ""}`} aria-current={section === k ? "page" : undefined} onClick={() => setSection(k)}><Icon {...I} />{l}</button>)}
+          {NAV.map(([k, l, Icon]) => <button key={k} className={`navitem${section === k ? " active" : ""}`} aria-current={section === k ? "page" : undefined} onClick={() => setSection(k)}><Icon {...I} />{tr(l)}</button>)}
         </aside>
         <div className="app-main"><div className="app-body">
           {section === "dashboard" && <Dashboard onName={setOrgName} go={setSection} />}
@@ -174,22 +177,22 @@ function Dashboard({ onName, go }: { onName: (n: string) => void; go: (s: Sectio
   const [error, setError] = useState<string | null>(null);
   const load = useCallback(() => { setError(null); api<NonNullable<typeof d>>("admin/overview").then((r) => { setD(r); onName(r.org.name); }, (e) => setError(errText(e))); }, [onName]);
   useEffect(load, [load]);
-  if (error) return <div className="admin-page"><h2>Dashboard</h2><LoadError error={error} onRetry={load} what="the dashboard" /></div>;
+  if (error) return <div className="admin-page"><h2>{tr("Dashboard")}</h2><LoadError error={error} onRetry={load} what="the dashboard" /></div>;
   if (!d) return <LoadingMail />;
   const tiles: [string, string | number, Section][] = [["Active users", d.users.active, "users"], ["Pending invitations", d.users.invited, "users"], ["Administrators", d.users.admins, "users"], ["Suspended", d.users.suspended, "users"]];
   return (
     <div className="admin-page">
-      <h2>Dashboard</h2>
+      <h2>{tr("Dashboard")}</h2>
       <div className="tiles">
-        {tiles.map(([l, v, s]) => <button key={l} className="tile" onClick={() => go(s)}><span className="muted">{l}</span><span className="tile-num">{v}</span></button>)}
-        <div className="tile"><span className="muted">Storage used</span><span className="tile-num" style={{ fontSize: 18 }}>{formatSize(d.storage.used)}</span><span className="muted" style={{ fontSize: 11 }}>of {formatSize(d.storage.quota)} across {d.storage.n} mailboxes</span></div>
+        {tiles.map(([l, v, s]) => <button key={l} className="tile" onClick={() => go(s)}><span className="muted">{tr(l)}</span><span className="tile-num">{v}</span></button>)}
+        <div className="tile"><span className="muted">{tr("Storage used")}</span><span className="tile-num" style={{ fontSize: 18 }}>{formatSize(d.storage.used)}</span><span className="muted" style={{ fontSize: 11 }}>{tr("of {quota} across {n} mailboxes", { quota: formatSize(d.storage.quota), n: d.storage.n })}</span></div>
       </div>
       {can("reports") && <DashboardTraffic go={go} />}
-      <h3>Domains</h3>
+      <h3>{tr("Domains")}</h3>
       <table className="table"><tbody>
-        {d.domains.map((x) => <tr key={x.id}><td>{x.name}{x.isPrimary && <span className="tag-pill" style={{ marginLeft: 8 }}>Primary</span>}</td><td className={x.verified ? "" : "error"}>{x.verified ? "Verified" : "Not verified"}</td><td className="muted">{x.dkim === "signing" ? "DKIM signing" : x.dkim === "waiting" ? "DKIM waiting for DNS" : "No DKIM key"}</td><td>{can("domains") && <button className="btn" onClick={() => go("domains")}>Manage</button>}</td></tr>)}
+        {d.domains.map((x) => <tr key={x.id}><td>{x.name}{x.isPrimary && <span className="tag-pill" style={{ marginLeft: 8 }}>{tr("Primary")}</span>}</td><td className={x.verified ? "" : "error"}>{x.verified ? tr("Verified") : tr("Not verified")}</td><td className="muted">{x.dkim === "signing" ? tr("DKIM signing") : x.dkim === "waiting" ? tr("DKIM waiting for DNS") : tr("No DKIM key")}</td><td>{can("domains") && <button className="btn" onClick={() => go("domains")}>{tr("Manage")}</button>}</td></tr>)}
       </tbody></table>
-      <h3>Recent activity</h3>
+      <h3>{tr("Recent activity")}</h3>
       <AuditTable rows={d.recent} />
     </div>
   );
@@ -204,13 +207,13 @@ function DashboardTraffic({ go }: { go: (s: Section) => void }) {
   const spamShare = t.received + t.spam ? Math.round((t.spam / (t.received + t.spam)) * 100) : 0;
   const tiles: [string, number, string?][] = [
     ["Mail received", t.received], ["Mail sent", t.sent],
-    ["Moved to spam", t.spam, `${spamShare}% of incoming mail`], ["Held in quarantine", t.quarantined], ["Refused", t.rejected], ["Bounced", t.bounced],
+    ["Moved to spam", t.spam, tr("{n}% of incoming mail", { n: spamShare })], ["Held in quarantine", t.quarantined], ["Refused", t.rejected], ["Bounced", t.bounced],
   ];
   return (
     <>
-      <div className="row" style={{ justifyContent: "space-between" }}><h3>Mail in the last 7 days</h3><button className="btn" onClick={() => go("reports")}>Full report</button></div>
+      <div className="row" style={{ justifyContent: "space-between" }}><h3>{tr("Mail in the last 7 days")}</h3><button className="btn" onClick={() => go("reports")}>{tr("Full report")}</button></div>
       <div className="tiles">
-        {tiles.map(([l, v, sub]) => <button key={l} className="tile" onClick={() => go(l === "Moved to spam" || l === "Held in quarantine" ? "spam" : "reports")}><span className="muted">{l}</span><span className="tile-num">{v.toLocaleString()}</span>{sub && <span className="muted" style={{ fontSize: 11 }}>{sub}</span>}</button>)}
+        {tiles.map(([l, v, sub]) => <button key={l} className="tile" onClick={() => go(l === "Moved to spam" || l === "Held in quarantine" ? "spam" : "reports")}><span className="muted">{tr(l)}</span><span className="tile-num">{v.toLocaleString()}</span>{sub && <span className="muted" style={{ fontSize: 11 }}>{sub}</span>}</button>)}
       </div>
       <TrafficChart daily={r.daily} />
     </>
@@ -239,54 +242,54 @@ function UsersSection() {
 
   return (
     <div className="admin-page">
-      <div className="row" style={{ justifyContent: "space-between" }}><h2>Users</h2>{can("users") && <div className="row"><button className="btn" onClick={(e) => menu.openAt(e.currentTarget, [
-                  { label: "All users", onClick: () => { window.location.href = "/api/admin/users/export"; } },
-                  { label: "All users and pending invitations", onClick: () => { window.location.href = "/api/admin/users/export?invitations=1"; } },
-                ])}><Download {...I} />Export CSV</button><button className="btn" onClick={() => setImporting(true)}><Upload {...I} />Import CSV</button><button className="btn btn-primary" onClick={() => setInviting(true)}><UserPlus {...I} />Invite user</button></div>}</div>
+      <div className="row" style={{ justifyContent: "space-between" }}><h2>{tr("Users")}</h2>{can("users") && <div className="row"><button className="btn" onClick={(e) => menu.openAt(e.currentTarget, [
+                  { label: tr("All users"), onClick: () => { window.location.href = "/api/admin/users/export"; } },
+                  { label: tr("All users and pending invitations"), onClick: () => { window.location.href = "/api/admin/users/export?invitations=1"; } },
+                ])}><Download {...I} />{tr("Export CSV")}</button><button className="btn" onClick={() => setImporting(true)}><Upload {...I} />{tr("Import CSV")}</button><button className="btn btn-primary" onClick={() => setInviting(true)}><UserPlus {...I} />{tr("Invite user")}</button></div>}</div>
       {error && <LoadError error={error} onRetry={load} what="the user list" />}
       <table className="table">
-        <thead><tr><th>Name</th><th>Role</th><th>Status</th><th>Storage</th><th>Last sign-in</th><th /></tr></thead>
+        <thead><tr><th>{tr("Name")}</th><th>{tr("Role")}</th><th>{tr("Status")}</th><th>{tr("Storage")}</th><th>{tr("Last sign-in")}</th><th /></tr></thead>
         <tbody>
           {users.map((u) => (
             <tr key={u.id} style={u.status === "deleted" ? { opacity: 0.55 } : undefined}>
-              <td><div>{u.displayName}{u.isSelf && <span className="muted"> (you)</span>}</div><div className="muted" style={{ fontSize: 11.5 }}>{u.email}{u.mfa && " · 2FA on"}{u.aliases.length > 0 && ` · ${u.aliases.length} alias${u.aliases.length === 1 ? "" : "es"}`}{u.status === "active" && !u.recovery && " · no recovery email"}{u.forwarding && " · forwarding mail"}{u.directory && " · from directory"}</div></td>
-              <td>{ROLE[u.role]}{u.role === "user" && u.customRoleName && <div className="muted" style={{ fontSize: 11.5 }}>Admin role: {u.customRoleName}</div>}</td>
-              <td className={u.status === "active" ? "" : "error"}>{u.status === "active" ? "Active" : u.status === "suspended" ? "Suspended" : "Deleted"}</td>
+              <td><div>{u.displayName}{u.isSelf && <span className="muted"> {tr("(you)")}</span>}</div><div className="muted" style={{ fontSize: 11.5 }}>{u.email}{u.mfa && ` · ${tr("2FA on")}`}{u.aliases.length > 0 && ` · ${tr(u.aliases.length === 1 ? "{n} alias" : "{n} aliases", { n: u.aliases.length })}`}{u.status === "active" && !u.recovery && ` · ${tr("no recovery email")}`}{u.forwarding && ` · ${tr("forwarding mail")}`}{u.directory && ` · ${tr("from directory")}`}</div></td>
+              <td>{tr(ROLE[u.role] ?? u.role)}{u.role === "user" && u.customRoleName && <div className="muted" style={{ fontSize: 11.5 }}>{tr("Admin role: {name}", { name: u.customRoleName })}</div>}</td>
+              <td className={u.status === "active" ? "" : "error"}>{u.status === "active" ? tr("Active") : u.status === "suspended" ? tr("Suspended") : tr("Deleted")}</td>
               <td className="muted">{formatSize(u.usedBytes)} / {formatSize(u.quotaBytes)}</td>
-              <td className="muted">{u.lastLogin ? fmtDate(u.lastLogin) : "Never"}</td>
+              <td className="muted">{u.lastLogin ? fmtDate(u.lastLogin) : tr("Never")}</td>
               <td>{!u.isSelf && u.status !== "deleted" && u.role !== "super_admin" && can("users") && (accessNow().full || (u.role === "user" && !u.customRoleId)) && <button className="btn" onClick={(e) => menu.openAt(e.currentTarget, [
                 ...(accessNow().full ? [
-                  u.role === "user" ? { label: "Make admin", onClick: () => void run(() => api(`admin/users/${u.id}`, { method: "PATCH", body: { role: "admin" } }), "Role updated") }
-                    : { label: "Make regular user", onClick: () => void run(() => api(`admin/users/${u.id}`, { method: "PATCH", body: { role: "user" } }), "Role updated") },
-                  ...(u.role === "user" ? [{ label: "Admin role…", onClick: () => setRoleUser(u) }] : []),
+                  u.role === "user" ? { label: tr("Make admin"), onClick: () => void run(() => api(`admin/users/${u.id}`, { method: "PATCH", body: { role: "admin" } }), tr("Role updated")) }
+                    : { label: tr("Make regular user"), onClick: () => void run(() => api(`admin/users/${u.id}`, { method: "PATCH", body: { role: "user" } }), tr("Role updated")) },
+                  ...(u.role === "user" ? [{ label: tr("Admin role…"), onClick: () => setRoleUser(u) }] : []),
                 ] : []),
-                u.status === "active" ? { label: "Suspend (signs them out)", onClick: () => void run(() => api(`admin/users/${u.id}`, { method: "PATCH", body: { status: "suspended" } }), "User suspended") }
-                  : { label: "Restore access", onClick: () => void run(() => api(`admin/users/${u.id}`, { method: "PATCH", body: { status: "active" } }), "Access restored") },
-                ...(u.mailboxId ? [{ label: "Email aliases…", onClick: () => setAliasUser(u) }] : []),
-                { label: "Create password reset link…", onClick: () => void api<{ url: string; emailedTo: string | null }>(`admin/users/${u.id}/password-reset`, { method: "POST" }).then((r) => setResetLink({ address: u.email, ...r }), (e: Error) => toast({ text: e.message, kind: "error" })) },
-                { label: "Require password change", onClick: () => void run(() => api(`admin/users/${u.id}/require-password-change`, { method: "POST" }), "They will choose a new password next time they open Mail") },
-                { label: "Sign out of all devices", onClick: () => void run(() => api(`admin/users/${u.id}/sign-out`, { method: "POST" }), "Signed out everywhere") },
-                { label: "Reset two-factor…", onClick: async () => { if (await askConfirm(`Reset two-factor for ${u.displayName}? Their authenticator app, passkeys and recovery codes are removed and they are signed out everywhere. Only do this after confirming who is asking (for example by phone): anyone with their password could then sign in with it alone.`)) void run(() => api(`admin/users/${u.id}/reset-mfa`, { method: "POST" }), "Two-factor reset. They were emailed and can set it up again."); } },
-                { label: "Change storage quota…", onClick: async () => { const gb = await askPrompt("Mailbox quota in GB", String(Math.round(u.quotaBytes / 1024 ** 3)), { title: `Storage quota for ${u.displayName}` }); if (gb && !(Number(gb) > 0)) { toast({ text: "Enter a number of GB greater than 0" }); return; } if (gb && Number(gb) > 0) void run(() => api(`admin/users/${u.id}`, { method: "PATCH", body: { quotaBytes: Math.round(Number(gb) * 1024 ** 3) } }), "Quota updated"); } },
+                u.status === "active" ? { label: tr("Suspend (signs them out)"), onClick: () => void run(() => api(`admin/users/${u.id}`, { method: "PATCH", body: { status: "suspended" } }), tr("User suspended")) }
+                  : { label: tr("Restore access"), onClick: () => void run(() => api(`admin/users/${u.id}`, { method: "PATCH", body: { status: "active" } }), tr("Access restored")) },
+                ...(u.mailboxId ? [{ label: tr("Email aliases…"), onClick: () => setAliasUser(u) }] : []),
+                { label: tr("Create password reset link…"), onClick: () => void api<{ url: string; emailedTo: string | null }>(`admin/users/${u.id}/password-reset`, { method: "POST" }).then((r) => setResetLink({ address: u.email, ...r }), (e: Error) => toast({ text: e.message, kind: "error" })) },
+                { label: tr("Require password change"), onClick: () => void run(() => api(`admin/users/${u.id}/require-password-change`, { method: "POST" }), tr("They will choose a new password next time they open Mail")) },
+                { label: tr("Sign out of all devices"), onClick: () => void run(() => api(`admin/users/${u.id}/sign-out`, { method: "POST" }), tr("Signed out everywhere")) },
+                { label: tr("Reset two-factor…"), onClick: async () => { if (await askConfirm(tr("Reset two-factor for {name}? Their authenticator app, passkeys and recovery codes are removed and they are signed out everywhere. Only do this after confirming who is asking (for example by phone): anyone with their password could then sign in with it alone.", { name: u.displayName }))) void run(() => api(`admin/users/${u.id}/reset-mfa`, { method: "POST" }), tr("Two-factor reset. They were emailed and can set it up again.")); } },
+                { label: tr("Change storage quota…"), onClick: async () => { const gb = await askPrompt(tr("Mailbox quota in GB"), String(Math.round(u.quotaBytes / 1024 ** 3)), { title: tr("Storage quota for {name}", { name: u.displayName }) }); if (gb && !(Number(gb) > 0)) { toast({ text: tr("Enter a number of GB greater than 0") }); return; } if (gb && Number(gb) > 0) void run(() => api(`admin/users/${u.id}`, { method: "PATCH", body: { quotaBytes: Math.round(Number(gb) * 1024 ** 3) } }), tr("Quota updated")); } },
                 { divider: true, label: "" },
-                { label: "Delete user", danger: true, onClick: async () => { if (await askConfirm(`Delete ${u.displayName}? They can no longer sign in and their mailbox stops receiving mail. Data is kept.`)) void run(() => api(`admin/users/${u.id}`, { method: "DELETE" }), "User deleted"); } },
-              ])}>Manage</button>}</td>
+                { label: tr("Delete user"), danger: true, onClick: async () => { if (await askConfirm(tr("Delete {name}? They can no longer sign in and their mailbox stops receiving mail. Data is kept.", { name: u.displayName }))) void run(() => api(`admin/users/${u.id}`, { method: "DELETE" }), tr("User deleted")); } },
+              ])}>{tr("Manage")}</button>}</td>
             </tr>
           ))}
         </tbody>
       </table>
 
-      <h3>Pending invitations</h3>
-      {invites.length === 0 ? <div className="muted">No pending invitations.</div> : (
+      <h3>{tr("Pending invitations")}</h3>
+      {invites.length === 0 ? <div className="muted">{tr("No pending invitations.")}</div> : (
         <table className="table"><tbody>
           {invites.map((v) => (
             <tr key={v.id}>
-              <td><div>{v.displayName}</div><div className="muted" style={{ fontSize: 11.5 }}>{v.address}{v.notifyEmail && ` · sent to ${v.notifyEmail}`}</div></td>
-              <td>{ROLE[v.role]}</td>
-              <td className={v.expired ? "error" : "muted"}>{v.expired ? "Expired" : `Expires ${fmtDate(v.expiresAt, "dateLong")}`}</td>
+              <td><div>{v.displayName}</div><div className="muted" style={{ fontSize: 11.5 }}>{v.address}{v.notifyEmail && ` · ${tr("sent to {email}", { email: v.notifyEmail })}`}</div></td>
+              <td>{tr(ROLE[v.role] ?? v.role)}</td>
+              <td className={v.expired ? "error" : "muted"}>{v.expired ? tr("Expired") : tr("Expires {date}", { date: fmtDate(v.expiresAt, "dateLong") })}</td>
               <td style={{ whiteSpace: "nowrap" }}>
-                <button className="btn" onClick={() => void api<{ url: string; emailed: boolean }>(`admin/invitations/${v.id}/resend`, { method: "POST" }).then((r) => { setLink({ address: v.address, ...r }); load(); }, (e: Error) => toast({ text: e.message, kind: "error" }))}><RefreshCw {...I} />New link</button>{" "}
-                <button className="btn btn-danger" onClick={async () => { if (await askConfirm(`Revoke the invitation for ${v.address}?`)) void run(() => api(`admin/invitations/${v.id}`, { method: "DELETE" }), "Invitation revoked"); }}><X {...I} />Revoke</button>
+                <button className="btn" onClick={() => void api<{ url: string; emailed: boolean }>(`admin/invitations/${v.id}/resend`, { method: "POST" }).then((r) => { setLink({ address: v.address, ...r }); load(); }, (e: Error) => toast({ text: e.message, kind: "error" }))}><RefreshCw {...I} />{tr("New link")}</button>{" "}
+                <button className="btn btn-danger" onClick={async () => { if (await askConfirm(tr("Revoke the invitation for {address}?", { address: v.address }))) void run(() => api(`admin/invitations/${v.id}`, { method: "DELETE" }), tr("Invitation revoked")); }}><X {...I} />{tr("Revoke")}</button>
               </td>
             </tr>
           ))}
@@ -295,7 +298,7 @@ function UsersSection() {
       {inviting && <InviteModal onClose={() => setInviting(false)} onCreated={(r) => { setInviting(false); setLink(r); load(); }} />}
       {link && <LinkModal {...link} onClose={() => setLink(null)} />}
       {importing && <ImportUsersModal onClose={() => setImporting(false)} onDone={load} />}
-      {roleUser && <AssignRoleModal user={roleUser} onClose={() => setRoleUser(null)} onSaved={() => { setRoleUser(null); toast({ text: "Admin role updated" }); load(); }} />}
+      {roleUser && <AssignRoleModal user={roleUser} onClose={() => setRoleUser(null)} onSaved={() => { setRoleUser(null); toast({ text: tr("Admin role updated") }); load(); }} />}
       {resetLink && <ResetLinkModal {...resetLink} onClose={() => setResetLink(null)} />}
       {aliasUser && <AliasesModal user={aliasUser} onClose={() => setAliasUser(null)} onChanged={load} />}
       {menu.node}
@@ -308,25 +311,25 @@ function InviteModal({ onClose, onCreated }: { onClose: () => void; onCreated: (
   const [f, setF] = useState({ displayName: "", localPart: "", domainId: "", role: "user", notifyEmail: "" });
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  useEffect(() => { api<Domain[]>("admin/domains").then((d) => { setDomains(d); setF((x) => ({ ...x, domainId: d.find((y) => y.isPrimary)?.id ?? d[0]?.id ?? "" })); }, (e) => setError(`Couldn't load domains: ${errText(e)}`)); }, []);
+  useEffect(() => { api<Domain[]>("admin/domains").then((d) => { setDomains(d); setF((x) => ({ ...x, domainId: d.find((y) => y.isPrimary)?.id ?? d[0]?.id ?? "" })); }, (e) => setError(tr("Couldn't load domains: {error}", { error: errText(e) }))); }, []);
   const domain = domains.find((d) => d.id === f.domainId);
   return (
-    <Modal title="Invite user" onClose={onClose}>
+    <Modal title={tr("Invite user")} onClose={onClose}>
       <form style={{ display: "grid", gap: 10 }} onSubmit={async (e) => {
         e.preventDefault(); if (busy) return; setError(null); setBusy(true);
         try { onCreated(await api("admin/invitations", { body: f })); } catch (err) { setError(err instanceof ApiError ? err.message : String(err)); } finally { setBusy(false); }
       }}>
-        <label className="muted">Full name<input className="input" required value={f.displayName} onChange={(e) => setF({ ...f, displayName: e.target.value })} autoFocus /></label>
-        <label className="muted">New email address
-          <div className="row"><input className="input" required placeholder="firstname" value={f.localPart} onChange={(e) => setF({ ...f, localPart: e.target.value })} />
+        <label className="muted">{tr("Full name")}<input className="input" required value={f.displayName} onChange={(e) => setF({ ...f, displayName: e.target.value })} autoFocus /></label>
+        <label className="muted">{tr("New email address")}
+          <div className="row"><input className="input" required placeholder={tr("firstname")} value={f.localPart} onChange={(e) => setF({ ...f, localPart: e.target.value })} />
             <span className="muted">@</span>
             <select className="input" value={f.domainId} onChange={(e) => setF({ ...f, domainId: e.target.value })}>{domains.map((d) => <option key={d.id} value={d.id}>{d.name}</option>)}</select></div>
         </label>
-        <label className="muted">Role<select className="input" value={f.role} onChange={(e) => setF({ ...f, role: e.target.value })}><option value="user">User</option>{accessNow().full && <option value="admin">Admin</option>}</select></label>
-        <label className="muted">Send the invitation to (their current email, optional)<input className="input" type="email" placeholder="name@personal-email.com" value={f.notifyEmail} onChange={(e) => setF({ ...f, notifyEmail: e.target.value })} /></label>
-        <div className="muted" style={{ fontSize: 11.5 }}>You will also get a link to copy and share yourself. It works once and expires in 7 days.{domain && !domain.verifiedAt && " Note: this domain is not verified yet, so external mail to the new address may not arrive until DNS is set up."}</div>
+        <label className="muted">{tr("Role")}<select className="input" value={f.role} onChange={(e) => setF({ ...f, role: e.target.value })}><option value="user">{tr("User")}</option>{accessNow().full && <option value="admin">{tr("Admin")}</option>}</select></label>
+        <label className="muted">{tr("Send the invitation to (their current email, optional)")}<input className="input" type="email" placeholder={tr("name@personal-email.com")} value={f.notifyEmail} onChange={(e) => setF({ ...f, notifyEmail: e.target.value })} /></label>
+        <div className="muted" style={{ fontSize: 11.5 }}>{tr("You will also get a link to copy and share yourself. It works once and expires in 7 days.")}{domain && !domain.verifiedAt && ` ${tr("Note: this domain is not verified yet, so external mail to the new address may not arrive until DNS is set up.")}`}</div>
         {error && <div className="error">{error}</div>}
-        <div className="row" style={{ justifyContent: "flex-end" }}><button type="button" className="btn" onClick={onClose}>Cancel</button><button className="btn btn-primary" disabled={busy}><MailPlus {...I} />{busy ? "Creating…" : "Create invitation"}</button></div>
+        <div className="row" style={{ justifyContent: "flex-end" }}><button type="button" className="btn" onClick={onClose}>{tr("Cancel")}</button><button className="btn btn-primary" disabled={busy}><MailPlus {...I} />{busy ? tr("Creating…") : tr("Create invitation")}</button></div>
       </form>
     </Modal>
   );
@@ -335,12 +338,12 @@ function InviteModal({ onClose, onCreated }: { onClose: () => void; onCreated: (
 function LinkModal({ address, url, emailed, onClose }: { address: string; url: string; emailed: boolean; onClose: () => void }) {
   const [copied, setCopied] = useState(false);
   return (
-    <Modal title="Invitation ready" onClose={onClose}>
-      <div>Share this link with the person who will use <strong>{address}</strong>.{emailed && " It was also emailed to them."}</div>
+    <Modal title={tr("Invitation ready")} onClose={onClose}>
+      <div>{boldIn(tr("Share this link with the person who will use {address}."), "{address}", address)}{emailed && ` ${tr("It was also emailed to them.")}`}</div>
       <div className="row"><input className="input" readOnly value={url} onFocus={(e) => e.target.select()} />
-        <button className="btn" onClick={() => void navigator.clipboard.writeText(url).then(() => setCopied(true), () => void showAlert("Couldn't copy the link. Select it and copy it yourself."))}>{copied ? <Check {...I} /> : <Copy {...I} />}{copied ? "Copied" : "Copy"}</button></div>
-      <div className="muted" style={{ fontSize: 11.5 }}>Anyone with this link can create the account, so send it privately. Creating a new link invalidates this one.</div>
-      <div className="row" style={{ justifyContent: "flex-end" }}><button className="btn btn-primary" onClick={onClose}>Done</button></div>
+        <button className="btn" onClick={() => void navigator.clipboard.writeText(url).then(() => setCopied(true), () => void showAlert(tr("Couldn't copy the link. Select it and copy it yourself.")))}>{copied ? <Check {...I} /> : <Copy {...I} />}{copied ? tr("Copied") : tr("Copy")}</button></div>
+      <div className="muted" style={{ fontSize: 11.5 }}>{tr("Anyone with this link can create the account, so send it privately. Creating a new link invalidates this one.")}</div>
+      <div className="row" style={{ justifyContent: "flex-end" }}><button className="btn btn-primary" onClick={onClose}>{tr("Done")}</button></div>
     </Modal>
   );
 }
@@ -348,12 +351,12 @@ function LinkModal({ address, url, emailed, onClose }: { address: string; url: s
 function ResetLinkModal({ address, url, emailedTo, onClose }: { address: string; url: string; emailedTo: string | null; onClose: () => void }) {
   const [copied, setCopied] = useState(false);
   return (
-    <Modal title="Password reset link" onClose={onClose}>
-      <div>Give this link to the person who uses <strong>{address}</strong> so they can choose a new password.{emailedTo && ` It was also emailed to their recovery address (${emailedTo}).`}</div>
+    <Modal title={tr("Password reset link")} onClose={onClose}>
+      <div>{boldIn(tr("Give this link to the person who uses {address} so they can choose a new password."), "{address}", address)}{emailedTo && ` ${tr("It was also emailed to their recovery address ({email}).", { email: emailedTo })}`}</div>
       <div className="row"><input className="input" readOnly value={url} onFocus={(e) => e.target.select()} />
-        <button className="btn" onClick={() => void navigator.clipboard.writeText(url).then(() => setCopied(true), () => void showAlert("Couldn't copy the link. Select it and copy it yourself."))}>{copied ? <Check {...I} /> : <Copy {...I} />}{copied ? "Copied" : "Copy"}</button></div>
-      <div className="muted" style={{ fontSize: 11.5 }}>Anyone with this link can take over the account, so share it privately (in person or by phone, not to their Relaymail inbox). It works once, expires in 24 hours, and cancels earlier reset links. Their current password keeps working until they use it.</div>
-      <div className="row" style={{ justifyContent: "flex-end" }}><button className="btn btn-primary" onClick={onClose}>Done</button></div>
+        <button className="btn" onClick={() => void navigator.clipboard.writeText(url).then(() => setCopied(true), () => void showAlert(tr("Couldn't copy the link. Select it and copy it yourself.")))}>{copied ? <Check {...I} /> : <Copy {...I} />}{copied ? tr("Copied") : tr("Copy")}</button></div>
+      <div className="muted" style={{ fontSize: 11.5 }}>{tr("Anyone with this link can take over the account, so share it privately (in person or by phone, not to their Relaymail inbox). It works once, expires in 24 hours, and cancels earlier reset links. Their current password keeps working until they use it.")}</div>
+      <div className="row" style={{ justifyContent: "flex-end" }}><button className="btn btn-primary" onClick={onClose}>{tr("Done")}</button></div>
     </Modal>
   );
 }
@@ -368,13 +371,13 @@ function DkimSummary({ d, chk }: { d: Domain; chk: DnsCheck }) {
   const line = (key: string, text: React.ReactNode) => <div key={key} className="muted" style={{ fontSize: 12 }}>{text}</div>;
   return (
     <div style={{ display: "grid", gap: 4, margin: "8px 0" }}>
-      {k.status === "none" && line("none", <>Outgoing mail isn&apos;t signed. Generate a DKIM key and publish it so receivers can tell your mail is genuine.</>)}
-      {k.status === "waiting" && line("waiting", <>Signing starts as soon as the <strong>{k.selector}._domainkey</strong> record is found{d.verifiedAt ? "" : " and the domain is verified"}. Publish it, then press Check DNS (Relaymail also checks every hour).</>)}
-      {k.status === "signing" && line("signing", <><ShieldCheck size={13} style={{ verticalAlign: -2 }} /> Outgoing mail is signed with DKIM key <strong>{k.selector}</strong>.</>)}
-      {k.nextSelector && line("next", <>Key rotation in progress: publish the new signing key record. Mail stays signed with <strong>{k.selector}</strong> until the record for <strong>{k.nextSelector}</strong> is found{chk.details?.dkimNext?.status === "missing" ? " (not found yet)" : ""}.</>)}
+      {k.status === "none" && line("none", <>{tr("Outgoing mail isn't signed. Generate a DKIM key and publish it so receivers can tell your mail is genuine.")}</>)}
+      {k.status === "waiting" && line("waiting", <>{boldIn(d.verifiedAt ? tr("Signing starts as soon as the {record} record is found. Publish it, then press Check DNS (Relaymail also checks every hour).") : tr("Signing starts as soon as the {record} record is found and the domain is verified. Publish it, then press Check DNS (Relaymail also checks every hour)."), "{record}", `${k.selector}._domainkey`)}</>)}
+      {k.status === "signing" && line("signing", <><ShieldCheck size={13} style={{ verticalAlign: -2 }} /> {boldIn(tr("Outgoing mail is signed with DKIM key {selector}."), "{selector}", k.selector)}</>)}
+      {k.nextSelector && line("next", <>{tr(chk.details?.dkimNext?.status === "missing" ? "Key rotation in progress: publish the new signing key record. Mail stays signed with {current} until the record for {next} is found (not found yet)." : "Key rotation in progress: publish the new signing key record. Mail stays signed with {current} until the record for {next} is found.", { current: k.selector, next: k.nextSelector })}</>)}
       {k.retired && line("retired", new Date(k.retired.removableAfter) <= new Date()
-        ? <>You can now delete the old key&apos;s record <code>{k.retired.name}</code>.</>
-        : <>Keep the old key&apos;s record <code>{k.retired.name}</code> until {fmtDate(k.retired.removableAfter)}, then delete it.</>)}
+        ? <>{tr("You can now delete the old key's record {name}.", { name: k.retired.name })}</>
+        : <>{tr("Keep the old key's record {name} until {date}, then delete it.", { name: k.retired.name, date: fmtDate(k.retired.removableAfter) })}</>)}
     </div>
   );
 }
@@ -386,23 +389,23 @@ function Disclaimer({ d, busy, run }: { d: Domain; busy: boolean; run: (fn: () =
   const [externalOnly, setExternalOnly] = useState(d.disclaimer?.externalOnly ?? true);
   if (!open) return (
     <div className="row muted" style={{ fontSize: 12.5, margin: "6px 0", flexWrap: "wrap" }}>
-      <span style={{ minWidth: 92 }}>Disclaimer</span>
-      <span>{d.disclaimer ? `${d.disclaimer.externalOnly ? "Added when someone outside the organization receives the mail" : "Added to all mail"}: "${d.disclaimer.text.slice(0, 60)}${d.disclaimer.text.length > 60 ? "…" : ""}"` : "None"}</span>
-      <button className="btn" onClick={() => setOpen(true)}>{d.disclaimer ? "Edit" : "Add"}</button>
+      <span style={{ minWidth: 92 }}>{tr("Disclaimer")}</span>
+      <span>{d.disclaimer ? `${d.disclaimer.externalOnly ? tr("Added when someone outside the organization receives the mail") : tr("Added to all mail")}: "${d.disclaimer.text.slice(0, 60)}${d.disclaimer.text.length > 60 ? "…" : ""}"` : tr("None")}</span>
+      <button className="btn" onClick={() => setOpen(true)}>{d.disclaimer ? tr("Edit") : tr("Add")}</button>
     </div>
   );
   return (
     <div style={{ display: "grid", gap: 6, margin: "8px 0", fontSize: 12.5 }}>
-      <label className="muted">Disclaimer for mail sent from @{d.name} (plain text, up to 2,000 characters)
-        <textarea className="input" rows={3} maxLength={2000} value={text} onChange={(e) => setText(e.target.value)} placeholder="This email and any attachments are confidential…" />
+      <label className="muted">{tr("Disclaimer for mail sent from @{domain} (plain text, up to 2,000 characters)", { domain: d.name })}
+        <textarea className="input" rows={3} maxLength={2000} value={text} onChange={(e) => setText(e.target.value)} placeholder={tr("This email and any attachments are confidential…")} />
       </label>
-      <label className="row muted"><input type="checkbox" checked={externalOnly} onChange={(e) => setExternalOnly(e.target.checked)} /> Only when someone outside the organization receives the message</label>
+      <label className="row muted"><input type="checkbox" checked={externalOnly} onChange={(e) => setExternalOnly(e.target.checked)} /> {tr("Only when someone outside the organization receives the message")}</label>
       <div className="row">
-        <button className="btn btn-primary" disabled={busy} onClick={() => { run(() => api(`admin/domains/${d.id}/disclaimer`, { method: "PUT", body: { disclaimer: { text, externalOnly } } }), text.trim() ? "Disclaimer saved" : "Disclaimer removed"); setOpen(false); }}>Save</button>
-        {d.disclaimer && <button className="btn" disabled={busy} onClick={() => { run(() => api(`admin/domains/${d.id}/disclaimer`, { method: "PUT", body: { disclaimer: null } }), "Disclaimer removed"); setText(""); setOpen(false); }}>Remove</button>}
-        <button className="btn btn-ghost" onClick={() => setOpen(false)}>Cancel</button>
+        <button className="btn btn-primary" disabled={busy} onClick={() => { run(() => api(`admin/domains/${d.id}/disclaimer`, { method: "PUT", body: { disclaimer: { text, externalOnly } } }), text.trim() ? tr("Disclaimer saved") : tr("Disclaimer removed")); setOpen(false); }}>{tr("Save")}</button>
+        {d.disclaimer && <button className="btn" disabled={busy} onClick={() => { run(() => api(`admin/domains/${d.id}/disclaimer`, { method: "PUT", body: { disclaimer: null } }), tr("Disclaimer removed")); setText(""); setOpen(false); }}>{tr("Remove")}</button>}
+        <button className="btn btn-ghost" onClick={() => setOpen(false)}>{tr("Cancel")}</button>
       </div>
-      <span className="muted" style={{ fontSize: 11.5 }}>Added below the message, whether it's sent from Relaymail on the web or from a desktop or phone app. Signed or encrypted mail from apps is left unchanged.</span>
+      <span className="muted" style={{ fontSize: 11.5 }}>{tr("Added below the message, whether it's sent from Relaymail on the web or from a desktop or phone app. Signed or encrypted mail from apps is left unchanged.")}</span>
     </div>
   );
 }
@@ -412,37 +415,37 @@ function BrandLogo({ d, busy, run }: { d: Domain; busy: boolean; run: (fn: () =>
   const [open, setOpen] = useState(false);
   const [svg, setSvg] = useState<string | null>(null);
   const [certUrl, setCertUrl] = useState(d.bimi?.certUrl ?? "");
-  const saved = (r: unknown) => { const w = (r as { warnings?: string[] }).warnings ?? []; return `Brand logo saved — publish the BIMI record below${w.length ? `. ${w.join(" ")}` : ""}`; };
+  const saved = (r: unknown) => { const w = (r as { warnings?: string[] }).warnings ?? []; return `${tr("Brand logo saved — publish the BIMI record below")}${w.length ? `. ${w.join(" ")}` : ""}`; };
   if (!open) return (
     <div className="row muted" style={{ fontSize: 12.5, margin: "6px 0", flexWrap: "wrap" }}>
-      <span style={{ minWidth: 92 }}>Brand logo</span>
+      <span style={{ minWidth: 92 }}>{tr("Brand logo")}</span>
       {d.bimi
-        ? <><img src={`${d.bimi.url}?v=${d.bimi.sha256.slice(0, 12)}`} alt="" width={28} height={28} style={{ borderRadius: "50%", border: "1px solid var(--border)", background: "#fff" }} /><span>BIMI logo{d.bimi.certUrl ? " with a mark certificate" : ""}</span></>
-        : <span>None — receivers such as Gmail, Yahoo and Apple Mail can show your logo next to your mail (BIMI)</span>}
-      <button className="btn" onClick={() => { setSvg(null); setCertUrl(d.bimi?.certUrl ?? ""); setOpen(true); }}>{d.bimi ? "Change" : "Add"}</button>
+        ? <><img src={`${d.bimi.url}?v=${d.bimi.sha256.slice(0, 12)}`} alt="" width={28} height={28} style={{ borderRadius: "50%", border: "1px solid var(--border)", background: "#fff" }} /><span>{d.bimi.certUrl ? tr("BIMI logo with a mark certificate") : tr("BIMI logo")}</span></>
+        : <span>{tr("None — receivers such as Gmail, Yahoo and Apple Mail can show your logo next to your mail (BIMI)")}</span>}
+      <button className="btn" onClick={() => { setSvg(null); setCertUrl(d.bimi?.certUrl ?? ""); setOpen(true); }}>{d.bimi ? tr("Change") : tr("Add")}</button>
     </div>
   );
   const pick = async (f: File | undefined) => {
     if (!f) return;
-    if (f.size > 32 * 1024) { await showAlert(`"${f.name}" is ${Math.ceil(f.size / 1024)} KB. BIMI logos can be at most 32 KB.`, { title: "Logo too large" }); return; }
+    if (f.size > 32 * 1024) { await showAlert(tr("\"{name}\" is {size} KB. BIMI logos can be at most 32 KB.", { name: f.name, size: Math.ceil(f.size / 1024) }), { title: tr("Logo too large") }); return; }
     setSvg(await f.text());
   };
   return (
     <div style={{ display: "grid", gap: 6, margin: "8px 0", fontSize: 12.5 }}>
-      <div className="muted">Brand logo for @{d.name}: a square SVG in the SVG Tiny PS profile (baseProfile=&quot;tiny-ps&quot;, a &lt;title&gt;, no scripts, links or embedded images), up to 32 KB. Most design tools can export it; the file is checked when you save.</div>
+      <div className="muted">{tr("Brand logo for @{domain}: a square SVG in the SVG Tiny PS profile (baseProfile=\"tiny-ps\", a <title>, no scripts, links or embedded images), up to 32 KB. Most design tools can export it; the file is checked when you save.", { domain: d.name })}</div>
       <div className="row" style={{ flexWrap: "wrap" }}>
-        <label className="btn"><Upload {...I} />{svg ? "Choose another file" : d.bimi ? "Replace logo" : "Choose SVG file"}<input type="file" accept=".svg,image/svg+xml" hidden onChange={(e) => void pick(e.target.files?.[0])} /></label>
-        {svg && <img src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`} alt="Preview" width={48} height={48} style={{ borderRadius: "50%", border: "1px solid var(--border)", background: "#fff" }} />}
+        <label className="btn"><Upload {...I} />{svg ? tr("Choose another file") : d.bimi ? tr("Replace logo") : tr("Choose SVG file")}<input type="file" accept=".svg,image/svg+xml" hidden onChange={(e) => void pick(e.target.files?.[0])} /></label>
+        {svg && <img src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`} alt={tr("Preview")} width={48} height={48} style={{ borderRadius: "50%", border: "1px solid var(--border)", background: "#fff" }} />}
       </div>
-      <label className="muted">Mark certificate address (optional: a VMC or CMC .pem from a certificate authority; Gmail and Apple Mail need one)
+      <label className="muted">{tr("Mark certificate address (optional: a VMC or CMC .pem from a certificate authority; Gmail and Apple Mail need one)")}
         <input className="input" type="url" placeholder="https://example.com/bimi/vmc.pem" value={certUrl} onChange={(e) => setCertUrl(e.target.value)} />
       </label>
       <div className="row">
-        <button className="btn btn-primary" disabled={busy || (!svg && !d.bimi)} onClick={() => { run(() => api(`admin/domains/${d.id}/bimi`, { method: "PUT", body: { ...(svg ? { svg } : {}), certUrl: certUrl.trim() } }), saved); setOpen(false); }}>Save</button>
-        {d.bimi && <button className="btn" disabled={busy} onClick={async () => { if (await askConfirm("Remove the brand logo? Delete the BIMI record from DNS too, or receivers will keep looking for it.")) { run(() => api(`admin/domains/${d.id}/bimi`, { method: "PUT", body: { svg: null } }), () => "Brand logo removed"); setOpen(false); } }}>Remove</button>}
-        <button className="btn btn-ghost" onClick={() => setOpen(false)}>Cancel</button>
+        <button className="btn btn-primary" disabled={busy || (!svg && !d.bimi)} onClick={() => { run(() => api(`admin/domains/${d.id}/bimi`, { method: "PUT", body: { ...(svg ? { svg } : {}), certUrl: certUrl.trim() } }), saved); setOpen(false); }}>{tr("Save")}</button>
+        {d.bimi && <button className="btn" disabled={busy} onClick={async () => { if (await askConfirm(tr("Remove the brand logo? Delete the BIMI record from DNS too, or receivers will keep looking for it."))) { run(() => api(`admin/domains/${d.id}/bimi`, { method: "PUT", body: { svg: null } }), () => tr("Brand logo removed")); setOpen(false); } }}>{tr("Remove")}</button>}
+        <button className="btn btn-ghost" onClick={() => setOpen(false)}>{tr("Cancel")}</button>
       </div>
-      <span className="muted" style={{ fontSize: 11.5 }}>Receivers show the logo only when DMARC for the domain is enforced (p=quarantine or p=reject). The logo is published at a public address so receivers can fetch it.</span>
+      <span className="muted" style={{ fontSize: 11.5 }}>{tr("Receivers show the logo only when DMARC for the domain is enforced (p=quarantine or p=reject). The logo is published at a public address so receivers can fetch it.")}</span>
     </div>
   );
 }
@@ -452,10 +455,10 @@ function Warmup({ d, busy, run }: { d: Domain; busy: boolean; run: (fn: () => Pr
   const on = Boolean(d.warmup && d.warmup.capToday !== null);
   return (
     <div className="row muted" style={{ fontSize: 12.5, margin: "6px 0", flexWrap: "wrap" }}>
-      <span style={{ minWidth: 92 }}>Warm-up</span>
-      <span>{on ? `On: up to ${d.warmup!.capToday!.toLocaleString()} outside recipients today, doubling every day` : d.warmup ? "Finished" : "Off"}</span>
-      <button className="btn" disabled={busy} onClick={() => run(() => api(`admin/domains/${d.id}/warmup`, { method: "PUT", body: { on: !on } }), () => (on ? "Warm-up turned off" : "Warm-up started: 50 outside recipients today, doubling daily"))}>{on ? "Stop" : "Start warm-up"}</button>
-      {!on && <span style={{ fontSize: 11.5 }}>For a new domain or a new sending server: starts at 50 outside recipients a day and doubles daily, so receivers learn to trust it.</span>}
+      <span style={{ minWidth: 92 }}>{tr("Warm-up")}</span>
+      <span>{on ? tr("On: up to {n} outside recipients today, doubling every day", { n: d.warmup!.capToday!.toLocaleString() }) : d.warmup ? tr("Finished") : tr("Off")}</span>
+      <button className="btn" disabled={busy} onClick={() => run(() => api(`admin/domains/${d.id}/warmup`, { method: "PUT", body: { on: !on } }), () => (on ? tr("Warm-up turned off") : tr("Warm-up started: 50 outside recipients today, doubling daily")))}>{on ? tr("Stop") : tr("Start warm-up")}</button>
+      {!on && <span style={{ fontSize: 11.5 }}>{tr("For a new domain or a new sending server: starts at 50 outside recipients a day and doubles daily, so receivers learn to trust it.")}</span>}
     </div>
   );
 }
@@ -465,21 +468,21 @@ function MtaSts({ d, busy, run }: { d: Domain; busy: boolean; run: (fn: () => Pr
   const mode = d.mtaSts?.mode ?? "off";
   const change = async (next: "off" | "testing" | "enforce") => {
     if (next === mode) return;
-    const confirm = next === "enforce" ? `Enforce MTA-STS for ${d.name}? Servers that honour it will only deliver over TLS with a valid certificate for this server, and keep doing so for a week even if you turn it off. Try "Testing" first and check the TLS reports.`
-      : next === "off" ? `Turn off MTA-STS for ${d.name}? Delete the _mta-sts record too. Senders that cached the policy keep applying it until it expires (up to a week).` : null;
+    const confirm = next === "enforce" ? tr("Enforce MTA-STS for {domain}? Servers that honour it will only deliver over TLS with a valid certificate for this server, and keep doing so for a week even if you turn it off. Try \"Testing\" first and check the TLS reports.", { domain: d.name })
+      : next === "off" ? tr("Turn off MTA-STS for {domain}? Delete the _mta-sts record too. Senders that cached the policy keep applying it until it expires (up to a week).", { domain: d.name }) : null;
     if (confirm && !await askConfirm(confirm)) return;
     run(() => api(`admin/domains/${d.id}/mta-sts`, { method: "PUT", body: { mode: next } }), (r) => {
       const w = (r as { warnings?: string[] }).warnings ?? [];
-      return `${next === "off" ? "MTA-STS turned off" : "MTA-STS policy updated — publish the records below"}${w.length ? `. ${w.join(" ")}` : ""}`;
+      return `${next === "off" ? tr("MTA-STS turned off") : tr("MTA-STS policy updated — publish the records below")}${w.length ? `. ${w.join(" ")}` : ""}`;
     });
   };
   return (
     <div className="row muted" style={{ fontSize: 12.5, margin: "6px 0", flexWrap: "wrap" }}>
       <span style={{ minWidth: 92 }}>MTA-STS</span>
-      <select className="input" style={{ width: "auto" }} disabled={busy || (!d.verifiedAt && mode === "off")} value={mode} onChange={(e) => void change(e.target.value as "off" | "testing" | "enforce")} aria-label="MTA-STS policy">
-        <option value="off">Off</option><option value="testing">Testing: report problems, still deliver</option><option value="enforce">Enforce: refuse delivery without verified TLS</option>
+      <select className="input" style={{ width: "auto" }} disabled={busy || (!d.verifiedAt && mode === "off")} value={mode} onChange={(e) => void change(e.target.value as "off" | "testing" | "enforce")} aria-label={tr("MTA-STS policy")}>
+        <option value="off">{tr("Off")}</option><option value="testing">{tr("Testing: report problems, still deliver")}</option><option value="enforce">{tr("Enforce: refuse delivery without verified TLS")}</option>
       </select>
-      <span>{!d.verifiedAt && mode === "off" ? "Verify the domain first." : mode === "off" ? "Other servers may deliver mail to you without encryption." : "Publish the MTA-STS records below. mta-sts." + d.name + " needs a TLS certificate on the web server."}</span>
+      <span>{!d.verifiedAt && mode === "off" ? tr("Verify the domain first.") : mode === "off" ? tr("Other servers may deliver mail to you without encryption.") : tr("Publish the MTA-STS records below. {host} needs a TLS certificate on the web server.", { host: `mta-sts.${d.name}` })}</span>
     </div>
   );
 }
@@ -503,57 +506,57 @@ function DomainReports({ d, onClose }: { d: Domain; onClose: () => void }) {
   useEffect(load, [load]);
   const n = (x: number) => x.toLocaleString();
   return (
-    <Modal title={`Reports for ${d.name}`} onClose={onClose}>
+    <Modal title={tr("Reports for {domain}", { domain: d.name })} onClose={onClose}>
       <div className="row" style={{ flexWrap: "wrap" }}>
-        <select className="input" style={{ width: "auto" }} value={days} onChange={(e) => setDays(Number(e.target.value))} aria-label="Period">
-          <option value={7}>Last 7 days</option><option value={30}>Last 30 days</option><option value={90}>Last 90 days</option><option value={365}>Last year</option>
+        <select className="input" style={{ width: "auto" }} value={days} onChange={(e) => setDays(Number(e.target.value))} aria-label={tr("Period")}>
+          <option value={7}>{tr("Last 7 days")}</option><option value={30}>{tr("Last 30 days")}</option><option value={90}>{tr("Last 90 days")}</option><option value={365}>{tr("Last year")}</option>
         </select>
       </div>
       {error && <LoadError error={error} onRetry={load} what="the reports" />}
-      {!r && !error && <div className="muted">Loading…</div>}
+      {!r && !error && <div className="muted">{tr("Loading…")}</div>}
       {r && <>
-        <h3 style={{ margin: "8px 0 2px" }}>Who sends mail as @{d.name} (DMARC)</h3>
+        <h3 style={{ margin: "8px 0 2px" }}>{tr("Who sends mail as @{domain} (DMARC)", { domain: d.name })}</h3>
         {r.dmarc.total === 0
-          ? <div className="muted" style={{ fontSize: 12.5 }}>No DMARC reports in this period. Receivers such as Gmail, Yahoo and Microsoft send them daily to the rua= address of your DMARC record; make sure it includes <code>mailto:{r.addresses.dmarc}</code>.</div>
+          ? <div className="muted" style={{ fontSize: 12.5 }}>{tr("No DMARC reports in this period. Receivers such as Gmail, Yahoo and Microsoft send them daily to the rua= address of your DMARC record; make sure it includes {address}.", { address: `mailto:${r.addresses.dmarc}` })}</div>
           : <>
             <div className="row" style={{ gap: 18, flexWrap: "wrap", fontSize: 13 }}>
-              <span><strong>{n(r.dmarc.total)}</strong> messages reported</span>
-              <span className="att-status accepted">{pct(r.dmarc.passed, r.dmarc.total)} passed DMARC</span>
-              {r.dmarc.failed > 0 && <span className="att-status declined">{n(r.dmarc.failed)} failed</span>}
+              <span>{boldIn(tr("{n} messages reported"), "{n}", n(r.dmarc.total))}</span>
+              <span className="att-status accepted">{tr("{percent} passed DMARC", { percent: pct(r.dmarc.passed, r.dmarc.total) })}</span>
+              {r.dmarc.failed > 0 && <span className="att-status declined">{tr("{n} failed", { n: n(r.dmarc.failed) })}</span>}
             </div>
-            <div className="muted" style={{ fontSize: 11.5 }}>A source that fails is either a service you use that isn&apos;t set up to sign for your domain (add it to SPF or give it a DKIM key), or someone forging your address.</div>
+            <div className="muted" style={{ fontSize: 11.5 }}>{tr("A source that fails is either a service you use that isn't set up to sign for your domain (add it to SPF or give it a DKIM key), or someone forging your address.")}</div>
             <table className="table" style={{ fontSize: 11.5 }}>
-              <thead><tr><th>Sending server</th><th>Messages</th><th>Passed</th><th>Failed</th><th>Authenticated as</th></tr></thead>
+              <thead><tr><th>{tr("Sending server")}</th><th>{tr("Messages")}</th><th>{tr("Passed")}</th><th>{tr("Failed")}</th><th>{tr("Authenticated as")}</th></tr></thead>
               <tbody>{r.dmarc.sources.map((s) => (
                 <tr key={s.sourceIp}>
                   <td style={{ wordBreak: "break-all" }}>{s.sourceIp}{s.hostName && <div className="muted">{s.hostName}</div>}</td>
                   <td>{n(s.total)}</td>
                   <td>{pct(s.passed, s.total)}</td>
-                  <td className={s.failed ? "error" : ""}>{n(s.failed)}{s.failed > 0 && (s.quarantined || s.rejected) ? <div className="muted">{s.rejected ? `${n(s.rejected)} rejected` : ""}{s.rejected && s.quarantined ? ", " : ""}{s.quarantined ? `${n(s.quarantined)} sent to spam` : ""}</div> : null}</td>
-                  <td className="muted" style={{ wordBreak: "break-all" }}>{s.dkimDomains.length ? `DKIM: ${s.dkimDomains.join(", ")}` : "No DKIM"}{" · "}{s.spfDomains.length ? `SPF: ${s.spfDomains.join(", ")}` : "No SPF"}</td>
+                  <td className={s.failed ? "error" : ""}>{n(s.failed)}{s.failed > 0 && (s.quarantined || s.rejected) ? <div className="muted">{s.rejected ? tr("{n} rejected", { n: n(s.rejected) }) : ""}{s.rejected && s.quarantined ? ", " : ""}{s.quarantined ? tr("{n} sent to spam", { n: n(s.quarantined) }) : ""}</div> : null}</td>
+                  <td className="muted" style={{ wordBreak: "break-all" }}>{s.dkimDomains.length ? `DKIM: ${s.dkimDomains.join(", ")}` : tr("No DKIM")}{" · "}{s.spfDomains.length ? `SPF: ${s.spfDomains.join(", ")}` : tr("No SPF")}</td>
                 </tr>
               ))}</tbody>
             </table>
-            <details><summary className="muted" style={{ fontSize: 12 }}>{r.dmarc.reports.length} most recent reports</summary>
-              <table className="table" style={{ fontSize: 11.5 }}><tbody>{r.dmarc.reports.map((x, i) => <tr key={i}><td>{x.reporter}</td><td className="muted">{day(x.beginAt)} – {day(x.endAt)}</td><td>{n(x.messages)} messages</td><td className="muted">p={x.policy.p ?? "?"}</td></tr>)}</tbody></table>
+            <details><summary className="muted" style={{ fontSize: 12 }}>{tr("{n} most recent reports", { n: r.dmarc.reports.length })}</summary>
+              <table className="table" style={{ fontSize: 11.5 }}><tbody>{r.dmarc.reports.map((x, i) => <tr key={i}><td>{x.reporter}</td><td className="muted">{day(x.beginAt)} – {day(x.endAt)}</td><td>{tr("{n} messages", { n: n(x.messages) })}</td><td className="muted">p={x.policy.p ?? "?"}</td></tr>)}</tbody></table>
             </details>
           </>}
-        <h3 style={{ margin: "14px 0 2px" }}>Encrypted delivery to you (TLS reports)</h3>
+        <h3 style={{ margin: "14px 0 2px" }}>{tr("Encrypted delivery to you (TLS reports)")}</h3>
         {r.tls.success + r.tls.failure === 0
-          ? <div className="muted" style={{ fontSize: 12.5 }}>No TLS reports in this period. Senders such as Google and Microsoft send them to the address in your TLS-RPT record (<code>mailto:{r.addresses.tls}</code>).</div>
+          ? <div className="muted" style={{ fontSize: 12.5 }}>{tr("No TLS reports in this period. Senders such as Google and Microsoft send them to the address in your TLS-RPT record ({address}).", { address: `mailto:${r.addresses.tls}` })}</div>
           : <>
             <div className="row" style={{ gap: 18, flexWrap: "wrap", fontSize: 13 }}>
-              <span><strong>{n(r.tls.success + r.tls.failure)}</strong> connections reported</span>
-              <span className="att-status accepted">{pct(r.tls.success, r.tls.success + r.tls.failure)} encrypted successfully</span>
-              {r.tls.failure > 0 && <span className="att-status declined">{n(r.tls.failure)} failed</span>}
+              <span>{boldIn(tr("{n} connections reported"), "{n}", n(r.tls.success + r.tls.failure))}</span>
+              <span className="att-status accepted">{tr("{percent} encrypted successfully", { percent: pct(r.tls.success, r.tls.success + r.tls.failure) })}</span>
+              {r.tls.failure > 0 && <span className="att-status declined">{tr("{n} failed", { n: n(r.tls.failure) })}</span>}
             </div>
-            {r.tls.failuresByType.length > 0 && <div className="muted" style={{ fontSize: 12 }}>Failures: {r.tls.failuresByType.map((f) => `${f.resultType} (${n(f.count)})`).join(", ")}. With MTA-STS enforced, these messages weren&apos;t delivered by senders that honour it.</div>}
-            <details><summary className="muted" style={{ fontSize: 12 }}>{r.tls.reports.length} most recent reports</summary>
-              <table className="table" style={{ fontSize: 11.5 }}><tbody>{r.tls.reports.map((x, i) => <tr key={i}><td>{x.reporter}</td><td className="muted">{day(x.beginAt)} – {day(x.endAt)}</td><td>{x.policyType}</td><td>{n(x.success)} ok · {n(x.failure)} failed</td></tr>)}</tbody></table>
+            {r.tls.failuresByType.length > 0 && <div className="muted" style={{ fontSize: 12 }}>{tr("Failures: {list}. With MTA-STS enforced, these messages weren't delivered by senders that honour it.", { list: r.tls.failuresByType.map((f) => `${f.resultType} (${n(f.count)})`).join(", ") })}</div>}
+            <details><summary className="muted" style={{ fontSize: 12 }}>{tr("{n} most recent reports", { n: r.tls.reports.length })}</summary>
+              <table className="table" style={{ fontSize: 11.5 }}><tbody>{r.tls.reports.map((x, i) => <tr key={i}><td>{x.reporter}</td><td className="muted">{day(x.beginAt)} – {day(x.endAt)}</td><td>{x.policyType}</td><td>{tr("{ok} ok · {failed} failed", { ok: n(x.success), failed: n(x.failure) })}</td></tr>)}</tbody></table>
             </details>
           </>}
       </>}
-      <div className="row" style={{ justifyContent: "flex-end" }}><button className="btn btn-primary" onClick={onClose}>Close</button></div>
+      <div className="row" style={{ justifyContent: "flex-end" }}><button className="btn btn-primary" onClick={onClose}>{tr("Close")}</button></div>
     </Modal>
   );
 }
@@ -561,12 +564,12 @@ function DomainReports({ d, onClose }: { d: Domain; onClose: () => void }) {
 /** Domain alias and catch-all settings for one domain. */
 function DomainRouting({ d, domains, targets, busy, run }: { d: Domain; domains: Domain[]; targets: MailboxTarget[]; busy: boolean; run: (fn: () => Promise<unknown>, ok: string) => void }) {
   const [aliasTarget, setAliasTarget] = useState("");
-  const pending = d.verifiedAt ? "" : " It takes effect once the domain is verified.";
+  const pending = d.verifiedAt ? "" : ` ${tr("It takes effect once the domain is verified.")}`;
   if (d.aliasOf) {
     return (
       <div className="muted row" style={{ fontSize: 12.5, margin: "10px 0", flexWrap: "wrap" }}>
-        <span>Mail to <strong>name@{d.name}</strong> is delivered to <strong>name@{d.aliasOf.name}</strong>, including its aliases, groups and catch-all.{pending}</span>
-        <button className="btn" disabled={busy} onClick={async () => { if (await askConfirm(`Stop delivering mail for ${d.name} to ${d.aliasOf!.name}? Mail to ${d.name} will be refused.`)) run(() => api(`admin/domains/${d.id}/alias`, { method: "PUT", body: { targetId: null } }), "Domain alias removed"); }}>Remove alias</button>
+        <span>{tr("Mail to {from} is delivered to {to}, including its aliases, groups and catch-all.", { from: `name@${d.name}`, to: `name@${d.aliasOf.name}` })}{pending}</span>
+        <button className="btn" disabled={busy} onClick={async () => { if (await askConfirm(tr("Stop delivering mail for {domain} to {target}? Mail to {domain} will be refused.", { domain: d.name, target: d.aliasOf!.name }))) run(() => api(`admin/domains/${d.id}/alias`, { method: "PUT", body: { targetId: null } }), tr("Domain alias removed")); }}>{tr("Remove alias")}</button>
       </div>
     );
   }
@@ -576,28 +579,28 @@ function DomainRouting({ d, domains, targets, busy, run }: { d: Domain; domains:
   return (
     <div style={{ fontSize: 12.5, margin: "10px 0", display: "grid", gap: 8 }}>
       <div className="row" style={{ flexWrap: "wrap" }}>
-        <span style={{ minWidth: 92 }}>Catch-all</span>
+        <span style={{ minWidth: 92 }}>{tr("Catch-all")}</span>
         <select className="input" style={{ maxWidth: 320 }} disabled={busy} value={current?.mailboxId ?? ""}
-          onChange={(e) => { const v = e.target.value || null; run(() => api(`admin/domains/${d.id}/catch-all`, { method: "PUT", body: { mailboxId: v } }), v ? "Catch-all address set" : "Catch-all turned off"); }}>
-          <option value="">Off: mail to unknown addresses is refused</option>
-          {current && !targets.some((t) => t.id === current.mailboxId) && <option value={current.mailboxId}>{current.address || "Unknown mailbox"}{current.disabled ? " (turned off)" : ""}</option>}
-          {targets.map((t) => <option key={t.id} value={t.id}>{t.displayName} ({t.address}){t.kind === "shared" ? " · shared" : ""}</option>)}
+          onChange={(e) => { const v = e.target.value || null; run(() => api(`admin/domains/${d.id}/catch-all`, { method: "PUT", body: { mailboxId: v } }), v ? tr("Catch-all address set") : tr("Catch-all turned off")); }}>
+          <option value="">{tr("Off: mail to unknown addresses is refused")}</option>
+          {current && !targets.some((t) => t.id === current.mailboxId) && <option value={current.mailboxId}>{current.address || tr("Unknown mailbox")}{current.disabled ? ` ${tr("(turned off)")}` : ""}</option>}
+          {targets.map((t) => <option key={t.id} value={t.id}>{t.displayName} ({t.address}){t.kind === "shared" ? ` · ${tr("shared")}` : ""}</option>)}
         </select>
-        <span className="muted">{current ? `Mail to any unknown address @${d.name} goes to ${current.address}.${current.disabled ? " That mailbox is turned off, so this mail is refused." : ""}${pending}` : ""}</span>
+        <span className="muted">{current ? `${tr("Mail to any unknown address @{domain} goes to {address}.", { domain: d.name, address: current.address })}${current.disabled ? ` ${tr("That mailbox is turned off, so this mail is refused.")}` : ""}${pending}` : ""}</span>
       </div>
-      {d.aliases.length > 0 && <div className="muted">Domain aliases: {d.aliases.join(", ")} (mail to name@alias arrives as name@{d.name})</div>}
+      {d.aliases.length > 0 && <div className="muted">{tr("Domain aliases: {list} (mail to name@alias arrives as name@{domain})", { list: d.aliases.join(", "), domain: d.name })}</div>}
       {canBeAlias && (
         <form className="row" style={{ flexWrap: "wrap" }} onSubmit={async (e) => {
           e.preventDefault();
           const t = domains.find((x) => x.id === aliasTarget);
-          if (t && await askConfirm(`Make ${d.name} an alias of ${t.name}? Mail to name@${d.name} will be delivered to name@${t.name}.`)) run(() => api(`admin/domains/${d.id}/alias`, { method: "PUT", body: { targetId: t.id } }), `${d.name} is now an alias of ${t.name}`);
+          if (t && await askConfirm(tr("Make {domain} an alias of {target}? Mail to name@{domain} will be delivered to name@{target}.", { domain: d.name, target: t.name }))) run(() => api(`admin/domains/${d.id}/alias`, { method: "PUT", body: { targetId: t.id } }), tr("{domain} is now an alias of {target}", { domain: d.name, target: t.name }));
         }}>
-          <span style={{ minWidth: 92 }}>Domain alias</span>
+          <span style={{ minWidth: 92 }}>{tr("Domain alias")}</span>
           <select className="input" style={{ maxWidth: 240 }} value={aliasTarget} onChange={(e) => setAliasTarget(e.target.value)}>
-            <option value="">Make this an alias of…</option>
+            <option value="">{tr("Make this an alias of…")}</option>
             {aliasCandidates.map((x) => <option key={x.id} value={x.id}>{x.name}</option>)}
           </select>
-          <button className="btn" disabled={busy || !aliasTarget}>Make alias</button>
+          <button className="btn" disabled={busy || !aliasTarget}>{tr("Make alias")}</button>
         </form>
       )}
     </div>
@@ -619,39 +622,39 @@ function DomainsSection() {
     try { const r = await fn(); if (ok) toast({ text: ok(r) }); await load(); } catch (e) { toast({ text: (e as Error).message, kind: "error" }); } finally { setBusy(null); }
   };
   const checked = (r: unknown) => {
-    if (resolverDown(r as DnsCheck)) return "DNS couldn't be checked: the server can't reach its DNS resolver";
+    if (resolverDown(r as DnsCheck)) return tr("DNS couldn't be checked: the server can't reach its DNS resolver");
     const bad = Object.values((r as DnsCheck).details ?? {}).filter((x) => x.status !== "ok").length;
-    return bad ? `DNS checked: ${bad} record${bad === 1 ? " needs" : "s need"} attention` : "DNS checked: everything is set up";
+    return bad ? tr(bad === 1 ? "DNS checked: {n} record needs attention" : "DNS checked: {n} records need attention", { n: bad }) : tr("DNS checked: everything is set up");
   };
   return (
     <div className="admin-page">
-      <h2>Domains</h2>
-      <form className="row" onSubmit={(e) => { e.preventDefault(); if (busy === "new") return; void run("new", () => api("admin/domains", { body: { name } }), () => "Domain added — publish the records below, then check DNS").then(() => setName("")); }}>
-        <input className="input" style={{ maxWidth: 320 }} placeholder="example.com" aria-label="Domain name" value={name} onChange={(e) => setName(e.target.value)} />
-        <button className="btn btn-primary" disabled={!name.trim() || busy === "new"}>{busy === "new" ? "Adding…" : "Add domain"}</button>
+      <h2>{tr("Domains")}</h2>
+      <form className="row" onSubmit={(e) => { e.preventDefault(); if (busy === "new") return; void run("new", () => api("admin/domains", { body: { name } }), () => tr("Domain added — publish the records below, then check DNS")).then(() => setName("")); }}>
+        <input className="input" style={{ maxWidth: 320 }} placeholder="example.com" aria-label={tr("Domain name")} value={name} onChange={(e) => setName(e.target.value)} />
+        <button className="btn btn-primary" disabled={!name.trim() || busy === "new"}>{busy === "new" ? tr("Adding…") : tr("Add domain")}</button>
       </form>
       {error && <LoadError error={error} onRetry={() => void load()} what="the domains" />}
       {reportsFor && <DomainReports d={reportsFor} onClose={() => setReportsFor(null)} />}
       {domains.map((d) => {
         const chk: DnsCheck = d.lastDnsCheck ?? {};
-        const keyLabel = d.dkim.status === "none" ? "Generate DKIM key" : d.dkim.status === "waiting" ? "New DKIM key" : "Rotate DKIM key";
+        const keyLabel = d.dkim.status === "none" ? tr("Generate DKIM key") : d.dkim.status === "waiting" ? tr("New DKIM key") : tr("Rotate DKIM key");
         const keyConfirm = d.dkim.status === "signing"
-          ? (d.dkim.nextSelector ? "Replace the new key that is waiting to be published? You will need to publish the replacement's record instead." : "Start a key rotation? Mail stays signed with the current key until you publish the new key's record.")
-          : d.dkim.status === "waiting" ? "Replace the key? If you already published its record, you will have to publish the new value." : null;
+          ? (d.dkim.nextSelector ? tr("Replace the new key that is waiting to be published? You will need to publish the replacement's record instead.") : tr("Start a key rotation? Mail stays signed with the current key until you publish the new key's record."))
+          : d.dkim.status === "waiting" ? tr("Replace the key? If you already published its record, you will have to publish the new value.") : null;
         return (
           <div key={d.id} className="post-card" style={{ marginTop: 14 }}>
             <div className="row" style={{ justifyContent: "space-between", flexWrap: "wrap" }}>
-              <div className="row" style={{ flexWrap: "wrap" }}><Globe {...I} /><strong style={{ fontSize: 14.5 }}>{d.name}</strong>{d.isPrimary && <span className="tag-pill">Primary</span>}{d.aliasOf && <span className="tag-pill">Alias of {d.aliasOf.name}</span>}
-                <span className={d.verifiedAt ? "att-status accepted" : "att-status declined"}>{d.verifiedAt ? "Verified" : "Not verified"}</span>
-                <span className={`att-status ${d.dkim.status === "signing" ? "accepted" : d.dkim.status === "waiting" ? "tentative" : ""}`}>{d.dkim.status === "signing" ? "DKIM signing" : d.dkim.status === "waiting" ? "DKIM waiting for DNS" : "No DKIM"}</span>
-                <span className="muted" style={{ fontSize: 11.5 }}>{d.mailboxes} mailboxes</span></div>
+              <div className="row" style={{ flexWrap: "wrap" }}><Globe {...I} /><strong style={{ fontSize: 14.5 }}>{d.name}</strong>{d.isPrimary && <span className="tag-pill">{tr("Primary")}</span>}{d.aliasOf && <span className="tag-pill">{tr("Alias of {domain}", { domain: d.aliasOf.name })}</span>}
+                <span className={d.verifiedAt ? "att-status accepted" : "att-status declined"}>{d.verifiedAt ? tr("Verified") : tr("Not verified")}</span>
+                <span className={`att-status ${d.dkim.status === "signing" ? "accepted" : d.dkim.status === "waiting" ? "tentative" : ""}`}>{d.dkim.status === "signing" ? tr("DKIM signing") : d.dkim.status === "waiting" ? tr("DKIM waiting for DNS") : tr("No DKIM")}</span>
+                <span className="muted" style={{ fontSize: 11.5 }}>{tr(d.mailboxes === 1 ? "{n} mailbox" : "{n} mailboxes", { n: d.mailboxes })}</span></div>
               <div className="row" style={{ flexWrap: "wrap" }}>
-                <button className="btn" disabled={busy === d.id} onClick={() => void run(d.id, () => api(`admin/domains/${d.id}/verify`, { method: "POST" }), checked)}><RefreshCw {...I} />Check DNS</button>
-                {!d.aliasOf && <button className="btn" onClick={() => setReportsFor(d)}><BarChart3 {...I} />Reports</button>}
-                <button className="btn" disabled={busy === d.id} onClick={async () => { if (!keyConfirm || await askConfirm(keyConfirm)) void run(d.id, () => api(`admin/domains/${d.id}/dkim`, { method: "POST" }), (r) => ((r as { rotation: boolean }).rotation ? "New key created — publish the new signing key record" : "DKIM key generated — publish the signing key record")); }}><KeyRound {...I} />{keyLabel}</button>
-                {d.dkim.nextSelector && <button className="btn" disabled={busy === d.id} onClick={async () => { if (await askConfirm("Cancel the key rotation? The current key keeps signing.")) void run(d.id, () => api(`admin/domains/${d.id}/dkim/next`, { method: "DELETE" }), () => "Key rotation cancelled"); }}><X {...I} />Cancel rotation</button>}
-                {!d.isPrimary && !d.aliasOf && d.verifiedAt && <button className="btn" disabled={busy === d.id} onClick={() => void run(d.id, () => api(`admin/domains/${d.id}/primary`, { method: "POST" }), () => "Primary domain changed")}>Make primary</button>}
-                {!d.isPrimary && d.mailboxes === 0 && <button className="btn btn-danger" title={`Remove ${d.name}`} aria-label={`Remove ${d.name}`} disabled={busy === d.id} onClick={async () => { if (await askConfirm(`Remove ${d.name}?`)) void run(d.id, () => api(`admin/domains/${d.id}`, { method: "DELETE" }), () => "Domain removed"); }}><Trash2 {...I} /></button>}
+                <button className="btn" disabled={busy === d.id} onClick={() => void run(d.id, () => api(`admin/domains/${d.id}/verify`, { method: "POST" }), checked)}><RefreshCw {...I} />{tr("Check DNS")}</button>
+                {!d.aliasOf && <button className="btn" onClick={() => setReportsFor(d)}><BarChart3 {...I} />{tr("Reports")}</button>}
+                <button className="btn" disabled={busy === d.id} onClick={async () => { if (!keyConfirm || await askConfirm(keyConfirm)) void run(d.id, () => api(`admin/domains/${d.id}/dkim`, { method: "POST" }), (r) => ((r as { rotation: boolean }).rotation ? tr("New key created — publish the new signing key record") : tr("DKIM key generated — publish the signing key record"))); }}><KeyRound {...I} />{keyLabel}</button>
+                {d.dkim.nextSelector && <button className="btn" disabled={busy === d.id} onClick={async () => { if (await askConfirm(tr("Cancel the key rotation? The current key keeps signing."))) void run(d.id, () => api(`admin/domains/${d.id}/dkim/next`, { method: "DELETE" }), () => tr("Key rotation cancelled")); }}><X {...I} />{tr("Cancel rotation")}</button>}
+                {!d.isPrimary && !d.aliasOf && d.verifiedAt && <button className="btn" disabled={busy === d.id} onClick={() => void run(d.id, () => api(`admin/domains/${d.id}/primary`, { method: "POST" }), () => tr("Primary domain changed"))}>{tr("Make primary")}</button>}
+                {!d.isPrimary && d.mailboxes === 0 && <button className="btn btn-danger" title={tr("Remove {domain}", { domain: d.name })} aria-label={tr("Remove {domain}", { domain: d.name })} disabled={busy === d.id} onClick={async () => { if (await askConfirm(tr("Remove {domain}?", { domain: d.name }))) void run(d.id, () => api(`admin/domains/${d.id}`, { method: "DELETE" }), () => tr("Domain removed")); }}><Trash2 {...I} /></button>}
               </div>
             </div>
             <DomainRouting d={d} domains={domains} targets={targets} busy={busy === d.id} run={(fn, ok) => void run(d.id, fn, () => ok)} />
@@ -660,9 +663,9 @@ function DomainsSection() {
             {!d.aliasOf && <MtaSts d={d} busy={busy === d.id} run={(fn, ok) => void run(d.id, fn, ok)} />}
             {!d.aliasOf && <Warmup d={d} busy={busy === d.id} run={(fn, ok) => void run(d.id, fn, ok)} />}
             <DkimSummary d={d} chk={chk} />
-            {resolverDown(chk) && <div className="banner" role="alert" style={{ margin: "8px 0" }}>None of the records could be looked up. The server can&apos;t reach its DNS resolver. Check DNS_SERVERS in the server&apos;s .env (and that the server can reach those servers on port 53), then press Check DNS again.</div>}
+            {resolverDown(chk) && <div className="banner" role="alert" style={{ margin: "8px 0" }}>{tr("None of the records could be looked up. The server can't reach its DNS resolver. Check DNS_SERVERS in the server's .env (and that the server can reach those servers on port 53), then press Check DNS again.")}</div>}
             <table className="table" style={{ fontSize: 11.5 }}>
-              <thead><tr><th>Purpose</th><th>Type</th><th>Name</th><th>Value</th><th>Status</th></tr></thead>
+              <thead><tr><th>{tr("Purpose")}</th><th>{tr("Type")}</th><th>{tr("Name")}</th><th>{tr("Value")}</th><th>{tr("Status")}</th></tr></thead>
               <tbody>
                 {d.records.map((r) => {
                   // Checks stored before the detailed format only have booleans.
@@ -672,14 +675,14 @@ function DomainsSection() {
                   return (
                     <tr key={r.key}>
                       <td>{r.purpose}</td><td>{r.type}</td><td style={{ wordBreak: "break-all" }}>{r.name}</td>
-                      <td style={{ wordBreak: "break-all", maxWidth: 360 }}><code style={{ fontSize: 11 }}>{r.value}</code> <button className="icon-btn sm" title="Copy" onClick={() => void navigator.clipboard.writeText(r.value).then(() => toast({ text: "Copied" }), () => toast({ text: "Couldn't copy; select the value and copy it" }))}><Copy size={14} /></button></td>
-                      <td style={{ minWidth: 150 }}><span className={`att-status ${cls}`}>{label}</span>{s?.note && <div className="muted" style={{ fontSize: 11, marginTop: 3 }}>{s.note}</div>}</td>
+                      <td style={{ wordBreak: "break-all", maxWidth: 360 }}><code style={{ fontSize: 11 }}>{r.value}</code> <button className="icon-btn sm" title={tr("Copy")} onClick={() => void navigator.clipboard.writeText(r.value).then(() => toast({ text: tr("Copied") }), () => toast({ text: tr("Couldn't copy; select the value and copy it") }))}><Copy size={14} /></button></td>
+                      <td style={{ minWidth: 150 }}><span className={`att-status ${cls}`}>{tr(label)}</span>{s?.note && <div className="muted" style={{ fontSize: 11, marginTop: 3 }}>{s.note}</div>}</td>
                     </tr>
                   );
                 })}
               </tbody>
             </table>
-            {typeof chk.checkedAt === "string" && <div className="muted" style={{ fontSize: 11 }}>Last checked {fmtDate(chk.checkedAt)}</div>}
+            {typeof chk.checkedAt === "string" && <div className="muted" style={{ fontSize: 11 }}>{tr("Last checked {time}", { time: fmtDate(chk.checkedAt) })}</div>}
           </div>
         );
       })}
@@ -694,14 +697,14 @@ function resolverDown(chk: DnsCheck | null | undefined): boolean {
 }
 
 function AuditTable({ rows }: { rows: AuditRow[] }) {
-  if (!rows.length) return <div className="muted">No activity yet.</div>;
+  if (!rows.length) return <div className="muted">{tr("No activity yet.")}</div>;
   return (
     <table className="table"><tbody>
       {rows.map((r) => (
         <tr key={r.id}>
           <td className="muted" style={{ whiteSpace: "nowrap" }}>{fmtDate(r.createdAt)}</td>
-          <td>{r.actor ?? "System"}</td>
-          <td>{ACTION[r.action] ?? r.action}{r.meta && typeof r.meta.address === "string" ? <span className="muted"> · {r.meta.address}</span> : typeof r.meta?.name === "string" ? <span className="muted"> · {r.meta.name}</span> : null}</td>
+          <td>{r.actor ?? tr("System")}</td>
+          <td>{tr(ACTION[r.action] ?? r.action)}{r.meta && typeof r.meta.address === "string" ? <span className="muted"> · {r.meta.address}</span> : typeof r.meta?.name === "string" ? <span className="muted"> · {r.meta.name}</span> : null}</td>
         </tr>
       ))}
     </tbody></table>
@@ -720,31 +723,31 @@ function AuditSection() {
   useEffect(() => { void api<{ retentionDays: number | null; canChange: boolean }>("admin/audit/settings").then(setSettings).catch(() => undefined); }, []);
   const setRetention = async (v: string) => {
     const retentionDays = v === "" ? null : Number(v);
-    if (retentionDays && !await askConfirm(`Delete audit entries older than ${retentionDays} days? Older entries are removed within the hour and can't be recovered.`)) return;
-    try { await api("admin/audit/settings", { method: "PUT", body: { retentionDays } }); setSettings((s) => s && { ...s, retentionDays }); toast({ text: "Audit log retention saved" }); }
+    if (retentionDays && !await askConfirm(tr("Delete audit entries older than {n} days? Older entries are removed within the hour and can't be recovered.", { n: retentionDays }))) return;
+    try { await api("admin/audit/settings", { method: "PUT", body: { retentionDays } }); setSettings((s) => s && { ...s, retentionDays }); toast({ text: tr("Audit log retention saved") }); }
     catch (e) { toast({ text: (e as Error).message, kind: "error" }); }
   };
   return (
     <div className="admin-page">
-      <div className="row" style={{ justifyContent: "space-between", flexWrap: "wrap" }}><h2>Audit log</h2>
+      <div className="row" style={{ justifyContent: "space-between", flexWrap: "wrap" }}><h2>{tr("Audit log")}</h2>
         <div className="row" style={{ flexWrap: "wrap" }}>
           <select className="input" style={{ width: 220 }} value={filter} onChange={(e) => setFilter(e.target.value)}>
-            <option value="">All activity</option><option value="admin.user">User administration</option><option value="admin.domain">Domains</option><option value="user.">Account security</option><option value="mail.">Mail deletions</option><option value="admin.ediscovery">eDiscovery</option><option value="admin.migration">Migration</option><option value="admin.audit">Audit log</option>
+            <option value="">{tr("All activity")}</option><option value="admin.user">{tr("User administration")}</option><option value="admin.domain">{tr("Domains")}</option><option value="user.">{tr("Account security")}</option><option value="mail.">{tr("Mail deletions")}</option><option value="admin.ediscovery">{tr("eDiscovery")}</option><option value="admin.migration">{tr("Migration")}</option><option value="admin.audit">{tr("Audit log")}</option>
           </select>
-          <a className="btn" href={`/api/admin/audit/export${filter ? `?action=${encodeURIComponent(filter)}` : ""}`}>Export CSV</a>
+          <a className="btn" href={`/api/admin/audit/export${filter ? `?action=${encodeURIComponent(filter)}` : ""}`}>{tr("Export CSV")}</a>
         </div>
       </div>
       {settings && (
         <div className="row muted" style={{ fontSize: 12.5, margin: "6px 0 12px", flexWrap: "wrap" }}>
-          <span>Keep entries</span>
+          <span>{tr("Keep entries")}</span>
           <select className="input" style={{ width: "auto" }} value={settings.retentionDays ?? ""} disabled={!settings.canChange} onChange={(e) => void setRetention(e.target.value)}>
-            <option value="">Forever</option><option value="90">90 days</option><option value="180">180 days</option><option value="365">1 year</option><option value="730">2 years</option><option value="1825">5 years</option><option value="3650">10 years</option>
+            <option value="">{tr("Forever")}</option><option value="90">{tr("{n} days", { n: 90 })}</option><option value="180">{tr("{n} days", { n: 180 })}</option><option value="365">{tr("1 year")}</option><option value="730">{tr("{n} years", { n: 2 })}</option><option value="1825">{tr("{n} years", { n: 5 })}</option><option value="3650">{tr("{n} years", { n: 10 })}</option>
           </select>
-          {!settings.canChange && <span>Only the super admin can change this.</span>}
+          {!settings.canChange && <span>{tr("Only the super admin can change this.")}</span>}
         </div>
       )}
       {error ? <LoadError error={error} onRetry={load} what="the audit log" /> : <AuditTable rows={rows} />}
-      {rows.length >= 100 && rows.length % 100 === 0 && <button className="btn" disabled={loadingMore} onClick={() => { setLoadingMore(true); void api<AuditRow[]>(`admin/audit?before=${encodeURIComponent(rows[rows.length - 1]!.createdAt)}${filter ? `&action=${filter}` : ""}`).then((more) => setRows([...rows, ...more]), (e) => toast({ text: errText(e), kind: "error" })).finally(() => setLoadingMore(false)); }}>{loadingMore ? "Loading…" : "Load older"}</button>}
+      {rows.length >= 100 && rows.length % 100 === 0 && <button className="btn" disabled={loadingMore} onClick={() => { setLoadingMore(true); void api<AuditRow[]>(`admin/audit?before=${encodeURIComponent(rows[rows.length - 1]!.createdAt)}${filter ? `&action=${filter}` : ""}`).then((more) => setRows([...rows, ...more]), (e) => toast({ text: errText(e), kind: "error" })).finally(() => setLoadingMore(false)); }}>{loadingMore ? tr("Loading…") : tr("Load older")}</button>}
     </div>
   );
 }
@@ -758,12 +761,12 @@ function OrgSection({ onName }: { onName: (n: string) => void }) {
   useEffect(load, [load]);
   return (
     <div className="admin-page">
-      <h2>Organization</h2>
+      <h2>{tr("Organization")}</h2>
       {error && <LoadError error={error} onRetry={load} what="the organization" />}
-      <form className="row" onSubmit={async (e) => { e.preventDefault(); if (busy) return; setBusy(true); try { await api("admin/org", { method: "PATCH", body: { name } }); onName(name); toast({ text: "Organization updated" }); } catch (err) { toast({ text: (err as Error).message, kind: "error" }); } finally { setBusy(false); } }}>
-        <label htmlFor="org-name" className="muted">Name</label>
+      <form className="row" onSubmit={async (e) => { e.preventDefault(); if (busy) return; setBusy(true); try { await api("admin/org", { method: "PATCH", body: { name } }); onName(name); toast({ text: tr("Organization updated") }); } catch (err) { toast({ text: (err as Error).message, kind: "error" }); } finally { setBusy(false); } }}>
+        <label htmlFor="org-name" className="muted">{tr("Name")}</label>
         <input id="org-name" className="input" style={{ maxWidth: 360 }} value={name} onChange={(e) => setName(e.target.value)} />
-        <button className="btn btn-primary" disabled={busy || !name.trim()}>{busy ? "Saving…" : "Save"}</button>
+        <button className="btn btn-primary" disabled={busy || !name.trim()}>{busy ? tr("Saving…") : tr("Save")}</button>
       </form>
       <Branding />
     </div>
@@ -784,30 +787,30 @@ function Branding() {
   if (!b) return null;
   return (
     <>
-      <h3 style={{ marginTop: 24 }}>Logo</h3>
+      <h3 style={{ marginTop: 24 }}>{tr("Logo")}</h3>
       <div className="row" style={{ flexWrap: "wrap" }}>
-        {b.logoVersion ? <img src={`/api/org/logo?v=${b.logoVersion}`} alt="Current logo" style={{ height: 40, maxWidth: 200, objectFit: "contain", border: "1px solid var(--border)", borderRadius: 6, padding: 4 }} /> : <span className="muted">No logo</span>}
-        <label className="btn">Upload…<input type="file" accept="image/png,image/jpeg,image/webp" hidden onChange={(e) => {
+        {b.logoVersion ? <img src={`/api/org/logo?v=${b.logoVersion}`} alt={tr("Current logo")} style={{ height: 40, maxWidth: 200, objectFit: "contain", border: "1px solid var(--border)", borderRadius: 6, padding: 4 }} /> : <span className="muted">{tr("No logo")}</span>}
+        <label className="btn">{tr("Upload…")}<input type="file" accept="image/png,image/jpeg,image/webp" hidden onChange={(e) => {
           const f = e.target.files?.[0]; e.target.value = "";
-          if (f) { const form = new FormData(); form.append("file", f); void run(() => api("admin/org/logo", { method: "PUT", form }), "Logo updated"); }
+          if (f) { const form = new FormData(); form.append("file", f); void run(() => api("admin/org/logo", { method: "PUT", form }), tr("Logo updated")); }
         }} /></label>
-        {b.logoVersion && <button className="btn btn-danger" disabled={busy} onClick={async () => { if (await askConfirm("Remove the organization logo?")) void run(() => api("admin/org/logo", { method: "DELETE" }), "Logo removed"); }}>Remove</button>}
-        <span className="muted" style={{ fontSize: 11.5 }}>PNG, JPEG or WebP, up to 256 KB. Shown to everyone in the organization.</span>
+        {b.logoVersion && <button className="btn btn-danger" disabled={busy} onClick={async () => { if (await askConfirm(tr("Remove the organization logo?"))) void run(() => api("admin/org/logo", { method: "DELETE" }), tr("Logo removed")); }}>{tr("Remove")}</button>}
+        <span className="muted" style={{ fontSize: 11.5 }}>{tr("PNG, JPEG or WebP, up to 256 KB. Shown to everyone in the organization.")}</span>
       </div>
-      <h3 style={{ marginTop: 24 }}>Announcement</h3>
+      <h3 style={{ marginTop: 24 }}>{tr("Announcement")}</h3>
       {b.announcement
-        ? <div className="banner" style={{ justifyContent: "space-between" }}><span><strong>{b.announcement.level === "warning" ? "Warning" : "Info"}:</strong> {b.announcement.text}{b.announcement.until ? <span className="muted"> · until {fmtDate(b.announcement.until)}</span> : null}</span>
-            <button className="btn" disabled={busy} onClick={() => void run(() => api("admin/org/announcement", { method: "PUT", body: { announcement: null } }), "Announcement ended")}>End now</button></div>
-        : <div className="muted">No announcement. People see it at the bottom of Mail until they dismiss it.</div>}
+        ? <div className="banner" style={{ justifyContent: "space-between" }}><span><strong>{b.announcement.level === "warning" ? tr("Warning") : tr("Info")}:</strong> {b.announcement.text}{b.announcement.until ? <span className="muted"> · {tr("until {time}", { time: fmtDate(b.announcement.until) })}</span> : null}</span>
+            <button className="btn" disabled={busy} onClick={() => void run(() => api("admin/org/announcement", { method: "PUT", body: { announcement: null } }), tr("Announcement ended"))}>{tr("End now")}</button></div>
+        : <div className="muted">{tr("No announcement. People see it at the bottom of Mail until they dismiss it.")}</div>}
       <div style={{ display: "grid", gap: 8, maxWidth: 560, marginTop: 10 }}>
-        <textarea className="input" rows={2} maxLength={500} placeholder="e.g. Mail maintenance on Saturday 22:00–23:00" value={draft.text} onChange={(e) => setDraft({ ...draft, text: e.target.value })} />
+        <textarea className="input" rows={2} maxLength={500} placeholder={tr("e.g. Mail maintenance on Saturday 22:00–23:00")} value={draft.text} onChange={(e) => setDraft({ ...draft, text: e.target.value })} />
         <div className="row" style={{ flexWrap: "wrap" }}>
-          <select className="input" style={{ width: "auto" }} value={draft.level} onChange={(e) => setDraft({ ...draft, level: e.target.value as "info" | "warning" })}><option value="info">Info</option><option value="warning">Warning</option></select>
-          <label className="muted row">Until<input className="input" type="datetime-local" value={draft.until} onChange={(e) => setDraft({ ...draft, until: e.target.value })} /></label>
+          <select className="input" style={{ width: "auto" }} value={draft.level} onChange={(e) => setDraft({ ...draft, level: e.target.value as "info" | "warning" })}><option value="info">{tr("Info")}</option><option value="warning">{tr("Warning")}</option></select>
+          <label className="muted row">{tr("Until")}<input className="input" type="datetime-local" value={draft.until} onChange={(e) => setDraft({ ...draft, until: e.target.value })} /></label>
           <button className="btn btn-primary" disabled={busy || !draft.text.trim()} onClick={() => void run(async () => {
             await api("admin/org/announcement", { method: "PUT", body: { announcement: { text: draft.text, level: draft.level, until: draft.until ? fromInput(draft.until)?.toISOString() ?? null : null } } });
             setDraft({ text: "", level: "info", until: "" });
-          }, "Announcement posted")}>{b.announcement ? "Replace announcement" : "Post announcement"}</button>
+          }, tr("Announcement posted"))}>{b.announcement ? tr("Replace announcement") : tr("Post announcement")}</button>
         </div>
       </div>
     </>

@@ -7,10 +7,14 @@ import { useDialogFocus, useToast, pressable } from "../mail/ui";
 import { fmt as fmtDate, fromInput, toInput } from "../time";
 import { askConfirm, askPrompt, errText } from "./dialogs";
 import { useEmptyNames } from "./emptyNames";
+import { t } from "../i18n";
 
 interface Note { id: string; title: string; html: string; text: string; color: string; pinned: boolean; notebook: string; remindAt?: string | null; sourceMessageId: string | null; updatedAt: string; role?: "owner" | "editor" | "viewer"; owner?: { name: string; email: string } }
 const COLORS: [string, string][] = [["default", "var(--bg)"], ["yellow", "#fff8d6"], ["green", "#e6f6ea"], ["blue", "#e7f0ff"], ["pink", "#fde8ef"], ["purple", "#f1e9fe"]];
+const COLOR_NAME: Record<string, string> = { default: "Default", yellow: "Yellow", green: "Green", blue: "Blue", pink: "Pink", purple: "Purple" };
 const I = { size: 18, strokeWidth: 1.6 } as const;
+/** The default notebook is named "Notes" on the server; show it in the interface language. */
+const bookName = (b: string) => (b === "Notes" ? t("Notes") : b);
 
 export function NotesApp() {
   const toast = useToast();
@@ -40,7 +44,7 @@ export function NotesApp() {
   const inView = (n: Note, k: typeof only) => k === "all" || (k === "pinned" ? n.pinned : k === "shared" ? !isMine(n) : Boolean(n.sourceMessageId));
   const shown = notes.filter((n) => (book ? isMine(n) && n.notebook === book : inView(n, only)));
   const renameBook = async (from: string) => {
-    const to = (await askPrompt(`Rename notebook "${from}"`, from))?.trim().slice(0, 60);
+    const to = (await askPrompt(t("Rename notebook \"{name}\"", { name: bookName(from) }), from))?.trim().slice(0, 60);
     if (!to || to === from) return;
     try {
       if (notes.some((n) => isMine(n) && n.notebook === from)) await api("notes/notebooks/rename", { body: { from, to } });
@@ -53,43 +57,43 @@ export function NotesApp() {
   return (
     <div className="app-layout">
       <aside className="app-side">
-        <button className="btn btn-primary primary" disabled={creating} onClick={() => void create()}><Plus size={17} strokeWidth={1.6} />New Note</button>
-        <div className="section-title">Notes</div>
+        <button className="btn btn-primary primary" disabled={creating} onClick={() => void create()}><Plus size={17} strokeWidth={1.6} />{t("New Note")}</button>
+        <div className="section-title">{t("Notes")}</div>
         {([["all", "All notes"], ["pinned", "Pinned"], ["email", "From emails"], ["shared", "Shared with me"]] as const).map(([k, l]) => (
-          <button key={k} className={`navitem${!book && only === k ? " active" : ""}`} onClick={() => { setOnly(k); setBook(null); }}><span>{l}</span><span className="count">{notes.filter((n) => inView(n, k)).length || ""}</span></button>
+          <button key={k} className={`navitem${!book && only === k ? " active" : ""}`} onClick={() => { setOnly(k); setBook(null); }}><span>{t(l)}</span><span className="count">{notes.filter((n) => inView(n, k)).length || ""}</span></button>
         ))}
-        <div className="section-title">Notebooks<button className="icon-btn sm" title="New notebook" onClick={async () => { const n = (await askPrompt("Notebook name"))?.trim().slice(0, 60); if (n) { setExtraBooks((x) => [...x, n]); setBook(n); } }}><Plus size={16} strokeWidth={1.6} /></button></div>
+        <div className="section-title">{t("Notebooks")}<button className="icon-btn sm" title={t("New notebook")} onClick={async () => { const n = (await askPrompt(t("Notebook name")))?.trim().slice(0, 60); if (n) { setExtraBooks((x) => [...x, n]); setBook(n); } }}><Plus size={16} strokeWidth={1.6} /></button></div>
         {books.map((b) => (
           <div key={b} className="row" style={{ gap: 0 }}>
             <button className={`navitem${book === b ? " active" : ""}`} style={{ flex: 1, minWidth: 0 }} onClick={() => setBook(b)} onDoubleClick={() => void renameBook(b)}>
-              <span className="ellipsis">{b}</span><span className="count">{notes.filter((n) => n.notebook === b).length || ""}</span>
+              <span className="ellipsis">{bookName(b)}</span><span className="count">{notes.filter((n) => n.notebook === b).length || ""}</span>
             </button>
-            <button className="icon-btn sm" title={`Rename notebook "${b}"`} aria-label={`Rename notebook ${b}`} onClick={() => void renameBook(b)}><Pencil size={14} strokeWidth={1.6} /></button>
-            {extraBooks.includes(b) && !notes.some((n) => n.notebook === b) && <button className="icon-btn sm" title={`Remove empty notebook "${b}"`} aria-label={`Remove empty notebook ${b}`} onClick={() => { setExtraBooks((x) => x.filter((y) => y !== b)); if (book === b) setBook(null); }}><X size={14} strokeWidth={1.6} /></button>}
+            <button className="icon-btn sm" title={t("Rename notebook \"{name}\"", { name: bookName(b) })} aria-label={t("Rename notebook {name}", { name: bookName(b) })} onClick={() => void renameBook(b)}><Pencil size={14} strokeWidth={1.6} /></button>
+            {extraBooks.includes(b) && !notes.some((n) => n.notebook === b) && <button className="icon-btn sm" title={t("Remove empty notebook \"{name}\"", { name: b })} aria-label={t("Remove empty notebook {name}", { name: b })} onClick={() => { setExtraBooks((x) => x.filter((y) => y !== b)); if (book === b) setBook(null); }}><X size={14} strokeWidth={1.6} /></button>}
           </div>
         ))}
       </aside>
       <div className="app-main">
         <div className="app-toolbar">
-          <h2>{book ?? (only === "all" ? "All notes" : only === "pinned" ? "Pinned" : only === "shared" ? "Shared with me" : "From emails")}</h2>
-          {book && <button className="btn btn-ghost" onClick={() => void renameBook(book)}><Pencil size={15} strokeWidth={1.6} />Rename notebook</button>}
-          <div className="search" style={{ marginLeft: "auto", width: 320 }}><Search size={16} strokeWidth={1.6} /><input placeholder="Search notes" value={q} onChange={(e) => setQ(e.target.value)} /></div>
+          <h2>{book ? bookName(book) : t(only === "all" ? "All notes" : only === "pinned" ? "Pinned" : only === "shared" ? "Shared with me" : "From emails")}</h2>
+          {book && <button className="btn btn-ghost" onClick={() => void renameBook(book)}><Pencil size={15} strokeWidth={1.6} />{t("Rename notebook")}</button>}
+          <div className="search" style={{ marginLeft: "auto", width: 320 }}><Search size={16} strokeWidth={1.6} /><input placeholder={t("Search notes")} value={q} onChange={(e) => setQ(e.target.value)} /></div>
         </div>
         <div className="app-body">
           <div className="card-grid">
             {shown.map((n) => (
               <div key={n.id} className={`card${n.color !== "default" ? ` note-${n.color}` : ""}`} {...pressable(() => setOpen(n))}>
                 {n.pinned && <Pin size={16} strokeWidth={1.6} className="pin" />}
-                <h4>{n.title || "Untitled note"}</h4>
-                <p>{n.text || "Empty note"}</p>
-                <span className="muted" style={{ fontSize: 10.5, marginTop: "auto" }}>{!isMine(n) && n.owner ? `Shared by ${n.owner.name || n.owner.email} · ` : ""}{fmtDate(n.updatedAt, "dateTimeLong")}</span>
+                <h4>{n.title || t("Untitled note")}</h4>
+                <p>{n.text || t("Empty note")}</p>
+                <span className="muted" style={{ fontSize: 10.5, marginTop: "auto" }}>{!isMine(n) && n.owner ? `${t("Shared by {name}", { name: n.owner.name || n.owner.email })} · ` : ""}{fmtDate(n.updatedAt, "dateTimeLong")}</span>
               </div>
             ))}
           </div>
-          {shown.length === 0 && <div className="empty"><NotebookPen size={34} strokeWidth={1.4} /><div>{q ? "No notes match your search." : "No notes yet."}</div></div>}
+          {shown.length === 0 && <div className="empty"><NotebookPen size={34} strokeWidth={1.4} /><div>{q ? t("No notes match your search.") : t("No notes yet.")}</div></div>}
         </div>
       </div>
-      {open && <NoteEditor note={open} allBooks={books} onClose={() => { setOpen(null); void load(); }} onDeleted={() => { setOpen(null); void load(); toast({ text: "Note deleted" }); }} />}
+      {open && <NoteEditor note={open} allBooks={books} onClose={() => { setOpen(null); void load(); }} onDeleted={() => { setOpen(null); void load(); toast({ text: t("Note deleted") }); }} />}
     </div>
   );
 }
@@ -111,19 +115,19 @@ function NoteEditor({ note, allBooks, onClose, onDeleted }: { note: Note; allBoo
   /** True when saved (or nothing to save). */
   const save = useCallback(async (extra: Record<string, unknown> = {}): Promise<boolean> => {
     if (ro) return true;
-    setStatus("Saving…");
+    setStatus(t("Saving…"));
     try {
       await api(`notes/${note.id}`, { method: "PATCH", body: owner ? { title, html: ed.current?.innerHTML ?? "", color, pinned, ...extra } : { title, html: ed.current?.innerHTML ?? "" } });
-      setStatus("Saved");
+      setStatus(t("Saved"));
       return true;
-    } catch (e) { setStatus(`Not saved: ${(e as Error).message}`); return false; }
+    } catch (e) { setStatus(t("Not saved: {error}", { error: (e as Error).message })); return false; }
   }, [note.id, title, color, pinned, owner, ro]);
   const schedule = () => { clearTimeout(timer.current); timer.current = setTimeout(() => void save(), 800); };
   const exec = (c: string, v?: string) => { ed.current?.focus(); document.execCommand(c, false, v); schedule(); };
   // A failed save keeps the editor open (with the reason shown), unless the person chooses to lose the changes.
   const close = async () => {
     clearTimeout(timer.current);
-    if (await save() || await askConfirm("The note couldn't be saved. Close it and lose the changes?", { title: "Not saved", ok: "Close without saving", danger: true })) onClose();
+    if (await save() || await askConfirm(t("The note couldn't be saved. Close it and lose the changes?"), { title: "Not saved", ok: "Close without saving", danger: true })) onClose();
   };
   const box = useRef<HTMLDivElement>(null);
   const trap = useDialogFocus(box, () => void close());
@@ -131,42 +135,42 @@ function NoteEditor({ note, allBooks, onClose, onDeleted }: { note: Note; allBoo
 
   return (
     <div className="modal-back" onMouseDown={(e) => e.target === e.currentTarget && void close()}>
-      <div ref={box} className="modal" style={{ maxWidth: 760, background: bg, color: color === "default" ? undefined : "#1f2329" }} role="dialog" aria-modal="true" aria-label="Edit note" tabIndex={-1} onKeyDown={trap}>
+      <div ref={box} className="modal" style={{ maxWidth: 760, background: bg, color: color === "default" ? undefined : "#1f2329" }} role="dialog" aria-modal="true" aria-label={t("Edit note")} tabIndex={-1} onKeyDown={trap}>
         <div className="row">
-          <input className="input" style={{ fontSize: 15, border: 0, background: "transparent", padding: 0 }} placeholder="Title" value={title} readOnly={ro} onChange={(e) => { setTitle(e.target.value); schedule(); }} autoFocus={!note.title} />
-          {owner && <button className="icon-btn" title="Share" onClick={() => setSharing(!sharing)}><Share2 {...I} /></button>}
-          {owner && <button className="icon-btn" title={pinned ? "Unpin" : "Pin"} onClick={() => { setPinned(!pinned); void save({ pinned: !pinned }); }}>{pinned ? <PinOff {...I} /> : <Pin {...I} />}</button>}
-          <button className="icon-btn" title="Close" onClick={() => void close()}><X {...I} /></button>
+          <input className="input" style={{ fontSize: 15, border: 0, background: "transparent", padding: 0 }} placeholder={t("Title")} value={title} readOnly={ro} onChange={(e) => { setTitle(e.target.value); schedule(); }} autoFocus={!note.title} />
+          {owner && <button className="icon-btn" title={t("Share")} onClick={() => setSharing(!sharing)}><Share2 {...I} /></button>}
+          {owner && <button className="icon-btn" title={pinned ? t("Unpin") : t("Pin")} onClick={() => { setPinned(!pinned); void save({ pinned: !pinned }); }}>{pinned ? <PinOff {...I} /> : <Pin {...I} />}</button>}
+          <button className="icon-btn" title={t("Close")} onClick={() => void close()}><X {...I} /></button>
         </div>
-        {!owner && note.owner && <div className="muted" style={{ fontSize: 12 }}>{note.owner.name || note.owner.email} shared this note with you{ro ? " to view" : " to edit"}.</div>}
+        {!owner && note.owner && <div className="muted" style={{ fontSize: 12 }}>{t(ro ? "{name} shared this note with you to view." : "{name} shared this note with you to edit.", { name: note.owner.name || note.owner.email })}</div>}
         {sharing && <NoteSharing noteId={note.id} />}
         {!ro && <div className="fmtbar" style={{ padding: 0, border: 0 }}>
-          <button title="Bold" onClick={() => exec("bold")}><Bold {...I} /></button>
-          <button title="Italic" onClick={() => exec("italic")}><Italic {...I} /></button>
-          <button title="Underline" onClick={() => exec("underline")}><Underline {...I} /></button>
-          <button title="Bulleted list" onClick={() => exec("insertUnorderedList")}><List {...I} /></button>
-          <button title="Numbered list" onClick={() => exec("insertOrderedList")}><ListOrdered {...I} /></button>
-          <button title="Link" onClick={async () => { const u = await askPrompt("Link URL (https://…)"); if (u && /^https?:/i.test(u)) exec("createLink", u); }}><Link2 {...I} /></button>
+          <button title={t("Bold")} onClick={() => exec("bold")}><Bold {...I} /></button>
+          <button title={t("Italic")} onClick={() => exec("italic")}><Italic {...I} /></button>
+          <button title={t("Underline")} onClick={() => exec("underline")}><Underline {...I} /></button>
+          <button title={t("Bulleted list")} onClick={() => exec("insertUnorderedList")}><List {...I} /></button>
+          <button title={t("Numbered list")} onClick={() => exec("insertOrderedList")}><ListOrdered {...I} /></button>
+          <button title={t("Link")} onClick={async () => { const u = await askPrompt(t("Link URL (https://…)")); if (u && /^https?:/i.test(u)) exec("createLink", u); }}><Link2 {...I} /></button>
         </div>}
-        <div ref={ed} className="editor input" contentEditable={!ro} suppressContentEditableWarning style={{ minHeight: 260, background: "transparent" }} onInput={schedule} role="textbox" aria-multiline="true" aria-label="Note" />
+        <div ref={ed} className="editor input" contentEditable={!ro} suppressContentEditableWarning style={{ minHeight: 260, background: "transparent" }} onInput={schedule} role="textbox" aria-multiline="true" aria-label={t("Note")} />
         <AppFiles kind="notes" id={note.id} readOnly={ro} />
         {!owner && <div className="row" style={{ justifyContent: "space-between" }}>
           <span className="muted" style={{ fontSize: 11 }}>{status}</span>
-          <button className="btn" onClick={async () => { if (await askConfirm("Remove this shared note from your list?")) { clearTimeout(timer.current); try { await api(`notes/${note.id}/shares/me`, { method: "DELETE" }); onDeleted(); } catch (e) { setStatus(errText(e)); } } }}><UserMinus {...I} />Remove from my notes</button>
+          <button className="btn" onClick={async () => { if (await askConfirm(t("Remove this shared note from your list?"), { ok: "Remove", danger: true })) { clearTimeout(timer.current); try { await api(`notes/${note.id}/shares/me`, { method: "DELETE" }); onDeleted(); } catch (e) { setStatus(errText(e)); } } }}><UserMinus {...I} />{t("Remove from my notes")}</button>
         </div>}
         {owner && <div className="row" style={{ justifyContent: "space-between" }}>
-          <label className="row muted" title="Remind me (notification and email)" style={{ gap: 4 }}>
+          <label className="row muted" title={t("Remind me (notification and email)")} style={{ gap: 4 }}>
             <Bell size={16} strokeWidth={1.6} />
             <input className="input" style={{ width: "auto" }} type="datetime-local" value={remindAt ? toInput(remindAt) : ""} min={toInput(new Date())}
               onChange={(e) => { const d = e.target.value ? fromInput(e.target.value) : null; setRemindAt(d ? d.toISOString() : null); void save({ remindAt: d ? d.toISOString() : null }); }} />
           </label>
-          <select className="input" style={{ width: "auto" }} title="Notebook" value={notebook} onChange={async (e) => { const v = e.target.value === "__new" ? ((await askPrompt("New notebook name"))?.trim().slice(0, 60) ?? "") : e.target.value; if (v) { setNotebook(v); void save({ notebook: v }); } }}>
-            {[...new Set([notebook, ...allBooks])].map((b) => <option key={b} value={b}>{b}</option>)}
-            <option value="__new">New notebook…</option>
+          <select className="input" style={{ width: "auto" }} title={t("Notebook")} value={notebook} onChange={async (e) => { const v = e.target.value === "__new" ? ((await askPrompt(t("New notebook name")))?.trim().slice(0, 60) ?? "") : e.target.value; if (v) { setNotebook(v); void save({ notebook: v }); } }}>
+            {[...new Set([notebook, ...allBooks])].map((b) => <option key={b} value={b}>{bookName(b)}</option>)}
+            <option value="__new">{t("New notebook…")}</option>
           </select>
-          <div className="swatches">{COLORS.map(([k, c]) => <span key={k} title={k} className={`swatch${color === k ? " on" : ""}`} style={{ background: c }} onClick={() => { setColor(k); void save({ color: k }); }} />)}</div>
+          <div className="swatches">{COLORS.map(([k, c]) => <span key={k} title={t(COLOR_NAME[k] ?? k)} className={`swatch${color === k ? " on" : ""}`} style={{ background: c }} onClick={() => { setColor(k); void save({ color: k }); }} />)}</div>
           <span className="muted" style={{ fontSize: 11 }}>{status}</span>
-          <button className="btn btn-danger" onClick={async () => { if (await askConfirm("Delete this note?")) { clearTimeout(timer.current); try { await api(`notes/${note.id}`, { method: "DELETE" }); onDeleted(); } catch (e) { setStatus(errText(e)); } } }}><Trash2 {...I} />Delete</button>
+          <button className="btn btn-danger" onClick={async () => { if (await askConfirm(t("Delete this note?"), { ok: "Delete", danger: true })) { clearTimeout(timer.current); try { await api(`notes/${note.id}`, { method: "DELETE" }); onDeleted(); } catch (e) { setStatus(errText(e)); } } }}><Trash2 {...I} />{t("Delete")}</button>
         </div>}
       </div>
     </div>
@@ -187,17 +191,17 @@ function NoteSharing({ noteId }: { noteId: string }) {
   return (
     <div style={{ display: "grid", gap: 6, border: "1px solid var(--border)", borderRadius: 8, padding: 10 }}>
       <form className="row" onSubmit={(e) => { e.preventDefault(); if (email.trim()) void add(email.trim(), canEdit); }}>
-        <input className="input" type="email" placeholder="Colleague's email address" value={email} onChange={(e) => setEmail(e.target.value)} />
-        <select className="input" style={{ width: "auto" }} value={canEdit ? "edit" : "view"} onChange={(e) => setCanEdit(e.target.value === "edit")}><option value="view">Can view</option><option value="edit">Can edit</option></select>
-        <button className="btn btn-primary" disabled={busy}>Share</button>
+        <input className="input" type="email" placeholder={t("Colleague's email address")} value={email} onChange={(e) => setEmail(e.target.value)} />
+        <select className="input" style={{ width: "auto" }} value={canEdit ? "edit" : "view"} onChange={(e) => setCanEdit(e.target.value === "edit")}><option value="view">{t("Can view")}</option><option value="edit">{t("Can edit")}</option></select>
+        <button className="btn btn-primary" disabled={busy}>{t("Share")}</button>
       </form>
-      {shares.length === 0 && <div className="muted" style={{ fontSize: 12 }}>Only you can see this note.</div>}
+      {shares.length === 0 && <div className="muted" style={{ fontSize: 12 }}>{t("Only you can see this note.")}</div>}
       {shares.map((s) => (
         <div key={s.userId} className="row" style={{ justifyContent: "space-between" }}>
           <span>{s.name || s.email} <span className="muted">{s.email}</span></span>
           <span className="row">
-            <select className="input" style={{ width: "auto" }} value={s.canEdit ? "edit" : "view"} onChange={(e) => void add(s.email, e.target.value === "edit")}><option value="view">Can view</option><option value="edit">Can edit</option></select>
-            <button className="icon-btn sm" title={`Stop sharing with ${s.name || s.email}`} onClick={async () => { if (!(await askConfirm(`Stop sharing this note with ${s.name || s.email}?`, { title: "Stop sharing", ok: "Stop sharing", danger: true }))) return; try { await api(`notes/${noteId}/shares/${s.userId}`, { method: "DELETE" }); load(); } catch (e) { toast({ text: errText(e), kind: "error" }); } }}><X size={14} /></button>
+            <select className="input" style={{ width: "auto" }} value={s.canEdit ? "edit" : "view"} onChange={(e) => void add(s.email, e.target.value === "edit")}><option value="view">{t("Can view")}</option><option value="edit">{t("Can edit")}</option></select>
+            <button className="icon-btn sm" title={t("Stop sharing with {name}", { name: s.name || s.email })} onClick={async () => { if (!(await askConfirm(t("Stop sharing this note with {name}?", { name: s.name || s.email }), { title: "Stop sharing", ok: "Stop sharing", danger: true }))) return; try { await api(`notes/${noteId}/shares/${s.userId}`, { method: "DELETE" }); load(); } catch (e) { toast({ text: errText(e), kind: "error" }); } }}><X size={14} /></button>
           </span>
         </div>
       ))}
