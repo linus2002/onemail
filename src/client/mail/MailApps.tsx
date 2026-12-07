@@ -11,7 +11,7 @@ const errText = (e: unknown) => (e instanceof ApiError ? e.message : String(e));
 type Server = { host: string; port: number; security: string };
 interface Data {
   imapEnabled: boolean; popEnabled: boolean; popDeleteAction: "keep" | "read" | "trash"; orgAllows: { imap: boolean; pop: boolean }; twoFactor: boolean; username: string;
-  servers: { imap: Server; pop: Server; smtp: Server; dav: { url: string; allowed: boolean } };
+  servers: { imap: Server; pop: Server; smtp: Server; sieve: Server; dav: { url: string; allowed: boolean } };
   appPasswords: { id: string; name: string; createdAt: string; lastUsedAt: string | null; lastUsedIp: string | null }[];
 }
 
@@ -60,7 +60,7 @@ export function MailApps() {
       <h3>Server settings</h3>
       <table className="table" style={{ maxWidth: 620 }}>
         <thead><tr><th /><th>Server</th><th>Port</th><th>Security</th></tr></thead>
-        <tbody>{row("IMAP (incoming)", d.servers.imap)}{row("POP (incoming)", d.servers.pop)}{row("SMTP (outgoing)", d.servers.smtp)}</tbody>
+        <tbody>{row("IMAP (incoming)", d.servers.imap)}{row("POP (incoming)", d.servers.pop)}{row("SMTP (outgoing)", d.servers.smtp)}{row("ManageSieve (filters)", d.servers.sieve)}</tbody>
       </table>
       <div className="muted" style={{ fontSize: 11.5 }}>User name: <strong>{d.username}</strong> <CopyText value={d.username} /> · Password: {d.twoFactor ? "an app password (below), because two-factor authentication is on" : "your Relaymail password, or an app password"}. Outgoing mail needs sign-in with the same details.</div>
 

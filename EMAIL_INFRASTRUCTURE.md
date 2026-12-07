@@ -47,6 +47,11 @@ Admin → Domains lists these records with copy buttons and checks them live (`s
 - **Sign-in:** app passwords (required with two-factor) or the account password. Failures count toward the same lockout as the web. Allowed-IP rules, the per-user switches and the mail-policy switches all apply.
 - **External account sync** (pull, with `imapflow`) is implemented in `src/server/mail/external-sync.ts`.
 
+## Sieve filters (ManageSieve, port 4190; `src/server/access/managesieve.ts`, `src/server/mail/sieve.ts`)
+- **What it does.** Mail apps upload, check and activate Sieve scripts with the same sign-in as IMAP. Scripts are stored as sent; the active one is translated into the person's filters, marked "Sieve" in Settings → Filters and placed after their own. Changing or switching off the script replaces only those.
+- **Supported Sieve:** `require` (fileinto, imap4flags), separate `if` blocks and top-level actions, the tests `header`/`address` (:is, :contains, simple :matches, address :domain) on From, To, Cc and Subject, plus `true`, `not`, `allof`, `anyof`. Actions are `fileinto` (Junk/Spam means the Spam folder; missing folders are created), `discard` (to Trash), `redirect` (keeps a copy), `addflag`/`setflag` (\Seen, \Flagged), `keep` and `stop`.
+- **Refused at upload.** Anything else (elsif/else, body, size, vacation, reject, other headers) is refused with the line and the reason, so a script never half-works.
+
 ## Calendars and contacts: CalDAV, CardDAV (`npm run dav`, `src/server/dav/`)
 - **Why a separate service:** CalDAV needs the PROPFIND, REPORT and PROPPATCH methods, which Next.js route handlers don't accept. `services/dav` is a small Node HTTP server on `DAV_PORT` (5232) with the same database. Put it behind the HTTPS proxy and set `DAV_PUBLIC_URL`; the web app then redirects `/.well-known/caldav` and `/.well-known/carddav` there (RFC 6764). Settings → Mail apps shows the address.
 - **Sign-in:** HTTP Basic, through the same code as IMAP (`access/auth.ts`, protocol `dav`): app passwords (required with two-factor), throttling, allowed IPs, suspended accounts. The IMAP/POP switches don't apply. Successful sign-ins are remembered for 5 minutes, because devices send the password with every request.

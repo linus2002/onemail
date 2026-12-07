@@ -1,0 +1,186 @@
+/**
+ * ManageSieve (RFC 5804, port 4190): mail apps list, upload, check and activate Sieve scripts for the
+ * person's own mailbox (mail/sieve.ts turns the active script into filters). Sign-in is like IMAP
+ * (access/auth.ts): app passwords with two-factor, throttling, allowed IPs, IMAP access turned on.
+ * Passwords only over TLS (STARTTLS, or the whole connection), unless MAIL_ALLOW_PLAINTEXT in development.
+ */
+import net from "node:net";
+import tls from "node:tls";
+import { authenticateClient, type ClientUser } from "./auth";
+import { compileSieve, deleteScript, getScript, listScripts, MAX_SCRIPT_BYTES, putScript, renameScript, setActive, SIEVE_EXTENSIONS, SieveError } from "../mail/sieve";
+import { AppError } from "../platform/errors";
+
+export interface ManageSieveOptions { tls?: { key: Buffer; cert: Buffer }; implicitTls?: boolean; allowPlaintext?: boolean; hostname?: string }
+
+const quote = (s: string) => `"${s.replace(/[\\"]/g, "\\$&")}"`;
+const literal = (s: string) => `{${Buffer.byteLength(s)}}\r\n${s}`;
+
+type Token = string;
+
+class SieveSession {
+  private buf = Buffer.alloc(0);
+  private user: ClientUser | null = null;
+  private secure: boolean;
+  private busy = false;
+  private failures = 0;
+  private authPending = false;
+  private timer: ReturnType<typeof setTimeout> | undefined;
+
+  constructor(private socket: net.Socket | tls.TLSSocket, private opts: ManageSieveOptions) {
+    this.secure = Boolean(opts.implicitTls);
+    this.listen(socket);
+    socket.on("error", () => clearTimeout(this.timer));
+    socket.on("close", () => clearTimeout(this.timer));
+    this.capabilities();
+    this.send(`OK "${opts.hostname ?? "Relaymail"} ManageSieve ready"`);
+  }
+  private listen(s: net.Socket) { s.on("data", (d: Buffer) => { this.buf = Buffer.concat([this.buf, d]); this.touch(); void this.pump(); }); }
+  private touch() { clearTimeout(this.timer); this.timer = setTimeout(() => this.socket.end('BYE "Timed out"\r\n'), 30 * 60_000); }
+  private send(s: string) { this.socket.write(`${s}\r\n`); }
+  private canAuth() { return this.secure || this.opts.allowPlaintext; }
+  private capabilities() {
+    this.send(`"IMPLEMENTATION" "Relaymail"`);
+    if (this.canAuth()) this.send(`"SASL" "PLAIN"`); else this.send(`"SASL" ""`);
+    this.send(`"SIEVE" ${quote(SIEVE_EXTENSIONS.join(" "))}`);
+    if (!this.secure && this.opts.tls) this.send(`"STARTTLS"`);
+    this.send(`"MAXREDIRECTS" "20"`);
+    this.send(`"VERSION" "1.0"`);
+  }
+
+  /** One complete command (tokens), or null when more input is needed. Literals {n} / {n+} are binary-safe. */
+  private nextCommand(): Token[] | null {
+    const b = this.buf;
+    const out: Token[] = [];
+    let i = 0;
+    for (;;) {
+      while (i < b.length && (b[i] === 0x20 || b[i] === 0x09)) i++;
+      if (i >= b.length) return null;
+      if (b[i] === 0x0d && b[i + 1] === 0x0a) { this.buf = b.subarray(i + 2); return out; }
+      if (b[i] === 0x0a) { this.buf = b.subarray(i + 1); return out; }
+      if (b[i] === 0x22) { // "quoted"
+        let s = "", j = i + 1;
+        for (; j < b.length && b[j] !== 0x22; j++) { if (b[j] === 0x5c) j++; s += String.fromCharCode(b[j]!); }
+        if (j >= b.length) return null;
+        out.push(Buffer.from(s, "latin1").toString("utf8")); i = j + 1; continue;
+      }
+      if (b[i] === 0x7b) { // {n} or {n+} CRLF data
+        const close = b.indexOf(0x7d, i);
+        if (close < 0) return null;
+        const n = parseInt(b.subarray(i + 1, close).toString().replace("+", ""), 10);
+        if (!Number.isFinite(n) || n > MAX_SCRIPT_BYTES + 1024) { this.buf = Buffer.alloc(0); throw new AppError("invalid_input", "Script too large"); }
+        let start = close + 1;
+        if (b[start] === 0x0d) start++;
+        if (b[start] === 0x0a) start++; else if (start >= b.length) return null;
+        if (b.length < start + n) return null;
+        out.push(b.subarray(start, start + n).toString("utf8")); i = start + n; continue;
+      }
+      let j = i;
+      while (j < b.length && ![0x20, 0x0d, 0x0a].includes(b[j]!)) j++;
+      if (j >= b.length) return null;
+      out.push(b.subarray(i, j).toString("utf8")); i = j;
+    }
+  }
+
+  private async pump() {
+    if (this.busy) return;
+    this.busy = true;
+    try {
+      for (;;) {
+        let cmd: Token[] | null;
+        try { cmd = this.nextCommand(); } catch (e) { this.send(`NO ${quote((e as Error).message)}`); continue; }
+        if (!cmd) break;
+        if (this.authPending) { this.authPending = false; await this.finishAuth(cmd[0] ?? ""); continue; }
+        if (!cmd.length) continue;
+        await this.handle(cmd).catch((e: unknown) => {
+          if (e instanceof SieveError || e instanceof AppError) this.send(`NO ${quote(e.message)}`);
+          else { console.error("[managesieve]", e); this.send('NO "Something went wrong"'); }
+        });
+      }
+    } finally { this.busy = false; }
+  }
+
+  private async finishAuth(b64: string) {
+    if (b64 === "*") return this.send('NO "Authentication cancelled"');
+    const parts = Buffer.from(b64, "base64").toString("utf8").split("\u0000");
+    const [, login, pass] = parts.length === 3 ? parts : ["", parts[0] ?? "", parts[1] ?? ""];
+    try {
+      this.user = await authenticateClient(login ?? "", pass ?? "", "imap", this.socket.remoteAddress ?? null);
+      this.send('OK "Signed in"');
+    } catch (e) {
+      this.send(`NO ${quote((e as Error).message)}`);
+      if (++this.failures >= 3) this.socket.end('BYE "Too many failures"\r\n');
+    }
+  }
+
+  private async handle([verb, ...a]: Token[]) {
+    const cmd = verb!.toUpperCase();
+    if (cmd === "LOGOUT") { this.send('OK "Bye"'); this.socket.end(); return; }
+    if (cmd === "NOOP") return this.send('OK "Done"');
+    if (cmd === "CAPABILITY") { this.capabilities(); return this.send('OK "Done"'); }
+    if (cmd === "STARTTLS") {
+      if (this.secure || !this.opts.tls) return this.send('NO "STARTTLS isn\'t available"');
+      this.send('OK "Begin TLS"');
+      this.buf = Buffer.alloc(0);
+      this.socket.removeAllListeners("data");
+      const s = new tls.TLSSocket(this.socket, { isServer: true, key: this.opts.tls.key, cert: this.opts.tls.cert });
+      this.socket = s; this.secure = true;
+      this.listen(s);
+      s.once("secure", () => { this.capabilities(); this.send('OK "TLS active"'); });
+      return;
+    }
+    if (cmd === "AUTHENTICATE") {
+      if (this.user) return this.send('NO "Already signed in"');
+      if (!this.canAuth()) return this.send('NO "Use STARTTLS first"');
+      if ((a[0] ?? "").toUpperCase() !== "PLAIN") return this.send('NO "Only PLAIN is supported"');
+      if (a[1] !== undefined) return this.finishAuth(a[1]);
+      this.authPending = true;
+      return this.send('""');
+    }
+    if (!this.user) return this.send('NO "Sign in first"');
+    const mb = this.user.mailboxId;
+    switch (cmd) {
+      case "LISTSCRIPTS":
+        for (const s of await listScripts(mb)) this.send(`${quote(s.name)}${s.active ? " ACTIVE" : ""}`);
+        return this.send('OK "Listed"');
+      case "GETSCRIPT": {
+        const s = await getScript(mb, a[0] ?? "");
+        if (!s) return this.send('NO (NONEXISTENT) "There is no script with that name"');
+        this.send(literal(s.content));
+        return this.send('OK "Done"');
+      }
+      case "PUTSCRIPT":
+        if (a.length < 2) return this.send('NO "PUTSCRIPT needs a name and a script"');
+        await putScript(mb, a[0]!, a[1]!);
+        return this.send('OK "Stored"');
+      case "CHECKSCRIPT":
+        compileSieve(a[0] ?? "");
+        return this.send('OK "The script is fine"');
+      case "SETACTIVE":
+        await setActive(mb, a[0] ?? "");
+        return this.send('OK "Done"');
+      case "DELETESCRIPT":
+        try { await deleteScript(mb, a[0] ?? ""); } catch (e) {
+          if (e instanceof AppError && e.code === "conflict") return this.send(`NO (ACTIVE) ${quote(e.message)}`);
+          if (e instanceof AppError && e.code === "not_found") return this.send(`NO (NONEXISTENT) ${quote(e.message)}`);
+          throw e;
+        }
+        return this.send('OK "Deleted"');
+      case "RENAMESCRIPT":
+        await renameScript(mb, a[0] ?? "", a[1] ?? "");
+        return this.send('OK "Renamed"');
+      case "HAVESPACE":
+        return Number(a[1]) > MAX_SCRIPT_BYTES ? this.send(`NO (QUOTA/MAXSIZE) "Scripts can be at most ${MAX_SCRIPT_BYTES} bytes"`) : this.send('OK "Fine"');
+      default:
+        return this.send(`NO ${quote(`Unknown command ${cmd}`)}`);
+    }
+  }
+}
+
+export function createManageSieveServer(opts: ManageSieveOptions): net.Server {
+  const handler = (socket: net.Socket) => new SieveSession(socket, opts);
+  if (opts.implicitTls) {
+    if (!opts.tls) throw new Error("Implicit TLS needs a key and certificate");
+    return tls.createServer({ key: opts.tls.key, cert: opts.tls.cert }, handler);
+  }
+  return net.createServer(handler);
+}

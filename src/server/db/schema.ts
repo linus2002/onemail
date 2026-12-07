@@ -955,8 +955,21 @@ export const filters = pgTable("filters", {
   actions: jsonb("actions").$type<unknown[]>().notNull().default([]),
   stopProcessing: boolean("stop_processing").notNull().default(false),
   matchCount: integer("match_count").notNull().default(0),
+  /** Made from this Sieve script (mail/sieve.ts): replaced whenever the script changes, removed with it. */
+  sieveScriptId: uuid("sieve_script_id").references((): AnyPgColumn => sieveScripts.id, { onDelete: "cascade" }),
   createdAt: createdAt(),
 }, (t) => [index("filters_mailbox_idx").on(t.mailboxId, t.direction, t.position)]);
+
+/** Sieve scripts mail apps upload over ManageSieve (access/managesieve.ts), kept as sent. One may be active. */
+export const sieveScripts = pgTable("sieve_scripts", {
+  id: id(),
+  mailboxId: uuid("mailbox_id").notNull().references(() => mailboxes.id, { onDelete: "cascade" }),
+  name: text("name").notNull(),
+  content: text("content").notNull(),
+  active: boolean("active").notNull().default(false),
+  createdAt: createdAt(),
+  updatedAt: updatedAt(),
+}, (t) => [uniqueIndex("sieve_scripts_name_idx").on(t.mailboxId, t.name)]);
 
 /** Auto-archive: mail in a folder older than N days is archived (hidden from the folder, kept in Archived) by the hourly maintenance job. */
 export const autoArchiveRules = pgTable("auto_archive_rules", {

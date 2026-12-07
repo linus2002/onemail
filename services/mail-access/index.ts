@@ -17,6 +17,7 @@ import { assertProductionMailSafety, env } from "../../src/server/env";
 import { createImapServer } from "../../src/server/access/imap";
 import { createPop3Server } from "../../src/server/access/pop3";
 import { createSubmissionServer } from "../../src/server/access/submission";
+import { createManageSieveServer } from "../../src/server/access/managesieve";
 import { getPool } from "../../src/server/db";
 
 const e = env();
@@ -36,6 +37,7 @@ const servers: { name: string; server: net.Server | ReturnType<typeof createSubm
   { name: "IMAP", server: createImapServer({ tls, allowPlaintext, hostname, maxMessageBytes: e.SMTP_MAX_MESSAGE_BYTES }), port: port("IMAP_PORT", 143) },
   { name: "POP3", server: createPop3Server({ tls, allowPlaintext, hostname }), port: port("POP3_PORT", 110) },
   { name: "SMTP submission", server: createSubmissionServer({ tls, allowPlaintext, hostname, maxMessageBytes: e.SMTP_MAX_MESSAGE_BYTES }), port: port("SUBMISSION_PORT", 587) },
+  { name: "ManageSieve", server: createManageSieveServer({ tls, allowPlaintext, hostname }), port: port("MANAGESIEVE_PORT", 4190) },
 ];
 if (tls) {
   servers.push(

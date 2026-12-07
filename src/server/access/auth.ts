@@ -108,6 +108,7 @@ export async function clientSettings(userId: string) {
       imap: { host, port: port(process.env.IMAPS_PORT, 993), security: "SSL/TLS" },
       pop: { host, port: port(process.env.POP3S_PORT, 995), security: "SSL/TLS" },
       smtp: { host, port: port(process.env.SUBMISSION_PORT, 587), security: "STARTTLS" },
+      sieve: { host, port: port(process.env.MANAGESIEVE_PORT, 4190), security: "STARTTLS" },
       /** CalDAV / CardDAV: one address for both (apps find calendars and contacts under it). */
       dav: { url: davUrl(), allowed: (await securityForOrg((await membershipOf(userId))?.orgId)).integrations.dav },
     },

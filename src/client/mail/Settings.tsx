@@ -268,7 +268,7 @@ function Signatures({ address, mailboxId }: { address: string; mailboxId: string
 // ---------------------------------------------------------------- filters
 type Cond = { field: string; op: string; value?: string | string[] };
 type Act = { type: string; [k: string]: unknown };
-type FilterRow = { id: string; name: string; direction: "incoming" | "outgoing"; match: "all" | "any" | "always" | "pattern"; pattern?: string | null; conditions: Cond[]; actions: Act[]; stopProcessing: boolean; enabled: boolean; matchCount: number };
+type FilterRow = { id: string; name: string; direction: "incoming" | "outgoing"; match: "all" | "any" | "always" | "pattern"; pattern?: string | null; conditions: Cond[]; actions: Act[]; stopProcessing: boolean; enabled: boolean; matchCount: number; sieveScriptId?: string | null };
 
 const FIELDS: [string, string][] = [["from", "From"], ["to", "To"], ["cc", "Cc"], ["to_cc", "To or Cc"], ["subject", "Subject"], ["content", "Content"], ["sender_domain", "Sender domain"], ["delivered_to", "Delivered to"], ["has_attachment", "Has attachment"], ["attachment_name", "Attachment name"], ["priority", "Priority"], ["received_at", "When it arrives"]];
 const TEXT_OPS: [string, string][] = [["contains", "contains"], ["not_contains", "does not contain"], ["begins_with", "begins with"], ["ends_with", "ends with"], ["is", "is"], ["is_not", "is not"], ["is_empty", "is empty"]];
@@ -350,7 +350,7 @@ function Filters({ mailboxId, folders, tags }: { mailboxId: string; folders: Fol
         {list.map((r, i) => (
           <tr key={r.id}>
             <td><input type="checkbox" checked={r.enabled} title="Enabled" aria-label={`Filter "${r.name}" turned on`} onChange={(e) => { const enabled = e.target.checked; void attempt(async () => { await api(`mailboxes/${mailboxId}/filters/${r.id}`, { method: "PUT", body: { ...r, enabled } }); await load(); }); }} /></td>
-            <td><strong>{r.name}</strong><div className="muted">{r.match === "always" ? "All messages" : `${r.conditions.length} condition(s), match ${r.match}`} · {r.actions.map((a) => a.type).join(", ")}{r.stopProcessing ? " · stop" : ""}</div></td>
+            <td><strong>{r.name}</strong>{r.sieveScriptId && <span className="tag-pill" style={{ marginLeft: 6 }} title="Made from the Sieve script your mail app manages; changing the script there replaces it">Sieve</span>}<div className="muted">{r.match === "always" ? "All messages" : `${r.conditions.length} condition(s), match ${r.match}`} · {r.actions.map((a) => a.type).join(", ")}{r.stopProcessing ? " · stop" : ""}</div></td>
             <td className="muted" style={{ whiteSpace: "nowrap" }}>{r.matchCount} {r.matchCount === 1 ? "match" : "matches"}
               {r.matchCount > 0 && <button className="btn btn-ghost" style={{ fontSize: 11.5, padding: "0 6px" }} title="Start counting again from zero" onClick={async () => { if (await askConfirm(`Reset the match count of "${r.name}" to 0?`)) await attempt(async () => { await api(`mailboxes/${mailboxId}/filters/${r.id}/reset-count`, { method: "POST" }); await load(); }); }}>Reset</button>}
             </td>
