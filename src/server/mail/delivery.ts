@@ -17,6 +17,8 @@ import { domainOf } from "./address";
 import { ingestRaw, resolveRecipient } from "./ingest";
 import { recordStat } from "../reports/stats";
 import { applyStsPolicy, stsPolicyFor } from "./mta-sts";
+import { daneFor, daneTlsOptions } from "./dane";
+import { recordTlsSession, resultType, systemReportTransport, sendTlsReports, type TlsPolicy } from "./tls-report";
 
 export interface SmtpSendResult {
   accepted: string[];
@@ -95,24 +97,40 @@ export class NodemailerTransport implements Transport {
       const usable = mx.filter((h) => h.exchange && h.exchange !== "." && !isLoopbackHost(h.exchange));
       if (!usable.length) { fail(rcpts, `550 5.4.4 No usable mail server for ${domain}`, true); continue; }
       // MTA-STS: an enforced policy limits the hosts and requires TLS with a valid certificate. Failing it is temporary.
-      const sts = applyStsPolicy(await stsPolicyFor(domain).catch((err: unknown) => { console.warn(`[mta-sts] ${domain}:`, err); return null; }), usable);
-      if (sts.problem) { fail(rcpts, `451 4.7.5 Not delivered to ${domain}: ${sts.problem}`, false); continue; }
+      const stsPolicy = await stsPolicyFor(domain).catch((err: unknown) => { console.warn(`[mta-sts] ${domain}:`, err); return null; });
+      const sts = applyStsPolicy(stsPolicy, usable);
+      const stsReport: TlsPolicy | null = stsPolicy?.mode === "enforce" ? { type: "sts", strings: ["version: STSv1", `mode: ${stsPolicy.mode}`, ...stsPolicy.mx.map((m) => `mx: ${m}`), `max_age: ${stsPolicy.maxAge}`] } : null;
+      if (sts.problem) {
+        if (stsReport) await recordTlsSession(domain, stsReport, usable[0]!.exchange, false, "validation-failure");
+        fail(rcpts, `451 4.7.5 Not delivered to ${domain}: ${sts.problem}`, false); continue;
+      }
       const hosts = sts.hosts;
       let last: { response: string; permanent: boolean } | null = null;
       let done = false;
       for (const host of hosts) {
+        // DANE (RFC 7672) takes precedence over MTA-STS for a host with DNSSEC-signed TLSA records.
+        const dane = await daneFor(domain, host.exchange).catch(() => null);
+        const report: TlsPolicy | null = dane ? { type: "tlsa", strings: dane.records.map((r) => `${r.usage} ${r.selector} ${r.matching} ${r.data.toString("hex")}`) } : stsReport;
         try {
-          const tls = sts.enforce
-            ? { requireTLS: true, opportunisticTLS: false, tls: { servername: host.exchange.replace(/\.$/, ""), rejectUnauthorized: true, minVersion: "TLSv1.2" as const } }
-            : { opportunisticTLS: true };
+          const tls = dane
+            ? dane.unusable ? { requireTLS: true, opportunisticTLS: false, tls: { rejectUnauthorized: false } } : await daneTlsOptions(domain, host.exchange, dane.records, e.SMTP_HOSTNAME)
+            : sts.enforce
+              ? { requireTLS: true, opportunisticTLS: false, tls: { servername: host.exchange.replace(/\.$/, ""), rejectUnauthorized: true, minVersion: "TLSv1.2" as const } }
+              : { opportunisticTLS: true };
           const t = nodemailer.createTransport({ host: host.exchange, port: 25, secure: false, ...tls, name: e.SMTP_HOSTNAME, dkim, ...timeouts() });
           const r = await this.sendVia(t, raw, { from: envelope.from, to: rcpts });
+          if (report) await recordTlsSession(domain, report, host.exchange, true);
           result.accepted.push(...r.accepted);
           result.rejected.push(...r.rejected);
           done = true;
           break;
         } catch (err) {
           last = errInfo(err);
+          const tlsProblem = Boolean((err as { resultType?: string }).resultType) || /TLS|certificate|CERT|DANE|STARTTLS/i.test(`${(err as Error).message} ${(err as { code?: string }).code ?? ""}`);
+          if (report && tlsProblem) {
+            await recordTlsSession(domain, report, host.exchange, false, resultType(err));
+            last = { response: `451 4.7.5 TLS to ${host.exchange} failed: ${(err as Error).message}`, permanent: false };
+          }
           if (last.permanent) {
             fail(rcpts, last.response, true);
             done = true;
@@ -439,4 +457,15 @@ export async function deliverAccountEmail(payload: { from: string; to: string; o
   const rej = result.rejected.find((r) => r.address.toLowerCase() === payload.to.toLowerCase());
   if (rej?.permanent) throw new PermanentJobError(rej.response);
   if (rej) throw new Error(rej.response); // temporary: retry
+}
+
+/** Job: yesterday's TLS reports to the domains we delivered to (mail/tls-report.ts). Direct mode only. */
+export async function tlsReportJob() {
+  if (env().OUTBOUND_MODE === "direct") {
+    await sendTlsReports(systemReportTransport(async (raw, envl) => {
+      const r = await transport.send(raw, envl, await dkimFor(envl.from));
+      if (r.rejected.length) throw new Error(r.rejected[0]!.response);
+    }));
+  }
+  return { requeueAt: new Date(Date.now() + 24 * 3600_000) };
 }

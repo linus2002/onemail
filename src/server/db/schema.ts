@@ -1234,6 +1234,21 @@ export const webhookDeliveries = pgTable("webhook_deliveries", {
   deliveredAt: ts("delivered_at"),
 }, (t) => [index("webhook_deliveries_hook_idx").on(t.webhookId, t.createdAt)]);
 
+/**
+ * Outbound TLS sessions per recipient domain and day, for the TLS reports we send (RFC 8460,
+ * mail/tls-report.ts). Only domains with a policy (MTA-STS enforce, or DANE) are counted.
+ */
+export const tlsRptSessions = pgTable("tls_rpt_sessions", {
+  day: text("day").notNull(),
+  domain: citext("domain").notNull(),
+  policyType: text("policy_type").$type<"sts" | "tlsa">().notNull(),
+  policyStrings: jsonb("policy_strings").$type<string[]>().notNull().default([]),
+  mxHosts: jsonb("mx_hosts").$type<string[]>().notNull().default([]),
+  success: integer("success").notNull().default(0),
+  failures: jsonb("failures").$type<{ resultType: string; mxHost: string; count: number }[]>().notNull().default([]),
+  reportedAt: ts("reported_at"),
+}, (t) => [primaryKey({ columns: [t.day, t.domain, t.policyType] })]);
+
 /** Blocklist (DNSBL) results for the sending IPs and the organizations' domains (mail/reputation.ts). */
 export const reputationChecks = pgTable("reputation_checks", {
   target: text("target").notNull(),

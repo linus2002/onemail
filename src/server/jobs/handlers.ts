@@ -29,7 +29,7 @@ import { runAutoArchive } from "../mail/auto-archive";
 import { queueNextOccurrence } from "../mail/send-repeat";
 import { mailToAppJob } from "../apps/mail-to-app";
 import { purgeAuditLogs } from "../admin/audit-log";
-import { ACCOUNT_EMAIL_QUEUE, BOUNCE_QUEUE, bounceJob, deliverAccountEmail, deliverGroupRelay, deliverLocal, deliverRedirect, deliverRemote, LOCAL_DELIVERY_QUEUE } from "../mail/delivery";
+import { tlsReportJob, ACCOUNT_EMAIL_QUEUE, BOUNCE_QUEUE, bounceJob, deliverAccountEmail, deliverGroupRelay, deliverLocal, deliverRedirect, deliverRemote, LOCAL_DELIVERY_QUEUE } from "../mail/delivery";
 import { REDIRECT_QUEUE } from "../mail/forwarding";
 import { REPLY_REMINDER_QUEUE, replyReminderJob } from "../mail/reply-reminders";
 import { resolveRecipient } from "../mail/ingest";
@@ -361,6 +361,8 @@ export async function ensurePeriodicJobs() {
   await enqueue(BACKUP_QUEUE, {}, { dedupeKey: BACKUP_QUEUE, runAt: new Date(Date.now() + 10 * 60_000) });
   // Daily blocklist checks of the sending IPs and domains (mail/reputation.ts).
   await enqueue("reputation.check", {}, { dedupeKey: "reputation.check", runAt: new Date(Date.now() + 5 * 60_000) });
+  // Daily TLS reports to domains we delivered to (mail/tls-report.ts).
+  await enqueue("tlsrpt.send", {}, { dedupeKey: "tlsrpt.send", runAt: new Date(Date.now() + 15 * 60_000) });
 }
 
 export const handlers: Record<string, JobHandler> = {
@@ -393,6 +395,7 @@ export const handlers: Record<string, JobHandler> = {
   [PUSH_QUEUE]: pushJob,
   [BACKUP_QUEUE]: backupJob,
   [MERGE_QUEUE]: mergeJob,
+  "tlsrpt.send": tlsReportJob,
   "reputation.check": async () => { await runReputationChecks(); return { requeueAt: new Date(Date.now() + 24 * 3600_000) }; },
   [RESTORE_QUEUE]: restoreJob,
   [WEBHOOK_QUEUE]: webhookJob,
