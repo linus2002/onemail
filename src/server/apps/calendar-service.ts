@@ -314,6 +314,34 @@ export async function rsvp(userId: string, mailboxId: string, messageId: string,
   return { status };
 }
 
+/**
+ * Answers an invitation from the event in the person's calendar (CalDAV: a phone changed their response),
+ * rather than from the invitation email: their response is saved and a REPLY goes to the organizer.
+ * Declining removes it from their calendar, as on the web.
+ */
+export async function respondFromEvent(userId: string, eventId: string, status: "accepted" | "tentative" | "declined") {
+  const db = getDb();
+  const e = await db.query.events.findFirst({ where: eq(schema.events.id, eventId) });
+  if (!e?.organizer) throw new AppError("invalid_input", "This event isn't an invitation");
+  const me = await primaryMailbox(userId);
+  if (!me) throw new AppError("invalid_input", "No mailbox to answer from");
+  const mine = await myAddresses(me.id);
+  if (mine.includes(e.organizer.toLowerCase())) throw new AppError("invalid_input", "You are the organizer of this event");
+  const myEmail = e.attendees.find((a) => mine.includes(a.email.toLowerCase()))?.email ?? me.address;
+  const attendees = e.attendees.some((a) => a.email === myEmail) ? e.attendees.map((a) => (a.email === myEmail ? { ...a, status } : a)) : [...e.attendees, { email: myEmail, status }];
+  if (status === "declined") await db.delete(schema.events).where(eq(schema.events.id, e.id));
+  else await db.update(schema.events).set({ attendees, updatedAt: new Date() }).where(eq(schema.events.id, e.id));
+  const reply = buildItip("REPLY", { ...toItip(e, { email: e.organizer }), attendees: [{ email: myEmail, name: me.displayName, partstat: STATUS_TO_PARTSTAT[status] }] });
+  const verb = { accepted: "Accepted", tentative: "Tentatively accepted", declined: "Declined" }[status];
+  const raw = await composeMime({
+    from: { name: me.displayName, address: myEmail }, to: e.organizer, subject: `${verb}: ${e.title}`,
+    text: `${me.displayName} has ${verb.toLowerCase()} this invitation.`, icalEvent: { method: "REPLY", filename: "reply.ics", content: reply },
+    headers: { "Auto-Submitted": "auto-replied" },
+  });
+  await sendSystemMessage(me.id, raw, myEmail, [e.organizer], { subject: `${verb}: ${e.title}`, snippet: "Invitation reply" });
+  return { status };
+}
+
 /** Guest: suggest another time for an invitation (iTIP COUNTER to the organizer). */
 export async function proposeTime(userId: string, mailboxId: string, messageId: string, input: { startsAt: Date; endsAt: Date; comment?: string }) {
   if (input.endsAt <= input.startsAt) throw new AppError("invalid_input", "The end must be after the start");

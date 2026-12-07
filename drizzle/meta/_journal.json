@@ -519,6 +519,13 @@
       "when": 1796612805903,
       "tag": "0073_backups",
       "breakpoints": true
+    },
+    {
+      "idx": 74,
+      "version": "7",
+      "when": 1796613063793,
+      "tag": "0074_calendar_dav_slug",
+      "breakpoints": true
     }
   ]
 }

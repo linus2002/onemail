@@ -1339,8 +1339,10 @@ export const calendars = pgTable("calendars", {
   color: text("color").notNull().default("#2563eb"),
   isDefault: boolean("is_default").notNull().default(false),
   visible: boolean("visible").notNull().default(true),
+  /** CalDAV: the URL name a device chose when it created this calendar (null: its id is used). */
+  davSlug: text("dav_slug"),
   createdAt: createdAt(),
-}, (t) => [index("calendars_user_idx").on(t.userId)]);
+}, (t) => [index("calendars_user_idx").on(t.userId), uniqueIndex("calendars_dav_slug_idx").on(t.userId, t.davSlug)]);
 
 /** A calendar shared with someone in the same organization. */
 export const calendarShares = pgTable("calendar_shares", {

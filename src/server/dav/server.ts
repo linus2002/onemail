@@ -23,7 +23,7 @@ import { getDb, schema } from "../db";
 import type { Attendee } from "../db/schema";
 import { authenticateClient, ClientAuthError, type ClientUser } from "../access/auth";
 import { calendarAccess, sharedWithMe, type CalendarLevel } from "../apps/calendar-sharing";
-import { deleteEvent, primaryMailbox, scheduleReminder } from "../apps/calendar-service";
+import { deleteEvent, primaryMailbox, respondFromEvent, scheduleReminder } from "../apps/calendar-service";
 import { ensureDefaultCalendar } from "../apps/routes";
 import { enqueue } from "../platform/jobs";
 import { regionFor } from "../settings/preferences";
@@ -45,7 +45,7 @@ class DavError extends Error {
 }
 const XML = { "Content-Type": "application/xml; charset=utf-8" };
 const DAV_HEADER = "1, 3, access-control, calendar-access, addressbook, calendar-auto-schedule";
-const ALLOW = "OPTIONS, GET, HEAD, PUT, DELETE, PROPFIND, PROPPATCH, REPORT";
+const ALLOW = "OPTIONS, GET, HEAD, PUT, DELETE, PROPFIND, PROPPATCH, REPORT, MKCALENDAR";
 
 // ---------------------------------------------------------------- authentication
 
@@ -101,10 +101,10 @@ function route(path: string, userId: string): Target {
   if (top === "principals" && owner && !a) return { kind: "principal" };
   if (top === "calendars" && owner) {
     if (!a) return { kind: "calendarHome" };
-    if (!UUID.test(a)) throw new DavError(404, "Not found");
-    if (!b) return { kind: "calendar", calendarId: a.toLowerCase() };
+    if (!validName(a)) throw new DavError(404, "Not found");
+    if (!b) return { kind: "calendar", calendarId: UUID.test(a) ? a.toLowerCase() : a };
     if (!validName(b)) throw new DavError(404, "Not found");
-    return { kind: "event", calendarId: a.toLowerCase(), name: b };
+    return { kind: "event", calendarId: UUID.test(a) ? a.toLowerCase() : a, name: b };
   }
   if (top === "addressbooks" && owner) {
     if (!a) return { kind: "bookHome" };
@@ -170,8 +170,18 @@ async function calendarsOf(userId: string): Promise<Cal[]> {
   return [...own.map((calendar) => ({ calendar, level: "owner" as const })), ...shared.map((s) => ({ calendar: s.calendar, level: s.permission as CalendarLevel, ownerName: s.ownerName }))];
 }
 
-async function calendarOf(userId: string, calendarId: string): Promise<Cal> {
+/** A calendar's URL segment: the name a device gave it, else its id. */
+const segOf = (c: { id: string; davSlug: string | null }) => c.davSlug ?? c.id;
+
+/** The calendar at a URL segment (an id, or the name a device chose for a calendar it created). */
+async function calendarOf(userId: string, seg: string): Promise<Cal> {
   try {
+    let calendarId = seg;
+    if (!UUID.test(seg)) {
+      const own = await getDb().query.calendars.findFirst({ where: and(eq(schema.calendars.userId, userId), eq(schema.calendars.davSlug, seg)) });
+      if (!own) throw new DavError(404, "Not found");
+      calendarId = own.id;
+    }
     const a = await calendarAccess(userId, calendarId);
     if (a.level === "free_busy") throw new DavError(404, "Not found");
     return a;
@@ -328,7 +338,7 @@ async function calendarResources(user: ClientUser, c: Cal, names?: string[]): Pr
   const rows = await getDb().select().from(schema.events).where(and(eq(schema.events.calendarId, c.calendar.id)));
   const wanted = names ? new Set(names) : null;
   return rows.filter((e) => !wanted || wanted.has(eventName(e))).map((e) => ({
-    href: href.event(user.userId, c.calendar.id, eventName(e)), etag: etagOf(e), type: ICS_TYPE, text: () => eventText(e, c.calendar),
+    href: href.event(user.userId, segOf(c.calendar), eventName(e)), etag: etagOf(e), type: ICS_TYPE, text: () => eventText(e, c.calendar),
     start: e.startsAt, end: e.endsAt, recurring: Boolean(e.rrule),
   }));
 }
@@ -372,12 +382,12 @@ async function propfind(user: ClientUser, t: Target, req: DavRequest): Promise<D
       break;
     case "calendarHome": {
       add(href.calendarHome(user.userId), homeProps(user, "calendarHome"));
-      if (deep) for (const c of await calendarsOf(user.userId)) add(href.calendar(user.userId, c.calendar.id), await calendarProps(user, c));
+      if (deep) for (const c of await calendarsOf(user.userId)) add(href.calendar(user.userId, segOf(c.calendar)), await calendarProps(user, c));
       break;
     }
     case "calendar": {
       const c = await calendarOf(user.userId, t.calendarId);
-      add(href.calendar(user.userId, c.calendar.id), await calendarProps(user, c));
+      add(href.calendar(user.userId, segOf(c.calendar)), await calendarProps(user, c));
       if (deep) for (const r of await calendarResources(user, c)) out.push(await resourceResponse(r, pr, P.calendarData));
       break;
     }
@@ -441,7 +451,7 @@ async function report(user: ClientUser, t: Target, req: DavRequest): Promise<Dav
   if (t.kind !== "calendar" && t.kind !== "book") throw new DavError(403, "Unsupported report on this resource", davError(NS.d, "supported-report"));
   const dataProp = isCal ? P.calendarData : P.addressData;
   const cal = isCal ? await calendarOf(user.userId, t.calendarId) : null;
-  const collectionHref = cal ? href.calendar(user.userId, cal.calendar.id) : href.book(user.userId, (t as { book: string }).book);
+  const collectionHref = cal ? href.calendar(user.userId, segOf(cal.calendar)) : href.book(user.userId, (t as { book: string }).book);
   const resources = (names?: string[]) => (cal ? calendarResources(user, cal, names) : bookResources(user, (t as { book: "personal" | "directory" }).book, names));
 
   if (kind === pn(NS.c, "calendar-multiget") || kind === pn(NS.card, "addressbook-multiget")) {
@@ -450,7 +460,7 @@ async function report(user: ClientUser, t: Target, req: DavRequest): Promise<Dav
     const out: MultiResponse[] = [];
     for (const r of found) out.push(await resourceResponse(r, pr, dataProp));
     const have = new Set(found.map((r) => r.href));
-    for (const n of names) { const h = cal ? href.event(user.userId, cal.calendar.id, n) : href.card(user.userId, (t as { book: string }).book, n); if (!have.has(h)) out.push({ href: h, status: 404 }); }
+    for (const n of names) { const h = cal ? href.event(user.userId, segOf(cal.calendar), n) : href.card(user.userId, (t as { book: string }).book, n); if (!have.has(h)) out.push({ href: h, status: 404 }); }
     return { status: 207, headers: XML, body: multistatus(out) };
   }
   if (kind === pn(NS.c, "calendar-query") || kind === pn(NS.card, "addressbook-query")) {
@@ -477,7 +487,7 @@ async function syncCollection(user: ClientUser, t: Target, root: Element, pr: Pr
     if (!given) for (const r of list) out.push(await resourceResponse(r, pr, dataProp));
     return { status: 207, headers: XML, body: multistatus(out, `<d:sync-token>${xmlEscape(token)}</d:sync-token>`) };
   }
-  const collection = t.kind === "calendar" ? `cal:${t.calendarId}` : bookCollection(user.userId);
+  const collection = t.kind === "calendar" ? `cal:${(await calendarOf(user.userId, t.calendarId)).calendar.id}` : bookCollection(user.userId);
   const current = await collectionSeq(collection);
   if (!given) {
     for (const r of await resources()) out.push(await resourceResponse(r, pr, dataProp));
@@ -556,6 +566,13 @@ async function putEvent(user: ClientUser, t: Extract<Target, { kind: "event" }>,
     // An invitation from someone else: the organizer owns the details; the device may change the reminder and how it shows.
     [row] = await db.update(schema.events).set({ reminderMinutes: ev.reminderMinutes, showAs: ev.showAs, davName: t.name, davRaw: null, davRawVersion: null, updatedAt: new Date() })
       .where(eq(schema.events.id, existing.id)).returning() as [EventRow];
+    // The person answered on the device (their PARTSTAT changed): reply to the organizer, as the web would.
+    const was = existing.attendees.find((a) => mine.has(a.email.toLowerCase()))?.status ?? "needs_action";
+    const now = ev.attendees.find((a) => mine.has(a.email.toLowerCase()))?.status;
+    if (cal.level === "owner" && now && now !== was && now !== "needs_action") {
+      await respondFromEvent(user.userId, existing.id, now).catch((e: unknown) => console.warn("[dav] couldn't send the invitation reply", e));
+      return { status: 204 }; // our version (with the response) differs from the device's text: no ETag, so it fetches it
+    }
   } else {
     if (!canInvite && existing.attendees.length) throw new DavError(403, "Only the calendar's owner can change events with guests", davError(NS.d, "need-privileges"));
     const prev = new Map(existing.attendees.map((a) => [a.email.toLowerCase(), a]));
@@ -660,6 +677,25 @@ async function proppatch(user: ClientUser, t: Target, req: DavRequest): Promise<
   return { status: 207, headers: XML, body: multistatus([{ href: selfHref, found: [], missing: [], forbidden: names }]) };
 }
 
+/** MKCALENDAR (RFC 4791 §5.3.1): a device creates a calendar at a URL of its choosing. */
+async function mkcalendar(user: ClientUser, t: Target, req: DavRequest): Promise<DavResponse> {
+  if (t.kind !== "calendar") throw new DavError(403, "Calendars can only be created in your calendar home", davError(NS.d, "need-privileges"));
+  if (UUID.test(t.calendarId) || await getDb().query.calendars.findFirst({ where: and(eq(schema.calendars.userId, user.userId), eq(schema.calendars.davSlug, t.calendarId)) })) {
+    throw new DavError(405, "Something already exists at this address", davError(NS.d, "resource-must-be-null"));
+  }
+  const root = parseBody(req);
+  const props = root ? descendants(root, NS.d, "prop").flatMap((p) => elements(p)) : [];
+  const find = (name: PropName) => (props.find((p) => nameOf(p) === name)?.textContent ?? "").trim();
+  const color = find(P.color);
+  const comps = props.find((p) => nameOf(p) === P.components);
+  if (comps && !descendants(comps, NS.c, "comp").some((c) => c.getAttribute("name")?.toUpperCase() === "VEVENT")) {
+    throw new DavError(403, "Relaymail calendars hold events only", davError(NS.c, "supported-calendar-component"));
+  }
+  await getDb().insert(schema.calendars).values({ userId: user.userId, name: (find(P.displayname) || "New calendar").slice(0, 100),
+    color: /^#[0-9a-f]{6}/i.test(color) ? color.slice(0, 7).toLowerCase() : "#2563eb", davSlug: t.calendarId });
+  return { status: 201, headers: { "Cache-Control": "no-store" } };
+}
+
 // ---------------------------------------------------------------- dispatch
 
 export async function handleDav(req: DavRequest): Promise<DavResponse> {
@@ -686,8 +722,8 @@ export async function handleDav(req: DavRequest): Promise<DavResponse> {
         break;
       case "DELETE": res = await remove(user, t, req); break;
       case "PROPPATCH": res = await proppatch(user, t, req); break;
-      case "MKCALENDAR": case "MKCOL":
-        throw new DavError(403, "Create calendars in Relaymail on the web; they appear here automatically", davError(NS.d, "need-privileges"));
+      case "MKCALENDAR": res = await mkcalendar(user, t, req); break;
+      case "MKCOL": throw new DavError(403, "Create address books in Relaymail on the web", davError(NS.d, "need-privileges"));
       default: throw new DavError(405, "Method not allowed");
     }
     return { ...res, headers: { ...base, ...res.headers } };

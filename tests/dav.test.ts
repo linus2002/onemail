@@ -1,7 +1,7 @@
 import "./helpers";
 import { beforeAll, describe, expect, it } from "vitest";
 import { and, eq } from "drizzle-orm";
-import { resetDb } from "./helpers";
+import { drainJobs, resetDb } from "./helpers";
 import { register } from "@/server/auth/service";
 import { acceptInvitation, adminContext, createInvitation } from "@/server/admin/admin";
 import { ensureDefaultCalendar } from "@/server/apps/routes";
@@ -11,6 +11,7 @@ import { createAppPassword } from "@/server/access/auth";
 import { clearDavAuthCache, handleDav, pruneDavChanges, type DavResponse } from "@/server/dav/server";
 import { readCalendarObject, vtimezone, writeCalendarObject } from "@/server/dav/ical";
 import { getDb, schema } from "@/server/db";
+import { listAccessibleMailboxes } from "@/server/auth/authz";
 
 const PW = "a-very-strong-password";
 let ann: string, ben: string, annCal: string, benCal: string;
@@ -156,6 +157,38 @@ describe("events from devices", () => {
     await shareCalendar(ann, annCal, { email: "ben@dav.test", permission: "free_busy" });
     expect((await propfind(`/dav/calendars/${ben}/`, "<d:displayname/>", "1", benAuth)).body).not.toContain(annCal);
     expect((await dav("GET", `/dav/calendars/${ben}/${annCal}/one.ics`, { auth: benAuth })).status).toBe(404);
+  });
+});
+
+describe("calendars and invitations from devices", () => {
+  it("creates a calendar at the address the device chose, and stores events in it", async () => {
+    const mk = await dav("MKCALENDAR", `/dav/calendars/${ann}/work-cal/`, { body: `<?xml version="1.0"?><c:mkcalendar xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav" xmlns:a="http://apple.com/ns/ical/"><d:set><d:prop>
+      <d:displayname>Work</d:displayname><a:calendar-color>#FF2968FF</a:calendar-color><c:supported-calendar-component-set><c:comp name="VEVENT"/></c:supported-calendar-component-set></d:prop></d:set></c:mkcalendar>` });
+    expect(mk.status).toBe(201);
+    expect(await getDb().query.calendars.findFirst({ where: and(eq(schema.calendars.userId, ann), eq(schema.calendars.davSlug, "work-cal")) })).toMatchObject({ name: "Work", color: "#ff2968" });
+    expect((await dav("MKCALENDAR", `/dav/calendars/${ann}/work-cal/`)).status).toBe(405);
+    expect((await propfind(`/dav/calendars/${ann}/`, "<d:displayname/>", "1")).body).toContain(`/dav/calendars/${ann}/work-cal/`);
+    expect((await dav("PUT", `/dav/calendars/${ann}/work-cal/w1.ics`, { body: deviceEvent("w1@device", "Sprint review") })).status).toBe(201);
+    expect((await dav("GET", `/dav/calendars/${ann}/work-cal/w1.ics`)).body).toContain("SUMMARY:Sprint review");
+    expect((await syncReport(`/dav/calendars/${ann}/work-cal/`, "")).body).toContain("w1.ics");
+    // Someone else's name isn't reachable.
+    expect((await dav("GET", `/dav/calendars/${ben}/work-cal/w1.ics`, { auth: benAuth })).status).toBe(404);
+  });
+
+  it("answering an invitation on the device sends the reply to the organizer", async () => {
+    const [ev] = await getDb().insert(schema.events).values({ calendarId: annCal, uid: "plan@dav.test", title: "Planning review", organizer: "ben@dav.test", sequence: 1,
+      startsAt: new Date("2027-09-01T09:00:00Z"), endsAt: new Date("2027-09-01T10:00:00Z"),
+      attendees: [{ email: "ann@dav.test", status: "needs_action" }, { email: "cat@elsewhere.test", status: "accepted" }] }).returning();
+    const path = `/dav/calendars/${ann}/${annCal}/${ev!.id}.ics`;
+    const text = (await dav("GET", path)).body!.replace(/\r\n /g, "").replace("PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:ann@dav.test", "PARTSTAT=ACCEPTED;RSVP=TRUE:mailto:ann@dav.test");
+    expect(text).toContain("PARTSTAT=ACCEPTED;RSVP=TRUE:mailto:ann@dav.test");
+    const put = await dav("PUT", path, { body: text });
+    expect(put.status).toBe(204);
+    expect(put.headers?.ETag).toBeUndefined();
+    expect((await getDb().query.events.findFirst({ where: eq(schema.events.id, ev!.id) }))!.attendees.find((a) => a.email === "ann@dav.test")!.status).toBe("accepted");
+    await drainJobs();
+    const benMb = (await listAccessibleMailboxes(ben))[0]!.id;
+    expect(await getDb().query.messages.findFirst({ where: and(eq(schema.messages.mailboxId, benMb), eq(schema.messages.subject, "Accepted: Planning review")) })).toBeTruthy();
   });
 });
 
