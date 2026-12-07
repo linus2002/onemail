@@ -1,4 +1,5 @@
 "use client";
+import { t } from "../i18n";
 import { useCallback, useEffect, useState } from "react";
 import { Check, Copy, KeyRound, Trash2 } from "lucide-react";
 import { api, ApiError } from "../api";
@@ -36,7 +37,7 @@ export function MailApps() {
 
   return (
     <>
-      <h2>Mail apps (IMAP, POP)</h2>
+      <h2>{t("Mail apps (IMAP, POP)")}</h2>
       <div className="muted">Use Relaymail in Outlook, Apple Mail, Thunderbird or your phone&apos;s mail app. IMAP keeps everything in sync with the web; POP only downloads your Inbox.</div>
 
       <div className="admin-card">

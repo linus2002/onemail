@@ -1,5 +1,6 @@
 "use client";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { t as tr } from "../i18n";
 import {
   AlignCenter, AlignLeft, AlignRight, Baseline, Bold, CalendarClock, FileText, Highlighter, Paintbrush, PilcrowLeft, PilcrowRight, Subscript, Superscript, Image as ImageIcon, IndentDecrease, IndentIncrease, Italic, Link2,
   List, ListOrdered, Minus, Paperclip, Quote, Redo2, RemoveFormatting, Strikethrough, Table, Underline, Undo2, X,
@@ -522,7 +523,7 @@ Download link, available until ${until}.
     }
     dirty.current = false;
     onClose();
-    toast({ text: "Draft discarded" });
+    toast({ text: tr("Draft discarded") });
   }
 
   return (
@@ -535,16 +536,16 @@ Download link, available until ${until}.
     >
       <div className="fields">
         <div className="field">
-          <label>From</label>
+          <label>{tr("From")}</label>
           <select value={from} onChange={(e) => changeFrom(e.target.value)} style={{ border: 0, background: "transparent", padding: "7px 0" }}>
             {fromAddresses.map((a) => <option key={a}>{a}</option>)}
           </select>
           <span />
         </div>
-        <RecipientField label="To" value={to} onChange={setTo} autoFocus={!init.to} />
-        {showCc ? (<><RecipientField label="Cc" value={cc} onChange={setCc} /><RecipientField label="Bcc" value={bcc} onChange={setBcc} /></>)
-          : <div style={{ padding: "2px 12px" }}><button className="btn btn-ghost" onClick={() => setShowCc(true)}>Cc / Bcc</button></div>}
-        <div className="field"><label>Subject</label><input value={subject} onChange={(e) => setSubject(e.target.value)} aria-label="Subject" maxLength={998} /><span /></div>
+        <RecipientField label={tr("To")} value={to} onChange={setTo} autoFocus={!init.to} />
+        {showCc ? (<><RecipientField label={tr("Cc")} value={cc} onChange={setCc} /><RecipientField label={tr("Bcc")} value={bcc} onChange={setBcc} /></>)
+          : <div style={{ padding: "2px 12px" }}><button className="btn btn-ghost" onClick={() => setShowCc(true)}>{tr("Cc / Bcc")}</button></div>}
+        <div className="field"><label>{tr("Subject")}</label><input value={subject} onChange={(e) => setSubject(e.target.value)} aria-label={tr("Subject")} maxLength={998} /><span /></div>
       </div>
       {!plain && (
         <div className="fmtbar" role="toolbar" aria-label="Formatting">
@@ -634,18 +635,18 @@ Download link, available until ${until}.
         </div>
       )}
       <div className="foot">
-        <button className="btn btn-primary" disabled={busy} onClick={() => void send()} title="Send (Ctrl+Enter)">Send</button>
-        <button className="btn" onClick={() => setScheduleOpen((v) => !v)}><CalendarClock {...I} />Send later</button>
+        <button className="btn btn-primary" disabled={busy} onClick={() => void send()} title={tr("Send (Ctrl+Enter)")}>{tr("Send")}</button>
+        <button className="btn" onClick={() => setScheduleOpen((v) => !v)}><CalendarClock {...I} />{tr("Send later")}</button>
         {scheduleOpen && (
           <span className="row">
             <input type="datetime-local" className="input" style={{ width: "auto" }} value={scheduleAt} min={toInput(new Date(Date.now() + 60_000))} onChange={(e) => setScheduleAt(e.target.value)} />
-            <button className="btn" disabled={!scheduleAt || busy} onClick={() => void send(scheduleAt)}>Schedule</button>
+            <button className="btn" disabled={!scheduleAt || busy} onClick={() => void send(scheduleAt)}>{tr("Schedule")}</button>
             {sendLaterPresets().map(([label, at]) => (
               <button key={label} className="btn btn-ghost" disabled={busy} title={fmtDate(at)} onClick={() => void send(toInput(at))}>{label}</button>
             ))}
             <span className="muted" style={{ fontSize: 11 }}>{zone()}</span>
             <select className="input" style={{ width: "auto" }} aria-label="Repeat" value={repeat.freq} onChange={(e) => setRepeat({ ...repeat, freq: e.target.value as typeof repeat.freq })}>
-              <option value="">Doesn&apos;t repeat</option><option value="daily">Every day</option><option value="weekdays">Every weekday</option><option value="weekly">Every week</option><option value="monthly">Every month</option>
+              <option value="">{tr("Doesn't repeat")}</option><option value="daily">{tr("Every day")}</option><option value="weekdays">{tr("Every weekday")}</option><option value="weekly">{tr("Every week")}</option><option value="monthly">{tr("Every month")}</option>
             </select>
             {repeat.freq && (
               <>
@@ -658,7 +659,7 @@ Download link, available until ${until}.
             )}
           </span>
         )}
-        <button className="btn" onClick={() => fileInput.current?.click()} title="Attach files (or drag & drop)"><Paperclip {...I} />Attach</button>
+        <button className="btn" onClick={() => fileInput.current?.click()} title={tr("Attach files (or drag & drop)")}><Paperclip {...I} />{tr("Attach")}</button>
         <button className="btn btn-ghost" title="Attach your contact card (.vcf) for the address you're sending from" onClick={async () => {
           try {
             const r = await api<{ id: string; filename: string; sizeBytes: number }>(`mailboxes/${mailboxId}/attachments/vcard`, { body: { from } });
@@ -667,7 +668,7 @@ Download link, available until ${until}.
           } catch (e) { toast({ text: e instanceof ApiError ? e.message : "Couldn't attach the vCard", kind: "error" }); }
         }}>vCard</button>
         <span style={{ position: "relative" }}>
-          <button className="btn" onMouseDown={(e) => e.preventDefault()} onClick={() => void openTemplates()} aria-expanded={Boolean(templates)} title="Insert a template at the cursor"><FileText {...I} />Template</button>
+          <button className="btn" onMouseDown={(e) => e.preventDefault()} onClick={() => void openTemplates()} aria-expanded={Boolean(templates)} title={tr("Insert a template at the cursor")}><FileText {...I} />{tr("Template")}</button>
           {templates && (
             <div className="menu" role="menu" style={{ position: "absolute", bottom: "100%", left: 0, zIndex: 20, minWidth: 260, maxHeight: 320, overflowY: "auto" }}>
               {templates.length === 0
@@ -685,27 +686,27 @@ Download link, available until ${until}.
           )}
         </span>
         <select className="btn" value={priority} onChange={(e) => setPriority(e.target.value as typeof priority)} title="Priority">
-          <option value="high">High priority</option><option value="normal">Normal priority</option><option value="low">Low priority</option>
+          <option value="high">{tr("High priority")}</option><option value="normal">{tr("Normal priority")}</option><option value="low">{tr("Low priority")}</option>
         </select>
         <select className="btn" value={remindDays} onChange={(e) => setRemindDays(Number(e.target.value))} title="Get a reminder if nobody replies">
-          <option value={0}>No reply reminder</option><option value={1}>Remind if no reply in 1 day</option><option value={3}>Remind if no reply in 3 days</option><option value={7}>Remind if no reply in a week</option><option value={14}>Remind if no reply in 2 weeks</option>
+          <option value={0}>{tr("No reply reminder")}</option><option value={1}>{tr("Remind if no reply in 1 day")}</option><option value={3}>{tr("Remind if no reply in 3 days")}</option><option value={7}>{tr("Remind if no reply in a week")}</option><option value={14}>{tr("Remind if no reply in 2 weeks")}</option>
         </select>
-        <label className="row muted"><input type="checkbox" checked={receipt} onChange={(e) => setReceipt(e.target.checked)} /> Ask receipt</label>
+        <label className="row muted"><input type="checkbox" checked={receipt} onChange={(e) => setReceipt(e.target.checked)} /> {tr("Ask receipt")}</label>
         {canSmime && <>
-          <label className="row muted" title="Add your digital signature (S/MIME)"><input type="checkbox" checked={smime.sign} onChange={(e) => setSmime({ ...smime, sign: e.target.checked })} /> Sign</label>
-          <label className="row muted" title="Only the recipients can read it (S/MIME)"><input type="checkbox" checked={smime.encrypt} onChange={(e) => setSmime({ sign: e.target.checked || smime.sign, encrypt: e.target.checked })} /> Encrypt</label>
+          <label className="row muted" title="Add your digital signature (S/MIME)"><input type="checkbox" checked={smime.sign} onChange={(e) => setSmime({ ...smime, sign: e.target.checked })} /> {tr("Sign")}</label>
+          <label className="row muted" title="Only the recipients can read it (S/MIME)"><input type="checkbox" checked={smime.encrypt} onChange={(e) => setSmime({ sign: e.target.checked || smime.sign, encrypt: e.target.checked })} /> {tr("Encrypt")}</label>
           {smime.encrypt && smimeMissing.length > 0 && <span className="error" style={{ fontSize: 11.5 }} role="status">No certificate for {smimeMissing.join(", ")}: they need to send you a signed message first.</span>}
         </>}
-        <button className="btn" onClick={() => void togglePlain()}>{plain ? "Rich text" : "Plain text"}</button>
-        <button className="btn" onClick={() => void saveDraft(true)} title="Save draft (Ctrl+S)">Save</button>
-        <button className="btn" title="Send this message to everyone in a spreadsheet, personalized" onClick={() => setMergeOpen(true)}>Mail merge…</button>
+        <button className="btn" onClick={() => void togglePlain()}>{tr(plain ? "Rich text" : "Plain text")}</button>
+        <button className="btn" onClick={() => void saveDraft(true)} title={tr("Save draft (Ctrl+S)")}>{tr("Save")}</button>
+        <button className="btn" title="Send this message to everyone in a spreadsheet, personalized" onClick={() => setMergeOpen(true)}>{tr("Mail merge…")}</button>
         {mergeOpen && <MailMergeDialog mailboxId={mailboxId} from={from} subject={subject} html={body()} attachmentIds={uploads.filter((u) => u.id && !u.linkId).map((u) => u.id!)}
           onClose={() => setMergeOpen(false)} onStarted={() => { setMergeOpen(false); void closeAfterMerge(); }} />}
-        <button className="btn" onClick={() => void api(`mailboxes/${mailboxId}/drafts`, { body: { ...payload(), draftId: undefined, saveAsTemplate: true } }).then(() => toast({ text: "Saved to Templates" }), (e: Error) => toast({ text: `Couldn't save the template: ${e.message}`, kind: "error" }))}>Save as template</button>
+        <button className="btn" onClick={() => void api(`mailboxes/${mailboxId}/drafts`, { body: { ...payload(), draftId: undefined, saveAsTemplate: true } }).then(() => toast({ text: tr("Saved to Templates") }), (e: Error) => toast({ text: `Couldn't save the template: ${e.message}`, kind: "error" }))}>{tr("Save as template")}</button>
         <span className="muted" style={{ marginLeft: "auto" }}>{status}</span>
-        {canPopOut && <button className="btn btn-ghost" onClick={() => void popOut()} title="Continue in a separate window">Pop out</button>}
-        <button className="btn btn-ghost" onClick={() => void close()} title="Close (saves draft)">Close</button>
-        <button className="btn btn-ghost btn-danger" onClick={() => void discard()}>Discard</button>
+        {canPopOut && <button className="btn btn-ghost" onClick={() => void popOut()} title={tr("Continue in a separate window")}>{tr("Pop out")}</button>}
+        <button className="btn btn-ghost" onClick={() => void close()} title={tr("Close (saves draft)")}>{tr("Close")}</button>
+        <button className="btn btn-ghost btn-danger" onClick={() => void discard()}>{tr("Discard")}</button>
       </div>
       <input ref={fileInput} type="file" multiple hidden onChange={(e) => { for (const f of e.target.files ?? []) void uploadFile(f); e.target.value = ""; }} />
       <input ref={imageInput} type="file" accept="image/png,image/jpeg,image/gif,image/webp" hidden onChange={(e) => { const f = e.target.files?.[0]; if (f) void insertImage(f); e.target.value = ""; }} />

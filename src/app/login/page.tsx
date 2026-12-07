@@ -4,6 +4,7 @@ import { browserSupportsWebAuthn, startAuthentication, WebAuthnError } from "@si
 import { Fingerprint, KeyRound } from "lucide-react";
 import { api, ApiError } from "@/client/api";
 import { Logo } from "@/client/Logo";
+import { useT } from "@/client/i18n";
 
 /** Same-site paths only. */
 const safeReturnTo = (p: string | null) => (p && /^\/(?![/\\])/.test(p) && !p.startsWith("/api/") ? p : "/mail");
@@ -12,6 +13,7 @@ type Methods = { totp: boolean; passkey: boolean; recoveryCode: boolean };
 type Step = "password" | "mfa" | "sso";
 
 export default function LoginPage() {
+  const t = useT();
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [code, setCode] = useState("");
@@ -35,8 +37,8 @@ export default function LoginPage() {
   /** A cancelled or expired sign-in can't continue: start again from the password. */
   const handle = (err: unknown) => {
     if (err instanceof ApiError && err.status === 401 && /sign in again/i.test(err.message)) { restart(err.message); return; }
-    if (err instanceof WebAuthnError || (err instanceof Error && err.name === "NotAllowedError")) { setError("Cancelled, or that passkey isn't available here. Try again or use another way."); return; }
-    setError(err instanceof ApiError ? err.message : "Sign-in failed");
+    if (err instanceof WebAuthnError || (err instanceof Error && err.name === "NotAllowedError")) { setError(t("Cancelled, or that passkey isn't available here. Try again or use another way.")); return; }
+    setError(err instanceof ApiError ? err.message : t("Sign-in failed"));
   };
 
   // Coming back from the identity provider: a two-factor step, or an error to show.
@@ -113,61 +115,61 @@ export default function LoginPage() {
     <main className="auth-wrap">
       <form className="auth-card" onSubmit={submit}>
         <div className="brand"><Logo size={24} />Relaymail</div>
-        <h1>{step === "sso" ? "Sign in with single sign-on" : step === "mfa" ? "Confirm it's you" : back ? "Add another account" : "Sign in to Relaymail"}</h1>
+        <h1>{t(step === "sso" ? "Sign in with single sign-on" : step === "mfa" ? "Confirm it's you" : back ? "Add another account" : "Sign in to Relaymail")}</h1>
         {step === "password" && (
           <>
-            <label>Email address<input className="input" type="email" autoComplete="username" required value={email} onChange={(e) => setEmail(e.target.value)} autoFocus /></label>
-            <label>Password<input className="input" type="password" autoComplete="current-password" required value={password} onChange={(e) => setPassword(e.target.value)} /></label>
-            <a href="/forgot-password" style={{ justifySelf: "end", fontSize: 12, marginTop: -8 }}>Forgot password?</a>
+            <label>{t("Email address")}<input className="input" type="email" autoComplete="username" required value={email} onChange={(e) => setEmail(e.target.value)} autoFocus /></label>
+            <label>{t("Password")}<input className="input" type="password" autoComplete="current-password" required value={password} onChange={(e) => setPassword(e.target.value)} /></label>
+            <a href="/forgot-password" style={{ justifySelf: "end", fontSize: 12, marginTop: -8 }}>{t("Forgot password?")}</a>
           </>
         )}
         {step === "sso" && (
-          <label>Work email address
+          <label>{t("Work email address")}
             <input className="input" type="email" autoComplete="username" required value={email} onChange={(e) => setEmail(e.target.value)} autoFocus />
-            <span className="muted" style={{ fontSize: 12 }}>You&apos;ll continue to your organization&apos;s sign-in page.</span>
+            <span className="muted" style={{ fontSize: 12 }}>{t("You'll continue to your organization's sign-in page.")}</span>
           </label>
         )}
         {step === "mfa" && passkeys && !useRecovery && (
           <button type="button" className={`btn${methods?.totp ? "" : " btn-primary"}`} disabled={busy} onClick={() => void withPasskey()} autoFocus={!methods?.totp}>
-            <Fingerprint size={16} strokeWidth={1.6} />Use your passkey or security key
+            <Fingerprint size={16} strokeWidth={1.6} />{t("Use your passkey or security key")}
           </button>
         )}
         {step === "mfa" && methods?.passkey && !passkeys && !methods.totp && !useRecovery && (
-          <div className="muted">This browser can&apos;t use passkeys. Sign in on a device that can, or use a recovery code.</div>
+          <div className="muted">{t("This browser can't use passkeys. Sign in on a device that can, or use a recovery code.")}</div>
         )}
         {showCode && (useRecovery ? (
-          <label>Recovery code
+          <label>{t("Recovery code")}
             <input className="input" autoComplete="off" autoCapitalize="none" spellCheck={false} placeholder="xxxxx-xxxxx" required maxLength={40} value={code} onChange={(e) => setCode(e.target.value)} autoFocus />
-            <span className="muted" style={{ fontSize: 12 }}>One of the codes you saved when you turned on two-factor. Each works once.</span>
+            <span className="muted" style={{ fontSize: 12 }}>{t("One of the codes you saved when you turned on two-factor. Each works once.")}</span>
           </label>
         ) : (
-          <label>{passkeys ? "Or enter the code from your authenticator app" : "Verification code from your authenticator app"}
+          <label>{t(passkeys ? "Or enter the code from your authenticator app" : "Verification code from your authenticator app")}
             <input className="input" inputMode="numeric" autoComplete="one-time-code" pattern="\d{6}" maxLength={6} required value={code} onChange={(e) => setCode(e.target.value.replace(/\D/g, ""))} autoFocus />
           </label>
         ))}
         {error && <div className="error" role="alert">{error}</div>}
         {(step !== "mfa" || showCode) && (
           <button className="btn btn-primary" disabled={busy} type="submit">
-            {busy ? (step === "sso" ? "Continuing…" : "Signing in…") : step === "password" ? "Sign in" : step === "sso" ? "Continue" : "Verify"}
+            {t(busy ? (step === "sso" ? "Continuing…" : "Signing in…") : step === "password" ? "Sign in" : step === "sso" ? "Continue" : "Verify")}
           </button>
         )}
         {step === "mfa" && methods?.recoveryCode && (
           <button type="button" className="btn btn-ghost" onClick={() => { setUseRecovery(!useRecovery); setCode(""); setError(null); }}>
-            {useRecovery ? "Use your passkey or authenticator app instead" : "Lost your device? Use a recovery code"}
+            {t(useRecovery ? "Use your passkey or authenticator app instead" : "Lost your device? Use a recovery code")}
           </button>
         )}
-        {step === "mfa" && <button type="button" className="btn btn-ghost" onClick={() => { void api("auth/logout", { method: "POST" }).catch(() => undefined); restart(""); setError(null); }}>Cancel and start over</button>}
+        {step === "mfa" && <button type="button" className="btn btn-ghost" onClick={() => { void api("auth/logout", { method: "POST" }).catch(() => undefined); restart(""); setError(null); }}>{t("Cancel and start over")}</button>}
         {step === "password" && canPasskey && (
-          <button type="button" className="btn" disabled={busy} onClick={() => void signInWithPasskey()}><Fingerprint size={15} strokeWidth={1.6} />Sign in with a passkey</button>
+          <button type="button" className="btn" disabled={busy} onClick={() => void signInWithPasskey()}><Fingerprint size={15} strokeWidth={1.6} />{t("Sign in with a passkey")}</button>
         )}
-        {step === "password" && <button type="button" className="btn" onClick={() => switchTo("sso")}><KeyRound size={15} strokeWidth={1.6} />Sign in with single sign-on</button>}
-        {step === "sso" && <button type="button" className="btn" onClick={() => switchTo("password")}>Sign in with a password instead</button>}
+        {step === "password" && <button type="button" className="btn" onClick={() => switchTo("sso")}><KeyRound size={15} strokeWidth={1.6} />{t("Sign in with single sign-on")}</button>}
+        {step === "sso" && <button type="button" className="btn" onClick={() => switchTo("password")}>{t("Sign in with a password instead")}</button>}
         {back && step !== "mfa" && (
           <button type="button" className="btn btn-ghost" disabled={busy} onClick={() => void api("auth/accounts/switch", { body: { userId: null } }).then(() => { window.location.href = "/mail"; }, handle)}>
-            Cancel and go back to {back.displayName} ({back.email})
+            {t("Cancel and go back to {name} ({email})", { name: back.displayName, email: back.email })}
           </button>
         )}
-        {step !== "mfa" && <div className="muted">New organization? <a href="/signup">Create an account</a></div>}
+        {step !== "mfa" && <div className="muted">{t("New organization?")} <a href="/signup">{t("Create an account")}</a></div>}
       </form>
     </main>
   );

@@ -21,6 +21,7 @@ import { fmt as fmtDate, fromInput, toInput } from "../time";
 import { mailMoveTargets, templateFolderIds } from "./folders";
 import { PasswordStrength } from "../PasswordStrength";
 import { askConfirm, askPassword, errText } from "../apps/dialogs";
+import { t } from "../i18n";
 
 /** Extra words the settings search matches, so "password" finds Security. */
 const KEYWORDS: Partial<Record<string, string>> = {
@@ -99,7 +100,7 @@ export function Settings(p: Props) {
   const [integrations, setIntegrations] = useState<{ apiTokens: boolean; webhooks: boolean; smime: boolean } | null>(null);
   useEffect(() => { void api<{ integrations: { apiTokens: boolean; webhooks: boolean; smime: boolean } }>("me").then((r) => setIntegrations(r.integrations), () => undefined); }, []);
   const off = (k: Section) => (k === "api" && integrations && !integrations.apiTokens && !integrations.webhooks) || (k === "smime" && integrations && !integrations.smime);
-  const shown = SECTIONS.filter(([k]) => !off(k)).filter(([k, l]) => !find.trim() || `${l} ${KEYWORDS[k] ?? ""}`.toLowerCase().includes(find.trim().toLowerCase()));
+  const shown = SECTIONS.filter(([k]) => !off(k)).filter(([k, l]) => !find.trim() || `${l} ${t(l)} ${KEYWORDS[k] ?? ""}`.toLowerCase().includes(find.trim().toLowerCase()));
   const toast = useToast();
   const update = async (patch: Record<string, unknown>) => {
     try {
@@ -117,7 +118,7 @@ export function Settings(p: Props) {
           <input type="search" placeholder="Find a setting" aria-label="Find a setting" value={find} onChange={(e) => setFind(e.target.value)}
             onKeyDown={(e) => { if (e.key === "Enter" && shown[0]) setSection(shown[0][0]); if (e.key === "Escape") setFind(""); }} />
         </div>
-        {shown.map(([k, l]) => <button key={k} className={`navitem${section === k ? " active" : ""}`} aria-current={section === k ? "page" : undefined} onClick={() => setSection(k)}>{l}</button>)}
+        {shown.map(([k, l]) => <button key={k} className={`navitem${section === k ? " active" : ""}`} aria-current={section === k ? "page" : undefined} onClick={() => setSection(k)}>{t(l)}</button>)}
         {shown.length === 0 && <div className="muted" style={{ padding: "4px 16px", fontSize: 12 }}>No settings match “{find}”.</div>}
       </aside>
       <section>
@@ -129,7 +130,7 @@ export function Settings(p: Props) {
         )}
         {section === "appearance" && (
           <>
-            <h2>Appearance &amp; layout</h2>
+            <h2>{t("Appearance & layout")}</h2>
             <Row label="Theme"><Radio value={pr.appearance.theme} options={[["system", "Use system setting"], ["light", "Light"], ["white", "White"], ["vintage", "Vintage"], ["dark", "Night"]]} onChange={(theme) => update({ appearance: { theme } })} /></Row>
             <Row label="Accent colour"><Radio value={pr.appearance.accent} options={[["blue", "Blue"], ["green", "Green"], ["yellow", "Yellow"], ["red", "Red"], ["grey", "Grey"]]} onChange={(accent) => update({ appearance: { accent } })} /></Row>
             <Row label="Message list density"><Radio value={pr.appearance.density} options={[["classic", "Classic"], ["compact", "Compact"], ["super_compact", "Super compact"]]} onChange={(density) => update({ appearance: { density } })} /></Row>
@@ -147,7 +148,7 @@ export function Settings(p: Props) {
         {section === "region" && <LanguageRegion prefs={pr} update={update} Row={Row} />}
         {section === "reading" && (
           <>
-            <h2>Mail view options</h2>
+            <h2>{t("Mail view options")}</h2>
             <Row label="Mark as read"><Radio value={pr.reading.markRead} options={[["on_open", "When I open the email"], ["after_delay", "After a delay"], ["on_change", "When I move to another email"], ["never", "Never automatically"]]} onChange={(markRead) => update({ reading: { markRead } })} /></Row>
             {pr.reading.markRead === "after_delay" && <Row label="Delay (seconds)" htmlFor="set-markread-delay"><input id="set-markread-delay" className="input" style={{ width: 80 }} type="number" min={1} max={10} value={pr.reading.markReadDelaySeconds} onChange={(e) => update({ reading: { markReadDelaySeconds: Number(e.target.value) } })} /></Row>}
             <Row label="Load external images"><Radio value={pr.reading.remoteImages} options={[["ask", "Ask me"], ["always", "Always"]]} onChange={(remoteImages) => update({ reading: { remoteImages } })} /></Row>
@@ -159,7 +160,7 @@ export function Settings(p: Props) {
         )}
         {section === "compose" && (
           <>
-            <h2>Compose</h2>
+            <h2>{t("Compose")}</h2>
             <Row label="Default editor"><Radio value={pr.compose.editor} options={[["rich", "Rich text"], ["plain", "Plain text"]]} onChange={(editor) => update({ compose: { editor } })} /></Row>
             <Row label="Signature in replies"><Radio value={pr.compose.signaturePlacement} options={[["above_quote", "Above the quoted message"], ["below_quote", "At the end, below the quoted message"]]} onChange={(signaturePlacement) => update({ compose: { signaturePlacement } })} /></Row>
             <Row label="Undo send"><Radio value={pr.compose.undoSendSeconds} options={[[0, "Off"], [5, "5 s"], [10, "10 s"], [20, "20 s"], [30, "30 s"]]} onChange={(undoSendSeconds) => update({ compose: { undoSendSeconds } })} /></Row>
@@ -221,7 +222,7 @@ function Signatures({ address, mailboxId }: { address: string; mailboxId: string
   }
   return (
     <>
-      <h2>Signatures</h2>
+      <h2>{t("Signatures")}</h2>
       <table className="table"><tbody>
         {list.map((s) => (
           <tr key={s.id}>
@@ -340,7 +341,7 @@ function Filters({ mailboxId, folders, tags }: { mailboxId: string; folders: Fol
 
   return (
     <>
-      <h2>Filters</h2>
+      <h2>{t("Filters")}</h2>
       <div className="row" style={{ marginBottom: 10 }}>
         <Radio value={dir} options={[["incoming", "Incoming"], ["outgoing", "Outgoing"]]} onChange={setDir} />
         <button className="btn" style={{ marginLeft: "auto" }} onClick={() => setEdit({ name: "", direction: dir, match: "all", conditions: [{ field: "from", op: "contains", value: "" }], actions: [{ type: dir === "incoming" ? "move" : "tag" }], stopProcessing: false, enabled: true })}>+ New filter</button>
@@ -467,7 +468,7 @@ function Vacation({ mailboxId }: { mailboxId: string }) {
   };
   return (
     <>
-      <h2>Vacation reply</h2>
+      <h2>{t("Vacation reply")}</h2>
       <Row label="Status"><label className="row"><input type="checkbox" checked={v.enabled} onChange={(e) => setV({ ...v, enabled: e.target.checked })} /> Send automatic replies</label></Row>
       <Row label="From"><input className="input" type="datetime-local" value={toLocal(v.startsAt)} onChange={(e) => setV({ ...v, startsAt: e.target.value ? fromInput(e.target.value)?.toISOString() ?? null : null })} /></Row>
       <Row label="Until"><input className="input" type="datetime-local" value={toLocal(v.endsAt)} onChange={(e) => setV({ ...v, endsAt: e.target.value ? fromInput(e.target.value)?.toISOString() ?? null : null })} /></Row>
@@ -513,7 +514,7 @@ function AntiSpam({ mailboxId }: { mailboxId: string }) {
   const labels: Record<string, string> = { allow: "Allowlist (never spam)", block: "Blocklist (to Spam)", trusted: "Trusted (skip all checks)", reject: "Rejected (bounce)" };
   return (
     <>
-      <h2>Anti-spam lists</h2>
+      <h2>{t("Anti-spam lists")}</h2>
       <form className="row" onSubmit={async (e) => {
         e.preventDefault();
         if (adding) return;
@@ -604,7 +605,7 @@ function Security() {
   const run = async (fn: () => Promise<unknown>, ok: string) => { try { await fn(); toast({ text: ok }); load(); } catch (e) { toast({ text: (e as Error).message }); } };
   return (
     <>
-      <h2>Security &amp; sessions</h2>
+      <h2>{t("Security & sessions")}</h2>
       <Row label="Change password">
         <div style={{ display: "grid", gap: 6, maxWidth: 320 }}>
           <input className="input" type="password" placeholder="Current password" autoComplete="current-password" value={pw.current} onChange={(e) => setPw({ ...pw, current: e.target.value })} />
@@ -700,7 +701,7 @@ function AutoArchive({ mailboxId, folders }: { mailboxId: string; folders: Folde
   const folderId = draft.folderId || usable.find((f) => f.kind === "inbox")?.id || "";
   return (
     <>
-      <h2>Auto-archive</h2>
+      <h2>{t("Auto-archive")}</h2>
       <p className="muted">Archive mail older than a number of days, per folder. Archived mail leaves the folder but stays in the Archived view and in search; nothing is deleted. Rules run every hour.</p>
       <table className="table"><tbody>
         {rules.map((r) => (
@@ -743,7 +744,7 @@ function GroupModeration() {
   };
   return (
     <>
-      <h2>Group moderation</h2>
+      <h2>{t("Group moderation")}</h2>
       <p className="muted">Mail to moderated groups you moderate waits here until you approve it.</p>
       {!rows ? <LoadingMail compact /> : rows.length === 0 ? <div className="muted">Nothing is waiting.</div> : (
         <table className="table"><tbody>

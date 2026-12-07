@@ -1,4 +1,5 @@
 "use client";
+import { t } from "../i18n";
 import { useCallback, useEffect, useState } from "react";
 import { Plus, Trash2 } from "lucide-react";
 import { api, ApiError } from "../api";
@@ -28,7 +29,7 @@ export function Forwarding({ mailboxId, canChange }: { mailboxId: string; canCha
 
   return (
     <>
-      <h2>Forwarding</h2>
+      <h2>{t("Forwarding")}</h2>
       <div className="muted">Send a copy of every message that arrives here to up to {d.max} other addresses. Each address must confirm first. Spam isn&apos;t forwarded, and messages arrive with their original sender and attachments.</div>
       {!d.externalAllowed && <div className="banner">Your organization only allows forwarding to addresses inside the organization.</div>}
 

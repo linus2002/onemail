@@ -1,4 +1,5 @@
 "use client";
+import { t } from "../i18n";
 import { useCallback, useEffect, useState } from "react";
 import { Check, Copy, KeyRound, Send, Trash2, Webhook } from "lucide-react";
 import { api } from "../api";
@@ -53,7 +54,7 @@ export function ApiSettings() {
   const origin = typeof window === "undefined" ? "" : window.location.origin;
   return (
     <>
-      <h2>API &amp; webhooks</h2>
+      <h2>{t("API & webhooks")}</h2>
       <div className="muted">Connect Relaymail to your own scripts and to tools such as Zapier, Make or n8n.</div>
 
       <h3>API tokens</h3>

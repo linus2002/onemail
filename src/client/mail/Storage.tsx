@@ -1,4 +1,5 @@
 "use client";
+import { t } from "../i18n";
 import { useCallback, useEffect, useState } from "react";
 import { Paperclip, RefreshCw, Trash2 } from "lucide-react";
 import { api, ApiError } from "../api";
@@ -41,7 +42,7 @@ export function StorageView({ mailboxId, canChange, onShowFolder }: { mailboxId:
 
   return (
     <>
-      <h2>Storage</h2>
+      <h2>{t("Storage")}</h2>
       <div className="admin-card">
         <div className="row" style={{ justifyContent: "space-between", flexWrap: "wrap" }}>
           <strong style={{ fontSize: 15 }}>{formatSize(d.usedBytes)} of {formatSize(d.quotaBytes)} used</strong>

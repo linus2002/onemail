@@ -3,6 +3,7 @@
  * behaviour in the client (layout, read marking, compose) or server (threading, send delay).
  * Option sets mirror the reference product's documented settings (see FEATURE_PARITY_MATRIX.md).
  */
+import { isLang } from "../../lib/languages";
 import { eq } from "drizzle-orm";
 import { z } from "zod";
 import { getDb, schema } from "../db";
@@ -57,9 +58,11 @@ export const preferencesSchema = z.object({
     locale: z.string().max(35).refine((v) => v === "auto" || isValidLocale(v), "Unknown locale").catch("auto").default("auto"),
     dateOrder: z.enum(["auto", "dmy", "mdy", "ymd"]).catch("auto").default("auto"),
     weekStart: z.enum(["auto", "0", "1", "6"]).catch("auto").default("auto"),
+    /** Interface language (lib/languages.ts); "auto" follows the browser. */
+    language: z.string().max(10).refine((v) => v === "auto" || isLang(v)).catch("auto").default("auto"),
     /** The device's zone at the last sign-in, so the server has a sensible zone when timeZone is "auto". */
     deviceTimeZone: z.string().max(64).refine((v) => isValidTimeZone(v)).catch("UTC").default("UTC"),
-  }).default({ timeZone: "auto", locale: "auto", dateOrder: "auto", weekStart: "auto", deviceTimeZone: "UTC" }),
+  }).default({ timeZone: "auto", locale: "auto", dateOrder: "auto", weekStart: "auto", language: "auto", deviceTimeZone: "UTC" }),
   /** Push notifications (platform/web-push.ts) on the devices where they're turned on. */
   notifications: z.object({
     newMail: z.boolean().default(true),

@@ -48,7 +48,7 @@ export interface Preferences {
   conversation: { enabled: boolean; latestOnTop: boolean; subjectGrouping: boolean };
   compose: { editor: "rich" | "plain"; undoSendSeconds: 0 | 5 | 10 | 20 | 30; fontFamily: string; fontSize: string; showCcBcc: boolean; autoAddContacts: boolean; signaturePlacement: "above_quote" | "below_quote" };
   general: { timezone: string; language: string; keyboardShortcuts: boolean; desktopNotifications: boolean; startup: "inbox" | "last" };
-  region: { timeZone: string; locale: string; dateOrder: "auto" | "dmy" | "mdy" | "ymd"; weekStart: "auto" | "0" | "1" | "6"; deviceTimeZone: string };
+  region: { timeZone: string; locale: string; dateOrder: "auto" | "dmy" | "mdy" | "ymd"; weekStart: "auto" | "0" | "1" | "6"; language: string; deviceTimeZone: string };
   snoozePresets: { label: string; minutes: number }[];
   notifications: { newMail: boolean; preview: boolean; sharedMailboxes: string[] };
 }

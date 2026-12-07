@@ -22,6 +22,7 @@ import { formatSize, type Action, type Folder, type ListItem, type Mailbox, type
 import SecureAccount from "./SecureAccount";
 import { EmptyState, isModalOpen, LoadingBar, LoadingMail, Modal, PromptModal, ToastProvider, useMenu, useToast, type MenuItem } from "./ui";
 import { configureRegion, deviceTimeZone, fmt as fmtDate, fromInput, toInput } from "../time";
+import { folderLabel, t as tr } from "../i18n";
 import { matchers, type SearchHighlight } from "./highlight";
 import { addToHistory, clearAllHistory, clearHistory, loadHistory, removeFromHistory } from "./search-history";
 import { mailMoveTargets, templateFolderIds } from "./folders";
@@ -755,9 +756,9 @@ function Workspace() {
 
   const currentFolder = view?.kind === "folder" ? folders.find((f) => f.id === view.folderId) : undefined;
   const savedHere = activeQuery ? savedSearches.find((x) => x.query === activeQuery) : undefined;
-  const title = savedHere ? savedHere.name : activeQuery ? `Search: ${activeQuery}` : currentFolder?.name
-    ?? (view?.kind === "assigned" ? { me: "Assigned to me", none: "Unassigned", open: "Not handled yet" }[view.who]
-      : view?.kind === "tag" ? `Tag: ${tags.find((t) => t.id === view.tagId)?.name ?? ""}` : { unread: "Unread", flagged: "Flagged", archived: "Archived", attachments: "With attachments", all: "All messages" }[view?.kind as string] ?? "");
+  const title = savedHere ? savedHere.name : activeQuery ? tr("Search: {query}", { query: activeQuery }) : (currentFolder ? folderLabel(currentFolder) : undefined)
+    ?? (view?.kind === "assigned" ? tr({ me: "Assigned to me", none: "Unassigned", open: "Not handled yet" }[view.who])
+      : view?.kind === "tag" ? tr("Tag: {name}", { name: tags.find((t) => t.id === view.tagId)?.name ?? "" }) : tr({ unread: "Unread", flagged: "Flagged", archived: "Archived", attachments: "With attachments", all: "All messages" }[view?.kind as string] ?? ""));
   const goView = (v: View, nextSort: Sort = "date_desc") => { setActiveShare(null); setActiveQuery(""); setQuery(""); setSort(nextSort); setView(v); setActiveTab("mail"); if (isMobile) setPaneOpen(false); };
   const isView = (v: View) => !activeShare && !activeQuery && JSON.stringify(v) === JSON.stringify(view);
   const runSearch = (q: string) => { setQuery(q); setActiveQuery(q); setActiveTab("mail"); if (isMobile) setPaneOpen(false); };
@@ -799,22 +800,22 @@ function Workspace() {
     } catch (e) { toastError(e); }
   }
   const folderMenu = (f: Folder): MenuItem[] => [
-    ...(canOrganize ? [{ label: "New subfolder…", onClick: () => setPrompt({ title: "New subfolder", label: `Inside "${f.name}"`, onSubmit: async (name) => { await api(`mailboxes/${mailboxId}/folders`, { body: { name, parentId: f.id } }); await loadFolders(); } }) }] : []),
-    { label: "Mark all as read", onClick: () => void api(`mailboxes/${mailboxId}/folders/${f.id}/mark-read`, { method: "POST" }).then(refresh, toastError) },
+    ...(canOrganize ? [{ label: tr("New subfolder…"), onClick: () => setPrompt({ title: tr("New subfolder"), label: tr("Inside \"{name}\"", { name: folderLabel(f) }), onSubmit: async (name) => { await api(`mailboxes/${mailboxId}/folders`, { body: { name, parentId: f.id } }); await loadFolders(); } }) }] : []),
+    { label: tr("Mark all as read"), onClick: () => void api(`mailboxes/${mailboxId}/folders/${f.id}/mark-read`, { method: "POST" }).then(refresh, toastError) },
     ...(f.kind === "custom" && canOrganize ? [
-      { label: "Rename…", onClick: () => setPrompt({ title: "Rename folder", label: "Folder name", initial: f.name, onSubmit: async (name: string) => { await api(`mailboxes/${mailboxId}/folders/${f.id}`, { method: "PATCH", body: { name } }); await loadFolders(); } }) },
-      { label: "Move up", disabled: siblingsOf(f).indexOf(f) <= 0, onClick: () => void moveFolder(f, -1) },
-      { label: "Move down", disabled: siblingsOf(f).indexOf(f) === siblingsOf(f).length - 1, onClick: () => void moveFolder(f, 1) },
-      { label: "Colour…", onClick: () => setFolderColor(f) },
-      { label: "Move to top level", disabled: !f.parentId, onClick: () => void api(`mailboxes/${mailboxId}/folders/${f.id}`, { method: "PATCH", body: { parentId: null } }).then(() => loadFolders()).catch(toastError) },
-      { label: "Delete folder", danger: true, onClick: () => void askConfirm(`Delete "${f.name}" and its subfolders? Messages will be moved to Trash.`, { title: "Delete folder", ok: "Delete folder", danger: true }).then((yes) => {
+      { label: tr("Rename…"), onClick: () => setPrompt({ title: tr("Rename folder"), label: tr("Folder name"), initial: f.name, onSubmit: async (name: string) => { await api(`mailboxes/${mailboxId}/folders/${f.id}`, { method: "PATCH", body: { name } }); await loadFolders(); } }) },
+      { label: tr("Move up"), disabled: siblingsOf(f).indexOf(f) <= 0, onClick: () => void moveFolder(f, -1) },
+      { label: tr("Move down"), disabled: siblingsOf(f).indexOf(f) === siblingsOf(f).length - 1, onClick: () => void moveFolder(f, 1) },
+      { label: tr("Colour…"), onClick: () => setFolderColor(f) },
+      { label: tr("Move to top level"), disabled: !f.parentId, onClick: () => void api(`mailboxes/${mailboxId}/folders/${f.id}`, { method: "PATCH", body: { parentId: null } }).then(() => loadFolders()).catch(toastError) },
+      { label: tr("Delete folder"), danger: true, onClick: () => void askConfirm(tr("Delete \"{name}\" and its subfolders? Messages will be moved to Trash.", { name: f.name }), { title: tr("Delete folder"), ok: tr("Delete folder"), danger: true }).then((yes) => {
         if (yes) return api(`mailboxes/${mailboxId}/folders/${f.id}`, { method: "DELETE" }).then(() => { if (isView({ kind: "folder", folderId: f.id })) goView({ kind: "folder", folderId: folders.find((x) => x.kind === "inbox")!.id }); refresh(); });
       }).catch(toastError) },
     ] : []),
     ...(mailbox?.permission === "owner" && ["inbox", "sent", "archive", "custom"].includes(f.kind) && !templateIdsMemo.has(f.id)
-      ? [{ label: mySharedIds.has(f.id) ? "Sharing…" : "Share folder…", onClick: () => setShareDialog(f) }] : []),
-    ...((f.kind === "trash" || f.kind === "spam") && canOrganize ? [{ label: `Empty ${f.name}`, danger: true, onClick: () => void askConfirm(`Permanently delete all messages in ${f.name}? This can't be undone.`, { title: `Empty ${f.name}`, ok: `Empty ${f.name}`, danger: true }).then((yes) => {
-      if (yes) return api(`mailboxes/${mailboxId}/folders/${f.id}/empty`, { method: "POST" }).then(() => { toast({ text: `${f.name} emptied` }); refresh(); });
+      ? [{ label: tr(mySharedIds.has(f.id) ? "Sharing…" : "Share folder…"), onClick: () => setShareDialog(f) }] : []),
+    ...((f.kind === "trash" || f.kind === "spam") && canOrganize ? [{ label: tr("Empty {name}", { name: folderLabel(f) }), danger: true, onClick: () => void askConfirm(tr("Permanently delete all messages in {name}? This can't be undone.", { name: folderLabel(f) }), { title: tr("Empty {name}", { name: folderLabel(f) }), ok: tr("Empty {name}", { name: folderLabel(f) }), danger: true }).then((yes) => {
+      if (yes) return api(`mailboxes/${mailboxId}/folders/${f.id}/empty`, { method: "POST" }).then(() => { toast({ text: tr("{name} emptied", { name: folderLabel(f) }) }); refresh(); });
     }).catch(toastError) }] : []),
   ];
 
@@ -827,50 +828,50 @@ function Workspace() {
   const listMenu = (e: React.MouseEvent, item: ListItem) => {
     const ids = selected.has(item.id) ? sel : [item.id];
     menu.open(e, [
-      { label: "Open", onClick: () => openItem(item) },
-      { label: "Reply", onClick: () => void reply(item.id, "reply") },
-      { label: "Reply all", onClick: () => void reply(item.id, "reply_all") },
-      { label: "Forward", onClick: () => void reply(item.id, "forward") },
-      { label: ids.length > 1 ? `Forward ${ids.length} as attachments` : "Forward as attachment", onClick: () => void forwardAsAttachment(ids) },
+      { label: tr("Open"), onClick: () => openItem(item) },
+      { label: tr("Reply"), onClick: () => void reply(item.id, "reply") },
+      { label: tr("Reply all"), onClick: () => void reply(item.id, "reply_all") },
+      { label: tr("Forward"), onClick: () => void reply(item.id, "forward") },
+      { label: ids.length > 1 ? tr("Forward {n} as attachments", { n: ids.length }) : tr("Forward as attachment"), onClick: () => void forwardAsAttachment(ids) },
       { divider: true, label: "" },
-      { label: item.isRead ? "Mark as unread" : "Mark as read", onClick: () => void act(ids, { op: item.isRead ? "mark_unread" : "mark_read" }, "") },
+      { label: tr(item.isRead ? "Mark as unread" : "Mark as read"), onClick: () => void act(ids, { op: item.isRead ? "mark_unread" : "mark_read" }, "") },
       ...(canOrganize ? [
-        { label: "Archive", onClick: () => void act(ids, { op: "archive" }, "Archived") },
-        currentFolder?.kind === "trash" ? { label: "Delete forever…", danger: true, onClick: () => void deleteForever(ids) } : { label: "Delete", onClick: () => void act(ids, { op: "trash" }, "Moved to Trash") },
-        { label: "Mark as spam", onClick: () => void act(ids, { op: "spam" }, "Marked as spam; sender blocked") },
+        { label: tr("Archive"), onClick: () => void act(ids, { op: "archive" }, tr("Archived")) },
+        currentFolder?.kind === "trash" ? { label: tr("Delete forever…"), danger: true, onClick: () => void deleteForever(ids) } : { label: tr("Delete"), onClick: () => void act(ids, { op: "trash" }, tr("Moved to Trash")) },
+        { label: tr("Mark as spam"), onClick: () => void act(ids, { op: "spam" }, tr("Marked as spam; sender blocked")) },
       ] : []),
       { divider: true, label: "" },
-      { label: "List emails from this sender", onClick: () => { if (item.fromAddress) { setQuery(`from:${item.fromAddress}`); setActiveQuery(`from:${item.fromAddress}`); } } },
-      { label: "List emails with this subject", onClick: () => { const s = `subject:"${item.subject.replace(/"/g, "")}"`; setQuery(s); setActiveQuery(s); } },
+      { label: tr("List emails from this sender"), onClick: () => { if (item.fromAddress) { setQuery(`from:${item.fromAddress}`); setActiveQuery(`from:${item.fromAddress}`); } } },
+      { label: tr("List emails with this subject"), onClick: () => { const s = `subject:"${item.subject.replace(/"/g, "")}"`; setQuery(s); setActiveQuery(s); } },
     ]);
   };
 
   const moveTargets = mailMoveTargets(folders);
   const bulkBar = sel.length > 0 && (
     <>
-      <span className="muted" style={{ marginRight: 6 }}>{sel.length} selected</span>
-      <button className="tool" onClick={() => void act(sel, { op: "mark_read" }, "Marked as read")}><MailOpen size={16} strokeWidth={1.6} />Read</button>
-      <button className="tool" onClick={() => void act(sel, { op: "mark_unread" }, "Marked as unread")}><Mail size={16} strokeWidth={1.6} />Unread</button>
+      <span className="muted" style={{ marginRight: 6 }}>{tr("{n} selected", { n: sel.length })}</span>
+      <button className="tool" onClick={() => void act(sel, { op: "mark_read" }, tr("Marked as read"))}><MailOpen size={16} strokeWidth={1.6} />{tr("Read")}</button>
+      <button className="tool" onClick={() => void act(sel, { op: "mark_unread" }, tr("Marked as unread"))}><Mail size={16} strokeWidth={1.6} />{tr("Unread")}</button>
       {canOrganize && <>
       {currentFolder?.kind === "trash"
-        ? <button className="tool" onClick={() => void deleteForever(sel)} title="Delete permanently"><Trash2 size={16} strokeWidth={1.6} />Delete forever</button>
-        : <button className="tool" onClick={() => void act(sel, { op: "trash" }, "Moved to Trash")}><Trash2 size={16} strokeWidth={1.6} />Delete</button>}
-      <button className="tool" onClick={() => void act(sel, { op: "archive" }, "Archived")}><Archive size={16} strokeWidth={1.6} />Archive</button>
-      <button className="tool" onClick={(e) => menu.openAt(e.currentTarget, moveTargets.map((f) => ({ label: f.name, onClick: () => void act(sel, { op: "move", folderId: f.id }, `Moved to ${f.name}`) })))}><FolderInput size={16} strokeWidth={1.6} />Move<ChevronDown size={15} /></button>
-      <button className="tool" onClick={(e) => menu.openAt(e.currentTarget, tags.length ? tags.map((t) => ({ label: t.name, onClick: () => void act(sel, { op: "tag_add", tagId: t.id }, `Tagged ${t.name}`) })) : [{ label: "No tags yet", disabled: true }])}><TagIcon size={16} strokeWidth={1.6} />Tag<ChevronDown size={15} /></button>
+        ? <button className="tool" onClick={() => void deleteForever(sel)} title={tr("Delete permanently")}><Trash2 size={16} strokeWidth={1.6} />{tr("Delete forever")}</button>
+        : <button className="tool" onClick={() => void act(sel, { op: "trash" }, tr("Moved to Trash"))}><Trash2 size={16} strokeWidth={1.6} />{tr("Delete")}</button>}
+      <button className="tool" onClick={() => void act(sel, { op: "archive" }, tr("Archived"))}><Archive size={16} strokeWidth={1.6} />{tr("Archive")}</button>
+      <button className="tool" onClick={(e) => menu.openAt(e.currentTarget, moveTargets.map((f) => ({ label: folderLabel(f), onClick: () => void act(sel, { op: "move", folderId: f.id }, tr("Moved to {name}", { name: folderLabel(f) })) })))}><FolderInput size={16} strokeWidth={1.6} />{tr("Move")}<ChevronDown size={15} /></button>
+      <button className="tool" onClick={(e) => menu.openAt(e.currentTarget, tags.length ? tags.map((t) => ({ label: t.name, onClick: () => void act(sel, { op: "tag_add", tagId: t.id }, tr("Tagged {name}", { name: t.name })) })) : [{ label: tr("No tags yet"), disabled: true }])}><TagIcon size={16} strokeWidth={1.6} />{tr("Tag")}<ChevronDown size={15} /></button>
       </>}
-      <button className="icon-btn" title="More actions" onClick={(e) => menu.openAt(e.currentTarget, !canOrganize ? [
-        { label: sel.length > 1 ? `Forward ${sel.length} as attachments` : "Forward as attachment", onClick: () => void forwardAsAttachment(sel) },
+      <button className="icon-btn" title={tr("More actions")} onClick={(e) => menu.openAt(e.currentTarget, !canOrganize ? [
+        { label: sel.length > 1 ? tr("Forward {n} as attachments", { n: sel.length }) : tr("Forward as attachment"), onClick: () => void forwardAsAttachment(sel) },
       ] : [
-        { label: "Flag as important", onClick: () => void act(sel, { op: "flag", flag: "important" }, "Flagged") },
-        { label: "Flag as info", onClick: () => void act(sel, { op: "flag", flag: "info" }, "Flagged") },
-        { label: "Flag for follow-up", onClick: () => void act(sel, { op: "flag", flag: "followup" }, "Flagged") },
-        { label: "Clear flag", onClick: () => void act(sel, { op: "flag", flag: "none" }, "Flag cleared") },
+        { label: tr("Flag as important"), onClick: () => void act(sel, { op: "flag", flag: "important" }, tr("Flagged")) },
+        { label: tr("Flag as info"), onClick: () => void act(sel, { op: "flag", flag: "info" }, tr("Flagged")) },
+        { label: tr("Flag for follow-up"), onClick: () => void act(sel, { op: "flag", flag: "followup" }, tr("Flagged")) },
+        { label: tr("Clear flag"), onClick: () => void act(sel, { op: "flag", flag: "none" }, tr("Flag cleared")) },
         { divider: true, label: "" }, ...snoozeItems(sel),
         { divider: true, label: "" },
-        { label: sel.length > 1 ? `Forward ${sel.length} as attachments` : "Forward as attachment", onClick: () => void forwardAsAttachment(sel) },
-        ...(currentFolder?.kind === "spam" ? [{ label: "Not spam", onClick: () => void act(sel, { op: "not_spam" }, "Moved to Inbox") }] : [{ label: "Mark as spam", onClick: () => void act(sel, { op: "spam" }, "Marked as spam") }]),
-        ...(currentFolder?.kind === "trash" ? [{ label: "Restore", onClick: () => void act(sel, { op: "restore" }, "Restored") }] : []),
+        { label: sel.length > 1 ? tr("Forward {n} as attachments", { n: sel.length }) : tr("Forward as attachment"), onClick: () => void forwardAsAttachment(sel) },
+        ...(currentFolder?.kind === "spam" ? [{ label: tr("Not spam"), onClick: () => void act(sel, { op: "not_spam" }, tr("Moved to Inbox")) }] : [{ label: tr("Mark as spam"), onClick: () => void act(sel, { op: "spam" }, tr("Marked as spam")) }]),
+        ...(currentFolder?.kind === "trash" ? [{ label: tr("Restore"), onClick: () => void act(sel, { op: "restore" }, tr("Restored")) }] : []),
       ])}><MoreVertical size={17} strokeWidth={1.6} /></button>
     </>
   );
@@ -909,8 +910,8 @@ function Workspace() {
   return (
     <div className="ws">
       <div className={`ws-brand${paneOpen ? "" : " narrow"}`}>
-        <button className="icon-btn" onClick={() => setPaneOpen((v) => !v)} title={paneOpen ? "Hide folder pane" : "Show folder pane"} aria-label="Toggle folder pane"><Logo size={22} /></button>
-        {(paneOpen || app !== "mail") && <span>{APPS.find((a) => a.key === app)!.label}</span>}
+        <button className="icon-btn" onClick={() => setPaneOpen((v) => !v)} title={tr(paneOpen ? "Hide folder pane" : "Show folder pane")} aria-label="Toggle folder pane"><Logo size={22} /></button>
+        {(paneOpen || app !== "mail") && <span>{tr(APPS.find((a) => a.key === app)!.label)}</span>}
         {paneOpen && me?.branding?.logoVersion && <img src={`/api/org/logo?v=${me.branding.logoVersion}`} alt="Organization logo" style={{ height: 24, maxWidth: 110, objectFit: "contain", marginLeft: "auto" }} />}
       </div>
       {me?.branding?.announcement && dismissedNotice !== me.branding.announcement.id && (
@@ -921,12 +922,12 @@ function Workspace() {
       )}
       <header className="ws-head">
         <button className="icon-btn ws-menu-btn" data-side-toggle aria-expanded={app === "mail" ? paneOpen : undefined}
-          title={app === "mail" ? (paneOpen ? "Hide folders" : "Show folders") : "Show navigation"} aria-label={app === "mail" ? "Folders" : "Navigation"}
+          title={tr(app === "mail" ? (paneOpen ? "Hide folders" : "Show folders") : "Show navigation")} aria-label={app === "mail" ? "Folders" : "Navigation"}
           onClick={() => { if (app === "mail") setPaneOpen((v) => !v); else toggleSideDrawer(document.querySelector<HTMLElement>(".main .app-layout")); }}>
           <MenuIcon size={20} strokeWidth={1.6} />
         </button>
         <div className={`tabs${app === "mail" && tabs.length > 1 ? "" : " single"}`} role="tablist">
-          {app !== "mail" && (() => { const A = APPS.find((a) => a.key === app)!; return <button role="tab" aria-selected className="tab active"><span className="tab-ico"><A.Icon size={16} strokeWidth={1.6} /></span><span>{A.label}</span></button>; })()}
+          {app !== "mail" && (() => { const A = APPS.find((a) => a.key === app)!; return <button role="tab" aria-selected className="tab active"><span className="tab-ico"><A.Icon size={16} strokeWidth={1.6} /></span><span>{tr(A.label)}</span></button>; })()}
           {app === "mail" && tabs.map((t) => (
             <button key={t.id} role="tab" aria-selected={activeTab === t.id} className={`tab${activeTab === t.id ? " active" : ""}`} onClick={() => {
               // Mail shows the folder (the Search tab keeps its query); Search brings the results back.
@@ -935,8 +936,8 @@ function Workspace() {
               setActiveTab(t.id);
             }}>
               <span className="tab-ico">{t.kind === "mail" ? <Inbox size={16} strokeWidth={1.6} /> : t.kind === "settings" ? <SettingsIcon size={16} strokeWidth={1.6} /> : t.kind === "compose" ? <PenLine size={16} strokeWidth={1.6} /> : t.kind === "search" ? <Search size={16} strokeWidth={1.6} /> : <Mail size={16} strokeWidth={1.6} />}</span>
-              <span>{t.kind === "mail" ? "Mail" : t.kind === "settings" ? "Settings" : t.kind === "search" ? `Search: ${t.query.length > 24 ? `${t.query.slice(0, 24)}…` : t.query}` : t.title}</span>
-              {t.kind !== "mail" && <span className="x" role="button" aria-label="Close tab" onClick={(e) => {
+              <span>{t.kind === "mail" ? tr("Mail") : t.kind === "settings" ? tr("Settings") : t.kind === "search" ? tr("Search: {query}", { query: t.query.length > 24 ? `${t.query.slice(0, 24)}…` : t.query }) : t.title}</span>
+              {t.kind !== "mail" && <span className="x" role="button" aria-label={tr("Close tab")} onClick={(e) => {
                 e.stopPropagation();
                 // A draft closes like its Close button: saved first, and kept open if that fails.
                 if (t.kind === "compose") { setActiveTab(t.id); setCloseSignals((c) => ({ ...c, [t.id]: (c[t.id] ?? 0) + 1 })); return; }
@@ -949,8 +950,8 @@ function Workspace() {
         <div className="head-tools">
           <form className="search" role="search" onSubmit={(e) => { e.preventDefault(); setHistOpen(false); setActiveQuery(query.trim()); setActiveTab("mail"); }}>
             <Search size={17} strokeWidth={1.6} />
-            <button type="button" className="scope" onClick={() => setAdvanced(true)} title="Advanced search">Mail<ChevronDown size={15} /></button>
-            <input id="rm-search" placeholder="Search ( / )" value={query} aria-label="Search mail" autoComplete="off"
+            <button type="button" className="scope" onClick={() => setAdvanced(true)} title={tr("Advanced search")}>{tr("Mail")}<ChevronDown size={15} /></button>
+            <input id="rm-search" placeholder={tr("Search ( / )")} value={query} aria-label={tr("Search mail")} autoComplete="off"
               role="combobox" aria-expanded={histOpen && shownHistory.length > 0} aria-controls="rm-search-history" aria-autocomplete="list" aria-activedescendant={histOpen && histIdx >= 0 ? `rm-sh-${histIdx}` : undefined}
               onChange={(e) => { setQuery(e.target.value); setHistOpen(true); setHistIdx(-1); }}
               onFocus={() => { setHistOpen(true); setHistIdx(-1); }} onBlur={() => setHistOpen(false)}
@@ -964,30 +965,30 @@ function Workspace() {
             {histOpen && shownHistory.length > 0 && (
               // preventDefault on mousedown keeps focus in the box, so a click lands before the list closes.
               <div className="search-history" id="rm-search-history" role="listbox" aria-label="Recent searches" onMouseDown={(e) => e.preventDefault()}>
-                <div className="sh-title">Recent searches</div>
+                <div className="sh-title">{tr("Recent searches")}</div>
                 {shownHistory.map((h, i) => (
                   <div key={h} id={`rm-sh-${i}`} role="option" aria-selected={i === histIdx} className={`sh-item${i === histIdx ? " active" : ""}`} onClick={() => pickHistory(h)} title={h}>
                     <Clock size={15} strokeWidth={1.6} /><span className="sh-text">{h}</span>
-                    <button type="button" className="icon-btn sm" title="Remove from history" aria-label={`Remove “${h}” from history`}
+                    <button type="button" className="icon-btn sm" title={tr("Remove from history")} aria-label={`Remove “${h}” from history`}
                       onClick={(e) => { e.stopPropagation(); setHistIdx(-1); setHistory(removeFromHistory(me.user.id, mailbox.id, h)); }}><X size={14} /></button>
                   </div>
                 ))}
-                <button type="button" className="sh-clear" onClick={() => { setHistory(clearHistory(me.user.id, mailbox.id)); setHistOpen(false); }}>Clear search history</button>
+                <button type="button" className="sh-clear" onClick={() => { setHistory(clearHistory(me.user.id, mailbox.id)); setHistOpen(false); }}>{tr("Clear search history")}</button>
               </div>
             )}
-            {activeQuery && canOrganize && !savedHere && <button type="button" className="icon-btn sm" title="Save this search" aria-label="Save this search" onClick={() => saveSearch(activeQuery)}><BookmarkPlus size={16} strokeWidth={1.6} /></button>}
-            {activeQuery && <button type="button" className="icon-btn sm" title="Clear search" onClick={closeSearch}><X size={16} /></button>}
+            {activeQuery && canOrganize && !savedHere && <button type="button" className="icon-btn sm" title={tr("Save this search")} aria-label={tr("Save this search")} onClick={() => saveSearch(activeQuery)}><BookmarkPlus size={16} strokeWidth={1.6} /></button>}
+            {activeQuery && <button type="button" className="icon-btn sm" title={tr("Clear search")} onClick={closeSearch}><X size={16} /></button>}
           </form>
-          <button className="icon-btn" title="Sync now" onClick={refresh}><RefreshCw {...ic} /></button>
+          <button className="icon-btn" title={tr("Sync now")} onClick={refresh}><RefreshCw {...ic} /></button>
           <AppLauncher
-            apps={APPS.map(({ key, label, Icon }) => ({ key, label, Icon, hint: APP_HINTS[key], active: app === key, onOpen: () => { setApp(key); if (key === "mail" && activeTab === "settings") setActiveTab("mail"); } }))}
+            apps={APPS.map(({ key, label, Icon }) => ({ key, label: tr(label), Icon, hint: tr(APP_HINTS[key]), active: app === key, onOpen: () => { setApp(key); if (key === "mail" && activeTab === "settings") setActiveTab("mail"); } }))}
             more={[
-              { key: "settings", label: "Settings", hint: "Signatures, filters, mail apps, security", Icon: SettingsIcon, onOpen: () => { setApp("mail"); openSettings(); } },
-              ...(me.adminAccess || me.orgRole !== "user" ? [{ key: "admin", label: "Admin console", hint: "Users, domains, policies and reports", Icon: ShieldCheck, onOpen: () => { window.location.href = "/admin"; } }] : []),
-              { key: "shortcuts", label: "Shortcuts", hint: "Keyboard shortcuts", Icon: Keyboard, onOpen: () => setShortcutsHelp(true) },
+              { key: "settings", label: tr("Settings"), hint: tr("Signatures, filters, mail apps, security"), Icon: SettingsIcon, onOpen: () => { setApp("mail"); openSettings(); } },
+              ...(me.adminAccess || me.orgRole !== "user" ? [{ key: "admin", label: tr("Admin console"), hint: tr("Users, domains, policies and reports"), Icon: ShieldCheck, onOpen: () => { window.location.href = "/admin"; } }] : []),
+              { key: "shortcuts", label: tr("Shortcuts"), hint: tr("Keyboard shortcuts"), Icon: Keyboard, onOpen: () => setShortcutsHelp(true) },
             ]} />
           <span style={{ position: "relative" }}>
-            <button className="icon-btn" title="Notifications" data-notif-toggle aria-expanded={notifOpen} onClick={() => { if (notifOpen) setRecent([]); setNotifOpen((o) => !o); }}>
+            <button className="icon-btn" title={tr("Notifications")} data-notif-toggle aria-expanded={notifOpen} onClick={() => { if (notifOpen) setRecent([]); setNotifOpen((o) => !o); }}>
               <span style={{ position: "relative", display: "grid" }}><Bell {...ic} />{(recent.length > 0 || notes.some((n) => !n.readAt)) && <span style={{ position: "absolute", top: -2, right: -2, width: 8, height: 8, borderRadius: 4, background: "var(--danger)" }} />}</span>
             </button>
             {notifOpen && (
@@ -1000,22 +1001,22 @@ function Workspace() {
           <button className="avatar online" title={me.user.email} onClick={(e) => menu.openAt(e.currentTarget, [
             { label: `${me.user.displayName} · ${me.user.email}`, disabled: true },
             { divider: true, label: "" },
-            { label: "Settings", onClick: openSettings },
-            ...(me.adminAccess || me.orgRole !== "user" ? [{ label: "Admin console", onClick: () => { window.location.href = "/admin"; } }] : []),
-            { label: "Keyboard shortcuts", onClick: () => setShortcutsHelp(true) },
+            { label: tr("Settings"), onClick: openSettings },
+            ...(me.adminAccess || me.orgRole !== "user" ? [{ label: tr("Admin console"), onClick: () => { window.location.href = "/admin"; } }] : []),
+            { label: tr("Keyboard shortcuts"), onClick: () => setShortcutsHelp(true) },
             { divider: true, label: "" },
-            ...accountList.filter((a) => !a.active).map((a) => ({ label: `Switch to ${a.displayName} · ${a.email}`, onClick: () => void api("auth/accounts/switch", { body: { userId: a.userId } }).then(() => { window.location.href = "/mail"; }, (e: Error) => { toast({ text: e.message, kind: "error" }); void api<typeof accountList>("auth/accounts").then(setAccountList, () => undefined); }) })),
-            { label: "Add another account", onClick: () => void api("auth/accounts/add", { method: "POST" }).then(() => { window.location.href = "/login?add=1"; }, (e: Error) => toast({ text: e.message, kind: "error" })) },
-            { label: accountList.length > 1 ? `Sign out of ${me.user.email}` : "Sign out", onClick: () => { clearAllHistory(me.user.id); void api<{ next: { email: string } | null; redirect?: string | null }>("auth/logout", { method: "POST" }).then((r) => { window.location.href = r.redirect ?? (r.next ? "/mail" : "/login"); }, (e: Error) => toast({ text: `Couldn't sign out: ${e.message}`, kind: "error" })); } },
-            ...(accountList.length > 1 ? [{ label: "Sign out of all accounts", onClick: () => { clearAllHistory(); void api("auth/logout-all", { method: "POST" }).then(() => { window.location.href = "/login"; }, (e: Error) => toast({ text: `Couldn't sign out: ${e.message}`, kind: "error" })); } }] : []),
+            ...accountList.filter((a) => !a.active).map((a) => ({ label: tr("Switch to {name}", { name: `${a.displayName} · ${a.email}` }), onClick: () => void api("auth/accounts/switch", { body: { userId: a.userId } }).then(() => { window.location.href = "/mail"; }, (e: Error) => { toast({ text: e.message, kind: "error" }); void api<typeof accountList>("auth/accounts").then(setAccountList, () => undefined); }) })),
+            { label: tr("Add another account"), onClick: () => void api("auth/accounts/add", { method: "POST" }).then(() => { window.location.href = "/login?add=1"; }, (e: Error) => toast({ text: e.message, kind: "error" })) },
+            { label: accountList.length > 1 ? tr("Sign out of {email}", { email: me.user.email }) : tr("Sign out"), onClick: () => { clearAllHistory(me.user.id); void api<{ next: { email: string } | null; redirect?: string | null }>("auth/logout", { method: "POST" }).then((r) => { window.location.href = r.redirect ?? (r.next ? "/mail" : "/login"); }, (e: Error) => toast({ text: `Couldn't sign out: ${e.message}`, kind: "error" })); } },
+            ...(accountList.length > 1 ? [{ label: tr("Sign out of all accounts"), onClick: () => { clearAllHistory(); void api("auth/logout-all", { method: "POST" }).then(() => { window.location.href = "/login"; }, (e: Error) => toast({ text: `Couldn't sign out: ${e.message}`, kind: "error" })); } }] : []),
           ])}>{initials}</button>
         </div>
       </header>
 
       <nav className="appbar" aria-label="Applications">
         {APPS.map(({ key, label, Icon }) => (
-          <button key={key} data-app={key} className={app === key ? "active" : ""} title={label} aria-current={app === key ? "page" : undefined} onClick={() => { setApp(key); if (key === "mail" && activeTab === "settings") setActiveTab("mail"); }}>
-            <span className="ico"><Icon size={17} strokeWidth={1.7} /></span>{label}
+          <button key={key} data-app={key} className={app === key ? "active" : ""} title={tr(label)} aria-current={app === key ? "page" : undefined} onClick={() => { setApp(key); if (key === "mail" && activeTab === "settings") setActiveTab("mail"); }}>
+            <span className="ico"><Icon size={17} strokeWidth={1.7} /></span>{tr(label)}
           </button>
         ))}
       </nav>
@@ -1034,37 +1035,37 @@ function Workspace() {
       {app === "mail" && isMobile && paneOpen && <div className="pane-backdrop" aria-hidden="true" onClick={() => setPaneOpen(false)} />}
       {app === "mail" && <aside className={`folderpane${paneOpen ? "" : " collapsed"}`} aria-label="Folders" {...(isMobile && !paneOpen ? { inert: true } : {})}>
         {canSend ? <div className="split">
-          <button className="main-part" onClick={() => { if (isMobile) setPaneOpen(false); newMessage(); }}>New Mail</button>
-          <button className="drop-part" title="More compose options" onClick={(e) => menu.openAt(e.currentTarget, [
-            { label: "New mail", onClick: newMessage },
-            { label: "New mail from a template…", onClick: () => { if (isMobile) setPaneOpen(false); void openTemplatePicker(); } },
+          <button className="main-part" onClick={() => { if (isMobile) setPaneOpen(false); newMessage(); }}>{tr("New Mail")}</button>
+          <button className="drop-part" title={tr("More compose options")} onClick={(e) => menu.openAt(e.currentTarget, [
+            { label: tr("New mail"), onClick: newMessage },
+            { label: tr("New mail from a template…"), onClick: () => { if (isMobile) setPaneOpen(false); void openTemplatePicker(); } },
           ])}><ChevronDown size={16} /></button>
         </div> : <div className="muted" style={{ padding: "12px 22px 4px", fontSize: 12 }}>{mailbox.permission === "read" ? "You can read this mailbox" : "You can read and organize this mailbox"}, but not send from it.</div>}
         <nav>
           {me.mailboxes.length > 1 && (
             <>
-              <div className="section-title">Mailboxes</div>
+              <div className="section-title">{tr("Mailboxes")}</div>
               {me.mailboxes.map((m) => (
                 <button key={m.id} className={`navitem${m.id === mailbox.id ? " active" : ""}${(m.unread ?? 0) > 0 ? " unread" : ""}`} title={m.kind === "group" ? `${m.displayName}: mail sent to the group (read only)` : m.address} onClick={() => switchMailbox(m.id)}>
-                  <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{m.permission === "owner" ? "My mailbox" : m.displayName}</span>
+                  <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{m.permission === "owner" ? tr("My mailbox") : m.displayName}</span>
                   {m.id !== mailbox.id && (m.unread ?? 0) > 0 && <span className="count-badge">{m.unread}</span>}
                 </button>
               ))}
             </>
           )}
-          <div className="section-title">Folders{canOrganize && <button className="icon-btn sm" title="New folder" onClick={() => setPrompt({ title: "New folder", label: "Folder name", onSubmit: async (name) => { await api(`mailboxes/${mailbox.id}/folders`, { body: { name, parentId: null } }); await loadFolders(); } })}><SquarePlus size={16} strokeWidth={1.6} /></button>}</div>
+          <div className="section-title">{tr("Folders")}{canOrganize && <button className="icon-btn sm" title={tr("New folder")} onClick={() => setPrompt({ title: tr("New folder"), label: tr("Folder name"), onSubmit: async (name) => { await api(`mailboxes/${mailbox.id}/folders`, { body: { name, parentId: null } }); await loadFolders(); } })}><SquarePlus size={16} strokeWidth={1.6} /></button>}</div>
           {tree.map(({ f, depth }) => {
             const n = f.kind === "drafts" || f.kind === "outbox" ? f.total : f.unread;
             return (
               <button key={f.id} className={`navitem${isView({ kind: "folder", folderId: f.id }) ? " active" : ""}${f.unread > 0 && f.kind !== "drafts" ? " unread" : ""}${dropTarget === f.id ? " drop" : ""}`} style={{ paddingLeft: 14 + depth * 16 }}
                 onClick={() => goView({ kind: "folder", folderId: f.id })} onMouseEnter={() => prefetchView({ kind: "folder", folderId: f.id })} onContextMenu={(e) => menu.open(e, folderMenu(f))}
-                {...(!canOrganize || ["drafts", "outbox", "templates", "snoozed"].includes(f.kind) || templateIdsMemo.has(f.id) ? {} : dropProps(f.id, (ids) => void act(ids, { op: "move", folderId: f.id }, `Moved to ${f.name}`)))}>
-                <span className="row" style={{ gap: 6, minWidth: 0 }}>{f.color && <span aria-hidden style={{ width: 8, height: 8, borderRadius: "50%", background: f.color, flex: "none" }} />}<span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{f.name}</span>{mySharedIds.has(f.id) && <Users size={13} strokeWidth={1.7} aria-label="Shared" style={{ flex: "none", opacity: .6 }} />}</span>
+                {...(!canOrganize || ["drafts", "outbox", "templates", "snoozed"].includes(f.kind) || templateIdsMemo.has(f.id) ? {} : dropProps(f.id, (ids) => void act(ids, { op: "move", folderId: f.id }, tr("Moved to {name}", { name: folderLabel(f) }))))}>
+                <span className="row" style={{ gap: 6, minWidth: 0 }}>{f.color && <span aria-hidden style={{ width: 8, height: 8, borderRadius: "50%", background: f.color, flex: "none" }} />}<span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{folderLabel(f)}</span>{mySharedIds.has(f.id) && <Users size={13} strokeWidth={1.7} aria-label="Shared" style={{ flex: "none", opacity: .6 }} />}</span>
                 {n > 0 && <span className="count">{n}</span>}
               </button>
             );
           })}
-          {sharedWithMe.length > 0 && <div className="section-title">Shared with me</div>}
+          {sharedWithMe.length > 0 && <div className="section-title">{tr("Shared with me")}</div>}
           {sharedWithMe.map((s) => (
             <button key={s.id} className={`navitem${activeShare === s.id ? " active" : ""}${s.unread > 0 ? " unread" : ""}`} title={`${s.folderName} · shared by ${s.ownerName} (${s.ownerAddress})`}
               onClick={() => { setShareQuery(""); setActiveShare(s.id); setActiveTab("mail"); setOpen(null); if (isMobile) setPaneOpen(false); }}>
@@ -1075,7 +1076,7 @@ function Workspace() {
               {s.unread > 0 && <span className="count">{s.unread}</span>}
             </button>
           ))}
-          <div className="section-title">Tags{canOrganize && <button className="icon-btn sm" title="New tag" onClick={() => setPrompt({ title: "New tag", label: "Tag name (max 25 characters)", onSubmit: async (name) => {
+          <div className="section-title">{tr("Tags")}{canOrganize && <button className="icon-btn sm" title={tr("New tag")} onClick={() => setPrompt({ title: tr("New tag"), label: tr("Tag name (max 25 characters)"), onSubmit: async (name) => {
             const palette = ["#d92d20", "#e8710a", "#d4a106", "#16a34a", "#2563eb", "#9334e6", "#0891b2", "#4b5563"];
             await api(`mailboxes/${mailbox.id}/tags`, { body: { name, color: palette[tags.length % palette.length] } });
             await loadFolders();
@@ -1083,35 +1084,35 @@ function Workspace() {
           {tags.map((t) => (
             <button key={t.id} className={`navitem${isView({ kind: "tag", tagId: t.id }) ? " active" : ""}${dropTarget === t.id ? " drop" : ""}`} onClick={() => goView({ kind: "tag", tagId: t.id })} onMouseEnter={() => prefetchView({ kind: "tag", tagId: t.id })}
               onContextMenu={(e) => canOrganize && menu.open(e, [
-                { label: "Rename…", onClick: () => setPrompt({ title: "Rename tag", label: "Tag name", initial: t.name, onSubmit: async (name) => { await api(`mailboxes/${mailbox.id}/tags/${t.id}`, { method: "PATCH", body: { name } }); await loadFolders(); } }) },
-                { label: "Change colour…", onClick: () => setPrompt({ title: "Tag colour", label: "Hex colour, e.g. #2563eb", initial: t.color, onSubmit: async (color) => { await api(`mailboxes/${mailbox.id}/tags/${t.id}`, { method: "PATCH", body: { color } }); await loadFolders(); } }) },
-                { label: "Delete tag (messages are kept)", danger: true, onClick: () => void askConfirm(`Delete tag "${t.name}"? Messages are kept.`, { title: "Delete tag", ok: "Delete tag", danger: true }).then((yes) => { if (yes) return api(`mailboxes/${mailbox.id}/tags/${t.id}`, { method: "DELETE" }).then(refresh); }).catch(toastError) },
+                { label: tr("Rename…"), onClick: () => setPrompt({ title: tr("Rename tag"), label: tr("Tag name"), initial: t.name, onSubmit: async (name) => { await api(`mailboxes/${mailbox.id}/tags/${t.id}`, { method: "PATCH", body: { name } }); await loadFolders(); } }) },
+                { label: tr("Change colour…"), onClick: () => setPrompt({ title: "Tag colour", label: "Hex colour, e.g. #2563eb", initial: t.color, onSubmit: async (color) => { await api(`mailboxes/${mailbox.id}/tags/${t.id}`, { method: "PATCH", body: { color } }); await loadFolders(); } }) },
+                { label: tr("Delete tag (messages are kept)"), danger: true, onClick: () => void askConfirm(`Delete tag "${t.name}"? Messages are kept.`, { title: "Delete tag", ok: "Delete tag", danger: true }).then((yes) => { if (yes) return api(`mailboxes/${mailbox.id}/tags/${t.id}`, { method: "DELETE" }).then(refresh); }).catch(toastError) },
               ])}
-              {...(!canOrganize ? {} : dropProps(t.id, (ids) => void act(ids, { op: "tag_add", tagId: t.id }, `Tagged ${t.name}`)))}>
+              {...(!canOrganize ? {} : dropProps(t.id, (ids) => void act(ids, { op: "tag_add", tagId: t.id }, tr("Tagged {name}", { name: t.name }))))}>
               <span className="dot" style={{ background: t.color }} />{t.name}
             </button>
           ))}
-          {tags.length === 0 && <div className="muted" style={{ padding: "2px 22px", fontSize: 11.5 }}>No tags yet</div>}
-          {savedSearches.length > 0 && <div className="section-title">Saved searches</div>}
+          {tags.length === 0 && <div className="muted" style={{ padding: "2px 22px", fontSize: 11.5 }}>{tr("No tags yet")}</div>}
+          {savedSearches.length > 0 && <div className="section-title">{tr("Saved searches")}</div>}
           {savedSearches.map((x) => (
             <button key={x.id} className={`navitem${activeQuery === x.query ? " active" : ""}`} title={x.query} onClick={() => runSearch(x.query)} onContextMenu={(e) => menu.open(e, savedSearchMenu(x))}>
               <span style={{ display: "flex", alignItems: "center", gap: 6, overflow: "hidden" }}><Search size={14} strokeWidth={1.6} style={{ flexShrink: 0 }} /><span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{x.name}</span></span>
             </button>
           ))}
-          <div className="section-title">Views</div>
+          <div className="section-title">{tr("Views")}</div>
           {mailbox.kind === "shared" && ([[{ kind: "assigned", who: "me" }, "Assigned to me"], [{ kind: "assigned", who: "none" }, "Unassigned"], [{ kind: "assigned", who: "open" }, "Not handled yet"]] as [View, string][]).map(([v, l]) => (
-            <button key={l} className={`navitem${isView(v) ? " active" : ""}`} onClick={() => goView(v)}><span>{l}</span></button>
+            <button key={l} className={`navitem${isView(v) ? " active" : ""}`} onClick={() => goView(v)}><span>{tr(l)}</span></button>
           ))}
-          {mailbox.kind === "shared" && <button className="navitem" onClick={() => setTeamStatsOpen(true)}><span>Team figures</span></button>}
+          {mailbox.kind === "shared" && <button className="navitem" onClick={() => setTeamStatsOpen(true)}><span>{tr("Team figures")}</span></button>}
           {VIEWS.map(([v, l, unreadCount]) => (
             <button key={l} className={`navitem${isView(v) ? " active" : ""}`} onClick={() => goView(v)} onMouseEnter={() => prefetchView(v)}>
-              <span className={l.startsWith("  ") ? "sub" : undefined} style={l.startsWith("  ") ? { paddingLeft: 14 } : undefined}>{l.trim()}</span>
+              <span className={l.startsWith("  ") ? "sub" : undefined} style={l.startsWith("  ") ? { paddingLeft: 14 } : undefined}>{tr(l.trim())}</span>
               {unreadCount && totalUnread > 0 && <span className="count">{totalUnread}</span>}
             </button>
           ))}
         </nav>
         <div className="quota" title={`${formatSize(mailbox.usedBytes)} of ${formatSize(mailbox.quotaBytes)}`}>
-          {formatSize(mailbox.usedBytes)} of {formatSize(mailbox.quotaBytes)} used
+          {tr("{used} of {total} used", { used: formatSize(mailbox.usedBytes), total: formatSize(mailbox.quotaBytes) })}
           <div className="bar"><span style={{ width: `${Math.min(100, (mailbox.usedBytes / mailbox.quotaBytes) * 100)}%` }} /></div>
         </div>
       </aside>}
@@ -1154,43 +1155,43 @@ function Workspace() {
                 </button>
                 {currentFolder && unreadHere > 0 && (
                   <button className="unread-link" onClick={() => { const s = `in:${currentFolder.kind === "custom" ? `"${currentFolder.name}"` : currentFolder.kind} is:unread`; setQuery(s); setActiveQuery(s); }}>
-                    {unreadHere} unread {unreadHere === 1 ? "email" : "emails"}
+                    {tr(unreadHere === 1 ? "{n} unread email" : "{n} unread emails", { n: unreadHere })}
                   </button>
                 )}
                 <div className="tools">
-                  <button className="icon-btn" title="Sort" style={sort !== "date_desc" ? { color: "var(--accent)" } : undefined} onClick={(e) => menu.openAt(e.currentTarget, ([
+                  <button className="icon-btn" title={tr("Sort")} style={sort !== "date_desc" ? { color: "var(--accent)" } : undefined} onClick={(e) => menu.openAt(e.currentTarget, ([
                     ["date_desc", "Newest first"], ["date_asc", "Oldest first"], ["size_desc", "Largest first"], ["size_asc", "Smallest first"],
-                  ] as [Sort, string][]).map(([v, l]) => ({ label: `${sort === v ? "✓ " : ""}${l}`, onClick: () => setSort(v) })))}><ArrowDownUp {...ic} /></button>
-                  <button className="icon-btn" title={prefs.conversation.enabled ? "Conversation view on" : "Conversation view off"} onClick={() => void updatePrefs({ conversation: { enabled: !prefs.conversation.enabled } })}
+                  ] as [Sort, string][]).map(([v, l]) => ({ label: `${sort === v ? "✓ " : ""}${tr(l)}`, onClick: () => setSort(v) })))}><ArrowDownUp {...ic} /></button>
+                  <button className="icon-btn" title={tr(prefs.conversation.enabled ? "Conversation view on" : "Conversation view off")} onClick={() => void updatePrefs({ conversation: { enabled: !prefs.conversation.enabled } })}
                     style={prefs.conversation.enabled ? { color: "var(--accent)" } : undefined}><MessagesSquare {...ic} /></button>
                   <button className="icon-btn" title={`Density: ${prefs.appearance.density.replace("_", " ")}`} onClick={() => void updatePrefs({ appearance: { density: densityCycle[(densityCycle.indexOf(prefs.appearance.density) + 1) % 3] } })}><LayoutList {...ic} /></button>
                   <button className="icon-btn" title={`Reading pane: ${prefs.appearance.readingPane}`} onClick={() => void updatePrefs({ appearance: { readingPane: paneCycle[(paneCycle.indexOf(prefs.appearance.readingPane) + 1) % 3] } })}><PaneIcon {...ic} /></button>
                 </div>
               </div>
               <div className="listtools">
-                <input className="check" type="checkbox" aria-label="Select all" checked={items.length > 0 && selected.size === items.length} onChange={(e) => setSelected(e.target.checked ? new Set(items.map((i) => i.id)) : new Set())} />
-                <button className="icon-btn sm" title="Select" onClick={(e) => menu.openAt(e.currentTarget, [
-                  { label: "All", onClick: () => setSelected(new Set(items.map((i) => i.id))) },
-                  { label: "None", onClick: () => setSelected(new Set()) },
-                  { label: "Read", onClick: () => setSelected(new Set(items.filter((i) => i.isRead).map((i) => i.id))) },
-                  { label: "Unread", onClick: () => setSelected(new Set(items.filter((i) => !i.isRead).map((i) => i.id))) },
-                  { label: "Flagged", onClick: () => setSelected(new Set(items.filter((i) => i.flag !== "none").map((i) => i.id))) },
+                <input className="check" type="checkbox" aria-label={tr("Select all")} checked={items.length > 0 && selected.size === items.length} onChange={(e) => setSelected(e.target.checked ? new Set(items.map((i) => i.id)) : new Set())} />
+                <button className="icon-btn sm" title={tr("Select")} onClick={(e) => menu.openAt(e.currentTarget, [
+                  { label: tr("All"), onClick: () => setSelected(new Set(items.map((i) => i.id))) },
+                  { label: tr("None"), onClick: () => setSelected(new Set()) },
+                  { label: tr("Read"), onClick: () => setSelected(new Set(items.filter((i) => i.isRead).map((i) => i.id))) },
+                  { label: tr("Unread"), onClick: () => setSelected(new Set(items.filter((i) => !i.isRead).map((i) => i.id))) },
+                  { label: tr("Flagged"), onClick: () => setSelected(new Set(items.filter((i) => i.flag !== "none").map((i) => i.id))) },
                 ])}><ChevronDown size={16} /></button>
                 {bulkBar || (
                   <>
-                    <button className="tool" onClick={(e) => menu.openAt(e.currentTarget, VIEWS.map(([v, l]) => ({ label: l.trim(), onClick: () => goView(v) })))}><Filter size={16} strokeWidth={1.6} />Views</button>
+                    <button className="tool" onClick={(e) => menu.openAt(e.currentTarget, VIEWS.map(([v, l]) => ({ label: tr(l.trim()), onClick: () => goView(v) })))}><Filter size={16} strokeWidth={1.6} />{tr("Views")}</button>
                     <button className="tool" onClick={(e) => menu.openAt(e.currentTarget, [
-                      { label: "Emails with attachments", onClick: () => goView({ kind: "attachments" }) },
-                      ...(currentFolder ? [{ label: "Attachments in this folder", onClick: () => { const s = `in:${currentFolder.kind === "custom" ? `"${currentFolder.name}"` : currentFolder.kind} has:attachment`; setQuery(s); setActiveQuery(s); } }] : []),
-                    ])}><Paperclip size={16} strokeWidth={1.6} />Attachment options</button>
-                    {currentFolder && <button className="icon-btn" title="More" onClick={(e) => menu.openAt(e.currentTarget, folderMenu(currentFolder))}><MoreVertical size={17} strokeWidth={1.6} /></button>}
+                      { label: tr("Emails with attachments"), onClick: () => goView({ kind: "attachments" }) },
+                      ...(currentFolder ? [{ label: tr("Attachments in this folder"), onClick: () => { const s = `in:${currentFolder.kind === "custom" ? `"${currentFolder.name}"` : currentFolder.kind} has:attachment`; setQuery(s); setActiveQuery(s); } }] : []),
+                    ])}><Paperclip size={16} strokeWidth={1.6} />{tr("Attachment options")}</button>
+                    {currentFolder && <button className="icon-btn" title={tr("More")} onClick={(e) => menu.openAt(e.currentTarget, folderMenu(currentFolder))}><MoreVertical size={17} strokeWidth={1.6} /></button>}
                   </>
                 )}
               </div>
               {searchErrors.length > 0 && <div className="banner error" style={{ margin: "8px 24px" }}>{searchErrors.join("; ")}</div>}
               {activeQuery && sharedHits.length > 0 && (
                 <div className="banner" style={{ margin: "8px 24px", display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center" }}>
-                  <span className="muted">Also in folders shared with you:</span>
+                  <span className="muted">{tr("Also in folders shared with you:")}</span>
                   {sharedHits.map((h) => (
                     <button key={h.shareId} className="btn" onClick={() => openShareSearch(h.shareId, activeQuery)}>
                       {h.folderName} · {h.ownerName} ({h.items.length}{h.more ? "+" : ""})
@@ -1201,29 +1202,29 @@ function Workspace() {
               <LoadingBar active={loading && items.length > 0} />
               <MessageList grouped={sort.startsWith("date")} items={items} loading={loading} hasMore={Boolean(cursor)} loadMore={() => void loadList(true)} selected={selected} openId={open?.id ?? null} tags={tags} prefs={prefs}
                 highlight={activeQuery ? hl : null}
-                emptyText={activeQuery ? "No messages match your search." : `No messages in ${title}.`}
+                emptyText={activeQuery ? tr("No messages match your search.") : tr("No messages in {name}.", { name: title })}
                 onSelect={(s) => setSelected(s)} onOpen={openItem} onContextMenu={listMenu}
                 inTrash={currentFolder?.kind === "trash" && !activeQuery} readOnly={!canOrganize}
-                onQuickAction={(item, op) => { if (op === "delete_forever") void deleteForever([item.id]); else void act([item.id], { op }, op === "trash" ? "Moved to Trash" : "Archived"); }}
+                onQuickAction={(item, op) => { if (op === "delete_forever") void deleteForever([item.id]); else void act([item.id], { op }, tr(op === "trash" ? "Moved to Trash" : "Archived")); }}
                 onToggleFlag={(item, e) => !canOrganize ? undefined : item.flag === "none" ? menu.open(e, [
-                  { label: "Important", onClick: () => void act([item.id], { op: "flag", flag: "important" }, "") },
-                  { label: "Info", onClick: () => void act([item.id], { op: "flag", flag: "info" }, "") },
-                  { label: "Follow-up", onClick: () => void act([item.id], { op: "flag", flag: "followup" }, "") },
+                  { label: tr("Important"), onClick: () => void act([item.id], { op: "flag", flag: "important" }, "") },
+                  { label: tr("Info"), onClick: () => void act([item.id], { op: "flag", flag: "info" }, "") },
+                  { label: tr("Follow-up"), onClick: () => void act([item.id], { op: "flag", flag: "followup" }, "") },
                 ]) : void act([item.id], { op: "flag", flag: "none" }, "")} />
             </div>
             {prefs.appearance.readingPane !== "off" && (open ? readerFor(open.id, open.conversationId, () => setOpen(null), activeQuery ? hl : null)
-              : <div className="reader"><EmptyState kind="reader" text="Select a message to read it." /></div>)}
+              : <div className="reader"><EmptyState kind="reader" text={tr("Select a message to read it.")} /></div>)}
           </div>
         )}
       </main>}
 
       <aside className="rrail" aria-label="Utilities">
-        <button className="icon-btn" title="Settings" onClick={() => { setApp("mail"); openSettings(); }}><SettingsIcon {...ic} /></button>
-        <button className="icon-btn" title={effectiveDark ? "Switch to light mode" : "Switch to night mode"} onClick={toggleNight}>
+        <button className="icon-btn" title={tr("Settings")} onClick={() => { setApp("mail"); openSettings(); }}><SettingsIcon {...ic} /></button>
+        <button className="icon-btn" title={tr(effectiveDark ? "Switch to light mode" : "Switch to night mode")} onClick={toggleNight}>
           {effectiveDark ? <Sun {...ic} /> : <Moon {...ic} />}
         </button>
-        <button className="icon-btn" title="Keyboard shortcuts" onClick={() => setShortcutsHelp(true)}><Keyboard {...ic} /></button>
-        <button className="icon-btn" title="Advanced search" onClick={() => setAdvanced(true)}><SearchCheck {...ic} /></button>
+        <button className="icon-btn" title={tr("Keyboard shortcuts")} onClick={() => setShortcutsHelp(true)}><Keyboard {...ic} /></button>
+        <button className="icon-btn" title={tr("Advanced search")} onClick={() => setAdvanced(true)}><SearchCheck {...ic} /></button>
       </aside>
 
       {menu.node}

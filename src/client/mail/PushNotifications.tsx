@@ -1,4 +1,5 @@
 "use client";
+import { t } from "../i18n";
 import { useCallback, useEffect, useState } from "react";
 import { BellRing, Trash2 } from "lucide-react";
 import { api } from "../api";
@@ -35,7 +36,7 @@ export function PushNotifications({ prefs, update, Row }: { prefs: Preferences; 
   const supported = pushSupported() && data.allowed;
   return (
     <>
-      <h2>Notifications</h2>
+      <h2>{t("Notifications")}</h2>
       <div className="muted">Get notified about new mail and reminders on your phone or computer, even when Relaymail isn&apos;t open.</div>
       <div className="admin-card">
         <div className="row" style={{ flexWrap: "wrap" }}>

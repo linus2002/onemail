@@ -1,4 +1,5 @@
 "use client";
+import { t } from "../i18n";
 import { useCallback, useEffect, useState } from "react";
 import { FileKey2, ShieldCheck, Trash2, Upload } from "lucide-react";
 import { api } from "../api";
@@ -37,7 +38,7 @@ export function SmimeSettings() {
   const people = data.people.filter((p) => !filter.trim() || `${p.email} ${p.name}`.toLowerCase().includes(filter.trim().toLowerCase()));
   return (
     <>
-      <h2>S/MIME</h2>
+      <h2>{t("S/MIME")}</h2>
       <div className="muted">Sign your mail so recipients can tell it really comes from you and wasn&apos;t changed, and encrypt it so only the recipients can read it. You need a certificate for your address from a certificate authority (or your organization&apos;s).</div>
 
       <h3>Your certificates</h3>

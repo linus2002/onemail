@@ -3,8 +3,9 @@ import { useMemo, useState } from "react";
 import { formatDate, isValidTimeZone, localeWeekStart, offsetLabel } from "../../lib/time";
 import { deviceTimeZone } from "../time";
 import type { Preferences } from "./types";
+import { LANGUAGES, t } from "../i18n";
 
-/** Formats people can pick. The interface text itself is English; this sets dates, times and numbers. */
+/** Formats people can pick: dates, times and numbers (the interface language is chosen separately). */
 const LOCALES = ["en-US", "en-GB", "en-AU", "en-CA", "en-IN", "en-IE", "en-NZ", "en-ZA", "de-DE", "de-AT", "de-CH", "fr-FR", "fr-CA", "fr-BE", "es-ES", "es-MX", "es-AR", "it-IT", "pt-PT", "pt-BR", "nl-NL", "nl-BE",
   "sv-SE", "nb-NO", "da-DK", "fi-FI", "pl-PL", "cs-CZ", "hu-HU", "ro-RO", "el-GR", "tr-TR", "ru-RU", "uk-UA", "he-IL", "ar-SA", "hi-IN", "ta-IN", "bn-IN", "th-TH", "vi-VN", "id-ID", "ms-MY", "fil-PH",
   "ja-JP", "ko-KR", "zh-CN", "zh-TW", "zh-HK"];
@@ -32,8 +33,18 @@ export function LanguageRegion({ prefs, update, Row }: { prefs: Preferences; upd
 
   return (
     <>
-      <h2>Language &amp; region</h2>
+      <h2>{t("Language & region")}</h2>
       <div className="muted">How dates, times and numbers are shown, and which time zone the times you type mean. Mail you send isn&apos;t affected: recipients see times in their own settings.</div>
+
+      <Row label={t("Display language")}>
+        <div style={{ display: "grid", gap: 4 }}>
+          <select className="input" style={{ maxWidth: 360 }} aria-label={t("Display language")} value={r.language ?? "auto"} onChange={(e) => void update({ region: { language: e.target.value } })}>
+            <option value="auto">{t("Same as my browser")}</option>
+            {LANGUAGES.map((l) => <option key={l.code} value={l.code}>{l.name}</option>)}
+          </select>
+          <div className="muted" style={{ fontSize: 11.5 }}>{t("Menus, buttons and messages in Relaymail. Parts not translated yet are shown in English.")}</div>
+        </div>
+      </Row>
 
       <Row label="Time zone">
         <div style={{ display: "grid", gap: 6, maxWidth: 420 }}>

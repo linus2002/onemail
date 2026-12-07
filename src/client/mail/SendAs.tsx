@@ -1,4 +1,5 @@
 "use client";
+import { t } from "../i18n";
 import { useCallback, useEffect, useState } from "react";
 import { Plus, Trash2 } from "lucide-react";
 import { api, ApiError } from "../api";
@@ -32,7 +33,7 @@ export function SendAs({ mailboxId, defaultName, canChange }: { mailboxId: strin
 
   return (
     <>
-      <h2>Send mail as</h2>
+      <h2>{t("Send mail as")}</h2>
       <div className="muted">Send from other addresses you own, such as a personal Gmail, while working in Relaymail. You&apos;ll confirm each one with a code we email to it. Sent mail is kept in this mailbox&apos;s Sent folder. You choose the address in the From field when writing.</div>
       {!d.allowed && <div className="banner">Your organization doesn&apos;t allow sending as outside addresses.</div>}
       {d.addresses.length === 0 ? <div className="muted">No other addresses yet.</div> : (

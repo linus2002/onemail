@@ -6,8 +6,9 @@
  * instead of toLocaleString, so the chosen time zone applies everywhere.
  */
 import * as t from "../lib/time";
+import { language, setLanguage } from "./i18n";
 
-type RegionPrefs = { timeZone: string; locale: string; dateOrder: "auto" | "dmy" | "mdy" | "ymd"; weekStart: "auto" | "0" | "1" | "6" };
+type RegionPrefs = { timeZone: string; locale: string; dateOrder: "auto" | "dmy" | "mdy" | "ymd"; weekStart: "auto" | "0" | "1" | "6"; language?: string };
 export const deviceTimeZone = () => { try { return Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC"; } catch { return "UTC"; } };
 
 let region: t.Region = { timeZone: deviceTimeZone(), locale: undefined, hour12: true, dateOrder: "auto" };
@@ -21,13 +22,14 @@ let weekStartDay = t.localeWeekStart(undefined);
 
 export function configureRegion(p: { region?: RegionPrefs; reading?: { time24h?: boolean } } | null | undefined) {
   const r = p?.region;
-  const locale = r && r.locale !== "auto" ? r.locale : undefined;
+  setLanguage(r?.language ?? "auto");
+  // Dates follow the chosen format, else a chosen interface language, else the browser.
+  const locale = r && r.locale !== "auto" ? r.locale : r?.language && r.language !== "auto" ? language() : undefined;
   region = {
     timeZone: zoneOverride ?? (r && r.timeZone !== "auto" && t.isValidTimeZone(r.timeZone) ? r.timeZone : deviceTimeZone()),
     locale, hour12: !(p?.reading?.time24h ?? false), dateOrder: r?.dateOrder ?? "auto",
   };
   weekStartDay = r && r.weekStart !== "auto" ? Number(r.weekStart) : t.localeWeekStart(locale);
-  if (typeof document !== "undefined" && locale) document.documentElement.lang = locale;
 }
 
 export const zone = () => region.timeZone;

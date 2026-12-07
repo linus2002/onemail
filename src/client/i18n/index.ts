@@ -1,0 +1,73 @@
+"use client";
+/**
+ * Interface language. Text is looked up by its English wording (t("Move to {name}", { name })), so
+ * anything not translated yet shows in English instead of a key. The choice comes from
+ * Settings → Language & region ("auto" follows the browser) and is remembered on this device, so the
+ * sign-in page uses it too.
+ *
+ * Components rendered on the server (sign-in, sign-up) use useT(): it renders English first, like the
+ * server did, then switches, so hydration matches. Everything else can call t() directly; it re-renders
+ * when the preferences that set the language change.
+ */
+import { useCallback, useSyncExternalStore } from "react";
+import { isLang, pickLanguage, type Lang } from "../../lib/languages";
+import es from "./es";
+import fr from "./fr";
+import de from "./de";
+import pt from "./pt";
+import fil from "./fil";
+
+export { LANGUAGES, type Lang } from "../../lib/languages";
+
+export const CATALOGS: Record<Exclude<Lang, "en">, Record<string, string>> = { es, fr, de, pt, fil };
+const STORE = "rm.lang";
+
+const browserLanguages = (): string[] => (typeof navigator === "undefined" ? [] : [...(navigator.languages ?? []), navigator.language].filter(Boolean));
+
+/** "auto" (or nothing) means the browser's language. */
+export function resolveLanguage(pref: string | null | undefined): Lang {
+  return pref && pref !== "auto" && isLang(pref) ? pref : pickLanguage(browserLanguages());
+}
+
+let current: Lang = "en";
+if (typeof window !== "undefined") {
+  let saved: string | null = null;
+  try { saved = localStorage.getItem(STORE); } catch { /* storage unavailable */ }
+  current = resolveLanguage(saved);
+}
+const listeners = new Set<() => void>();
+
+/** Applies the Language & region choice. Listeners hear about it after the current render. */
+export function setLanguage(pref: string | null | undefined) {
+  const next = resolveLanguage(pref);
+  try { localStorage.setItem(STORE, pref && isLang(pref) ? pref : "auto"); } catch { /* storage unavailable */ }
+  if (typeof document !== "undefined") document.documentElement.lang = next;
+  if (next === current) return;
+  current = next;
+  queueMicrotask(() => listeners.forEach((l) => l()));
+}
+
+export const language = () => current;
+
+export function translate(lang: Lang, key: string, vars?: Record<string, string | number>): string {
+  const s = lang === "en" ? key : CATALOGS[lang][key] ?? key;
+  return vars ? s.replace(/\{(\w+)\}/g, (m, k: string) => (k in vars ? String(vars[k]) : m)) : s;
+}
+
+/** Text in the current language. */
+export const t = (key: string, vars?: Record<string, string | number>) => translate(current, key, vars);
+
+/** A system folder's name in the current language (keys "folder.<kind>"); folders people named keep their name. */
+export const folderLabel = (f: { kind: string; name: string }) => (f.kind === "custom" || current === "en" ? f.name : CATALOGS[current][`folder.${f.kind}`] ?? f.name);
+
+const subscribe = (l: () => void) => { listeners.add(l); return () => { listeners.delete(l); }; };
+
+export function useLanguage(): Lang {
+  return useSyncExternalStore(subscribe, () => current, () => "en");
+}
+
+/** t() for components the server renders too (English until hydrated). */
+export function useT() {
+  const lang = useLanguage();
+  return useCallback((key: string, vars?: Record<string, string | number>) => translate(lang, key, vars), [lang]);
+}

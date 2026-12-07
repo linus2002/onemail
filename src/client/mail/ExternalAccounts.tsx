@@ -1,4 +1,5 @@
 "use client";
+import { t } from "../i18n";
 import { useCallback, useEffect, useState } from "react";
 import { Pause, Play, Plug, Plus, RefreshCw, Trash2 } from "lucide-react";
 import { api, ApiError } from "../api";
@@ -42,7 +43,7 @@ export function ExternalAccounts({ mailboxId }: { mailboxId: string }) {
 
   return (
     <>
-      <h2>External accounts</h2>
+      <h2>{t("External accounts")}</h2>
       <div className="muted">Bring mail from your other accounts (Gmail, Outlook.com, Yahoo and any IMAP or POP3 account) into Relaymail. New mail is fetched automatically; nothing is changed or deleted in the other account.</div>
       {!d.allowed && <div className="banner">Your organization doesn&apos;t allow connecting outside accounts.{d.accounts.length ? " Existing accounts are paused." : ""}</div>}
       {d.accounts.length === 0 ? (d.allowed && <div className="muted">No accounts connected.</div>) : (

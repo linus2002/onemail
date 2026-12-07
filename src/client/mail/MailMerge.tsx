@@ -1,4 +1,5 @@
 "use client";
+import { t } from "../i18n";
 import { useCallback, useEffect, useState } from "react";
 import { FileSpreadsheet, Send, Square } from "lucide-react";
 import { api } from "../api";
@@ -70,7 +71,7 @@ export function MailMerges({ mailboxId }: { mailboxId: string }) {
   if (!list) return <LoadingMail compact />;
   return (
     <>
-      <h2>Mail merges</h2>
+      <h2>{t("Mail merges")}</h2>
       <div className="muted">Start one from the composer: write the message, then choose Mail merge… and pick a CSV file.</div>
       {list.length === 0 ? <div className="muted" style={{ marginTop: 10 }}>None yet.</div> : (
         <table className="table" style={{ maxWidth: 760 }}><tbody>{list.map((m) => (
