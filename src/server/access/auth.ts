@@ -24,7 +24,8 @@ import { checkDirectoryPassword } from "../directory/sync";
 import { passwordSignInBlocked } from "../sso/saml";
 import { beginSignInAttempt, TOO_MANY_SIGNIN_ATTEMPTS } from "../auth/throttle";
 
-export type Protocol = "imap" | "pop" | "smtp";
+/** dav: CalDAV / CardDAV (src/server/dav). Not mail, so the IMAP / POP switches don't apply to it. */
+export type Protocol = "imap" | "pop" | "smtp" | "dav";
 export type ClientUser = { userId: string; email: string; displayName: string; mailboxId: string; orgId: string };
 
 const MAX_APP_PASSWORDS = 20;
@@ -67,9 +68,10 @@ export async function authenticateClient(login: string, password: string, protoc
     .where(and(eq(schema.mailboxAccess.userId, user.id), eq(schema.mailboxAccess.permission, "owner"), sql`${schema.mailboxes.disabledAt} is null`)).limit(1))[0];
   if (!mb) { await record(user.id, false, "no_mailbox"); throw new ClientAuthError("This account has no mailbox"); }
   const { rules } = await policyForMailbox(mb.id);
-  const allowed = protocol === "imap" ? user.imapEnabled && rules.imapAccess
-    : protocol === "pop" ? user.popEnabled && rules.popAccess
-      : (user.imapEnabled && rules.imapAccess) || (user.popEnabled && rules.popAccess);
+  const allowed = protocol === "dav" ? true
+    : protocol === "imap" ? user.imapEnabled && rules.imapAccess
+      : protocol === "pop" ? user.popEnabled && rules.popAccess
+        : (user.imapEnabled && rules.imapAccess) || (user.popEnabled && rules.popAccess);
   if (!allowed) {
     await record(user.id, false, "disabled");
     const orgOff = protocol === "imap" ? !rules.imapAccess : protocol === "pop" ? !rules.popAccess : !rules.imapAccess && !rules.popAccess;
@@ -97,6 +99,7 @@ export async function clientSettings(userId: string) {
     .from(schema.appPasswords).where(eq(schema.appPasswords.userId, userId)).orderBy(desc(schema.appPasswords.createdAt));
   const host = process.env.MAIL_CLIENT_HOST ?? process.env.SMTP_HOSTNAME ?? "localhost";
   const port = (v: string | undefined, d: number) => Number(v ?? d);
+  const { davUrl } = await import("../dav/server");
   return {
     imapEnabled: u.imapEnabled, popEnabled: u.popEnabled, popDeleteAction: u.popDeleteAction,
     orgAllows: { imap: rules.imapAccess, pop: rules.popAccess }, twoFactor: await hasSecondFactor(u), username: u.email,
@@ -104,6 +107,8 @@ export async function clientSettings(userId: string) {
       imap: { host, port: port(process.env.IMAPS_PORT, 993), security: "SSL/TLS" },
       pop: { host, port: port(process.env.POP3S_PORT, 995), security: "SSL/TLS" },
       smtp: { host, port: port(process.env.SUBMISSION_PORT, 587), security: "STARTTLS" },
+      /** CalDAV / CardDAV: one address for both (apps find calendars and contacts under it). */
+      dav: { url: davUrl() },
     },
     appPasswords: passwords,
   };

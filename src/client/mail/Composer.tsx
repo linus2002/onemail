@@ -112,6 +112,25 @@ export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTit
   const [plainBody, setPlainBody] = useState("");
   const [priority, setPriority] = useState<"high" | "normal" | "low">("normal");
   const [receipt, setReceipt] = useState(false);
+  /** S/MIME (Settings → S/MIME): offered when the From address has a certificate. */
+  const [smime, setSmime] = useState({ sign: false, encrypt: false });
+  const [smimeAddresses, setSmimeAddresses] = useState<string[]>([]);
+  const [smimeMissing, setSmimeMissing] = useState<string[]>([]);
+  useEffect(() => {
+    void api<{ certificates: { emails: string[]; notAfter: string }[] }>("me/smime").then((r) => {
+      setSmimeAddresses(r.certificates.filter((c) => new Date(c.notAfter) > new Date()).flatMap((c) => c.emails));
+    }, () => undefined);
+  }, []);
+  const canSmime = smimeAddresses.includes(from.toLowerCase());
+  // While "Encrypt" is on, say who can't receive encrypted mail (no certificate known for them).
+  useEffect(() => {
+    if (!smime.encrypt || !canSmime) { setSmimeMissing([]); return; }
+    const t = setTimeout(() => {
+      const recipients = `${to},${cc},${bcc}`.split(/[,;]/).map((s) => (/<([^>]+)>/.exec(s)?.[1] ?? s).trim().toLowerCase()).filter((s) => s.includes("@"));
+      void api<{ missing: string[] }>(`mailboxes/${mailboxId}/smime/readiness`, { body: { from, recipients } }).then((r) => setSmimeMissing(r.missing), () => undefined);
+    }, 400);
+    return () => clearTimeout(t);
+  }, [smime.encrypt, canSmime, to, cc, bcc, from, mailboxId]);
   /** "Remind me if no reply": days after it goes out (0 = off). */
   const [remindDays, setRemindDays] = useState(0);
   const [uploads, setUploads] = useState<Upload[]>(init.attachments?.map((a) => ({ ...a, progress: 1 })) ?? []);
@@ -190,8 +209,9 @@ export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTit
   const payload = useCallback((extra: Record<string, unknown> = {}) => ({
     draftId, from, to, cc, bcc, subject, html: body(), plainText: plain, priority, requestReadReceipt: receipt,
     attachmentIds: uploads.filter((u) => u.id && !u.linkId).map((u) => u.id!),
-    inReplyToMessageId: init.inReplyToMessageId, forwardOfMessageId: init.forwardOfMessageId, replyMode: init.replyMode, ...extra,
-  }), [draftId, from, to, cc, bcc, subject, body, plain, priority, receipt, uploads, init]);
+    inReplyToMessageId: init.inReplyToMessageId, forwardOfMessageId: init.forwardOfMessageId, replyMode: init.replyMode,
+    smime: canSmime ? smime : { sign: false, encrypt: false }, ...extra,
+  }), [draftId, from, to, cc, bcc, subject, body, plain, priority, receipt, uploads, init, canSmime, smime]);
 
   const saveDraft = useCallback(async (manual = false) => {
     if (saving.current) await saving.current;
@@ -662,6 +682,11 @@ Download link, available until ${until}.
           <option value={0}>No reply reminder</option><option value={1}>Remind if no reply in 1 day</option><option value={3}>Remind if no reply in 3 days</option><option value={7}>Remind if no reply in a week</option><option value={14}>Remind if no reply in 2 weeks</option>
         </select>
         <label className="row muted"><input type="checkbox" checked={receipt} onChange={(e) => setReceipt(e.target.checked)} /> Ask receipt</label>
+        {canSmime && <>
+          <label className="row muted" title="Add your digital signature (S/MIME)"><input type="checkbox" checked={smime.sign} onChange={(e) => setSmime({ ...smime, sign: e.target.checked })} /> Sign</label>
+          <label className="row muted" title="Only the recipients can read it (S/MIME)"><input type="checkbox" checked={smime.encrypt} onChange={(e) => setSmime({ sign: e.target.checked || smime.sign, encrypt: e.target.checked })} /> Encrypt</label>
+          {smime.encrypt && smimeMissing.length > 0 && <span className="error" style={{ fontSize: 11.5 }} role="status">No certificate for {smimeMissing.join(", ")}: they need to send you a signed message first.</span>}
+        </>}
         <button className="btn" onClick={() => void togglePlain()}>{plain ? "Rich text" : "Plain text"}</button>
         <button className="btn" onClick={() => void saveDraft(true)} title="Save draft (Ctrl+S)">Save</button>
         <button className="btn" onClick={() => void api(`mailboxes/${mailboxId}/drafts`, { body: { ...payload(), draftId: undefined, saveAsTemplate: true } }).then(() => toast({ text: "Saved to Templates" }), (e: Error) => toast({ text: `Couldn't save the template: ${e.message}`, kind: "error" }))}>Save as template</button>

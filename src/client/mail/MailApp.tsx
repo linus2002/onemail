@@ -28,6 +28,7 @@ import { mailMoveTargets, templateFolderIds } from "./folders";
 import { NotificationPanel, type Note } from "./Notifications";
 import { AppLauncher } from "./AppLauncher";
 import { Logo } from "../Logo";
+import { registerServiceWorker } from "../pwa";
 import { ShareFolderDialog, SharedFolderView, type SharedFolder } from "./SharedFolders";
 
 const VIEWS: [View, string, boolean?][] = [
@@ -208,6 +209,8 @@ function Workspace() {
   // Account switching: every account signed in on this browser (active one first).
   const [accountList, setAccountList] = useState<{ userId: string; email: string; displayName: string; active: boolean }[]>([]);
   useEffect(() => { void api<typeof accountList>("auth/accounts").then(setAccountList, () => undefined); }, []);
+  // Installable app and push notifications (Settings → Notifications).
+  useEffect(() => { void registerServiceWorker(); }, []);
   const loadSharedWithMe = useCallback(() => api<SharedFolder[]>("shared-folders").then(setSharedWithMe, () => undefined), []);
   // A search runs over my own mailbox, so it closes a shared folder.
   useEffect(() => { if (activeQuery) setActiveShare(null); }, [activeQuery]);

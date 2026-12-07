@@ -9,6 +9,10 @@ import { z } from "zod";
 import { getDb, schema } from "../db";
 import { env, trustProxyHops } from "../env";
 import { policyForHost } from "../mail/mta-sts";
+import * as push from "../platform/web-push";
+import { createApiToken, listApiTokens, revokeApiToken, tokenUser } from "./tokens";
+import * as webhooks from "../platform/webhooks";
+import * as smime from "../mail/smime";
 import { AppError, notFound } from "../platform/errors";
 import { blobStore } from "../platform/storage";
 import * as auth from "../auth/service";
@@ -223,6 +227,47 @@ route("PATCH", "me/mail-apps", async ({ user, body }) => {
 });
 route("POST", "me/app-passwords", async ({ user, body }) => mailApps.createAppPassword(user.userId, z.object({ name: z.string().max(60) }).parse(body).name));
 route("DELETE", "me/app-passwords/:id", async ({ user, params }) => { await mailApps.revokeAppPassword(user.userId, uuid.parse(params.id)); return { ok: true }; });
+// ---------------------------------------------------------------- push notifications on this person's devices (platform/web-push.ts)
+// The person's own devices only; the browser matches its own endpoint to show "this device".
+route("GET", "me/push", async ({ user }) => ({ publicKey: (await push.vapidKeys()).publicKey.toString("base64url"), devices: await push.listSubscriptions(user.userId) }));
+route("POST", "me/push/subscriptions", async ({ user, body, req }) => {
+  const v = z.object({ endpoint: z.string().url().max(2000), keys: z.object({ p256dh: z.string().max(200), auth: z.string().max(100) }) }).parse(body);
+  return push.addSubscription(user.userId, v, req.headers.get("user-agent"));
+});
+route("POST", "me/push/remove", async ({ user, body }) => {
+  const v = z.union([z.object({ id: uuid }), z.object({ endpoint: z.string().max(2000) })]).parse(body);
+  await push.removeSubscription(user.userId, v);
+  return { ok: true };
+});
+route("POST", "me/push/test", async ({ user }) => ({ sent: await push.sendPush([user.userId], { title: "Relaymail", body: "Notifications are working on this device.", url: "/mail", tag: "test" }) }));
+// ---------------------------------------------------------------- S/MIME (mail/smime.ts)
+route("GET", "me/smime", async ({ user }) => ({ certificates: await smime.listCertificates(user.userId), people: user.orgId ? await smime.listPublicCertificates(user.orgId) : [] }));
+route("POST", "me/smime", async ({ user, req }) => {
+  const form = await readFormLimited(req, 200_000, "That file is too large for a certificate");
+  const file = form.get("file");
+  if (!(file instanceof File)) throw new AppError("invalid_input", "Choose a .p12 or .pfx file");
+  return smime.importCertificate(user.userId, Buffer.from(await file.arrayBuffer()), String(form.get("password") ?? ""));
+});
+route("DELETE", "me/smime/:id", async ({ user, params }) => { await smime.removeCertificate(user.userId, uuid.parse(params.id)); return { ok: true }; });
+route("POST", "mailboxes/:mb/smime/readiness", async (c) => {
+  const x = await mb(c, "send");
+  const v = z.object({ from: z.string().email(), recipients: z.array(z.string().max(320)).max(500) }).parse(c.body);
+  const owners = await getDb().select({ userId: schema.mailboxAccess.userId }).from(schema.mailboxAccess).where(and(eq(schema.mailboxAccess.mailboxId, x.mailboxId), eq(schema.mailboxAccess.permission, "owner")));
+  return smime.sendReadiness([c.user.userId, ...owners.map((o) => o.userId)], x.orgId, v.from, v.recipients.filter((r) => r.includes("@")));
+});
+// ---------------------------------------------------------------- API tokens and webhooks (api/tokens.ts, platform/webhooks.ts)
+route("GET", "me/api-tokens", async ({ user }) => listApiTokens(user.userId));
+route("POST", "me/api-tokens", async ({ user, body }) => createApiToken(user.userId, z.object({
+  name: z.string().max(60), access: z.enum(["read", "write"]), expiresInDays: z.number().int().min(1).max(730).nullable().default(null),
+}).parse(body)));
+route("DELETE", "me/api-tokens/:id", async ({ user, params }) => { await revokeApiToken(user.userId, uuid.parse(params.id)); return { ok: true }; });
+route("GET", "webhooks", async ({ user }) => webhooks.listWebhooks(user.userId));
+route("POST", "webhooks", async ({ user, body }) => webhooks.createWebhook(user.userId, body));
+route("PATCH", "webhooks/:id", async ({ user, params, body }) => webhooks.updateWebhook(user.userId, uuid.parse(params.id), body));
+route("DELETE", "webhooks/:id", async ({ user, params }) => { await webhooks.deleteWebhook(user.userId, uuid.parse(params.id)); return { ok: true }; });
+route("POST", "webhooks/:id/secret", async ({ user, params }) => webhooks.rotateSecret(user.userId, uuid.parse(params.id)));
+route("POST", "webhooks/:id/test", async ({ user, params }) => webhooks.testWebhook(user.userId, uuid.parse(params.id)));
+route("GET", "webhooks/:id/deliveries", async ({ user, params }) => webhooks.listDeliveries(user.userId, uuid.parse(params.id)));
 route("POST", "me/mfa/setup", async ({ user }) => auth.beginTotpSetup(user.userId), { restricted: true });
 route("POST", "me/mfa/confirm", async ({ user, body }) => ({ ok: true, ...(await auth.confirmTotpSetup(user.userId, z.object({ code: z.string() }).parse(body).code)) }), { restricted: true });
 // ---------------------------------------------------------------- two-factor: overview, passkeys, recovery codes
@@ -805,8 +850,14 @@ export async function dispatch(req: NextRequest, segments: string[]): Promise<Ne
       if (params) { found = { r, params }; break; }
     }
     if (!found) throw new AppError("not_found", "Unknown API endpoint");
-    if (!found.r.crossSite) assertSameOrigin(req);
-    const user = found.r.public ? (undefined as unknown as SessionUser) : await sessionUser(req, { allowRestricted: found.r.restricted });
+    // A personal API token (api/tokens.ts) instead of the session cookie. Not an ambient credential, so no
+    // same-origin check; the token decides what may be done.
+    const bearer = req.headers.get("authorization");
+    const viaToken = !found.r.public && !found.r.crossSite && /^Bearer\s+rm_/i.test(bearer ?? "");
+    if (!found.r.crossSite && !viaToken) assertSameOrigin(req);
+    const user = found.r.public ? (undefined as unknown as SessionUser)
+      : viaToken ? await tokenUser(bearer!, clientInfo(req).ip, { pattern: found.r.pattern, method: req.method })
+        : await sessionUser(req, { allowRestricted: found.r.restricted });
     const isJson = req.headers.get("content-type")?.includes("application/json");
     const body = ["POST", "PUT", "PATCH", "DELETE"].includes(req.method) && isJson ? await readJson(req) : undefined;
     const result = await found.r.handler({ req, params: found.params, user, body, query: req.nextUrl.searchParams });

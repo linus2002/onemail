@@ -3,8 +3,8 @@
 Base path `/api`, JSON in and out. Routes are defined in `src/server/api/router.ts` (one table).
 
 **Rules for every route.**
-- **Authentication.** Every route requires the `rm_session` cookie unless it is marked *public*.
-- **CSRF.** Mutations (POST/PUT/PATCH/DELETE) must send an `Origin` (or `Referer`) equal to `APP_ORIGIN`; anything else gets 403.
+- **Authentication.** Every route requires the `rm_session` cookie unless it is marked *public*, or a personal API token: `Authorization: Bearer rm_…` (see "API tokens and webhooks" below).
+- **CSRF.** Mutations (POST/PUT/PATCH/DELETE) with the cookie must send an `Origin` (or `Referer`) equal to `APP_ORIGIN`; anything else gets 403. Requests with an API token don't need it.
 - **Mailbox routes** (`/mailboxes/:mb/…`) need access to `:mb`. Capability levels: read < write < send (owner/delegate).
 - **Errors** look like `{ "error": { "code", "message", "details?" } }`. Codes: `unauthenticated` 401, `forbidden` 403, `not_found` 404, `invalid_input` 400, `conflict` 409, `rate_limited` 429, `quota_exceeded` 413, `internal` 500.
 
@@ -104,6 +104,45 @@ Returns `{items[], nextCursor, errors?, highlight?}` with keyset pagination. Wit
 | GET/POST `…/sender-lists` `{listType: allow\|block\|trusted\|reject, value: addr \| @domain}` · DELETE `…/sender-lists/:id` | |
 | GET/PUT `…/vacation` | Vacation responder document |
 | GET/POST `signatures` · PUT/DELETE `signatures/:id` | `{name, html, defaultForNew[], defaultForReply[]}` (HTML sanitized) |
+
+## API tokens and webhooks (`src/server/api/tokens.ts`, `src/server/platform/webhooks.ts`)
+**API tokens.** Created in Settings → API & webhooks, shown once, stored as a hash.
+- **Scope.** A token acts as the person who made it, with their mailbox access. `read` tokens may only GET; `write` tokens may also change things and send mail.
+- **Never allowed.** Account security (`me/password`, `me/mfa`, `me/passkeys`, `me/sessions`, `me/app-passwords`, `me/api-tokens`, recovery and push settings), `auth/*`, `admin/*`, and a mailbox's external accounts, Send-mail-as and forwarding settings. These answer 403.
+- **Limits.** The organization's allowed-IP list and required account actions apply. 600 requests a minute per token (`API_TOKEN_RATE_PER_MINUTE`), then 429.
+
+| Method & path | Body | Result |
+|---|---|---|
+| GET `me/api-tokens` *(session only)* | — | `[{id, name, prefix, access, expiresAt, lastUsedAt, lastUsedIp, createdAt}]` |
+| POST `me/api-tokens` *(session only)* | `{name, access: read\|write, expiresInDays: 1–730 \| null}` | `{id, name, access, expiresAt, token}` (the only time the token is returned) |
+| DELETE `me/api-tokens/:id` *(session only)* | — | Revokes |
+| GET `webhooks` | — | `[{id, mailboxId, url, events, description, disabledAt, failures, createdAt}]` |
+| POST `webhooks` | `{mailboxId, url (https), events: [message.received\|message.sent\|message.bounced], description?}` | The webhook and its `secret` (returned only now) |
+| PATCH `webhooks/:id` | any of `{url, events, description, mailboxId, enabled}` | Updated webhook (`enabled: true` also resets the failure count) |
+| DELETE `webhooks/:id` · POST `webhooks/:id/secret` (→ `{secret}`) · POST `webhooks/:id/test` (→ `{ok, status, error?}`) · GET `webhooks/:id/deliveries` (last 30) | | |
+
+**Webhook requests.** `POST` with JSON `{id, event, createdAt, mailboxId, data}` and these headers:
+- `X-Relaymail-Event` and `X-Relaymail-Delivery` (the same as `id`; deduplicate retries on it).
+- `X-Relaymail-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256(secret, "<t>.<raw body>")>`. Reject old timestamps to stop replays.
+
+`data` per event:
+- **message.received** carries `{messageId, messageIdHeader, conversationId, subject, from {name, address}, to, cc, snippet, folder {kind, name}, hasAttachments, spam, receivedAt, authentication {spf, dkim, dmarc}}`.
+- **message.sent** carries the same fields plus `bcc`.
+- **message.bounced** carries `{subject, from, messageIdHeader, failures [{recipient, response}]}`.
+- **ping** is sent by "Send test".
+
+Payloads hold metadata only; fetch the content with `GET mailboxes/:mb/messages/:id` and a token. Delivery and retries:
+- **Success** is any 2xx. Anything else, or no answer within 10 s, is retried with exponential backoff, 8 attempts in all.
+- **Turned off** after 20 deliveries in a row fail for good; the owner gets a notification.
+- **Addresses** must be `https://` and resolve to public addresses (checked again when connecting). `WEBHOOK_ALLOW_PRIVATE_HOSTS=true` lifts this for development.
+
+## Push notifications (`src/server/platform/web-push.ts`)
+| Method & path | Body | Result |
+|---|---|---|
+| GET `me/push` | — | `{publicKey (VAPID, base64url), devices [{id, device, endpoint, createdAt, lastSuccessAt}]}` |
+| POST `me/push/subscriptions` | `PushSubscription.toJSON()` (`{endpoint, keys {p256dh, auth}}`) | Registers this browser. Only the browsers' push services are accepted (FCM, Mozilla, Apple, Windows; `PUSH_ALLOWED_HOSTS` adds more) |
+| POST `me/push/remove` | `{id}` or `{endpoint}` | Stops pushes to that device |
+| POST `me/push/test` | — | `{sent}` |
 
 ## Real-time
 `GET /api/events` is a Server-Sent Events stream.

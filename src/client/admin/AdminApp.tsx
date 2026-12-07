@@ -69,6 +69,7 @@ const ACTION: Record<string, string> = {
   "admin.shared.member_remove": "Removed a shared mailbox member",
   "mail.forwarding_add": "Added a forwarding address", "mail.forwarding_confirm": "Forwarding address confirmed", "mail.forwarding_remove": "Removed a forwarding address",
   "user.mail_apps_update": "Changed mail app (IMAP/POP) settings", "user.app_password_create": "Created an app password", "user.app_password_revoke": "Revoked an app password",
+  "user.api_token_create": "Created an API token", "user.api_token_revoke": "Revoked an API token", "user.webhook_create": "Added a webhook", "user.webhook_delete": "Deleted a webhook", "user.smime_import": "Imported an S/MIME certificate", "user.smime_remove": "Removed an S/MIME certificate",
   "mail.send_as_add": "Added a Send mail as address", "mail.send_as_verify": "Verified a Send mail as address", "mail.send_as_update": "Changed a Send mail as address", "mail.send_as_remove": "Removed a Send mail as address",
   "mail.forwarding_on": "Turned on forwarding", "mail.forwarding_off": "Turned off forwarding", "mail.forwarding_update": "Changed forwarding settings",
   "admin.migration.create": "Created a migration", "admin.migration.update": "Changed migration settings", "admin.migration.delete": "Deleted a migration",

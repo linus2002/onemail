@@ -187,7 +187,12 @@ export const BOUNCE_QUEUE = "mail.bounce";
  */
 export async function queueBounce(tx: DBOrTx | undefined, mailboxId: string, msg: BouncedMessage, failures: Failure[], opts: { runAt?: Date } = {}) {
   const payload = { mailboxId, msg: { subject: msg.subject, fromAddress: msg.fromAddress, messageIdHeader: msg.messageIdHeader }, failures, dsnId: crypto.randomUUID() };
-  if (failures.length) await enqueue(BOUNCE_QUEUE, payload, { tx, maxAttempts: 10, runAt: opts.runAt });
+  if (failures.length) {
+    await enqueue(BOUNCE_QUEUE, payload, { tx, maxAttempts: 10, runAt: opts.runAt });
+    const { queueWebhooks } = await import("../platform/webhooks");
+    await queueWebhooks("message.bounced", mailboxId, { subject: msg.subject, from: msg.fromAddress, messageIdHeader: msg.messageIdHeader,
+      failures: failures.map((f) => ({ recipient: f.address, response: f.response })) }, tx);
+  }
   return payload;
 }
 

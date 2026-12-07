@@ -1,0 +1,20 @@
+To: alice@smime.test
+From: bob@smime.test
+Subject: Encrypted by OpenSSL
+MIME-Version: 1.0
+Content-Disposition: attachment; filename="smime.p7m"
+Content-Type: application/pkcs7-mime; smime-type=enveloped-data; name="smime.p7m"
+Content-Transfer-Encoding: base64
+
+MIIB7wYJKoZIhvcNAQcDoIIB4DCCAdwCAQAxggFXMIIBUwIBADA7MCMxITAfBgNV
+BAMMGFJlbGF5bWFpbCBUZXN0IFMtTUlNRSBDQQIUU0yzfi33mw7R22+KyxCaG6u6
+fcswDQYJKoZIhvcNAQEBBQAEggEAQlNGUU/Kst52PNVO8Pzm81TOYdqSFFC9EyJw
+H+pb70IDLi4xO4eqzR3g7ndfl6dn3uvL672RWkrUQXaPDUF8bLvHfT0tSIqobNRs
+jAzDAevosm/RQ5RNu4swv803Q3jJpe92MOZ8v8RinB5Lnf11PddxTvIf8E9IMDd0
+dp786LqoG7jByHiP3DTY+uTeRWTlz/CcZUU+QNE4ioB6dIGBS0kAKBMoA/CRJrOu
+X3Z1hLDFxvfy49ip2FXrPjU9incfMwuBzN+Zla5PwVNLVA/VToDA8f7JfTBKjYv1
+V6CZt5kze5xpCr/cEcxrLa79O4fOsi1i0TNa6a2jo7RM0lgIoDB8BgkqhkiG9w0B
+BwEwHQYJYIZIAWUDBAEqBBDc/c9dAJ6pgeB3WzECrWNqgFBrRCuEnM4hZIMKcHmK
+3U+W9HH2UWmzcEg+FdOE6RHWFAhHLOHmwO0VpEfieNhLijCPnWEPcYCFEQTCuDFZ
+c4w5n7Uij7qqBfL42s0ItwZT2A==
+

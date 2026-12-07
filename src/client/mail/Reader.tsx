@@ -359,6 +359,7 @@ export function Reader(p: Props) {
                 {m.folderId === p.folders.find((f) => f.kind === "spam")?.id && m.spamScore !== null && <div className="banner"><AlertTriangle {...I} />This message was classified as spam (score {m.spamScore.toFixed(1)}). Links and images may be unsafe.</div>}
                 {m.authResults?.dmarc === "fail" && m.authResults.dmarcOverride?.startsWith("arc:") && <div className="banner"><ShieldCheck {...I} />Changed in transit by {m.authResults.dmarcOverride.slice(4)}, a forwarder your organization trusts. It confirmed the original sender was authentic.</div>}
                 {m.authResults?.dmarc === "fail" && !m.authResults.dmarcOverride && <div className="banner error"><AlertTriangle {...I} />This sender failed DMARC authentication — it may be impersonating the domain shown.</div>}
+                <SmimeBanner m={m} />
                 {m.deliveries.some((d) => d.state === "bounced" || d.state === "failed") && <div className="banner error">Delivery failed for: {m.deliveries.filter((d) => d.state === "bounced" || d.state === "failed").map((d) => `${d.recipient} (${d.lastError ?? d.state})`).join("; ")}</div>}
                 {m.deliveries.some((d) => d.state === "deferred") && (
                   <div className="banner" style={{ display: "block" }} role="status">
@@ -407,6 +408,30 @@ async function printPage(url: string) {
 }
 
 /** The sender's initial, or their brand logo (BIMI) when the server vouches for it. */
+/** S/MIME: encrypted, and whose signature (valid, trusted, matching the sender) or why not. */
+function SmimeBanner({ m }: { m: MessageDetail }) {
+  const s = m.smime?.status;
+  const req = m.direction !== "inbound" ? m.smime?.request : undefined;
+  if (!s && !req?.sign && !req?.encrypt) return null;
+  if (req && !s) return <div className="banner"><ShieldCheck {...I} />{req.encrypt ? "Sent encrypted" : ""}{req.encrypt && req.sign ? " and " : ""}{req.sign ? (req.encrypt ? "signed" : "Sent with your digital signature") : ""} (S/MIME).</div>;
+  const enc = s!.encrypted, sig = s!.signed;
+  const who = sig?.signer ? `${sig.signer.name}${sig.signer.emails.length ? ` <${sig.signer.emails[0]}>` : ""}` : "";
+  return (
+    <>
+      {enc && (enc.decrypted
+        ? <div className="banner"><ShieldCheck {...I} />Encrypted with S/MIME: only the recipients could read it.</div>
+        : <div className="banner error"><AlertTriangle {...I} />This message is encrypted and couldn&apos;t be opened: {enc.reason ?? "no matching certificate"}. Import the certificate it was encrypted for in Settings → S/MIME.</div>)}
+      {sig && (!sig.valid
+        ? <div className="banner error"><AlertTriangle {...I} />The digital signature isn&apos;t valid: {sig.reason ?? "it doesn't match the message"}. The message may have been changed.</div>
+        : !sig.fromMatches
+          ? <div className="banner error"><AlertTriangle {...I} />Signed by {who}, not by the sender shown. Be careful.</div>
+          : sig.trusted
+            ? <div className="banner"><ShieldCheck {...I} />Digitally signed by {who}, certified by {sig.signer?.issuer}. The message wasn&apos;t changed.</div>
+            : <div className="banner"><AlertTriangle {...I} />Signed by {who}, but the certificate is from an authority Relaymail doesn&apos;t know ({sig.signer?.issuer}). The message wasn&apos;t changed since it was signed.</div>)}
+    </>
+  );
+}
+
 function SenderAvatar({ m }: { m: MessageDetail }) {
   const [failed, setFailed] = useState(false);
   const domain = m.fromAddress?.slice(m.fromAddress.lastIndexOf("@") + 1);

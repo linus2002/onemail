@@ -484,6 +484,34 @@
       "when": 1796606136692,
       "tag": "0068_mta_sts_tls_dmarc_reports",
       "breakpoints": true
+    },
+    {
+      "idx": 69,
+      "version": "7",
+      "when": 1796607219595,
+      "tag": "0069_dav_sync",
+      "breakpoints": true
+    },
+    {
+      "idx": 70,
+      "version": "7",
+      "when": 1796608205206,
+      "tag": "0070_web_push",
+      "breakpoints": true
+    },
+    {
+      "idx": 71,
+      "version": "7",
+      "when": 1796608451888,
+      "tag": "0071_api_tokens_webhooks",
+      "breakpoints": true
+    },
+    {
+      "idx": 72,
+      "version": "7",
+      "when": 1796609801495,
+      "tag": "0072_smime",
+      "breakpoints": true
     }
   ]
 }

@@ -33,6 +33,8 @@ import { regionFor } from "../settings/preferences";
 import { logoEligible, queueBimiLookup } from "./bimi";
 import { activeArchiveOf } from "./group-archive";
 import { ingestReportMail, reportKindOf, type ReportKind } from "../admin/mail-reports";
+import { queueWebhooks } from "../platform/webhooks";
+import { looksLikeSmime, unwrapIncoming, type SmimeStatus } from "./smime";
 
 export interface Envelope {
   mailFrom: string;
@@ -283,8 +285,30 @@ async function spamPolicyFor<T extends { threshold: number }>(mailboxId: string,
   return t === null ? settings : { ...settings, threshold: t };
 }
 
+/** The people (and their organizations) a message is delivered to: whose S/MIME keys may open it. */
+async function smimeRecipients(envelope: Envelope, opts: IngestOptions): Promise<{ userIds: string[]; orgIds: string[] }> {
+  const mailboxIds = new Set<string>();
+  if (opts.importMailboxId) mailboxIds.add(opts.importMailboxId);
+  else for (const rcpt of envelope.rcptTo) for (const id of (await resolveRecipient(rcpt))?.mailboxIds ?? []) mailboxIds.add(id);
+  if (!mailboxIds.size) return { userIds: [], orgIds: [] };
+  const rows = await getDb().select({ userId: schema.mailboxAccess.userId, orgId: schema.mailboxes.orgId }).from(schema.mailboxAccess)
+    .innerJoin(schema.mailboxes, eq(schema.mailboxes.id, schema.mailboxAccess.mailboxId))
+    .where(and(inArray(schema.mailboxAccess.mailboxId, [...mailboxIds]), eq(schema.mailboxAccess.permission, "owner")));
+  return { userIds: [...new Set(rows.map((r) => r.userId))], orgIds: [...new Set(rows.map((r) => r.orgId))] };
+}
+
 export async function ingestRaw(raw: Buffer, envelope: Envelope, opts: IngestOptions = {}): Promise<RecipientResult[]> {
-  const parsed = await simpleParser(raw, { skipImageLinks: true, skipTextToHtml: true });
+  // S/MIME (mail/smime.ts): decrypt with the recipients' keys and check signatures, then parse the inner message.
+  // The original bytes are what is stored (raw blob) and what mail apps get.
+  let smimeStatus: SmimeStatus | null = null;
+  let parseRaw = raw;
+  if (looksLikeSmime(raw)) {
+    const r = await unwrapIncoming(raw, await smimeRecipients(envelope, opts)).catch((e: unknown) => { console.error("[smime] unwrapping failed", e); return null; });
+    if (r) { parseRaw = r.parseRaw; smimeStatus = r.status; }
+  }
+  const parsed = await simpleParser(parseRaw, { skipImageLinks: true, skipTextToHtml: true });
+  // The signature / encrypted-message parts aren't attachments for the reader.
+  if (smimeStatus) parsed.attachments = parsed.attachments.filter((a) => !/^application\/(x-)?pkcs7-(signature|mime)$/i.test(a.contentType ?? ""));
   const auth: AuthResults = opts.trustedLocal || opts.importToFolderId
     ? {}
     : await (opts.authenticator ?? mailauthAuthenticator)(raw, envelope).catch(() => ({}));
@@ -550,6 +574,7 @@ export async function ingestRaw(raw: Buffer, envelope: Envelope, opts: IngestOpt
         isRead: muted || (importRules ? Boolean(meta?.isRead || plan.read) : meta?.isRead ?? (forward && forward.mode !== "keep" ? true : plan.read ?? false)), flag: meta?.flagged ? "important" : plan.flag ?? "none", isAnswered: meta?.answered ?? false, priority: priorityOf(parsed), hasAttachments: storedAttachments.some((a) => !a.isInline),
         isArchived: muted || (plan.archive ?? false), spamScore, authResults, headers: headerPairs,
         readReceiptRequested: headerMap.has("disposition-notification-to"),
+        smime: smimeStatus ? { status: smimeStatus } : null,
         snoozedUntil: isSnoozed ? new Date(Date.now() + plan.snoozeMinutes! * 60_000) : null,
         snoozeReturnFolderId: isSnoozed ? folderId : null,
         trashedAt: plan.delete || forwardTrashedFrom ? receivedAt : null, trashedFromFolderId: forwardTrashedFrom,
@@ -587,6 +612,15 @@ export async function ingestRaw(raw: Buffer, envelope: Envelope, opts: IngestOpt
       if (plan.deleteAfterDays) await enqueue("mail.expire", { mailboxId, messageId }, { tx, runAt: new Date(Date.now() + plan.deleteAfterDays * 86400_000) });
       if (isSnoozed) await enqueue("mail.unsnooze", { mailboxId, messageId }, { tx, runAt: new Date(Date.now() + plan.snoozeMinutes! * 60_000) });
 
+      // Webhooks (platform/webhooks.ts): new mail, with metadata only. Not for imports.
+      if (!opts.importToFolderId) {
+        const folder = await tx.query.folders.findFirst({ where: eq(schema.folders.id, snoozedFolder?.id ?? folderId), columns: { kind: true, name: true } });
+        await queueWebhooks("message.received", mailboxId, {
+          messageId, messageIdHeader, conversationId, subject, from: { name: from.name ?? null, address: from.address }, to, cc, snippet: makeSnippet(text),
+          folder: folder ?? null, hasAttachments: storedAttachments.some((a) => !a.isInline), spam: isSpam, receivedAt,
+          authentication: { spf: auth.spf ?? null, dkim: auth.dkim ?? null, dmarc: auth.dmarc ?? null },
+        }, tx);
+      }
       if (muted) await publish({ type: "mail.changed", mailboxId, messageIds: [messageId] }, tx);
       else if (!meta?.silent) await publish({ type: "mail.new", mailboxId, messageId, folderId, subject: subject.slice(0, 200), from: from.name ?? from.address }, tx);
       return { status: isSpam ? ("spam" as const) : ("delivered" as const), messageId };

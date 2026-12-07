@@ -5,8 +5,12 @@ import "./globals.css";
 // Self-hosted at build time by next/font (no runtime request to Google).
 const poppins = Poppins({ subsets: ["latin"], weight: ["300", "400", "500", "600"], display: "swap", variable: "--font-poppins" });
 
-export const metadata: Metadata = { title: "Relaymail", description: "Business email, calendar and collaboration" };
-export const viewport: Viewport = { width: "device-width", initialScale: 1 };
+export const metadata: Metadata = {
+  title: "Relaymail", description: "Business email, calendar and collaboration",
+  // Added to the iPhone / iPad Home Screen it runs as an app (and can receive push notifications).
+  appleWebApp: { capable: true, title: "Relaymail", statusBarStyle: "default" },
+};
+export const viewport: Viewport = { width: "device-width", initialScale: 1, themeColor: "#0566f2" };
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (

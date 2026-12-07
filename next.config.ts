@@ -17,6 +17,14 @@ const config: NextConfig = {
   async headers() {
     return [{ source: "/:path*", headers: securityHeaders }];
   },
+  async redirects() {
+    // Calendar and contacts apps look for CalDAV / CardDAV here (RFC 6764); the service runs separately (services/dav).
+    const dav = process.env.DAV_PUBLIC_URL;
+    return dav ? [
+      { source: "/.well-known/caldav", destination: dav, permanent: false },
+      { source: "/.well-known/carddav", destination: dav, permanent: false },
+    ] : [];
+  },
   async rewrites() {
     // MTA-STS: https://mta-sts.<domain>/.well-known/mta-sts.txt (src/server/mail/mta-sts.ts).
     return [{ source: "/.well-known/mta-sts.txt", destination: "/api/mta-sts/policy" }];

@@ -23,10 +23,16 @@ export type StampedEvent = RealtimeEvent & { eventId: string; at: number };
 export async function publish(event: RealtimeEvent, tx?: DBOrTx): Promise<void> {
   // Only ids/metadata travel over NOTIFY (8000 byte limit); clients refetch content via the API,
   // which re-applies authorization.
-  const payload = JSON.stringify({ ...event, eventId: crypto.randomUUID(), at: Date.now() });
+  const stamped = { ...event, eventId: crypto.randomUUID(), at: Date.now() };
+  const payload = JSON.stringify(stamped);
   // Inside a transaction NOTIFY is delivered on commit, so listeners never see uncommitted state.
   if (tx) await tx.execute(sql`select pg_notify(${CHANNEL}, ${payload})`);
   else await getPool().query("select pg_notify($1, $2)", [CHANNEL, payload]);
+  // New mail and notifications also go to people's devices (Web Push), queued with the same transaction.
+  if (event.type === "mail.new" || event.type === "notification") {
+    const { queuePush } = await import("./web-push");
+    await queuePush(stamped, tx).catch((e: unknown) => console.error("[push] queueing failed", e));
+  }
 }
 
 type Listener = (event: StampedEvent) => void;

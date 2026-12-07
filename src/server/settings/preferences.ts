@@ -60,6 +60,12 @@ export const preferencesSchema = z.object({
     /** The device's zone at the last sign-in, so the server has a sensible zone when timeZone is "auto". */
     deviceTimeZone: z.string().max(64).refine((v) => isValidTimeZone(v)).catch("UTC").default("UTC"),
   }).default({ timeZone: "auto", locale: "auto", dateOrder: "auto", weekStart: "auto", deviceTimeZone: "UTC" }),
+  /** Push notifications (platform/web-push.ts) on the devices where they're turned on. */
+  notifications: z.object({
+    newMail: z.boolean().default(true),
+    /** Show the sender and subject; off: just "New message". */
+    preview: z.boolean().default(true),
+  }).default({ newMail: true, preview: true }),
   snoozePresets: z.array(z.object({ label: z.string().trim().min(1, "Give each snooze option a name").max(40), minutes: z.number().int().min(1).max(525600) })).max(7)
     .default([
       { label: "Later today (3 hours)", minutes: 180 },

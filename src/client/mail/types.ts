@@ -22,6 +22,11 @@ export interface MessageDetail extends Omit<ListItem, "threadCount" | "tagIds"> 
   readReceiptRequested: boolean; spamScore: number | null; authResults: Record<string, string> | null; headers: [string, string][] | null;
   /** Sender's BIMI logo (authenticated mail only), or null. */
   brandLogo?: string | null;
+  /** S/MIME (server: mail/smime.ts): what was asked for when sending, and what was found when receiving. */
+  smime?: { request?: { sign: boolean; encrypt: boolean }; status?: {
+    encrypted?: { decrypted: boolean; reason?: string };
+    signed?: { valid: boolean; trusted: boolean; reason?: string; fromMatches: boolean; signer: { name: string; emails: string[]; issuer: string; notAfter: string } | null };
+  } } | null;
   attachments: Attachment[]; tagIds: string[]; deliveries: { recipient: string; state: string; lastError: string | null }[]; scheduledSendAt: string | null;
   sendRepeat?: { freq: "daily" | "weekdays" | "weekly" | "monthly"; endsOn?: string; remaining?: number } | null;
   recalledAt?: string | null; recallResult?: RecallResult | null;
@@ -45,6 +50,7 @@ export interface Preferences {
   general: { timezone: string; language: string; keyboardShortcuts: boolean; desktopNotifications: boolean; startup: "inbox" | "last" };
   region: { timeZone: string; locale: string; dateOrder: "auto" | "dmy" | "mdy" | "ymd"; weekStart: "auto" | "0" | "1" | "6"; deviceTimeZone: string };
   snoozePresets: { label: string; minutes: number }[];
+  notifications: { newMail: boolean; preview: boolean };
 }
 
 export type View =

@@ -50,6 +50,10 @@ import { BIMI_QUEUE, pruneBimiLogos, refreshBimiLogo } from "../mail/bimi";
 import { purgeLoginEvents } from "../auth/throttle";
 import { purgeOldReports } from "../admin/mail-reports";
 import { pruneStsCache } from "../mail/mta-sts";
+import { pruneDavChanges } from "../dav/server";
+import { PUSH_QUEUE, pushJob } from "../platform/web-push";
+import { messageSummary, pruneDeliveries, queueWebhooks, WEBHOOK_QUEUE, webhookJob } from "../platform/webhooks";
+import { purgeExpiredTokens } from "../api/tokens";
 
 const m = schema.messages;
 const str = (v: unknown) => (typeof v === "string" ? v : "");
@@ -136,6 +140,8 @@ async function sendFromOutbox(p: Record<string, unknown>, mailboxId: string, mes
   // From here on the message is sent: nothing below may fail the job (a retry would find it out of the Outbox anyway).
   await recordStat(sender?.orgId, mailboxId, "sent").catch(() => undefined);
   await recordStat(sender?.orgId, mailboxId, "external_recipients", remote.length).catch(() => undefined);
+  await messageSummary(messageId).then((m) => m && queueWebhooks("message.sent", mailboxId, { ...m, bcc: msg.bccList }))
+    .catch((e: unknown) => console.error("[mail.send] queueing webhooks failed", e));
   if (localJob) await deliverLocal(localJob).catch((e: unknown) => console.error("[mail.send] local delivery failed (will retry)", e));
   await publish({ type: "mail.changed", mailboxId, messageIds: [messageId] }).catch(() => undefined);
 }
@@ -328,6 +334,9 @@ const maintenance: JobHandler = async () => {
   await step("IMAP vanished log prune", () => pruneVanished());
   await step("DMARC / TLS report purge", () => purgeOldReports());
   await step("MTA-STS policy cache prune", () => pruneStsCache());
+  await step("CalDAV / CardDAV change log prune", () => pruneDavChanges());
+  await step("webhook delivery history prune", () => pruneDeliveries());
+  await step("expired API tokens purge", () => purgeExpiredTokens());
   return { requeueAt: new Date(Date.now() + 3600_000) };
 };
 
@@ -372,6 +381,8 @@ export const handlers: Record<string, JobHandler> = {
   [SYNC_QUEUE]: syncJob,
   [DIRECTORY_QUEUE]: directoryJob,
   [REDIRECT_QUEUE]: (p, ctx) => deliverRedirect({ mailboxId: str(p.mailboxId), messageId: str(p.messageId), to: Array.isArray(p.to) ? p.to.map(String) : [], tries: Number(p.tries ?? 0) }, ctx.attempt),
+  [PUSH_QUEUE]: pushJob,
+  [WEBHOOK_QUEUE]: webhookJob,
   [ACCOUNT_EMAIL_QUEUE]: (p, ctx) => deliverAccountEmail({ from: str(p.from), to: str(p.to), orgId: str(p.orgId) || null, rawEnc: str(p.rawEnc) }, ctx.attempt),
 };
 

@@ -11,7 +11,7 @@ import { getDb, schema, type Tx } from "../db";
 import type { AddressJson } from "../db/schema";
 import { AppError, notFound } from "../platform/errors";
 import { blobStore } from "../platform/storage";
-import { enqueue } from "../platform/jobs";
+import { enqueue, PermanentJobError } from "../platform/jobs";
 import { publish } from "../platform/realtime";
 import { folderByKind, templateFolderIds } from "../org/provisioning";
 import type { MailboxContext } from "../auth/authz";
@@ -43,6 +43,8 @@ export const composeSchema = z.object({
   forwardOfMessageId: z.string().uuid().optional(),
   replyMode: z.enum(["reply", "reply_all", "forward"]).optional(),
   saveAsTemplate: z.boolean().default(false),
+  /** S/MIME signing / encryption (mail/smime.ts). */
+  smime: z.object({ sign: z.boolean(), encrypt: z.boolean() }).optional(),
 });
 export type ComposeInput = z.infer<typeof composeSchema>;
 
@@ -81,6 +83,7 @@ export async function saveDraft(ctx: MailboxContext, raw: ComposeInput): Promise
       fromAddress: input.from.toLowerCase(), fromName: sendAs?.displayName ?? ctx.displayName, toList: to, ccList: cc, bccList: bcc,
       replyTo: sendAs?.replyTo ? [{ address: sendAs.replyTo }] : [],
       htmlBody: html, textBody: text, snippet: makeSnippet(text), priority: input.priority, readReceiptRequested: input.requestReadReceipt,
+      smime: input.smime && (input.smime.sign || input.smime.encrypt) ? { request: input.smime } : null,
       isRead: true, receivedAt: new Date(), sizeBytes: Buffer.byteLength(input.html),
       references: [] as string[],
     };
@@ -166,6 +169,13 @@ export async function sendMessage(ctx: MailboxContext, raw: ComposeInput, opts: 
     : [];
   const content = [input.subject, input.plainText ? input.html : htmlToText(input.html), ...atts.map((a) => `${a.filename}\n${a.textContent ?? ""}`)].join("\n");
   const rules = await checkOutbound(ctx.mailboxId, all.map((a) => a.address), atts, content);
+  // S/MIME: a certificate for the From address, and (to encrypt) one for every recipient, before anything is queued.
+  if (input.smime && (input.smime.sign || input.smime.encrypt)) {
+    const { sendReadiness } = await import("./smime");
+    const ready = await sendReadiness(await smimeUserIds(ctx.mailboxId, opts.actorUserId), ctx.orgId, input.from, all.map((a) => a.address));
+    if (!ready.canSign) throw new AppError("invalid_input", `You have no valid S/MIME certificate for ${input.from}. Import one in Settings → S/MIME.`);
+    if (input.smime.encrypt && ready.missing.length) throw new AppError("invalid_input", `Can't encrypt: no certificate for ${ready.missing.join(", ")}. They need to send you a signed message first.`);
+  }
 
   const { id } = await saveDraft(ctx, input);
   const runAt = opts.scheduledAt ?? new Date(Date.now() + Math.max(0, Math.min(opts.undoSeconds, 120)) * 1000);
@@ -306,6 +316,13 @@ export async function onBehalfSender(mailboxId: string, userId: string | null | 
   return own[0] ? formatAddress({ name: own[0].name, address: own[0].address }) : null;
 }
 
+/** Whose S/MIME certificates may sign for this mailbox: the person sending, then its owners. */
+async function smimeUserIds(mailboxId: string, actorUserId: string | null | undefined): Promise<string[]> {
+  const owners = await getDb().select({ userId: schema.mailboxAccess.userId }).from(schema.mailboxAccess)
+    .where(and(eq(schema.mailboxAccess.mailboxId, mailboxId), eq(schema.mailboxAccess.permission, "owner")));
+  return [...new Set([...(actorUserId ? [actorUserId] : []), ...owners.map((o) => o.userId)])];
+}
+
 export async function buildMime(messageId: string): Promise<{ raw: Buffer; messageIdHeader: string; envelope: { from: string; to: string[] } }> {
   const db = getDb();
   const msg = await db.query.messages.findFirst({ where: eq(m.id, messageId) });
@@ -344,6 +361,18 @@ export async function buildMime(messageId: string): Promise<{ raw: Buffer; messa
   });
   const raw = await new Promise<Buffer>((resolve, reject) => composer.compile().build((err, buf) => (err ? reject(err) : resolve(buf))));
   const envelopeTo = [...msg.toList, ...msg.ccList, ...msg.bccList].map((a) => a.address);
+  const req = msg.smime?.request;
+  if (req && (req.sign || req.encrypt)) {
+    const { protectOutgoing } = await import("./smime");
+    const mb = await db.query.mailboxes.findFirst({ where: eq(schema.mailboxes.id, msg.mailboxId), columns: { orgId: true } });
+    try {
+      const protectedRaw = await protectOutgoing(raw, req, { userIds: await smimeUserIds(msg.mailboxId, msg.sentByUserId), orgId: mb!.orgId, from, recipients: envelopeTo });
+      return { raw: protectedRaw, messageIdHeader, envelope: { from: viaUs ?? from, to: [...new Set(envelopeTo)] } };
+    } catch (e) {
+      // Can't be fixed by retrying (certificate gone or expired): back to Drafts with the reason.
+      throw new PermanentJobError(e instanceof Error ? e.message : String(e));
+    }
+  }
   return { raw, messageIdHeader, envelope: { from: viaUs ?? from, to: [...new Set(envelopeTo)] } };
 }
 

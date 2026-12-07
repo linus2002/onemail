@@ -46,6 +46,28 @@ Admin → Domains lists these records with copy buttons and checks them live (`s
 - **Sign-in:** app passwords (required with two-factor) or the account password. Failures count toward the same lockout as the web. Allowed-IP rules, the per-user switches and the mail-policy switches all apply.
 - **External account sync** (pull, with `imapflow`) is implemented in `src/server/mail/external-sync.ts`.
 
+## Calendars and contacts: CalDAV, CardDAV (`npm run dav`, `src/server/dav/`)
+- **Why a separate service:** CalDAV needs the PROPFIND, REPORT and PROPPATCH methods, which Next.js route handlers don't accept. `services/dav` is a small Node HTTP server on `DAV_PORT` (5232) with the same database. Put it behind the HTTPS proxy and set `DAV_PUBLIC_URL`; the web app then redirects `/.well-known/caldav` and `/.well-known/carddav` there (RFC 6764). Settings → Mail apps shows the address.
+- **Sign-in:** HTTP Basic, through the same code as IMAP (`access/auth.ts`, protocol `dav`): app passwords (required with two-factor), throttling, allowed IPs, suspended accounts. The IMAP/POP switches don't apply. Successful sign-ins are remembered for 5 minutes, because devices send the password with every request.
+- **What's served:** own calendars, calendars shared with the person (view or edit; free/busy shares are left out) and group calendars, with the web's permissions. Also personal contacts (read-write; deleting from a device moves the contact to Trash) and the organization directory (people, groups, shared mailboxes, organization contacts; read-only). Creating calendars from a device (MKCALENDAR) is refused; calendars made on the web appear automatically.
+- **Sync:** each event and contact has `dav_version`, bumped by a trigger on every change (the ETag). Triggers on `events`, `contacts` and `dav_resources` write every change to `dav_changes`, whichever code made it. Sync tokens (RFC 6578) and CTags are the latest `seq` of a collection. Entries older than 90 days are pruned (each collection keeps its latest); older tokens get `valid-sync-token`, and the device does a full sync.
+- **Fidelity:** the device's own iCalendar or vCard text is stored with the row (`dav_raw`) and served back until something else changes the row, so unknown properties, photos and single-occurrence overrides survive. Relaymail's own model gets the master event (times with TZID, RRULE, EXDATE, the first alarm, free/out of office, organizer and attendees) and the main contact fields. Apple contact groups are kept as sent in `dav_resources`. Events Relaymail writes carry a VTIMEZONE derived from the IANA zone.
+- **Invitations:** an event with guests created or changed on a device by the calendar's owner is sent as iTIP invitations by Relaymail (`calendar-auto-schedule`), only when the time, place, text, repeat rule or guest list changes. Guests on invitation copies can change only the reminder and how the event shows. Answering an invitation from a device's calendar (PARTSTAT) doesn't send a reply yet; answer from the invitation email.
+
+## S/MIME (`src/server/mail/smime.ts`, `src/server/mail/smime-cms.ts`)
+- **Model:** hosted S/MIME. Each person imports their certificate and private key (.p12 / .pfx) in Settings → S/MIME. The key is stored encrypted with `APP_ENCRYPTION_KEY` (`smime_certificates.key_enc`) and used by the server to sign their mail and decrypt mail sent to them. Organizations that need keys to stay on devices should keep using S/MIME in desktop mail apps over IMAP; Relaymail stores and serves that mail unchanged.
+- **Crypto:** CMS (RFC 5652) is built on `asn1js` and Node's crypto, with no extra dependency.
+  - Signing is detached SHA-256 with signed attributes; certificate and chain are included.
+  - Encryption is AES-256-CBC with RSA PKCS #1 v1.5 key transport, which Outlook, Apple Mail and Thunderbird read. Decryption accepts PKCS #1 v1.5 and OAEP, and AES or 3DES content.
+  - `.p12` import supports PBES2 (AES / 3DES) and the older SHA-1 3DES scheme. RC2/RC4 files are refused with a request to re-export.
+  - Tests check interoperability with OpenSSL in both directions (`tests/smime-cms.test.ts`, fixtures in `tests/fixtures/smime`).
+- **Sending:** the composer shows Sign and Encrypt when the From address has a valid certificate. Encrypting needs a certificate for every recipient: colleagues' imported ones, or ones collected automatically from correctly signed mail people send (`smime_public_certs`). The sender's own certificate is always added, so the Sent copy stays readable. A missing certificate is reported before sending.
+- **Receiving:** at ingest, encrypted mail is decrypted with the recipients' keys, and signatures are checked. The original is stored unchanged (`raw_blob_key`, what IMAP and "View original" serve); the decrypted content is what the web shows and search indexes. The result is kept in `messages.smime.status` and shown in the reader:
+  - **Encrypted:** whether it could be opened.
+  - **Signature:** valid or tampered, whether it chains to a trusted authority, and whether the certificate belongs to the From address.
+  - **Trust anchors:** Node's built-in roots plus an optional PEM bundle in `SMIME_EXTRA_CA_FILE` (for an organization's own CA).
+- **Not yet:** ECDH (elliptic-curve) recipients, AuthEnvelopedData (AES-GCM), certificate revocation checks (CRL/OCSP), and an admin-managed trust list.
+
 ## Not yet implemented (needs infrastructure decisions)
 - **Production spam filtering.** The heuristic classifier is a baseline; plan an rspamd adapter behind the `Classifier` interface.
 

@@ -13,6 +13,9 @@ import { StorageView } from "./Storage";
 import { ImportMail } from "./ImportMail";
 import { LargeFiles } from "./LargeFiles";
 import { MailApps } from "./MailApps";
+import { PushNotifications } from "./PushNotifications";
+import { ApiSettings } from "./ApiSettings";
+import { SmimeSettings } from "./SmimeSettings";
 import { fmt as fmtDate, fromInput, toInput } from "../time";
 import { mailMoveTargets, templateFolderIds } from "./folders";
 import { PasswordStrength } from "../PasswordStrength";
@@ -21,6 +24,7 @@ import { askConfirm, askPassword, errText } from "../apps/dialogs";
 /** Extra words the settings search matches, so "password" finds Security. */
 const KEYWORDS: Partial<Record<string, string>> = {
   appearance: "theme dark night colour color density reading pane font size keyboard shortcuts notifications",
+  notifications: "push phone mobile alerts devices install app",
   region: "time zone language locale date format week",
   reading: "mark as read images conversation thread snooze",
   compose: "editor undo send font cc bcc signature placement",
@@ -33,17 +37,19 @@ const KEYWORDS: Partial<Record<string, string>> = {
   sendas: "alias from address",
   forwarding: "forward redirect",
   external: "pop gmail fetch accounts",
-  mailapps: "imap pop smtp app password outlook thunderbird",
+  mailapps: "imap pop smtp app password outlook thunderbird caldav carddav calendar contacts sync iphone android",
+  api: "api token webhook integration zapier make n8n developer automation",
+  smime: "s/mime smime certificate sign signature encrypt encryption p12 pfx",
   storage: "quota space trash",
   import: "mbox eml upload",
   largefiles: "attachments links",
   security: "password two-factor 2fa passkey sessions recovery email sign out devices login history",
 };
 
-type Section = "appearance" | "region" | "reading" | "compose" | "signatures" | "filters" | "autoarchive" | "moderation" | "vacation" | "antispam" | "sendas" | "forwarding" | "external" | "mailapps" | "storage" | "import" | "largefiles" | "security";
+type Section = "appearance" | "notifications" | "region" | "reading" | "compose" | "signatures" | "filters" | "autoarchive" | "moderation" | "vacation" | "antispam" | "sendas" | "forwarding" | "external" | "mailapps" | "api" | "smime" | "storage" | "import" | "largefiles" | "security";
 const SECTIONS: [Section, string][] = [
-  ["appearance", "Appearance & layout"], ["region", "Language & region"], ["reading", "Mail view options"], ["compose", "Compose"], ["signatures", "Signatures"],
-  ["filters", "Filters"], ["autoarchive", "Auto-archive"], ["moderation", "Group moderation"], ["vacation", "Vacation reply"], ["antispam", "Anti-spam lists"], ["sendas", "Send mail as"], ["forwarding", "Forwarding"], ["external", "External accounts"], ["mailapps", "Mail apps (IMAP, POP)"], ["storage", "Storage"], ["import", "Import mail"], ["largefiles", "Large files"], ["security", "Security & sessions"],
+  ["appearance", "Appearance & layout"], ["notifications", "Notifications"], ["region", "Language & region"], ["reading", "Mail view options"], ["compose", "Compose"], ["signatures", "Signatures"],
+  ["filters", "Filters"], ["autoarchive", "Auto-archive"], ["moderation", "Group moderation"], ["vacation", "Vacation reply"], ["antispam", "Anti-spam lists"], ["sendas", "Send mail as"], ["forwarding", "Forwarding"], ["external", "External accounts"], ["mailapps", "Mail apps (IMAP, POP)"], ["api", "API & webhooks"], ["smime", "S/MIME"], ["storage", "Storage"], ["import", "Import mail"], ["largefiles", "Large files"], ["security", "Security & sessions"],
 ];
 
 interface Props {
@@ -132,6 +138,7 @@ export function Settings(p: Props) {
             }} /> Notify me about new mail while this tab is open</label></Row>
           </>
         )}
+        {section === "notifications" && <PushNotifications prefs={pr} update={update} Row={Row} />}
         {section === "region" && <LanguageRegion prefs={pr} update={update} Row={Row} />}
         {section === "reading" && (
           <>
@@ -166,6 +173,8 @@ export function Settings(p: Props) {
         {section === "forwarding" && <Forwarding mailboxId={p.mailboxId} canChange={!p.sharedMailbox || p.sharedMailbox.canChange} />}
         {section === "external" && !p.sharedMailbox && <ExternalAccounts mailboxId={p.mailboxId} />}
         {section === "mailapps" && <MailApps />}
+        {section === "api" && <ApiSettings />}
+        {section === "smime" && <SmimeSettings />}
         {section === "largefiles" && <LargeFiles mailboxId={p.mailboxId} />}
         {section === "import" && <ImportMail mailboxId={p.mailboxId} folders={p.folders} canChange={!p.sharedMailbox || p.sharedMailbox.canChange} />}
         {section === "storage" && <StorageView mailboxId={p.mailboxId} canChange={!p.sharedMailbox || p.sharedMailbox.canChange} onShowFolder={p.onShowFolder} />}

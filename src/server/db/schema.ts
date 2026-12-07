@@ -33,6 +33,18 @@ const id = () => uuid("id").primaryKey().defaultRandom();
 const createdAt = () => timestamp("created_at", { withTimezone: true }).notNull().defaultNow();
 const updatedAt = () => timestamp("updated_at", { withTimezone: true }).notNull().defaultNow();
 const ts = (name: string) => timestamp(name, { withTimezone: true });
+/**
+ * CalDAV / CardDAV (src/server/dav): the resource name a device chose (null: "<id>.ics" / "<id>.vcf"),
+ * a version the database bumps on every change (the ETag), and the device's own iCalendar / vCard text,
+ * served back while davRawVersion still equals davVersion (nothing changed it since). Set
+ * davRawVersion to -1 when writing davRaw; a trigger fills in the new version.
+ */
+const davColumns = () => ({
+  davName: text("dav_name"),
+  davVersion: integer("dav_version").notNull().default(0),
+  davRaw: text("dav_raw"),
+  davRawVersion: integer("dav_raw_version"),
+});
 
 // ---------------------------------------------------------------- enums
 export const orgRole = pgEnum("org_role", ["super_admin", "admin", "user"]);
@@ -840,6 +852,8 @@ export const messages = pgTable("messages", {
   /** IMAP CONDSTORE mod-sequence: from imap_modseq_seq, bumped by triggers on every flag, tag or folder change (migration 0057). */
   imapModseq: bigint("imap_modseq", { mode: "number" }).notNull().default(sql`nextval('imap_modseq_seq')`),
   readReceiptRequested: boolean("read_receipt_requested").notNull().default(false),
+  /** S/MIME (mail/smime.ts): what the sender asked for (sign / encrypt), or what was found on incoming mail. */
+  smime: jsonb("smime").$type<{ request?: { sign: boolean; encrypt: boolean }; status?: import("../mail/smime").SmimeStatus }>(),
   snoozedUntil: ts("snoozed_until"),
   snoozeReturnFolderId: uuid("snooze_return_folder_id"),
   trashedFromFolderId: uuid("trashed_from_folder_id"),
@@ -1093,9 +1107,12 @@ export const contacts = pgTable("contacts", {
   photoType: text("photo_type"),
   /** In Trash since; permanently deleted 30 days later. */
   deletedAt: ts("deleted_at"),
+  /** vCard UID (null: the contact's id is used). */
+  uid: text("uid"),
+  ...davColumns(),
   createdAt: createdAt(),
   updatedAt: updatedAt(),
-}, (t) => [index("contacts_owner_idx").on(t.orgId, t.ownerUserId)]);
+}, (t) => [index("contacts_owner_idx").on(t.orgId, t.ownerUserId), index("contacts_dav_name_idx").on(t.ownerUserId, t.davName)]);
 
 export const recipientStats = pgTable("recipient_stats", {
   userId: uuid("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
@@ -1158,6 +1175,108 @@ export const messageShares = pgTable("message_shares", {
   lastViewedAt: ts("last_viewed_at"),
   createdAt: createdAt(),
 }, (t) => [index("message_shares_message_idx").on(t.messageId)]);
+
+/** Secrets the platform generates for itself (e.g. the Web Push signing key), encrypted with APP_ENCRYPTION_KEY. */
+export const platformSecrets = pgTable("platform_secrets", {
+  key: text("key").primaryKey(),
+  valueEnc: text("value_enc").notNull(),
+  createdAt: createdAt(),
+});
+
+/**
+ * Personal API tokens (api/tokens.ts): scripts and integrations call the JSON API as the person with
+ * `Authorization: Bearer rm_…`. Only the token's SHA-256 is stored; it's shown once when created.
+ */
+export const apiTokens = pgTable("api_tokens", {
+  id: id(),
+  userId: uuid("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+  name: text("name").notNull(),
+  tokenHash: text("token_hash").notNull().unique(),
+  /** The first characters, to recognise it in the list. */
+  prefix: text("prefix").notNull(),
+  /** read: GET requests only; write: also changes and sending. */
+  access: text("access").$type<"read" | "write">().notNull(),
+  expiresAt: ts("expires_at"),
+  lastUsedAt: ts("last_used_at"),
+  lastUsedIp: text("last_used_ip"),
+  createdAt: createdAt(),
+}, (t) => [index("api_tokens_user_idx").on(t.userId)]);
+
+/** Webhooks (platform/webhooks.ts): signed HTTPS POSTs to a person's endpoint when things happen in their mailbox. */
+export const webhooks = pgTable("webhooks", {
+  id: id(),
+  userId: uuid("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+  mailboxId: uuid("mailbox_id").notNull().references(() => mailboxes.id, { onDelete: "cascade" }),
+  url: text("url").notNull(),
+  secretEnc: text("secret_enc").notNull(),
+  /** message.received, message.sent, message.bounced */
+  events: jsonb("events").$type<string[]>().notNull(),
+  description: text("description").notNull().default(""),
+  /** Turned off after too many failed deliveries in a row (or by the person). */
+  disabledAt: ts("disabled_at"),
+  failures: integer("failures").notNull().default(0),
+  createdAt: createdAt(),
+}, (t) => [index("webhooks_mailbox_idx").on(t.mailboxId)]);
+
+export const webhookDeliveries = pgTable("webhook_deliveries", {
+  id: id(),
+  webhookId: uuid("webhook_id").notNull().references(() => webhooks.id, { onDelete: "cascade" }),
+  event: text("event").notNull(),
+  payload: jsonb("payload").$type<Record<string, unknown>>().notNull(),
+  /** pending, delivered, failed (gave up) */
+  status: text("status").notNull().default("pending"),
+  attempts: integer("attempts").notNull().default(0),
+  responseStatus: integer("response_status"),
+  error: text("error"),
+  createdAt: createdAt(),
+  deliveredAt: ts("delivered_at"),
+}, (t) => [index("webhook_deliveries_hook_idx").on(t.webhookId, t.createdAt)]);
+
+/** A person's S/MIME certificates with their private keys (mail/smime.ts), the key encrypted with APP_ENCRYPTION_KEY. */
+export const smimeCertificates = pgTable("smime_certificates", {
+  id: id(),
+  userId: uuid("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+  emails: jsonb("emails").$type<string[]>().notNull(),
+  name: text("name").notNull(),
+  issuer: text("issuer").notNull(),
+  serial: text("serial").notNull(),
+  fingerprint: text("fingerprint").notNull(),
+  notBefore: ts("not_before").notNull(),
+  notAfter: ts("not_after").notNull(),
+  certPem: text("cert_pem").notNull(),
+  chainPem: text("chain_pem").notNull().default(""),
+  keyEnc: text("key_enc").notNull(),
+  createdAt: createdAt(),
+}, (t) => [uniqueIndex("smime_certificates_fp_idx").on(t.userId, t.fingerprint)]);
+
+/** Other people's S/MIME certificates, collected from correctly signed mail, for encrypting to them. */
+export const smimePublicCerts = pgTable("smime_public_certs", {
+  id: id(),
+  orgId: uuid("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+  email: citext("email").notNull(),
+  name: text("name").notNull(),
+  issuer: text("issuer").notNull(),
+  fingerprint: text("fingerprint").notNull(),
+  notAfter: ts("not_after").notNull(),
+  certPem: text("cert_pem").notNull(),
+  trusted: boolean("trusted").notNull().default(false),
+  lastSeenAt: ts("last_seen_at").notNull().defaultNow(),
+  createdAt: createdAt(),
+}, (t) => [uniqueIndex("smime_public_certs_idx").on(t.orgId, t.email, t.fingerprint)]);
+
+/** Web Push subscriptions (platform/web-push.ts): one per browser or installed app a person turned notifications on in. */
+export const pushSubscriptions = pgTable("push_subscriptions", {
+  id: id(),
+  userId: uuid("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+  endpoint: text("endpoint").notNull().unique(),
+  p256dh: text("p256dh").notNull(),
+  auth: text("auth").notNull(),
+  /** "Chrome on Windows" etc., for the list in Settings. */
+  device: text("device").notNull(),
+  failures: integer("failures").notNull().default(0),
+  lastSuccessAt: ts("last_success_at"),
+  createdAt: createdAt(),
+}, (t) => [index("push_subscriptions_user_idx").on(t.userId)]);
 
 export const notifications = pgTable("notifications", {
   id: id(),
@@ -1229,9 +1348,41 @@ export const events = pgTable("events", {
   sequence: integer("sequence").notNull().default(0), // iTIP SEQUENCE, bumped on every organizer update
   /** Guests' "propose new time" (iTIP COUNTER), waiting for the organizer. */
   proposals: jsonb("proposals").$type<{ email: string; name?: string; startsAt: string; endsAt: string; comment?: string; receivedAt: string }[]>().notNull().default([]),
+  ...davColumns(),
   createdAt: createdAt(),
   updatedAt: updatedAt(),
-}, (t) => [index("events_calendar_time_idx").on(t.calendarId, t.startsAt), uniqueIndex("events_uid_idx").on(t.calendarId, t.uid)]);
+}, (t) => [index("events_calendar_time_idx").on(t.calendarId, t.startsAt), uniqueIndex("events_uid_idx").on(t.calendarId, t.uid),
+  uniqueIndex("events_dav_name_idx").on(t.calendarId, t.davName)]);
+
+/**
+ * CalDAV / CardDAV change log, written by database triggers on events, contacts and dav_resources, so
+ * every change (web, devices, invitations, imports) reaches devices' incremental sync. `collection`:
+ * "cal:<calendarId>", "ab:<ownerUserId>" or "ab-org:<orgId>". The sync token is the highest seq.
+ */
+export const davChanges = pgTable("dav_changes", {
+  seq: bigint("seq", { mode: "number" }).primaryKey().generatedAlwaysAsIdentity(),
+  collection: text("collection").notNull(),
+  name: text("name").notNull(),
+  deleted: boolean("deleted").notNull().default(false),
+  createdAt: createdAt(),
+}, (t) => [index("dav_changes_collection_idx").on(t.collection, t.seq)]);
+
+/** One row: change-log entries up to `floor` were pruned, so sync tokens below it are no longer valid. */
+export const davSyncState = pgTable("dav_sync_state", {
+  id: integer("id").primaryKey().default(1),
+  floor: bigint("floor", { mode: "number" }).notNull().default(0),
+});
+
+/** Resources devices store that Relaymail doesn't model (Apple contact groups), kept as sent. */
+export const davResources = pgTable("dav_resources", {
+  id: id(),
+  collection: text("collection").notNull(),
+  name: text("name").notNull(),
+  uid: text("uid"),
+  raw: text("raw").notNull(),
+  davVersion: integer("dav_version").notNull().default(0),
+  updatedAt: updatedAt(),
+}, (t) => [uniqueIndex("dav_resources_name_idx").on(t.collection, t.name)]);
 
 export const tasks = pgTable("tasks", {
   id: id(),
