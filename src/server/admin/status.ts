@@ -12,6 +12,7 @@ import { env } from "../env";
 import { relayConfigProblem } from "../mail/delivery";
 import { SERVICE_KINDS, STALE_MS } from "../platform/heartbeat";
 import { backupHealth } from "./backups";
+import { listingsFor } from "../mail/reputation";
 import type { AdminCtx } from "./admin";
 
 export type Problem = { level: "critical" | "warning"; text: string };
@@ -94,6 +95,10 @@ export async function systemStatus(ctx: AdminCtx, now = new Date()) {
   });
   for (const d of domainIssues.slice(0, 3)) problems.push({ level: "warning", text: `${d.name}: ${d.issue}.` });
 
+  // ---------------- blocklists
+  const listings = await listingsFor(ctx.orgId);
+  for (const l of listings) problems.push({ level: "critical", text: `${l.target} is on the ${l.list} blocklist${l.listedSince ? ` since ${l.listedSince.toISOString().slice(0, 10)}` : ""}: some receivers will refuse or junk its mail. Find the cause (a compromised account, a bulk send), stop it, then ask ${l.list} to delist it.` });
+
   const [dbSize] = (await db.execute<{ size: string }>(sql`select pg_database_size(current_database())::text as size`)).rows;
   problems.sort((a, b) => (a.level === b.level ? 0 : a.level === "critical" ? -1 : 1));
   return {
@@ -104,5 +109,6 @@ export async function systemStatus(ctx: AdminCtx, now = new Date()) {
     storage: { usedBytes: Number(st?.used ?? 0), quotaBytes: Number(st?.quota ?? 0), nearlyFull: st?.full ?? 0, diskFreeBytes: diskFree, diskTotalBytes: diskTotal, databaseBytes: Number(dbSize?.size ?? 0) },
     backups: { enabled: backups.enabled, lastSnapshotAt: backups.lastSnapshotAt, freeBytes: backups.freeBytes },
     domains: domainIssues,
+    blocklists: listings.map((l) => ({ target: l.target, list: l.list, since: l.listedSince, detail: l.detail })),
   };
 }

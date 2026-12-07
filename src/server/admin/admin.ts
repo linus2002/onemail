@@ -38,6 +38,7 @@ import { cancelDkimRotation, dkimState, generateDkim, recordsFor, setMtaSts, ver
 import { reportSummary } from "./mail-reports";
 import * as backups from "./backups";
 import { systemStatus } from "./status";
+import { setWarmup, warmupCap } from "../mail/reputation";
 import { registerDirectoryRoutes } from "../directory/routes";
 import { bimiLogoUrl } from "../mail/bimi";
 import { registerSsoRoutes } from "../sso/routes";
@@ -361,6 +362,7 @@ export function registerAdminRoutes(baseRoute: RouteRegistrar) {
       disclaimer: d.disclaimer ?? null,
       bimi: d.bimi ? { url: bimiLogoUrl(d.id), certUrl: d.bimi.certUrl, sha256: d.bimi.sha256, updatedAt: d.bimi.updatedAt } : null,
       mtaSts: d.mtaSts ? { mode: d.mtaSts.mode } : null,
+      warmup: d.warmup ? { startedAt: d.warmup.startedAt, startPerDay: d.warmup.startPerDay, capToday: warmupCap(d.warmup) } : null,
       lastDnsCheck: d.lastDnsCheck, mailboxes: counts.find((c) => c.domainId === d.id)?.n ?? 0, records: recordsFor(d),
     }));
   });
@@ -385,6 +387,10 @@ export function registerAdminRoutes(baseRoute: RouteRegistrar) {
     return backups.startRestore(await adminContext(user.userId), v.snapshotId, v.parts);
   });
   route("POST", "admin/backups/deleted-users/:id/restore", async ({ user, params }) => backups.restoreDeletedUser(await adminContext(user.userId), uuid.parse(params.id)));
+  route("PUT", "admin/domains/:id/warmup", async ({ user, params, body }) => {
+    const v = z.object({ on: z.boolean(), startPerDay: z.number().int().min(10).max(1000).default(50) }).parse(body);
+    return setWarmup(await adminContext(user.userId), uuid.parse(params.id), v.on, v.startPerDay);
+  });
   route("PUT", "admin/domains/:id/mta-sts", async ({ user, params, body }) => setMtaSts(await adminContext(user.userId), uuid.parse(params.id), z.object({ mode: z.enum(["off", "testing", "enforce"]) }).parse(body).mode));
   /** DMARC aggregate and TLS reports received for the domain (admin/mail-reports.ts). */
   route("GET", "admin/domains/:id/reports", async ({ user, params, query }) => {

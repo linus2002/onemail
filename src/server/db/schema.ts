@@ -360,6 +360,8 @@ export const domains = pgTable("domains", {
    * `id` changes whenever the policy does, so senders fetch it again. Null: no policy published.
    */
   mtaSts: jsonb("mta_sts").$type<{ mode: "testing" | "enforce"; id: string; maxAge: number }>(),
+  /** Sending warm-up (mail/reputation.ts): outside recipients per day start low and double daily. Null: no cap. */
+  warmup: jsonb("warmup").$type<{ startedAt: string; startPerDay: number }>(),
   lastDnsCheck: jsonb("last_dns_check").$type<Record<string, unknown>>(),
   createdAt: createdAt(),
 });
@@ -1231,6 +1233,18 @@ export const webhookDeliveries = pgTable("webhook_deliveries", {
   createdAt: createdAt(),
   deliveredAt: ts("delivered_at"),
 }, (t) => [index("webhook_deliveries_hook_idx").on(t.webhookId, t.createdAt)]);
+
+/** Blocklist (DNSBL) results for the sending IPs and the organizations' domains (mail/reputation.ts). */
+export const reputationChecks = pgTable("reputation_checks", {
+  target: text("target").notNull(),
+  list: text("list").notNull(),
+  kind: text("kind").$type<"ip" | "domain">().notNull(),
+  listed: boolean("listed").notNull(),
+  /** The list's answer (127.0.0.x), or why it couldn't be checked. */
+  detail: text("detail"),
+  listedSince: ts("listed_since"),
+  checkedAt: ts("checked_at").notNull(),
+}, (t) => [primaryKey({ columns: [t.target, t.list] })]);
 
 /** Mail merge (mail/mail-merge.ts): one message, personalized for each row of a spreadsheet. */
 export const mailMerges = pgTable("mail_merges", {

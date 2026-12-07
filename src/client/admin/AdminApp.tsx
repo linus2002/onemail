@@ -38,6 +38,7 @@ interface Domain {
   disclaimer: { text: string; externalOnly: boolean } | null;
   bimi: { url: string; certUrl: string | null; sha256: string; updatedAt: string } | null;
   mtaSts: { mode: "testing" | "enforce" } | null;
+  warmup: { startedAt: string; startPerDay: number; capToday: number | null } | null;
 }
 interface MailboxTarget { id: string; address: string; displayName: string; kind: string }
 interface AuditRow { id: string; action: string; targetType: string | null; targetId: string | null; meta: Record<string, unknown> | null; createdAt: string; actor: string | null; actorEmail: string | null }
@@ -47,7 +48,7 @@ const ACTION: Record<string, string> = {
   "org.create": "Created the organization", "admin.user.invite": "Invited a user", "user.invite_accept": "Accepted an invitation", "admin.user.update": "Updated a user",
   "admin.user.delete": "Deleted a user", "admin.user.sign_out": "Signed a user out", "admin.user.invite_resend": "Resent an invitation", "admin.user.invite_revoke": "Revoked an invitation",
   "admin.domain.add": "Added a domain", "admin.domain.verify": "Checked domain DNS", "admin.domain.dkim_generate": "Generated a DKIM key", "admin.domain.dkim_rotate": "Started a DKIM key rotation", "admin.domain.dkim_rotate_cancel": "Cancelled a DKIM key rotation", "admin.domain.dkim_active": "DKIM signing started", "admin.domain.verified": "Domain verified", "admin.domain.primary": "Changed the primary domain",
-  "admin.domain.remove": "Removed a domain", "admin.domain.mta_sts": "Changed the MTA-STS policy", "admin.audit.retention": "Changed audit log retention", "admin.org.logo": "Changed the logo", "admin.org.logo_remove": "Removed the logo", "admin.org.announce": "Posted an announcement", "admin.org.announce_end": "Ended an announcement", "admin.audit.export": "Exported the audit log", "mail.share_link": "Created a message link", "mail.share_revoke": "Turned off a message link", "admin.domain.alias_set": "Made a domain an alias", "admin.domain.alias_remove": "Removed a domain alias",
+  "admin.domain.remove": "Removed a domain", "admin.domain.mta_sts": "Changed the MTA-STS policy", "admin.domain.warmup": "Changed sending warm-up", "mail.merge_start": "Started a mail merge", "admin.audit.retention": "Changed audit log retention", "admin.org.logo": "Changed the logo", "admin.org.logo_remove": "Removed the logo", "admin.org.announce": "Posted an announcement", "admin.org.announce_end": "Ended an announcement", "admin.audit.export": "Exported the audit log", "mail.share_link": "Created a message link", "mail.share_revoke": "Turned off a message link", "admin.domain.alias_set": "Made a domain an alias", "admin.domain.alias_remove": "Removed a domain alias",
   "admin.group.calendar": "Changed a group calendar", "admin.group.archive_on": "Turned on a group archive", "admin.group.archive_off": "Turned off a group archive", "admin.domain.bimi": "Set a brand logo (BIMI)", "admin.domain.bimi_remove": "Removed a brand logo (BIMI)", "admin.domain.catch_all_set": "Set a catch-all address", "admin.domain.catch_all_remove": "Turned off a catch-all address", "admin.org.update": "Updated the organization", "user.password_change": "Changed their password", "user.mfa_enable": "Turned on two-factor",
   "user.mfa_disable": "Turned off two-factor", "admin.alias.add": "Added an email alias", "admin.alias.remove": "Removed an email alias",
   "admin.group.create": "Created a group", "admin.group.update": "Updated a group", "admin.group.delete": "Deleted a group", "admin.group.members_add": "Added group members",
@@ -446,6 +447,19 @@ function BrandLogo({ d, busy, run }: { d: Domain; busy: boolean; run: (fn: () =>
   );
 }
 
+/** Warm-up: caps mail to outside recipients per day, doubling daily, for a new domain or server. */
+function Warmup({ d, busy, run }: { d: Domain; busy: boolean; run: (fn: () => Promise<unknown>, ok: (r: unknown) => string) => void }) {
+  const on = Boolean(d.warmup && d.warmup.capToday !== null);
+  return (
+    <div className="row muted" style={{ fontSize: 12.5, margin: "6px 0", flexWrap: "wrap" }}>
+      <span style={{ minWidth: 92 }}>Warm-up</span>
+      <span>{on ? `On: up to ${d.warmup!.capToday!.toLocaleString()} outside recipients today, doubling every day` : d.warmup ? "Finished" : "Off"}</span>
+      <button className="btn" disabled={busy} onClick={() => run(() => api(`admin/domains/${d.id}/warmup`, { method: "PUT", body: { on: !on } }), () => (on ? "Warm-up turned off" : "Warm-up started: 50 outside recipients today, doubling daily"))}>{on ? "Stop" : "Start warm-up"}</button>
+      {!on && <span style={{ fontSize: 11.5 }}>For a new domain or a new sending server: starts at 50 outside recipients a day and doubles daily, so receivers learn to trust it.</span>}
+    </div>
+  );
+}
+
 /** MTA-STS: tells other mail servers to deliver to this domain only over verified TLS. */
 function MtaSts({ d, busy, run }: { d: Domain; busy: boolean; run: (fn: () => Promise<unknown>, ok: (r: unknown) => string) => void }) {
   const mode = d.mtaSts?.mode ?? "off";
@@ -644,6 +658,7 @@ function DomainsSection() {
             {!d.aliasOf && <Disclaimer d={d} busy={busy === d.id} run={(fn, ok) => void run(d.id, fn, () => ok)} />}
             {!d.aliasOf && <BrandLogo d={d} busy={busy === d.id} run={(fn, ok) => void run(d.id, fn, ok)} />}
             {!d.aliasOf && <MtaSts d={d} busy={busy === d.id} run={(fn, ok) => void run(d.id, fn, ok)} />}
+            {!d.aliasOf && <Warmup d={d} busy={busy === d.id} run={(fn, ok) => void run(d.id, fn, ok)} />}
             <DkimSummary d={d} chk={chk} />
             {resolverDown(chk) && <div className="banner" role="alert" style={{ margin: "8px 0" }}>None of the records could be looked up. The server can&apos;t reach its DNS resolver. Check DNS_SERVERS in the server&apos;s .env (and that the server can reach those servers on port 53), then press Check DNS again.</div>}
             <table className="table" style={{ fontSize: 11.5 }}>

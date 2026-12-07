@@ -12,6 +12,7 @@ import type { AddressJson } from "../db/schema";
 import { AppError, notFound } from "../platform/errors";
 import { blobStore } from "../platform/storage";
 import { enqueue, PermanentJobError } from "../platform/jobs";
+import { assertWarmup } from "./reputation";
 import { publish } from "../platform/realtime";
 import { folderByKind, templateFolderIds } from "../org/provisioning";
 import type { MailboxContext } from "../auth/authz";
@@ -169,6 +170,7 @@ export async function sendMessage(ctx: MailboxContext, raw: ComposeInput, opts: 
     : [];
   const content = [input.subject, input.plainText ? input.html : htmlToText(input.html), ...atts.map((a) => `${a.filename}\n${a.textContent ?? ""}`)].join("\n");
   const rules = await checkOutbound(ctx.mailboxId, all.map((a) => a.address), atts, content);
+  await assertWarmup(ctx.orgId, input.from, all.map((a) => a.address));
   // S/MIME: a certificate for the From address, and (to encrypt) one for every recipient, before anything is queued.
   if (input.smime && (input.smime.sign || input.smime.encrypt)) {
     const { sendReadiness } = await import("./smime");

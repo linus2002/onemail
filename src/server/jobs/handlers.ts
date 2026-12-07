@@ -54,6 +54,7 @@ import { pruneDavChanges } from "../dav/server";
 import { PUSH_QUEUE, pushJob } from "../platform/web-push";
 import { BACKUP_QUEUE, backupJob, RESTORE_QUEUE, restoreJob } from "../admin/backups";
 import { MERGE_QUEUE, mergeJob } from "../mail/mail-merge";
+import { runReputationChecks } from "../mail/reputation";
 import { messageSummary, pruneDeliveries, queueWebhooks, WEBHOOK_QUEUE, webhookJob } from "../platform/webhooks";
 import { purgeExpiredTokens } from "../api/tokens";
 import { pruneHeartbeats } from "../platform/heartbeat";
@@ -358,6 +359,8 @@ export async function ensurePeriodicJobs() {
   await enqueue(BLOB_GC_QUEUE, {}, { dedupeKey: BLOB_GC_QUEUE, runAt: new Date(Date.now() + 3600_000) });
   // Nightly mailbox backups (admin/backups.ts), first one 10 minutes after the worker starts.
   await enqueue(BACKUP_QUEUE, {}, { dedupeKey: BACKUP_QUEUE, runAt: new Date(Date.now() + 10 * 60_000) });
+  // Daily blocklist checks of the sending IPs and domains (mail/reputation.ts).
+  await enqueue("reputation.check", {}, { dedupeKey: "reputation.check", runAt: new Date(Date.now() + 5 * 60_000) });
 }
 
 export const handlers: Record<string, JobHandler> = {
@@ -390,6 +393,7 @@ export const handlers: Record<string, JobHandler> = {
   [PUSH_QUEUE]: pushJob,
   [BACKUP_QUEUE]: backupJob,
   [MERGE_QUEUE]: mergeJob,
+  "reputation.check": async () => { await runReputationChecks(); return { requeueAt: new Date(Date.now() + 24 * 3600_000) }; },
   [RESTORE_QUEUE]: restoreJob,
   [WEBHOOK_QUEUE]: webhookJob,
   [ACCOUNT_EMAIL_QUEUE]: (p, ctx) => deliverAccountEmail({ from: str(p.from), to: str(p.to), orgId: str(p.orgId) || null, rawEnc: str(p.rawEnc) }, ctx.attempt),
