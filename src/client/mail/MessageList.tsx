@@ -1,4 +1,5 @@
 "use client";
+import { t } from "../i18n";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Archive, Clock, Flag, Mail, MailOpen, Paperclip, Trash2 } from "lucide-react";
 import { EmptyState, LoadingList } from "./ui";
@@ -188,7 +189,7 @@ export function MessageList(p: ListProps) {
       tabIndex={0} aria-activedescendant={cursorId ? `mrow-${cursorId}` : undefined} onKeyDown={onKeyDown}>
       <div style={{ height: total, position: "relative" }}>
         {visible.map((e) => {
-          if (e.kind === "group") return <div key={`g-${e.label}-${e.top}`} className="group-head" style={{ top: e.top }}>{e.label}</div>;
+          if (e.kind === "group") return <div key={`g-${e.label}-${e.top}`} className="group-head" style={{ top: e.top }}>{t(e.label)}</div>;
           const { item } = e;
           const sel = p.selected.has(item.id);
           const isOpen = p.openId === item.id;
@@ -198,7 +199,7 @@ export function MessageList(p: ListProps) {
               id={`mrow-${item.id}`}
               role="option"
               aria-selected={sel}
-              aria-label={`${item.isRead ? "" : "Unread. "}${displayFrom(item)}: ${item.subject || "(no subject)"}`}
+              aria-label={`${item.isRead ? "" : `${t("Unread")}. `}${displayFrom(item)}: ${item.subject || t("(no subject)")}`}
               className={`mrow${item.isRead ? "" : " unread"}${sel ? " selected" : ""}${isOpen ? " open" : ""}${cursorId === item.id ? " kbd" : ""}`}
               style={{ top: e.top, height: e.h }}
               onClick={(ev) => { setCursor(item.id); click(ev, item); }}
@@ -219,14 +220,14 @@ export function MessageList(p: ListProps) {
                 {!p.inTrash && <button className="icon-btn sm" tabIndex={-1} title="Archive" onClick={() => p.onQuickAction(item, "archive")}><Archive size={16} strokeWidth={1.6} /></button>}
                 <button className="icon-btn sm" tabIndex={-1} title={p.inTrash ? "Delete permanently" : "Delete"} onClick={() => p.onQuickAction(item, p.inTrash ? "delete_forever" : "trash")}><Trash2 size={16} strokeWidth={1.6} /></button>
               </div>}
-              {item.flag !== "none" && <span className="sr-only">Flagged ({item.flag}). </span>}
+              {item.flag !== "none" && <span className="sr-only">{t("Flagged")}. </span>}
               <button tabIndex={-1} aria-hidden="true" disabled={p.readOnly} className={`flagbtn c-flag flag-${item.flag}`} title={item.flag === "none" ? "Flag" : `Flag: ${item.flag}`} onClick={(ev) => { ev.stopPropagation(); p.onToggleFlag(item, ev); }}>
                 <Flag size={16} strokeWidth={1.6} fill={item.flag === "none" ? "none" : "currentColor"} />
               </button>
               <div className="c-subj">
                 {item.priority === "high" && <span title="High priority" className="error">! </span>}
                 {item.tagIds.map((t) => tagById.get(t)).filter(Boolean).map((t) => <span key={t!.id} className="chip" style={{ background: t!.color }}>{t!.name}</span>)}
-                {item.subject ? highlight(item.subject, p.highlight?.subject) : "(no subject)"}
+                {item.subject ? highlight(item.subject, p.highlight?.subject) : t("(no subject)")}
                 {p.prefs.appearance.showSnippet && item.snippet && <span className="snip"> — {highlight(item.snippet, p.highlight?.body)}</span>}
               </div>
               <span className="c-size">{formatSize(item.sizeBytes)}</span>

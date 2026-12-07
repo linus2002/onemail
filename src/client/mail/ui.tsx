@@ -1,4 +1,5 @@
 "use client";
+import { t } from "../i18n";
 import { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
 import { X } from "lucide-react";
 import { api, loginUrl, onSessionExpired } from "../api";
@@ -144,7 +145,7 @@ export function Modal({ title, children, onClose, dirty = false, confirmClose }:
         {children}
       </div>
       {asking && (
-        <ConfirmModal title="Discard changes?" message={confirmClose ?? "You have unsaved changes. Close without saving them?"} confirmLabel="Discard changes" cancelLabel="Keep editing" danger
+        <ConfirmModal title={t("Discard changes?")} message={confirmClose ?? t("You have unsaved changes. Close without saving them?")} confirmLabel={t("Discard changes")} cancelLabel={t("Keep editing")} danger
           onConfirm={() => { setAsking(false); onClose(); }} onClose={() => setAsking(false)} />
       )}
     </div>
@@ -152,7 +153,7 @@ export function Modal({ title, children, onClose, dirty = false, confirmClose }:
 }
 
 /** Yes/no question with a clearly labelled confirm button (red when it destroys something). */
-export function ConfirmModal({ title, message, confirmLabel = "OK", cancelLabel = "Cancel", danger = false, onConfirm, onClose }: {
+export function ConfirmModal({ title, message, confirmLabel = t("OK"), cancelLabel = t("Cancel"), danger = false, onConfirm, onClose }: {
   title: string; message: React.ReactNode; confirmLabel?: string; cancelLabel?: string; danger?: boolean; onConfirm: () => void | Promise<void>; onClose: () => void;
 }) {
   const [busy, setBusy] = useState(false);
@@ -193,7 +194,7 @@ export function PromptModal({ title, label, initial = "", confirm = "Save", onSu
         <label className="muted">{label}<input className="input" autoFocus value={value} onChange={(e) => setValue(e.target.value)} /></label>
         {error && <div className="error" role="alert">{error}</div>}
         <div className="row" style={{ justifyContent: "flex-end" }}>
-          <button type="button" className="btn" onClick={onClose} disabled={busy}>Cancel</button>
+          <button type="button" className="btn" onClick={onClose} disabled={busy}>{t("Cancel")}</button>
           <button className="btn btn-primary" type="submit" disabled={busy}>{busy ? "Saving…" : confirm}</button>
         </div>
       </form>
@@ -232,7 +233,7 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
           </div>
         ))}
       </div>
-      {expired && <SessionExpired onRestored={() => { setExpired(false); push({ text: "You're signed in again. Your draft will be saved" }); }} />}
+      {expired && <SessionExpired onRestored={() => { setExpired(false); push({ text: t("You're signed in again. Your draft will be saved") }); }} />}
     </ToastCtx.Provider>
   );
 }
@@ -241,15 +242,15 @@ function SessionExpired({ onRestored }: { onRestored: () => void }) {
   const [busy, setBusy] = useState(false);
   const [still, setStill] = useState(false);
   return (
-    <Modal title="Your session expired" onClose={() => undefined}>
-      <div role="alert">Your session expired, but your unsaved message is still here. Sign in again in a new tab, then click Retry.</div>
-      {still && <div className="error">You're still signed out. Sign in in the other tab first.</div>}
+    <Modal title={t("Your session expired")} onClose={() => undefined}>
+      <div role="alert">{t("Your session expired, but your unsaved message is still here. Sign in again in a new tab, then click Retry.")}</div>
+      {still && <div className="error">{t("You're still signed out. Sign in in the other tab first.")}</div>}
       <div className="row" style={{ justifyContent: "flex-end" }}>
-        <a className="btn" href={loginUrl()} target="_blank" rel="noopener">Sign in in a new tab</a>
+        <a className="btn" href={loginUrl()} target="_blank" rel="noopener">{t("Sign in in a new tab")}</a>
         <button className="btn btn-primary" disabled={busy} onClick={async () => {
           setBusy(true);
           try { await api("me"); onRestored(); } catch { setStill(true); } finally { setBusy(false); }
-        }}>Retry</button>
+        }}>{t("Retry")}</button>
       </div>
     </Modal>
   );

@@ -6,6 +6,7 @@
  * returns a promise, so `if (!confirm(x)) return` becomes
  * `if (!await askConfirm(x)) return`.
  */
+import { t } from "../i18n";
 import { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { Modal } from "../mail/ui";
@@ -39,13 +40,13 @@ const DANGER = /^(Delete|Remove|Permanently|Empty|Revoke|Disconnect|Suspend|Rese
 /** Ask a yes/no question. The OK button is named after the leading verb ("Delete …?" → "Delete") unless `ok` is given. */
 export function askConfirm(message: string, opts: { title?: string; ok?: string; danger?: boolean } = {}): Promise<boolean> {
   const verb = VERBS.find((v) => message.startsWith(v + " "));
-  const ok = opts.ok ?? (verb && !verb.endsWith(" the") ? verb : "OK");
-  return new Promise((resolve) => open({ kind: "confirm", title: opts.title ?? "Please confirm", message, ok, danger: opts.danger ?? DANGER.test(message), resolve }));
+  const ok = t(opts.ok ?? (verb && !verb.endsWith(" the") ? verb : "OK"));
+  return new Promise((resolve) => open({ kind: "confirm", title: t(opts.title ?? "Please confirm"), message, ok, danger: opts.danger ?? DANGER.test(message), resolve }));
 }
 
 /** Ask for a line of text; resolves null when cancelled. */
 export function askPrompt(label: string, initial = "", opts: { title?: string; ok?: string; required?: boolean } = {}): Promise<string | null> {
-  return new Promise((resolve) => open({ kind: "prompt", title: opts.title ?? label, label: opts.title ? label : "", initial, ok: opts.ok ?? "OK", password: false, required: opts.required ?? true, resolve }));
+  return new Promise((resolve) => open({ kind: "prompt", title: opts.title ?? label, label: opts.title ? label : "", initial, ok: t(opts.ok ?? "OK"), password: false, required: opts.required ?? true, resolve }));
 }
 
 /** Ask for the user's password in a masked field; resolves null when cancelled. */
@@ -55,12 +56,12 @@ export function askPassword(label: string, opts: { title?: string; ok?: string; 
 
 /** Pick one of several explicit buttons; resolves null when cancelled (Esc, backdrop or Cancel). */
 export function askChoice(message: string, choices: Choice[], opts: { title?: string } = {}): Promise<string | null> {
-  return new Promise((resolve) => open({ kind: "choice", title: opts.title ?? "Choose", message, choices, resolve }));
+  return new Promise((resolve) => open({ kind: "choice", title: t(opts.title ?? "Choose"), message, choices: choices.map((c) => ({ ...c, label: t(c.label) })), resolve }));
 }
 
 /** Show a message with a single OK button. */
 export function showAlert(message: string, opts: { title?: string } = {}): Promise<void> {
-  return new Promise((resolve) => open({ kind: "alert", title: opts.title ?? "Notice", message, resolve }));
+  return new Promise((resolve) => open({ kind: "alert", title: t(opts.title ?? "Notice"), message, resolve }));
 }
 
 function DialogHost() {
@@ -100,7 +101,7 @@ function Dialog({ req, done }: { req: Req; done: () => void }) {
       <div style={{ display: "grid", gap: 14 }}>
         {msg(req.message)}
         <div className="row" style={{ justifyContent: "flex-end" }}>
-          {req.kind === "confirm" && <button type="button" className="btn" onClick={cancel}>Cancel</button>}
+          {req.kind === "confirm" && <button type="button" className="btn" onClick={cancel}>{t("Cancel")}</button>}
           <button type="button" autoFocus className={req.kind === "confirm" && req.danger ? "btn btn-danger" : "btn btn-primary"} onClick={() => finish(req.kind === "confirm" ? true : undefined)}>{req.kind === "confirm" ? req.ok : "OK"}</button>
         </div>
       </div>
@@ -112,7 +113,7 @@ function Dialog({ req, done }: { req: Req; done: () => void }) {
       <div style={{ display: "grid", gap: 14 }}>
         {msg(req.message)}
         <div className="row" style={{ justifyContent: "flex-end", flexWrap: "wrap" }}>
-          <button type="button" className="btn" onClick={cancel}>Cancel</button>
+          <button type="button" className="btn" onClick={cancel}>{t("Cancel")}</button>
           {req.choices.map((c, i) => (
             <button key={c.value} type="button" autoFocus={i === 0} className={c.danger ? "btn btn-danger" : c.primary ? "btn btn-primary" : "btn"} onClick={() => finish(c.value)}>{c.label}</button>
           ))}
@@ -129,7 +130,7 @@ function Dialog({ req, done }: { req: Req; done: () => void }) {
         <input id={id} className="input" autoFocus type={req.password ? "password" : "text"} autoComplete={req.password ? req.autoComplete ?? "current-password" : "off"}
           value={value} onChange={(e) => setValue(e.target.value)} onFocus={(e) => !req.password && e.target.select()} />
         <div className="row" style={{ justifyContent: "flex-end" }}>
-          <button type="button" className="btn" onClick={cancel}>Cancel</button>
+          <button type="button" className="btn" onClick={cancel}>{t("Cancel")}</button>
           <button type="submit" className="btn btn-primary" disabled={req.required && !value.trim()}>{req.ok}</button>
         </div>
       </form>

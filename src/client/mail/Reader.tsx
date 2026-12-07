@@ -5,6 +5,7 @@ import { AlertTriangle, Archive, ArchiveRestore, ChevronDown, Clock, CornerUpLef
 import { api } from "../api";
 import { askChoice, askConfirm } from "../apps/dialogs";
 import { LoadingMail, useToast } from "./ui";
+import { t as tr } from "../i18n";
 import { ShareToStreams } from "../apps/StreamsApp";
 import { AttachmentViewer, canPreview } from "./AttachmentViewer";
 
@@ -86,13 +87,13 @@ export function InvitationCard({ mailboxId, messageId }: { mailboxId: string; me
       {inv.organizer && <div className="invite-row"><UserRound size={17} strokeWidth={1.6} />Organizer: {inv.organizer.name ? `${inv.organizer.name} <${inv.organizer.email}>` : inv.organizer.email}</div>}
       {inv.attendees.length > 0 && <div className="invite-row"><Users size={17} strokeWidth={1.6} /><span>{inv.attendees.map((a) => `${a.name ?? a.email} (${PS[a.partstat]})`).join(", ")}</span></div>}
       {inv.method === "REQUEST" && !inv.isOrganizer && (inv.outdated
-        ? <div className="muted">A newer version of this invitation has been received.</div>
+        ? <div className="muted">{tr("A newer version of this invitation has been received.")}</div>
         : <div className="row" style={{ marginTop: 6 }}>
-            <span className="muted">{inv.myStatus && inv.myStatus !== "needs_action" ? `Your response: ${STATUS[inv.myStatus]}` : "Going?"}</span>
-            <button className={`btn${inv.myStatus === "accepted" ? " btn-primary" : ""}`} disabled={busy} onClick={() => void answer("accepted")}><Check size={17} strokeWidth={1.6} />Yes</button>
-            <button className={`btn${inv.myStatus === "tentative" ? " btn-primary" : ""}`} disabled={busy} onClick={() => void answer("tentative")}><CircleHelp size={17} strokeWidth={1.6} />Maybe</button>
-            <button className={`btn${inv.myStatus === "declined" ? " btn-primary" : ""}`} disabled={busy} onClick={() => void answer("declined")}><X size={17} strokeWidth={1.6} />No</button>
-            {!inv.allDay && !inv.rrule && <button className="btn btn-ghost" disabled={busy} onClick={() => setProposing({ start: toInput(start), end: toInput(end), comment: "" })}>Propose new time</button>}
+            <span className="muted">{inv.myStatus && inv.myStatus !== "needs_action" ? tr("Your response: {status}", { status: tr(STATUS[inv.myStatus] ?? "") }) : tr("Going?")}</span>
+            <button className={`btn${inv.myStatus === "accepted" ? " btn-primary" : ""}`} disabled={busy} onClick={() => void answer("accepted")}><Check size={17} strokeWidth={1.6} />{tr("Yes")}</button>
+            <button className={`btn${inv.myStatus === "tentative" ? " btn-primary" : ""}`} disabled={busy} onClick={() => void answer("tentative")}><CircleHelp size={17} strokeWidth={1.6} />{tr("Maybe")}</button>
+            <button className={`btn${inv.myStatus === "declined" ? " btn-primary" : ""}`} disabled={busy} onClick={() => void answer("declined")}><X size={17} strokeWidth={1.6} />{tr("No")}</button>
+            {!inv.allDay && !inv.rrule && <button className="btn btn-ghost" disabled={busy} onClick={() => setProposing({ start: toInput(start), end: toInput(end), comment: "" })}>{tr("Propose new time")}</button>}
           </div>)}
       {proposing && (
         <form className="row" style={{ marginTop: 6, flexWrap: "wrap" }} onSubmit={async (e) => {
@@ -107,11 +108,11 @@ export function InvitationCard({ mailboxId, messageId }: { mailboxId: string; me
           <span className="muted">to</span>
           <input className="input" style={{ width: "auto" }} type="datetime-local" value={proposing.end} onChange={(e) => setProposing({ ...proposing, end: e.target.value })} />
           <input className="input" style={{ flex: 1, minWidth: 160 }} placeholder="Note for the organizer (optional)" maxLength={1000} value={proposing.comment} onChange={(e) => setProposing({ ...proposing, comment: e.target.value })} />
-          <button className="btn btn-primary" disabled={busy}>Send proposal</button>
-          <button type="button" className="btn btn-ghost" onClick={() => setProposing(null)}>Cancel</button>
+          <button className="btn btn-primary" disabled={busy}>{tr("Send proposal")}</button>
+          <button type="button" className="btn btn-ghost" onClick={() => setProposing(null)}>{tr("Cancel")}</button>
         </form>
       )}
-      {inv.method === "CANCEL" && <div className="muted">The organizer cancelled this event; it has been removed from your calendar.</div>}
+      {inv.method === "CANCEL" && <div className="muted">{tr("The organizer cancelled this event; it has been removed from your calendar.")}</div>}
     </div>
   );
 }
@@ -147,7 +148,7 @@ export function MessageBody({ mailboxId, m, prefs, hl, attachmentBase }: { mailb
   return (
     <>
       {hasRemote && !allowRemote && (
-        <div className="banner">Remote images are blocked to protect your privacy. <button className="btn" onClick={() => setAllowRemote(true)}>Show images</button></div>
+        <div className="banner">{tr("Remote images are blocked to protect your privacy.")} <button className="btn" onClick={() => setAllowRemote(true)}>{tr("Show images")}</button></div>
       )}
       <iframe
         ref={frame}
@@ -163,7 +164,7 @@ export function MessageBody({ mailboxId, m, prefs, hl, attachmentBase }: { mailb
       {files.length > 0 && (
         <div className="atts">
           {files.map((a) => a.scanStatus === "infected" ? (
-            <span key={a.id} className="att att-infected" title="This file contains a virus, so it can't be opened or downloaded"><OctagonAlert {...I} /> {highlight(a.filename, hl?.filename)} <span>Virus detected</span></span>
+            <span key={a.id} className="att att-infected" title="This file contains a virus, so it can't be opened or downloaded"><OctagonAlert {...I} /> {highlight(a.filename, hl?.filename)} <span>{tr("Virus detected")}</span></span>
           ) : canPreview(a) ? (
             <span key={a.id} className="att-chip">
               <button type="button" className="att" title="Preview" onClick={() => setViewing(previewable.indexOf(a))}><Paperclip {...I} /> {highlight(a.filename, hl?.filename)} <span className="muted">{formatSize(a.sizeBytes)}</span></button>
@@ -234,7 +235,7 @@ export function Reader(p: Props) {
   useEffect(() => setExpanded(new Set()), [p.messageId]);
 
   if (error) return <div className="reader"><div className="empty error">{error}</div></div>;
-  if (!messages) return <div className="reader"><LoadingMail text="Opening message…" /></div>;
+  if (!messages) return <div className="reader"><LoadingMail text={tr("Opening message…")} /></div>;
   const primary = messages.find((m) => m.id === p.messageId) ?? messages[0]!;
   const folder = p.folders.find((f) => f.id === primary.folderId);
   const ids = messages.map((m) => m.id);
@@ -288,57 +289,57 @@ export function Reader(p: Props) {
       {p.shared && !isDraft && <Assignment mailboxId={p.mailboxId} message={primary} onChanged={() => setMessages((list) => list && [...list])} />}
       {p.shared && !isDraft && <TeamNotes key={primary.id} mailboxId={p.mailboxId} messageId={primary.id} me={p.userId ?? null} />}
       <div className="reader-toolbar">
-        <button className="icon-btn" onClick={p.onClose} title="Close (Esc)"><X size={16} strokeWidth={1.6} /></button>
-        {isDraft ? <button className="btn btn-primary" onClick={() => p.onEditDraft(primary)}><Pencil {...I} />Edit draft</button> : (
+        <button className="icon-btn" onClick={p.onClose} title={tr("Close (Esc)")}><X size={16} strokeWidth={1.6} /></button>
+        {isDraft ? <button className="btn btn-primary" onClick={() => p.onEditDraft(primary)}><Pencil {...I} />{tr("Edit draft")}</button> : (
           <>
-            <button className="btn" onClick={() => p.onReply(primary.id, "reply")} title="Reply (r)"><CornerUpLeft {...I} />Reply</button>
-            <button className="btn" onClick={() => p.onReply(primary.id, "reply_all")} title="Reply all (a)"><ReplyAll {...I} />Reply all</button>
-            <button className="btn" onClick={() => p.onReply(primary.id, "forward")} title="Forward (f)"><CornerUpRight {...I} />Forward</button>
+            <button className="btn" onClick={() => p.onReply(primary.id, "reply")} title={tr("Reply (r)")}><CornerUpLeft {...I} />{tr("Reply")}</button>
+            <button className="btn" onClick={() => p.onReply(primary.id, "reply_all")} title={tr("Reply all (a)")}><ReplyAll {...I} />{tr("Reply all")}</button>
+            <button className="btn" onClick={() => p.onReply(primary.id, "forward")} title={tr("Forward (f)")}><CornerUpRight {...I} />{tr("Forward")}</button>
           </>
         )}
-        {!ro && !inTrash && <button className="btn" onClick={() => p.onAction(p.conversationMode ? ids : [primary.id], { op: "trash" }, "Moved to Trash")} title="Delete (#)"><Trash2 {...I} />Delete</button>}
-        {!ro && inTrash && <button className="btn" onClick={() => p.onAction([primary.id], { op: "restore" }, "Restored")}><RotateCcw {...I} />Restore</button>}
-        {!ro && (inTrash || inSpam) && <button className="btn btn-danger" onClick={() => void deleteForever()} title="Delete permanently (#)">Delete forever</button>}
-        {!ro && (!inSpam ? <button className="btn" onClick={() => p.onAction([primary.id], { op: "spam" }, "Marked as spam; sender blocked")}><OctagonAlert {...I} />Spam</button>
-          : <button className="btn" onClick={() => p.onAction([primary.id], { op: "not_spam" }, "Moved to Inbox")}><ShieldCheck {...I} />Not spam</button>)}
-        {!ro && <button className="btn" onClick={() => p.onAction(ids, primary.isArchived ? { op: "unarchive" } : { op: "archive" }, primary.isArchived ? "Unarchived" : "Archived")} title="Archive (e)">{primary.isArchived ? <><ArchiveRestore {...I} />Unarchive</> : <><Archive {...I} />Archive</>}</button>}
-        {!ro && <button className="btn" onClick={(e) => p.openMenu(e.currentTarget, moveItems(false))}><FolderInput {...I} />Move<ChevronDown size={15} /></button>}
+        {!ro && !inTrash && <button className="btn" onClick={() => p.onAction(p.conversationMode ? ids : [primary.id], { op: "trash" }, tr("Moved to Trash"))} title={tr("Delete (#)")}><Trash2 {...I} />{tr("Delete")}</button>}
+        {!ro && inTrash && <button className="btn" onClick={() => p.onAction([primary.id], { op: "restore" }, tr("Restored"))}><RotateCcw {...I} />{tr("Restore")}</button>}
+        {!ro && (inTrash || inSpam) && <button className="btn btn-danger" onClick={() => void deleteForever()} title={tr("Delete permanently (#)")}>{tr("Delete forever")}</button>}
+        {!ro && (!inSpam ? <button className="btn" onClick={() => p.onAction([primary.id], { op: "spam" }, tr("Marked as spam; sender blocked"))}><OctagonAlert {...I} />{tr("Spam")}</button>
+          : <button className="btn" onClick={() => p.onAction([primary.id], { op: "not_spam" }, tr("Moved to Inbox"))}><ShieldCheck {...I} />{tr("Not spam")}</button>)}
+        {!ro && <button className="btn" onClick={() => p.onAction(ids, primary.isArchived ? { op: "unarchive" } : { op: "archive" }, tr(primary.isArchived ? "Unarchived" : "Archived"))} title={tr("Archive (e)")}>{primary.isArchived ? <><ArchiveRestore {...I} />{tr("Unarchive")}</> : <><Archive {...I} />{tr("Archive")}</>}</button>}
+        {!ro && <button className="btn" onClick={(e) => p.openMenu(e.currentTarget, moveItems(false))}><FolderInput {...I} />{tr("Move")}<ChevronDown size={15} /></button>}
         {!ro && <button className="btn" onClick={(e) => p.openMenu(e.currentTarget, [
-          ...p.tags.map((t) => ({ label: `${primary.tagIds.includes(t.id) ? "✓ " : ""}${t.name}`, onClick: () => p.onAction([primary.id], primary.tagIds.includes(t.id) ? { op: "tag_remove", tagId: t.id } : { op: "tag_add", tagId: t.id }, "Tags updated") })),
-          ...(p.tags.length ? [] : [{ label: "No tags yet — create one in the folder pane", disabled: true }]),
-        ])}><TagIcon {...I} />Tag<ChevronDown size={15} /></button>}
-        {!ro && !p.noSnooze && <button className="btn" onClick={(e) => p.openMenu(e.currentTarget, p.snoozeItems([primary.id]))}><Clock {...I} />Snooze<ChevronDown size={15} /></button>}
+          ...p.tags.map((t) => ({ label: `${primary.tagIds.includes(t.id) ? "✓ " : ""}${t.name}`, onClick: () => p.onAction([primary.id], primary.tagIds.includes(t.id) ? { op: "tag_remove", tagId: t.id } : { op: "tag_add", tagId: t.id }, tr("Tags updated")) })),
+          ...(p.tags.length ? [] : [{ label: tr("No tags yet — create one in the folder pane"), disabled: true }]),
+        ])}><TagIcon {...I} />{tr("Tag")}<ChevronDown size={15} /></button>}
+        {!ro && !p.noSnooze && <button className="btn" onClick={(e) => p.openMenu(e.currentTarget, p.snoozeItems([primary.id]))}><Clock {...I} />{tr("Snooze")}<ChevronDown size={15} /></button>}
         <button className="btn" onClick={(e) => p.openMenu(e.currentTarget, [
-          { label: "Mark as unread", onClick: () => p.onAction([primary.id], { op: "mark_unread" }, "Marked as unread") },
+          { label: tr("Mark as unread"), onClick: () => p.onAction([primary.id], { op: "mark_unread" }, tr("Marked as unread")) },
           ...(ro ? [] : [
-            { label: "Flag: Important", onClick: () => p.onAction([primary.id], { op: "flag", flag: "important" }, "Flagged") },
-            { label: "Flag: Info", onClick: () => p.onAction([primary.id], { op: "flag", flag: "info" }, "Flagged") },
-            { label: "Flag: Follow-up", onClick: () => p.onAction([primary.id], { op: "flag", flag: "followup" }, "Flagged") },
-            { label: "Clear flag", onClick: () => p.onAction([primary.id], { op: "flag", flag: "none" }, "Flag cleared") },
+            { label: tr("Flag: Important"), onClick: () => p.onAction([primary.id], { op: "flag", flag: "important" }, tr("Flagged")) },
+            { label: tr("Flag: Info"), onClick: () => p.onAction([primary.id], { op: "flag", flag: "info" }, tr("Flagged")) },
+            { label: tr("Flag: Follow-up"), onClick: () => p.onAction([primary.id], { op: "flag", flag: "followup" }, tr("Flagged")) },
+            { label: tr("Clear flag"), onClick: () => p.onAction([primary.id], { op: "flag", flag: "none" }, tr("Flag cleared")) },
             { divider: true, label: "" },
           ] as MenuItem[]),
-          ...(isDraft ? [] : [{ label: "Forward as attachment", onClick: () => p.onForwardAsAttachment([primary.id]) }]),
-          ...(!isDraft && primary.direction === "outbound" ? [{ label: primary.replyReminder?.status === "pending" ? "Change reply reminder…" : "Remind me if no reply…", onClick: () => setReminding(primary) }] : []),
-          ...(!ro && !isDraft && primary.conversationId ? [{ label: muted ? "Unmute conversation" : "Mute conversation", onClick: () => void toggleMute() }] : []),
-          ...(canUnsubscribe(primary) ? [{ label: "Unsubscribe…", onClick: () => setUnsubscribing(primary) }] : []),
-          ...(canRecall(primary, folder?.kind) ? [{ label: "Recall message…", onClick: () => void recall(primary) }] : []),
-          ...(isDraft ? [] : [{ label: "Share link…", onClick: () => setShareOpen(true) }]),
-          ...(ro ? [] : [{ label: "Copy to folder…", onClick: () => setTimeout(() => p.openMenu(document.querySelector(".reader-toolbar") as HTMLElement, moveItems(true)), 0) }]),
-          { label: "Add to ToDo", onClick: () => void api(`mailboxes/${p.mailboxId}/messages/${primary.id}/to-task`, { method: "POST" }).then(() => toast({ text: "Added to ToDo" }), (e: Error) => toast({ text: e.message, kind: "error" })) },
-          { label: "Share to Streams…", onClick: () => setSharing(true) },
-          { label: "Add as note", onClick: () => void api(`mailboxes/${p.mailboxId}/messages/${primary.id}/to-note`, { method: "POST" }).then(() => toast({ text: "Saved to Notes" }), (e: Error) => toast({ text: e.message, kind: "error" })) },
-          { label: "Print", onClick: () => void printPage(`/api/mailboxes/${p.mailboxId}/messages/${primary.id}/printable`).catch((e: Error) => toast({ text: e.message, kind: "error" })) },
-          ...(messages.length > 1 ? [{ label: `Print conversation (${messages.length})`, onClick: () => void printPage(`/api/mailboxes/${p.mailboxId}/messages/${primary.id}/printable?conversation=1`).catch((e: Error) => toast({ text: e.message, kind: "error" })) }] : []),
-          { label: "Save as HTML", onClick: () => { window.location.href = `/api/mailboxes/${p.mailboxId}/messages/${primary.id}/printable?download=1${messages.length > 1 ? "&conversation=1" : ""}`; } },
-          ...(typeof window !== "undefined" && window.location.pathname === "/mail" ? [{ label: "Open in new window", onClick: () => window.open(`/mail/message?mb=${encodeURIComponent(p.mailboxId)}&id=${encodeURIComponent(primary.id)}`, "_blank", "popup,width=960,height=820") }] : []),
-          { label: "Show original", onClick: () => window.open(`/api/mailboxes/${p.mailboxId}/messages/${primary.id}/original`, "_blank", "noopener") },
-          { label: "Download (.eml)", onClick: () => { window.location.href = `/api/mailboxes/${p.mailboxId}/messages/${primary.id}/original?download=1`; } },
-          { label: showHeaders === primary.id ? "Hide headers" : "Show headers", onClick: () => setShowHeaders(showHeaders === primary.id ? null : primary.id) },
-        ])} title="More actions"><MoreHorizontal {...I} /></button>
+          ...(isDraft ? [] : [{ label: tr("Forward as attachment"), onClick: () => p.onForwardAsAttachment([primary.id]) }]),
+          ...(!isDraft && primary.direction === "outbound" ? [{ label: tr(primary.replyReminder?.status === "pending" ? "Change reply reminder…" : "Remind me if no reply…"), onClick: () => setReminding(primary) }] : []),
+          ...(!ro && !isDraft && primary.conversationId ? [{ label: tr(muted ? "Unmute conversation" : "Mute conversation"), onClick: () => void toggleMute() }] : []),
+          ...(canUnsubscribe(primary) ? [{ label: tr("Unsubscribe…"), onClick: () => setUnsubscribing(primary) }] : []),
+          ...(canRecall(primary, folder?.kind) ? [{ label: tr("Recall message…"), onClick: () => void recall(primary) }] : []),
+          ...(isDraft ? [] : [{ label: tr("Share link…"), onClick: () => setShareOpen(true) }]),
+          ...(ro ? [] : [{ label: tr("Copy to folder…"), onClick: () => setTimeout(() => p.openMenu(document.querySelector(".reader-toolbar") as HTMLElement, moveItems(true)), 0) }]),
+          { label: tr("Add to ToDo"), onClick: () => void api(`mailboxes/${p.mailboxId}/messages/${primary.id}/to-task`, { method: "POST" }).then(() => toast({ text: tr("Added to ToDo") }), (e: Error) => toast({ text: e.message, kind: "error" })) },
+          { label: tr("Share to Streams…"), onClick: () => setSharing(true) },
+          { label: tr("Add as note"), onClick: () => void api(`mailboxes/${p.mailboxId}/messages/${primary.id}/to-note`, { method: "POST" }).then(() => toast({ text: tr("Saved to Notes") }), (e: Error) => toast({ text: e.message, kind: "error" })) },
+          { label: tr("Print"), onClick: () => void printPage(`/api/mailboxes/${p.mailboxId}/messages/${primary.id}/printable`).catch((e: Error) => toast({ text: e.message, kind: "error" })) },
+          ...(messages.length > 1 ? [{ label: tr("Print conversation ({n})", { n: messages.length }), onClick: () => void printPage(`/api/mailboxes/${p.mailboxId}/messages/${primary.id}/printable?conversation=1`).catch((e: Error) => toast({ text: e.message, kind: "error" })) }] : []),
+          { label: tr("Save as HTML"), onClick: () => { window.location.href = `/api/mailboxes/${p.mailboxId}/messages/${primary.id}/printable?download=1${messages.length > 1 ? "&conversation=1" : ""}`; } },
+          ...(typeof window !== "undefined" && window.location.pathname === "/mail" ? [{ label: tr("Open in new window"), onClick: () => window.open(`/mail/message?mb=${encodeURIComponent(p.mailboxId)}&id=${encodeURIComponent(primary.id)}`, "_blank", "popup,width=960,height=820") }] : []),
+          { label: tr("Show original"), onClick: () => window.open(`/api/mailboxes/${p.mailboxId}/messages/${primary.id}/original`, "_blank", "noopener") },
+          { label: tr("Download (.eml)"), onClick: () => { window.location.href = `/api/mailboxes/${p.mailboxId}/messages/${primary.id}/original?download=1`; } },
+          { label: tr(showHeaders === primary.id ? "Hide headers" : "Show headers"), onClick: () => setShowHeaders(showHeaders === primary.id ? null : primary.id) },
+        ])} title={tr("More actions")}><MoreHorizontal {...I} /></button>
       </div>
-      {muted && !isDraft && <div className="banner" style={{ margin: "8px 16px 0" }}><BellOff {...I} />This conversation is muted. New replies skip your Inbox unless they are sent to you alone. <button className="btn" onClick={() => void toggleMute()}>Unmute</button></div>}
+      {muted && !isDraft && <div className="banner" style={{ margin: "8px 16px 0" }}><BellOff {...I} />{tr("This conversation is muted. New replies skip your Inbox unless they are sent to you alone.")} <button className="btn" onClick={() => void toggleMute()}>{tr("Unmute")}</button></div>}
       <div className="msg" style={{ borderBottom: 0, paddingBottom: 0 }}>
-        <h2>{primary.subject ? highlight(primary.subject, p.highlight?.subject) : "(no subject)"} {primary.tagIds.map((t) => tagById.get(t)).filter(Boolean).map((t) => <span key={t!.id} className="chip" style={{ background: t!.color }}>{t!.name}</span>)}</h2>
+        <h2>{primary.subject ? highlight(primary.subject, p.highlight?.subject) : tr("(no subject)")} {primary.tagIds.map((t) => tagById.get(t)).filter(Boolean).map((t) => <span key={t!.id} className="chip" style={{ background: t!.color }}>{t!.name}</span>)}</h2>
       </div>
       {messages.map((m) => {
         const open = expanded.has(m.id) || messages.length === 1;
@@ -350,8 +351,8 @@ export function Reader(p: Props) {
               <SenderAvatar m={m} />
               <div style={{ flex: 1, minWidth: 0 }}>
                 <div><strong>{displayFrom(m)}</strong> {m.fromName && <span className="muted">&lt;{m.fromAddress}&gt;</span>}
-                  {open && canUnsubscribe(m) && <button type="button" className="unsub-link" onClick={(e) => { e.stopPropagation(); setUnsubscribing(m); }}><MailMinus size={13} />Unsubscribe</button>}
-                  {open && m.unsubscribe?.doneAt && !inSpam && <span className="muted" style={{ fontSize: 11, marginLeft: 8 }} title={`Unsubscribed ${fmtDate(m.unsubscribe.doneAt)}`}>Unsubscribed</span>}
+                  {open && canUnsubscribe(m) && <button type="button" className="unsub-link" onClick={(e) => { e.stopPropagation(); setUnsubscribing(m); }}><MailMinus size={13} />{tr("Unsubscribe")}</button>}
+                  {open && m.unsubscribe?.doneAt && !inSpam && <span className="muted" style={{ fontSize: 11, marginLeft: 8 }} title={`Unsubscribed ${fmtDate(m.unsubscribe.doneAt)}`}>{tr("Unsubscribed")}</span>}
                 </div>
                 {open ? (
                   <div className="muted" style={{ fontSize: 10 }}>

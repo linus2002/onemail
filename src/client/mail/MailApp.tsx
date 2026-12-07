@@ -1072,7 +1072,7 @@ function Workspace() {
             { label: tr("New mail"), onClick: newMessage },
             { label: tr("New mail from a template…"), onClick: () => { if (isMobile) setPaneOpen(false); void openTemplatePicker(); } },
           ])}><ChevronDown size={16} /></button>
-        </div> : <div className="muted" style={{ padding: "12px 22px 4px", fontSize: 12 }}>{mailbox.permission === "read" ? "You can read this mailbox" : "You can read and organize this mailbox"}, but not send from it.</div>}
+        </div> : <div className="muted" style={{ padding: "12px 22px 4px", fontSize: 12 }}>{tr(mailbox.permission === "read" ? "You can read this mailbox, but not send from it." : "You can read and organize this mailbox, but not send from it.")}</div>}
         <nav>
           {me.mailboxes.length > 1 && (
             <>
@@ -1117,7 +1117,7 @@ function Workspace() {
             <button key={t.id} className={`navitem${isView({ kind: "tag", tagId: t.id }) ? " active" : ""}${dropTarget === t.id ? " drop" : ""}`} onClick={() => goView({ kind: "tag", tagId: t.id })} onMouseEnter={() => prefetchView({ kind: "tag", tagId: t.id })}
               onContextMenu={(e) => canOrganize && menu.open(e, [
                 { label: tr("Rename…"), onClick: () => setPrompt({ title: tr("Rename tag"), label: tr("Tag name"), initial: t.name, onSubmit: async (name) => { await api(`mailboxes/${mailbox.id}/tags/${t.id}`, { method: "PATCH", body: { name } }); await loadFolders(); } }) },
-                { label: tr("Change colour…"), onClick: () => setPrompt({ title: "Tag colour", label: "Hex colour, e.g. #2563eb", initial: t.color, onSubmit: async (color) => { await api(`mailboxes/${mailbox.id}/tags/${t.id}`, { method: "PATCH", body: { color } }); await loadFolders(); } }) },
+                { label: tr("Change colour…"), onClick: () => setPrompt({ title: tr("Tag colour"), label: tr("Hex colour, e.g. #2563eb"), initial: t.color, onSubmit: async (color) => { await api(`mailboxes/${mailbox.id}/tags/${t.id}`, { method: "PATCH", body: { color } }); await loadFolders(); } }) },
                 { label: tr("Delete tag (messages are kept)"), danger: true, onClick: () => void askConfirm(`Delete tag "${t.name}"? Messages are kept.`, { title: "Delete tag", ok: "Delete tag", danger: true }).then((yes) => { if (yes) return api(`mailboxes/${mailbox.id}/tags/${t.id}`, { method: "DELETE" }).then(refresh); }).catch(toastError) },
               ])}
               {...(!canOrganize ? {} : dropProps(t.id, (ids) => void act(ids, { op: "tag_add", tagId: t.id }, tr("Tagged {name}", { name: t.name }))))}>
@@ -1281,7 +1281,7 @@ function Workspace() {
       {shareDialog && mailbox && <ShareFolderDialog mailboxId={mailbox.id} folder={shareDialog} onClose={() => setShareDialog(null)}
         onChanged={() => void api<string[]>(`mailboxes/${mailbox.id}/folder-shares`).then((ids) => setMySharedIds(new Set(ids)), () => undefined)} />}
       {tplPicker !== null && (
-        <Modal title="New mail from a template" onClose={() => setTplPicker(null)}>
+        <Modal title={tr("New mail from a template")} onClose={() => setTplPicker(null)}>
           {tplPicker === "loading" ? <LoadingMail compact text="Loading templates…" />
             : tplPicker.length === 0 ? <div className="muted">No templates yet. In a message you&apos;re writing, use <strong>Save as template</strong> to make one.</div>
             : <div style={{ display: "grid", gap: 2, maxHeight: "60vh", overflowY: "auto" }}>
@@ -1301,11 +1301,11 @@ function Workspace() {
       {prompt && <PromptModal title={prompt.title} label={prompt.label} initial={prompt.initial} onSubmit={prompt.onSubmit} onClose={() => setPrompt(null)} />}
       {advanced && <AdvancedSearch folders={folders} tags={tags} onClose={() => setAdvanced(false)} onSearch={(q) => { setQuery(q); setActiveQuery(q); setAdvanced(false); setActiveTab("mail"); }} />}
       {shortcutsHelp && (
-        <Modal title="Keyboard shortcuts" onClose={() => setShortcutsHelp(false)}>
+        <Modal title={tr("Keyboard shortcuts")} onClose={() => setShortcutsHelp(false)}>
           <table className="table"><tbody>
             {[["c / n", "New mail"], ["/", "Search"], ["j / k", "Next / previous message"], ["r / a / f", "Reply / reply all / forward"], ["# or Delete", "Move to Trash (in Trash: delete forever)"], ["e", "Archive"], ["!", "Mark as spam"],
               ["Shift+U / Shift+I", "Mark unread / read"], ["s", "Flag for follow-up"], ["g then i/s/d/t/u", "Go to Inbox / Sent / Drafts / Trash / Unread"], ["Ctrl+Enter", "Send (in composer)"], ["Ctrl+S", "Save draft"], ["Ctrl+Z", "Undo last action"], ["Esc", "Close message"], ["↑ / ↓, Enter, Space", "In the message list: move, open, select"], ["?", "This help"]]
-              .map(([k, d]) => <tr key={k}><td><code>{k}</code></td><td>{d}</td></tr>)}
+              .map(([k, d]) => <tr key={k}><td><code>{k}</code></td><td>{tr(d!)}</td></tr>)}
           </tbody></table>
         </Modal>
       )}
@@ -1322,25 +1322,25 @@ function AdvancedSearch({ folders, tags, onClose, onSearch }: { folders: Folder[
   ].filter(Boolean).join(" ");
   const set = (k: keyof typeof f) => (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement>) => setF({ ...f, [k]: e.target.type === "checkbox" ? (e.target as HTMLInputElement).checked : e.target.value });
   return (
-    <Modal title="Advanced search" onClose={onClose} dirty={Boolean(build())}>
+    <Modal title={tr("Advanced search")} onClose={onClose} dirty={Boolean(build())}>
       <form style={{ display: "grid", gap: 8 }} onSubmit={(e) => { e.preventDefault(); onSearch(build()); }}>
-        <label className="muted">Has the words<input className="input" value={f.words} onChange={set("words")} autoFocus /></label>
-        <div className="row"><label className="muted" style={{ flex: 1 }}>From<input className="input" value={f.from} onChange={set("from")} /></label><label className="muted" style={{ flex: 1 }}>To<input className="input" value={f.to} onChange={set("to")} /></label></div>
-        <div className="row"><label className="muted" style={{ flex: 1 }}>Cc<input className="input" value={f.cc} onChange={set("cc")} /></label><label className="muted" style={{ flex: 1 }} title="Only known for mail you sent">Bcc<input className="input" value={f.bcc} onChange={set("bcc")} /></label></div>
-        <label className="muted">Subject<input className="input" value={f.subject} onChange={set("subject")} /></label>
+        <label className="muted">{tr("Has the words")}<input className="input" value={f.words} onChange={set("words")} autoFocus /></label>
+        <div className="row"><label className="muted" style={{ flex: 1 }}>{tr("From")}<input className="input" value={f.from} onChange={set("from")} /></label><label className="muted" style={{ flex: 1 }}>{tr("To")}<input className="input" value={f.to} onChange={set("to")} /></label></div>
+        <div className="row"><label className="muted" style={{ flex: 1 }}>{tr("Cc")}<input className="input" value={f.cc} onChange={set("cc")} /></label><label className="muted" style={{ flex: 1 }} title={tr("Only known for mail you sent")}>{tr("Bcc")}<input className="input" value={f.bcc} onChange={set("bcc")} /></label></div>
+        <label className="muted">{tr("Subject")}<input className="input" value={f.subject} onChange={set("subject")} /></label>
         <div className="row">
-          <label className="muted" style={{ flex: 1 }}>Folder<select className="input" value={f.folder} onChange={set("folder")}><option value="">Any (excl. Spam/Trash)</option>{folders.map((x) => <option key={x.id} value={x.kind === "custom" ? x.name : x.kind}>{x.name}</option>)}</select></label>
-          <label className="muted" style={{ flex: 1 }}>Tag<select className="input" value={f.tag} onChange={set("tag")}><option value="">Any</option>{tags.map((t) => <option key={t.id} value={t.name}>{t.name}</option>)}</select></label>
+          <label className="muted" style={{ flex: 1 }}>{tr("Folder")}<select className="input" value={f.folder} onChange={set("folder")}><option value="">{tr("Any (excl. Spam/Trash)")}</option>{folders.map((x) => <option key={x.id} value={x.kind === "custom" ? x.name : x.kind}>{folderLabel(x)}</option>)}</select></label>
+          <label className="muted" style={{ flex: 1 }}>{tr("Tag")}<select className="input" value={f.tag} onChange={set("tag")}><option value="">{tr("Any")}</option>{tags.map((t) => <option key={t.id} value={t.name}>{t.name}</option>)}</select></label>
         </div>
-        <div className="row"><label className="muted" style={{ flex: 1 }}>After<input className="input" type="date" value={f.after} onChange={set("after")} /></label><label className="muted" style={{ flex: 1 }}>Before<input className="input" type="date" value={f.before} onChange={set("before")} /></label></div>
+        <div className="row"><label className="muted" style={{ flex: 1 }}>{tr("After")}<input className="input" type="date" value={f.after} onChange={set("after")} /></label><label className="muted" style={{ flex: 1 }}>{tr("Before")}<input className="input" type="date" value={f.before} onChange={set("before")} /></label></div>
         <div className="row">
-          <label className="muted" style={{ flex: 1 }}>Status<select className="input" value={f.status} onChange={set("status")}><option value="">Any</option><option value="unread">Unread</option><option value="read">Read</option><option value="flagged">Flagged</option><option value="answered">Replied</option><option value="archived">Archived</option></select></label>
-          <label className="muted" style={{ flex: 1 }}>Attachment name<input className="input" value={f.filename} onChange={set("filename")} /></label>
+          <label className="muted" style={{ flex: 1 }}>{tr("Status")}<select className="input" value={f.status} onChange={set("status")}><option value="">{tr("Any")}</option><option value="unread">{tr("Unread")}</option><option value="read">{tr("Read")}</option><option value="flagged">{tr("Flagged")}</option><option value="answered">{tr("Replied")}</option><option value="archived">{tr("Archived")}</option></select></label>
+          <label className="muted" style={{ flex: 1 }}>{tr("Attachment name")}<input className="input" value={f.filename} onChange={set("filename")} /></label>
         </div>
-        <label className="muted" title="PDF, Word, Excel, PowerPoint and OpenDocument files, and text, CSV, JSON, XML and HTML attachments (not scanned images)">Words inside attachments<input className="input" value={f.content} onChange={set("content")} /></label>
-        <label className="row"><input type="checkbox" checked={f.attachment} onChange={set("attachment")} /> Has attachment</label>
-        <div className="muted" style={{ fontSize: 10 }}>Query: <code>{build() || "—"}</code></div>
-        <div className="row" style={{ justifyContent: "flex-end" }}><button type="button" className="btn" onClick={onClose}>Cancel</button><button className="btn btn-primary" disabled={!build()}>Search</button></div>
+        <label className="muted" title={tr("PDF, Word, Excel, PowerPoint and OpenDocument files, and text, CSV, JSON, XML and HTML attachments (not scanned images)")}>{tr("Words inside attachments")}<input className="input" value={f.content} onChange={set("content")} /></label>
+        <label className="row"><input type="checkbox" checked={f.attachment} onChange={set("attachment")} /> {tr("Has attachment")}</label>
+        <div className="muted" style={{ fontSize: 10 }}>{tr("Query:")} <code>{build() || "—"}</code></div>
+        <div className="row" style={{ justifyContent: "flex-end" }}><button type="button" className="btn" onClick={onClose}>{tr("Cancel")}</button><button className="btn btn-primary" disabled={!build()}>{tr("Search")}</button></div>
       </form>
     </Modal>
   );

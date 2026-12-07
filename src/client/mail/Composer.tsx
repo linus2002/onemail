@@ -579,38 +579,38 @@ Download link, available until ${until}.
       </div>
       {!plain && (
         <div className="fmtbar" role="toolbar" aria-label="Formatting">
-          <button title="Bold (Ctrl+B)" onClick={() => exec("bold")}><Bold {...I} /></button>
-          <button title="Italic (Ctrl+I)" onClick={() => exec("italic")}><Italic {...I} /></button>
-          <button title="Underline (Ctrl+U)" onClick={() => exec("underline")}><Underline {...I} /></button>
-          <button title="Strikethrough" onClick={() => exec("strikeThrough")}><Strikethrough {...I} /></button>
-          <button title="Subscript" onClick={() => exec("subscript")}><Subscript {...I} /></button>
-          <button title="Superscript" onClick={() => exec("superscript")}><Superscript {...I} /></button>
+          <button title={tr("Bold (Ctrl+B)")} onClick={() => exec("bold")}><Bold {...I} /></button>
+          <button title={tr("Italic (Ctrl+I)")} onClick={() => exec("italic")}><Italic {...I} /></button>
+          <button title={tr("Underline (Ctrl+U)")} onClick={() => exec("underline")}><Underline {...I} /></button>
+          <button title={tr("Strikethrough")} onClick={() => exec("strikeThrough")}><Strikethrough {...I} /></button>
+          <button title={tr("Subscript")} onClick={() => exec("subscript")}><Subscript {...I} /></button>
+          <button title={tr("Superscript")} onClick={() => exec("superscript")}><Superscript {...I} /></button>
           <button title={painter ? "Format painter: select the text to format (Esc to cancel)" : "Format painter: copy this formatting to other text"} aria-pressed={Boolean(painter)} className={painter ? "active" : undefined} onClick={pickFormat}><Paintbrush {...I} /></button>
           <span className="sep" />
-          <select title="Font" onChange={(e) => exec("fontName", e.target.value)} defaultValue={prefs.compose.fontFamily}>
+          <select title={tr("Font")} onChange={(e) => exec("fontName", e.target.value)} defaultValue={prefs.compose.fontFamily}>
             {["Arial", "Verdana", "Georgia", "Times New Roman", "Courier New", "Tahoma", "Trebuchet MS"].map((f) => <option key={f}>{f}</option>)}
           </select>
-          <select title="Size" onChange={(e) => exec("fontSize", e.target.value)} defaultValue="3">
+          <select title={tr("Size")} onChange={(e) => exec("fontSize", e.target.value)} defaultValue="3">
             {[["1", "8pt"], ["2", "10pt"], ["3", "12pt"], ["4", "14pt"], ["5", "18pt"], ["6", "24pt"], ["7", "36pt"]].map(([v, l]) => <option key={v} value={v}>{l}</option>)}
           </select>
-          <label title="Text colour" className="color"><Baseline {...I} /><input type="color" onChange={(e) => exec("foreColor", e.target.value)} /></label>
-          <label title="Highlight" className="color"><Highlighter {...I} /><input type="color" defaultValue="#ffff00" onChange={(e) => exec("hiliteColor", e.target.value)} /></label>
+          <label title={tr("Text colour")} className="color"><Baseline {...I} /><input type="color" onChange={(e) => exec("foreColor", e.target.value)} /></label>
+          <label title={tr("Highlight")} className="color"><Highlighter {...I} /><input type="color" defaultValue="#ffff00" onChange={(e) => exec("hiliteColor", e.target.value)} /></label>
           <span className="sep" />
-          <button title="Bulleted list" onClick={() => exec("insertUnorderedList")}><List {...I} /></button>
-          <button title="Numbered list" onClick={() => exec("insertOrderedList")}><ListOrdered {...I} /></button>
-          <button title="Align left" onClick={() => exec("justifyLeft")}><AlignLeft {...I} /></button>
-          <button title="Center" onClick={() => exec("justifyCenter")}><AlignCenter {...I} /></button>
-          <button title="Align right" onClick={() => exec("justifyRight")}><AlignRight {...I} /></button>
-          <button title="Increase indent" onClick={() => exec("indent")}><IndentIncrease {...I} /></button>
-          <button title="Decrease indent" onClick={() => exec("outdent")}><IndentDecrease {...I} /></button>
-          <button title="Quote" onClick={() => exec("formatBlock", "blockquote")}><Quote {...I} /></button>
-          <select title="Line spacing" value="" onChange={(e) => { if (e.target.value) setBlockStyle((b) => { b.style.lineHeight = e.target.value; }); }}>
-            <option value="">Spacing</option>{["1", "1.15", "1.5", "2"].map((v) => <option key={v} value={v}>{v}</option>)}
+          <button title={tr("Bulleted list")} onClick={() => exec("insertUnorderedList")}><List {...I} /></button>
+          <button title={tr("Numbered list")} onClick={() => exec("insertOrderedList")}><ListOrdered {...I} /></button>
+          <button title={tr("Align left")} onClick={() => exec("justifyLeft")}><AlignLeft {...I} /></button>
+          <button title={tr("Center")} onClick={() => exec("justifyCenter")}><AlignCenter {...I} /></button>
+          <button title={tr("Align right")} onClick={() => exec("justifyRight")}><AlignRight {...I} /></button>
+          <button title={tr("Increase indent")} onClick={() => exec("indent")}><IndentIncrease {...I} /></button>
+          <button title={tr("Decrease indent")} onClick={() => exec("outdent")}><IndentDecrease {...I} /></button>
+          <button title={tr("Quote")} onClick={() => exec("formatBlock", "blockquote")}><Quote {...I} /></button>
+          <select title={tr("Line spacing")} value="" onChange={(e) => { if (e.target.value) setBlockStyle((b) => { b.style.lineHeight = e.target.value; }); }}>
+            <option value="">{tr("Spacing")}</option>{["1", "1.15", "1.5", "2"].map((v) => <option key={v} value={v}>{v}</option>)}
           </select>
-          <button title="Left-to-right text" onClick={() => setBlockStyle((b) => { b.dir = "ltr"; })}><PilcrowRight {...I} /></button>
-          <button title="Right-to-left text" onClick={() => setBlockStyle((b) => { b.dir = "rtl"; })}><PilcrowLeft {...I} /></button>
+          <button title={tr("Left-to-right text")} onClick={() => setBlockStyle((b) => { b.dir = "ltr"; })}><PilcrowRight {...I} /></button>
+          <button title={tr("Right-to-left text")} onClick={() => setBlockStyle((b) => { b.dir = "rtl"; })}><PilcrowLeft {...I} /></button>
           <span className="sep" />
-          <button title="Insert link" onClick={async () => {
+          <button title={tr("Insert link")} onClick={async () => {
             const range = saveSelection();
             const url = (await askPrompt("Link address (https://… or mailto:…)", "https://", { title: "Insert link", ok: "Insert" }))?.trim();
             if (!url) return;
@@ -618,8 +618,8 @@ Download link, available until ${until}.
             restoreSelection(range);
             exec("createLink", url);
           }}><Link2 {...I} /></button>
-          <button title="Insert image" onClick={() => imageInput.current?.click()}><ImageIcon {...I} /></button>
-          <button title="Insert table" onClick={async () => {
+          <button title={tr("Insert image")} onClick={() => imageInput.current?.click()}><ImageIcon {...I} /></button>
+          <button title={tr("Insert table")} onClick={async () => {
             const range = saveSelection();
             const size = await askPrompt("Rows \u00d7 columns, for example 3x2 (up to 50 rows and 20 columns)", "2x2", { title: "Insert table", ok: "Insert" });
             if (!size) return;
@@ -628,13 +628,13 @@ Download link, available until ${until}.
             restoreSelection(range);
             if (r > 0 && c > 0 && r <= 50 && c <= 20) exec("insertHTML", `<table border="1" cellpadding="4" style="border-collapse:collapse">${Array.from({ length: r }, () => `<tr>${"<td>&nbsp;</td>".repeat(c)}</tr>`).join("")}</table><br>`);
           }}><Table {...I} /></button>
-          <button title="Horizontal line" onClick={() => exec("insertHorizontalRule")}><Minus {...I} /></button>
-          <button title="Remove formatting" onClick={() => exec("removeFormat")}><RemoveFormatting {...I} /></button>
-          <button title="Undo" onClick={() => exec("undo")}><Undo2 {...I} /></button>
-          <button title="Redo" onClick={() => exec("redo")}><Redo2 {...I} /></button>
+          <button title={tr("Horizontal line")} onClick={() => exec("insertHorizontalRule")}><Minus {...I} /></button>
+          <button title={tr("Remove formatting")} onClick={() => exec("removeFormat")}><RemoveFormatting {...I} /></button>
+          <button title={tr("Undo")} onClick={() => exec("undo")}><Undo2 {...I} /></button>
+          <button title={tr("Redo")} onClick={() => exec("redo")}><Redo2 {...I} /></button>
           {signatures.length > 0 && (
-            <select title="Insert signature" value="" onChange={(e) => { const s = signatures.find((x) => x.id === e.target.value); if (s) exec("insertHTML", `<div data-signature="1">-- <br>${s.html}</div>`); }}>
-              <option value="">Signature…</option>
+            <select title={tr("Insert signature")} value="" onChange={(e) => { const s = signatures.find((x) => x.id === e.target.value); if (s) exec("insertHTML", `<div data-signature="1">-- <br>${s.html}</div>`); }}>
+              <option value="">{tr("Signature…")}</option>
               {signatures.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
             </select>
           )}
@@ -690,7 +690,7 @@ Download link, available until ${until}.
           </span>
         )}
         <button className="btn" onClick={() => fileInput.current?.click()} title={tr("Attach files (or drag & drop)")}><Paperclip {...I} />{tr("Attach")}</button>
-        <button className="btn btn-ghost" title="Attach your contact card (.vcf) for the address you're sending from" onClick={async () => {
+        <button className="btn btn-ghost" title={tr("Attach your contact card (.vcf) for the address you're sending from")} onClick={async () => {
           try {
             const r = await api<{ id: string; filename: string; sizeBytes: number }>(`mailboxes/${mailboxId}/attachments/vcard`, { body: { from } });
             setUploads((u) => [...u, { id: r.id, filename: r.filename, sizeBytes: r.sizeBytes, progress: 1 }]);
@@ -715,21 +715,21 @@ Download link, available until ${until}.
             </div>
           )}
         </span>
-        <select className="btn" value={priority} onChange={(e) => setPriority(e.target.value as typeof priority)} title="Priority">
+        <select className="btn" value={priority} onChange={(e) => setPriority(e.target.value as typeof priority)} title={tr("Priority")}>
           <option value="high">{tr("High priority")}</option><option value="normal">{tr("Normal priority")}</option><option value="low">{tr("Low priority")}</option>
         </select>
-        <select className="btn" value={remindDays} onChange={(e) => setRemindDays(Number(e.target.value))} title="Get a reminder if nobody replies">
+        <select className="btn" value={remindDays} onChange={(e) => setRemindDays(Number(e.target.value))} title={tr("Get a reminder if nobody replies")}>
           <option value={0}>{tr("No reply reminder")}</option><option value={1}>{tr("Remind if no reply in 1 day")}</option><option value={3}>{tr("Remind if no reply in 3 days")}</option><option value={7}>{tr("Remind if no reply in a week")}</option><option value={14}>{tr("Remind if no reply in 2 weeks")}</option>
         </select>
         <label className="row muted"><input type="checkbox" checked={receipt} onChange={(e) => setReceipt(e.target.checked)} /> {tr("Ask receipt")}</label>
         {canSmime && <>
-          <label className="row muted" title="Add your digital signature (S/MIME)"><input type="checkbox" checked={smime.sign} onChange={(e) => setSmime({ ...smime, sign: e.target.checked })} /> {tr("Sign")}</label>
-          <label className="row muted" title="Only the recipients can read it (S/MIME)"><input type="checkbox" checked={smime.encrypt} onChange={(e) => setSmime({ sign: e.target.checked || smime.sign, encrypt: e.target.checked })} /> {tr("Encrypt")}</label>
+          <label className="row muted" title={tr("Add your digital signature (S/MIME)")}><input type="checkbox" checked={smime.sign} onChange={(e) => setSmime({ ...smime, sign: e.target.checked })} /> {tr("Sign")}</label>
+          <label className="row muted" title={tr("Only the recipients can read it (S/MIME)")}><input type="checkbox" checked={smime.encrypt} onChange={(e) => setSmime({ sign: e.target.checked || smime.sign, encrypt: e.target.checked })} /> {tr("Encrypt")}</label>
           {smime.encrypt && smimeMissing.length > 0 && <span className="error" style={{ fontSize: 11.5 }} role="status">No certificate for {smimeMissing.join(", ")}: they need to send you a signed message first.</span>}
         </>}
         <button className="btn" onClick={() => void togglePlain()}>{tr(plain ? "Rich text" : "Plain text")}</button>
         <button className="btn" onClick={() => void saveDraft(true)} title={tr("Save draft (Ctrl+S)")}>{tr("Save")}</button>
-        <button className="btn" title="Send this message to everyone in a spreadsheet, personalized" onClick={() => setMergeOpen(true)}>{tr("Mail merge…")}</button>
+        <button className="btn" title={tr("Send this message to everyone in a spreadsheet, personalized")} onClick={() => setMergeOpen(true)}>{tr("Mail merge…")}</button>
         {mergeOpen && <MailMergeDialog mailboxId={mailboxId} from={from} subject={subject} html={body()} attachmentIds={uploads.filter((u) => u.id && !u.linkId).map((u) => u.id!)}
           onClose={() => setMergeOpen(false)} onStarted={() => { setMergeOpen(false); void closeAfterMerge(); }} />}
         <button className="btn" onClick={() => void api(`mailboxes/${mailboxId}/drafts`, { body: { ...payload(), draftId: undefined, saveAsTemplate: true } }).then(() => toast({ text: tr("Saved to Templates") }), (e: Error) => toast({ text: `Couldn't save the template: ${e.message}`, kind: "error" }))}>{tr("Save as template")}</button>
