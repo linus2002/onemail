@@ -59,14 +59,15 @@ beforeAll(async () => {
 describe("domain setup and DKIM keys", () => {
   it("reports missing records, then verifies and starts signing once the key is published", async () => {
     let c = await verifyDomain(admin, domainId, dns);
-    expect(Object.values(c.details).map((d) => d.status)).toEqual(["missing", "missing", "missing", "missing"]);
+    expect(Object.values(c.details).map((d) => d.status)).toEqual(["missing", "missing", "missing", "missing", "missing"]);
     expect(await sendOut()).toBeUndefined();
 
     publish("acme.test", (await record("ownership")).value, (await record("spf")).value);
     mx.set("acme.test", [{ exchange: "MX.test.", priority: 10 }]);
     publish("_dmarc.acme.test", (await record("dmarc")).value);
+    publish("_smtp._tls.acme.test", (await record("tlsrpt")).value);
     c = await verifyDomain(admin, domainId, dns);
-    expect(c.details).toEqual({ ownership: { status: "ok" }, mx: { status: "ok" }, spf: { status: "ok" }, dmarc: { status: "ok" } });
+    expect(c.details).toEqual({ ownership: { status: "ok" }, mx: { status: "ok" }, spf: { status: "ok" }, dmarc: { status: "ok" }, tlsrpt: { status: "ok" } });
     expect((await domain()).verifiedAt).toBeInstanceOf(Date);
 
     // A key that isn't in DNS yet doesn't sign.

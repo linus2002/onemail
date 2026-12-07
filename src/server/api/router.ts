@@ -7,7 +7,8 @@ import { NextResponse, type NextRequest } from "next/server";
 import { and, desc, eq, ilike, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { getDb, schema } from "../db";
-import { env } from "../env";
+import { env, trustProxyHops } from "../env";
+import { policyForHost } from "../mail/mta-sts";
 import { AppError, notFound } from "../platform/errors";
 import { blobStore } from "../platform/storage";
 import * as auth from "../auth/service";
@@ -459,6 +460,17 @@ route("GET", "share/:token/attachments/:id", async ({ req, params }) => {
 route("GET", "bimi/:id/logo.svg", async ({ params }) => {
   const logo = await bimiLogos.publicBimiLogo(uuid.parse(params.id));
   return new NextResponse(new Uint8Array(logo.bytes), { headers: { ...bimiLogos.svgHeaders("public, max-age=3600"), ETag: `"${logo.sha256.slice(0, 32)}"` } });
+}, { public: true, raw: true });
+
+/**
+ * MTA-STS policy (mail/mta-sts.ts), served at https://mta-sts.<domain>/.well-known/mta-sts.txt
+ * (next.config.ts rewrites that path here). The host name says which domain's policy.
+ */
+route("GET", "mta-sts/policy", async ({ req }) => {
+  const host = (trustProxyHops() > 0 ? req.headers.get("x-forwarded-host")?.split(",")[0]?.trim() : null) || req.headers.get("host");
+  const text = await policyForHost(host);
+  if (!text) return new NextResponse("No MTA-STS policy is published for this host.\n", { status: 404, headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" } });
+  return new NextResponse(text, { headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "public, max-age=300", "X-Content-Type-Options": "nosniff" } });
 }, { public: true, raw: true });
 
 /** An outside sender's cached BIMI logo, for the reader. */

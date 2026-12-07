@@ -48,6 +48,8 @@ import { regionFor } from "../settings/preferences";
 import { wallOf } from "../../lib/time";
 import { BIMI_QUEUE, pruneBimiLogos, refreshBimiLogo } from "../mail/bimi";
 import { purgeLoginEvents } from "../auth/throttle";
+import { purgeOldReports } from "../admin/mail-reports";
+import { pruneStsCache } from "../mail/mta-sts";
 
 const m = schema.messages;
 const str = (v: unknown) => (typeof v === "string" ? v : "");
@@ -324,6 +326,8 @@ const maintenance: JobHandler = async () => {
   await step("large file cleanup", () => cleanupLargeFiles());
   await step("BIMI logo cache prune", () => pruneBimiLogos());
   await step("IMAP vanished log prune", () => pruneVanished());
+  await step("DMARC / TLS report purge", () => purgeOldReports());
+  await step("MTA-STS policy cache prune", () => pruneStsCache());
   return { requeueAt: new Date(Date.now() + 3600_000) };
 };
 

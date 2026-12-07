@@ -343,9 +343,81 @@ export const domains = pgTable("domains", {
   disclaimer: jsonb("disclaimer").$type<{ text: string; externalOnly: boolean }>(),
   /** BIMI: the brand logo (SVG Tiny PS, served publicly for the BIMI record) and an optional mark certificate URL. */
   bimi: jsonb("bimi").$type<{ logoKey: string; sha256: string; certUrl: string | null; updatedAt: string }>(),
+  /**
+   * MTA-STS (RFC 8461): the policy published for this domain at https://mta-sts.<domain>/.well-known/mta-sts.txt.
+   * `id` changes whenever the policy does, so senders fetch it again. Null: no policy published.
+   */
+  mtaSts: jsonb("mta_sts").$type<{ mode: "testing" | "enforce"; id: string; maxAge: number }>(),
   lastDnsCheck: jsonb("last_dns_check").$type<Record<string, unknown>>(),
   createdAt: createdAt(),
 });
+
+/**
+ * MTA-STS policies of the domains we send to (RFC 8461 §5: senders cache a policy until max_age
+ * runs out, and keep using it when the TXT record or the policy server can't be reached).
+ */
+export const mtaStsPolicies = pgTable("mta_sts_policies", {
+  domain: citext("domain").primaryKey(),
+  policyId: text("policy_id").notNull(),
+  mode: text("mode").$type<"enforce" | "testing" | "none">().notNull(),
+  mx: jsonb("mx").$type<string[]>().notNull(),
+  maxAge: integer("max_age").notNull(),
+  fetchedAt: ts("fetched_at").notNull().defaultNow(),
+  expiresAt: ts("expires_at").notNull(),
+});
+
+/** DMARC aggregate reports (RFC 7489 appendix C) other mail systems send about mail claiming to be from our domains. */
+export const dmarcReports = pgTable("dmarc_reports", {
+  id: id(),
+  orgId: uuid("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+  domainId: uuid("domain_id").notNull().references(() => domains.id, { onDelete: "cascade" }),
+  reporter: text("reporter").notNull(),
+  reporterEmail: text("reporter_email"),
+  reportId: text("report_id").notNull(),
+  beginAt: ts("begin_at").notNull(),
+  endAt: ts("end_at").notNull(),
+  /** The policy the reporter saw published (p, sp, pct, adkim, aspf). */
+  policy: jsonb("policy").$type<Record<string, string>>().notNull(),
+  createdAt: createdAt(),
+}, (t) => [
+  uniqueIndex("dmarc_reports_unique").on(t.domainId, t.reporter, t.reportId),
+  index("dmarc_reports_domain_idx").on(t.domainId, t.endAt),
+]);
+
+/** One row of a DMARC aggregate report: messages from one source address with one outcome. */
+export const dmarcReportRecords = pgTable("dmarc_report_records", {
+  id: id(),
+  reportId: uuid("report_id").notNull().references(() => dmarcReports.id, { onDelete: "cascade" }),
+  sourceIp: text("source_ip").notNull(),
+  count: integer("count").notNull(),
+  disposition: text("disposition").notNull(),
+  /** DMARC-aligned results as the reporter evaluated them. */
+  dkim: text("dkim").notNull(),
+  spf: text("spf").notNull(),
+  headerFrom: text("header_from"),
+  /** Raw authentication results: [{ domain, result }]. */
+  dkimAuth: jsonb("dkim_auth").$type<{ domain: string; result: string; selector?: string }[]>().notNull().default([]),
+  spfAuth: jsonb("spf_auth").$type<{ domain: string; result: string }[]>().notNull().default([]),
+}, (t) => [index("dmarc_report_records_report_idx").on(t.reportId)]);
+
+/** SMTP TLS reports (RFC 8460) about connections other servers made to ours for our domains. */
+export const tlsReports = pgTable("tls_reports", {
+  id: id(),
+  orgId: uuid("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+  domainId: uuid("domain_id").notNull().references(() => domains.id, { onDelete: "cascade" }),
+  reporter: text("reporter").notNull(),
+  reportId: text("report_id").notNull(),
+  beginAt: ts("begin_at").notNull(),
+  endAt: ts("end_at").notNull(),
+  policyType: text("policy_type").notNull(),
+  successCount: integer("success_count").notNull(),
+  failureCount: integer("failure_count").notNull(),
+  failures: jsonb("failures").$type<{ resultType: string; sendingMtaIp?: string; receivingMx?: string; count: number }[]>().notNull().default([]),
+  createdAt: createdAt(),
+}, (t) => [
+  uniqueIndex("tls_reports_unique").on(t.domainId, t.reporter, t.reportId, t.policyType),
+  index("tls_reports_domain_idx").on(t.domainId, t.endAt),
+]);
 
 export const mailboxes = pgTable("mailboxes", {
   id: id(),

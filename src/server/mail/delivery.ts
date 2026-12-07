@@ -16,6 +16,7 @@ import { publish } from "../platform/realtime";
 import { domainOf } from "./address";
 import { ingestRaw, resolveRecipient } from "./ingest";
 import { recordStat } from "../reports/stats";
+import { applyStsPolicy, stsPolicyFor } from "./mta-sts";
 
 export interface SmtpSendResult {
   accepted: string[];
@@ -91,13 +92,20 @@ export class NodemailerTransport implements Transport {
       }
       if (isNullMx(mx)) { fail(rcpts, `556 5.1.10 The domain ${domain} does not accept email (null MX)`, true); continue; }
       // Never an empty host: nodemailer would connect to localhost.
-      const hosts = mx.filter((h) => h.exchange && h.exchange !== "." && !isLoopbackHost(h.exchange));
-      if (!hosts.length) { fail(rcpts, `550 5.4.4 No usable mail server for ${domain}`, true); continue; }
+      const usable = mx.filter((h) => h.exchange && h.exchange !== "." && !isLoopbackHost(h.exchange));
+      if (!usable.length) { fail(rcpts, `550 5.4.4 No usable mail server for ${domain}`, true); continue; }
+      // MTA-STS: an enforced policy limits the hosts and requires TLS with a valid certificate. Failing it is temporary.
+      const sts = applyStsPolicy(await stsPolicyFor(domain).catch((err: unknown) => { console.warn(`[mta-sts] ${domain}:`, err); return null; }), usable);
+      if (sts.problem) { fail(rcpts, `451 4.7.5 Not delivered to ${domain}: ${sts.problem}`, false); continue; }
+      const hosts = sts.hosts;
       let last: { response: string; permanent: boolean } | null = null;
       let done = false;
       for (const host of hosts) {
         try {
-          const t = nodemailer.createTransport({ host: host.exchange, port: 25, secure: false, opportunisticTLS: true, name: e.SMTP_HOSTNAME, dkim, ...timeouts() });
+          const tls = sts.enforce
+            ? { requireTLS: true, opportunisticTLS: false, tls: { servername: host.exchange.replace(/\.$/, ""), rejectUnauthorized: true, minVersion: "TLSv1.2" as const } }
+            : { opportunisticTLS: true };
+          const t = nodemailer.createTransport({ host: host.exchange, port: 25, secure: false, ...tls, name: e.SMTP_HOSTNAME, dkim, ...timeouts() });
           const r = await this.sendVia(t, raw, { from: envelope.from, to: rcpts });
           result.accepted.push(...r.accepted);
           result.rejected.push(...r.rejected);

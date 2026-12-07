@@ -25,7 +25,7 @@ import { clearAllHistory } from "../mail/search-history";
 type Section = "directory" | "sso" | "roles" | "dashboard" | "users" | "groups" | "shared" | "aliases" | "policies" | "spam" | "security" | "reports" | "retention" | "ediscovery" | "migration" | "domains" | "audit" | "org";
 interface UserRow { id: string; email: string; displayName: string; role: "super_admin" | "admin" | "user"; customRoleId: string | null; customRoleName: string | null; status: "active" | "suspended" | "deleted"; mfa: boolean; lastLogin: string | null; usedBytes: number; quotaBytes: number; isSelf: boolean; mailboxId: string | null; aliases: string[]; recovery: boolean; forwarding: boolean; directory: boolean }
 interface Invite { id: string; address: string; displayName: string; role: string; notifyEmail: string | null; createdAt: string; expiresAt: string; expired: boolean }
-type RecordKey = "ownership" | "mx" | "spf" | "dkim" | "dkimNext" | "dmarc" | "bimi";
+type RecordKey = "ownership" | "mx" | "spf" | "dkim" | "dkimNext" | "dmarc" | "tlsrpt" | "mtaSts" | "mtaStsHost" | "bimi";
 interface DnsCheck { checkedAt?: string; details?: Partial<Record<RecordKey, { status: RecordStatus; note?: string }>>; [k: string]: unknown }
 interface Domain {
   id: string; name: string; isPrimary: boolean; verifiedAt: string | null; mailboxes: number; lastDnsCheck: DnsCheck | null;
@@ -35,6 +35,7 @@ interface Domain {
   catchAll: { mailboxId: string; address: string; disabled: boolean } | null;
   disclaimer: { text: string; externalOnly: boolean } | null;
   bimi: { url: string; certUrl: string | null; sha256: string; updatedAt: string } | null;
+  mtaSts: { mode: "testing" | "enforce" } | null;
 }
 interface MailboxTarget { id: string; address: string; displayName: string; kind: string }
 interface AuditRow { id: string; action: string; targetType: string | null; targetId: string | null; meta: Record<string, unknown> | null; createdAt: string; actor: string | null; actorEmail: string | null }
@@ -44,7 +45,7 @@ const ACTION: Record<string, string> = {
   "org.create": "Created the organization", "admin.user.invite": "Invited a user", "user.invite_accept": "Accepted an invitation", "admin.user.update": "Updated a user",
   "admin.user.delete": "Deleted a user", "admin.user.sign_out": "Signed a user out", "admin.user.invite_resend": "Resent an invitation", "admin.user.invite_revoke": "Revoked an invitation",
   "admin.domain.add": "Added a domain", "admin.domain.verify": "Checked domain DNS", "admin.domain.dkim_generate": "Generated a DKIM key", "admin.domain.dkim_rotate": "Started a DKIM key rotation", "admin.domain.dkim_rotate_cancel": "Cancelled a DKIM key rotation", "admin.domain.dkim_active": "DKIM signing started", "admin.domain.verified": "Domain verified", "admin.domain.primary": "Changed the primary domain",
-  "admin.domain.remove": "Removed a domain", "admin.audit.retention": "Changed audit log retention", "admin.org.logo": "Changed the logo", "admin.org.logo_remove": "Removed the logo", "admin.org.announce": "Posted an announcement", "admin.org.announce_end": "Ended an announcement", "admin.audit.export": "Exported the audit log", "mail.share_link": "Created a message link", "mail.share_revoke": "Turned off a message link", "admin.domain.alias_set": "Made a domain an alias", "admin.domain.alias_remove": "Removed a domain alias",
+  "admin.domain.remove": "Removed a domain", "admin.domain.mta_sts": "Changed the MTA-STS policy", "admin.audit.retention": "Changed audit log retention", "admin.org.logo": "Changed the logo", "admin.org.logo_remove": "Removed the logo", "admin.org.announce": "Posted an announcement", "admin.org.announce_end": "Ended an announcement", "admin.audit.export": "Exported the audit log", "mail.share_link": "Created a message link", "mail.share_revoke": "Turned off a message link", "admin.domain.alias_set": "Made a domain an alias", "admin.domain.alias_remove": "Removed a domain alias",
   "admin.group.calendar": "Changed a group calendar", "admin.group.archive_on": "Turned on a group archive", "admin.group.archive_off": "Turned off a group archive", "admin.domain.bimi": "Set a brand logo (BIMI)", "admin.domain.bimi_remove": "Removed a brand logo (BIMI)", "admin.domain.catch_all_set": "Set a catch-all address", "admin.domain.catch_all_remove": "Turned off a catch-all address", "admin.org.update": "Updated the organization", "user.password_change": "Changed their password", "user.mfa_enable": "Turned on two-factor",
   "user.mfa_disable": "Turned off two-factor", "admin.alias.add": "Added an email alias", "admin.alias.remove": "Removed an email alias",
   "admin.group.create": "Created a group", "admin.group.update": "Updated a group", "admin.group.delete": "Deleted a group", "admin.group.members_add": "Added group members",
@@ -440,6 +441,104 @@ function BrandLogo({ d, busy, run }: { d: Domain; busy: boolean; run: (fn: () =>
   );
 }
 
+/** MTA-STS: tells other mail servers to deliver to this domain only over verified TLS. */
+function MtaSts({ d, busy, run }: { d: Domain; busy: boolean; run: (fn: () => Promise<unknown>, ok: (r: unknown) => string) => void }) {
+  const mode = d.mtaSts?.mode ?? "off";
+  const change = async (next: "off" | "testing" | "enforce") => {
+    if (next === mode) return;
+    const confirm = next === "enforce" ? `Enforce MTA-STS for ${d.name}? Servers that honour it will only deliver over TLS with a valid certificate for this server, and keep doing so for a week even if you turn it off. Try "Testing" first and check the TLS reports.`
+      : next === "off" ? `Turn off MTA-STS for ${d.name}? Delete the _mta-sts record too. Senders that cached the policy keep applying it until it expires (up to a week).` : null;
+    if (confirm && !await askConfirm(confirm)) return;
+    run(() => api(`admin/domains/${d.id}/mta-sts`, { method: "PUT", body: { mode: next } }), (r) => {
+      const w = (r as { warnings?: string[] }).warnings ?? [];
+      return `${next === "off" ? "MTA-STS turned off" : "MTA-STS policy updated — publish the records below"}${w.length ? `. ${w.join(" ")}` : ""}`;
+    });
+  };
+  return (
+    <div className="row muted" style={{ fontSize: 12.5, margin: "6px 0", flexWrap: "wrap" }}>
+      <span style={{ minWidth: 92 }}>MTA-STS</span>
+      <select className="input" style={{ width: "auto" }} disabled={busy || (!d.verifiedAt && mode === "off")} value={mode} onChange={(e) => void change(e.target.value as "off" | "testing" | "enforce")} aria-label="MTA-STS policy">
+        <option value="off">Off</option><option value="testing">Testing: report problems, still deliver</option><option value="enforce">Enforce: refuse delivery without verified TLS</option>
+      </select>
+      <span>{!d.verifiedAt && mode === "off" ? "Verify the domain first." : mode === "off" ? "Other servers may deliver mail to you without encryption." : "Publish the MTA-STS records below. mta-sts." + d.name + " needs a TLS certificate on the web server."}</span>
+    </div>
+  );
+}
+
+type ReportSummary = {
+  days: number;
+  dmarc: { total: number; passed: number; failed: number; reports: { reporter: string; beginAt: string; endAt: string; messages: number; policy: Record<string, string> }[];
+    sources: { sourceIp: string; hostName: string | null; total: number; passed: number; failed: number; quarantined: number; rejected: number; dkimDomains: string[]; spfDomains: string[] }[] };
+  tls: { success: number; failure: number; failuresByType: { resultType: string; count: number }[]; reports: { reporter: string; beginAt: string; endAt: string; policyType: string; success: number; failure: number }[] };
+  addresses: { dmarc: string; tls: string };
+};
+const pct = (n: number, of: number) => (of ? `${Math.round((n / of) * 1000) / 10}%` : "–");
+const day = (s: string) => new Date(s).toLocaleDateString(undefined, { month: "short", day: "numeric" });
+
+/** DMARC aggregate reports and TLS reports received for one domain. */
+function DomainReports({ d, onClose }: { d: Domain; onClose: () => void }) {
+  const [days, setDays] = useState(30);
+  const [r, setR] = useState<ReportSummary | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const load = useCallback(() => { setError(null); setR(null); api<ReportSummary>(`admin/domains/${d.id}/reports?days=${days}`).then(setR, (e) => setError(errText(e))); }, [d.id, days]);
+  useEffect(load, [load]);
+  const n = (x: number) => x.toLocaleString();
+  return (
+    <Modal title={`Reports for ${d.name}`} onClose={onClose}>
+      <div className="row" style={{ flexWrap: "wrap" }}>
+        <select className="input" style={{ width: "auto" }} value={days} onChange={(e) => setDays(Number(e.target.value))} aria-label="Period">
+          <option value={7}>Last 7 days</option><option value={30}>Last 30 days</option><option value={90}>Last 90 days</option><option value={365}>Last year</option>
+        </select>
+      </div>
+      {error && <LoadError error={error} onRetry={load} what="the reports" />}
+      {!r && !error && <div className="muted">Loading…</div>}
+      {r && <>
+        <h3 style={{ margin: "8px 0 2px" }}>Who sends mail as @{d.name} (DMARC)</h3>
+        {r.dmarc.total === 0
+          ? <div className="muted" style={{ fontSize: 12.5 }}>No DMARC reports in this period. Receivers such as Gmail, Yahoo and Microsoft send them daily to the rua= address of your DMARC record; make sure it includes <code>mailto:{r.addresses.dmarc}</code>.</div>
+          : <>
+            <div className="row" style={{ gap: 18, flexWrap: "wrap", fontSize: 13 }}>
+              <span><strong>{n(r.dmarc.total)}</strong> messages reported</span>
+              <span className="att-status accepted">{pct(r.dmarc.passed, r.dmarc.total)} passed DMARC</span>
+              {r.dmarc.failed > 0 && <span className="att-status declined">{n(r.dmarc.failed)} failed</span>}
+            </div>
+            <div className="muted" style={{ fontSize: 11.5 }}>A source that fails is either a service you use that isn&apos;t set up to sign for your domain (add it to SPF or give it a DKIM key), or someone forging your address.</div>
+            <table className="table" style={{ fontSize: 11.5 }}>
+              <thead><tr><th>Sending server</th><th>Messages</th><th>Passed</th><th>Failed</th><th>Authenticated as</th></tr></thead>
+              <tbody>{r.dmarc.sources.map((s) => (
+                <tr key={s.sourceIp}>
+                  <td style={{ wordBreak: "break-all" }}>{s.sourceIp}{s.hostName && <div className="muted">{s.hostName}</div>}</td>
+                  <td>{n(s.total)}</td>
+                  <td>{pct(s.passed, s.total)}</td>
+                  <td className={s.failed ? "error" : ""}>{n(s.failed)}{s.failed > 0 && (s.quarantined || s.rejected) ? <div className="muted">{s.rejected ? `${n(s.rejected)} rejected` : ""}{s.rejected && s.quarantined ? ", " : ""}{s.quarantined ? `${n(s.quarantined)} sent to spam` : ""}</div> : null}</td>
+                  <td className="muted" style={{ wordBreak: "break-all" }}>{s.dkimDomains.length ? `DKIM: ${s.dkimDomains.join(", ")}` : "No DKIM"}{" · "}{s.spfDomains.length ? `SPF: ${s.spfDomains.join(", ")}` : "No SPF"}</td>
+                </tr>
+              ))}</tbody>
+            </table>
+            <details><summary className="muted" style={{ fontSize: 12 }}>{r.dmarc.reports.length} most recent reports</summary>
+              <table className="table" style={{ fontSize: 11.5 }}><tbody>{r.dmarc.reports.map((x, i) => <tr key={i}><td>{x.reporter}</td><td className="muted">{day(x.beginAt)} – {day(x.endAt)}</td><td>{n(x.messages)} messages</td><td className="muted">p={x.policy.p ?? "?"}</td></tr>)}</tbody></table>
+            </details>
+          </>}
+        <h3 style={{ margin: "14px 0 2px" }}>Encrypted delivery to you (TLS reports)</h3>
+        {r.tls.success + r.tls.failure === 0
+          ? <div className="muted" style={{ fontSize: 12.5 }}>No TLS reports in this period. Senders such as Google and Microsoft send them to the address in your TLS-RPT record (<code>mailto:{r.addresses.tls}</code>).</div>
+          : <>
+            <div className="row" style={{ gap: 18, flexWrap: "wrap", fontSize: 13 }}>
+              <span><strong>{n(r.tls.success + r.tls.failure)}</strong> connections reported</span>
+              <span className="att-status accepted">{pct(r.tls.success, r.tls.success + r.tls.failure)} encrypted successfully</span>
+              {r.tls.failure > 0 && <span className="att-status declined">{n(r.tls.failure)} failed</span>}
+            </div>
+            {r.tls.failuresByType.length > 0 && <div className="muted" style={{ fontSize: 12 }}>Failures: {r.tls.failuresByType.map((f) => `${f.resultType} (${n(f.count)})`).join(", ")}. With MTA-STS enforced, these messages weren&apos;t delivered by senders that honour it.</div>}
+            <details><summary className="muted" style={{ fontSize: 12 }}>{r.tls.reports.length} most recent reports</summary>
+              <table className="table" style={{ fontSize: 11.5 }}><tbody>{r.tls.reports.map((x, i) => <tr key={i}><td>{x.reporter}</td><td className="muted">{day(x.beginAt)} – {day(x.endAt)}</td><td>{x.policyType}</td><td>{n(x.success)} ok · {n(x.failure)} failed</td></tr>)}</tbody></table>
+            </details>
+          </>}
+      </>}
+      <div className="row" style={{ justifyContent: "flex-end" }}><button className="btn btn-primary" onClick={onClose}>Close</button></div>
+    </Modal>
+  );
+}
+
 /** Domain alias and catch-all settings for one domain. */
 function DomainRouting({ d, domains, targets, busy, run }: { d: Domain; domains: Domain[]; targets: MailboxTarget[]; busy: boolean; run: (fn: () => Promise<unknown>, ok: string) => void }) {
   const [aliasTarget, setAliasTarget] = useState("");
@@ -493,6 +592,7 @@ function DomainsSection() {
   const [busy, setBusy] = useState<string | null>(null);
   const [targets, setTargets] = useState<MailboxTarget[]>([]);
   const [error, setError] = useState<string | null>(null);
+  const [reportsFor, setReportsFor] = useState<Domain | null>(null);
   const load = useCallback(() => api<Domain[]>("admin/domains").then((d) => { setDomains(d); setError(null); }, (e) => setError(errText(e))), []);
   useEffect(() => { void load(); void api<MailboxTarget[]>("admin/domains/catch-all-targets").then(setTargets).catch(() => undefined); }, [load]);
   const run = async (id: string, fn: () => Promise<unknown>, ok?: (r: unknown) => string) => {
@@ -512,6 +612,7 @@ function DomainsSection() {
         <button className="btn btn-primary" disabled={!name.trim() || busy === "new"}>{busy === "new" ? "Adding…" : "Add domain"}</button>
       </form>
       {error && <LoadError error={error} onRetry={() => void load()} what="the domains" />}
+      {reportsFor && <DomainReports d={reportsFor} onClose={() => setReportsFor(null)} />}
       {domains.map((d) => {
         const chk: DnsCheck = d.lastDnsCheck ?? {};
         const keyLabel = d.dkim.status === "none" ? "Generate DKIM key" : d.dkim.status === "waiting" ? "New DKIM key" : "Rotate DKIM key";
@@ -527,6 +628,7 @@ function DomainsSection() {
                 <span className="muted" style={{ fontSize: 11.5 }}>{d.mailboxes} mailboxes</span></div>
               <div className="row" style={{ flexWrap: "wrap" }}>
                 <button className="btn" disabled={busy === d.id} onClick={() => void run(d.id, () => api(`admin/domains/${d.id}/verify`, { method: "POST" }), checked)}><RefreshCw {...I} />Check DNS</button>
+                {!d.aliasOf && <button className="btn" onClick={() => setReportsFor(d)}><BarChart3 {...I} />Reports</button>}
                 <button className="btn" disabled={busy === d.id} onClick={async () => { if (!keyConfirm || await askConfirm(keyConfirm)) void run(d.id, () => api(`admin/domains/${d.id}/dkim`, { method: "POST" }), (r) => ((r as { rotation: boolean }).rotation ? "New key created — publish the new signing key record" : "DKIM key generated — publish the signing key record")); }}><KeyRound {...I} />{keyLabel}</button>
                 {d.dkim.nextSelector && <button className="btn" disabled={busy === d.id} onClick={async () => { if (await askConfirm("Cancel the key rotation? The current key keeps signing.")) void run(d.id, () => api(`admin/domains/${d.id}/dkim/next`, { method: "DELETE" }), () => "Key rotation cancelled"); }}><X {...I} />Cancel rotation</button>}
                 {!d.isPrimary && !d.aliasOf && d.verifiedAt && <button className="btn" disabled={busy === d.id} onClick={() => void run(d.id, () => api(`admin/domains/${d.id}/primary`, { method: "POST" }), () => "Primary domain changed")}>Make primary</button>}
@@ -536,6 +638,7 @@ function DomainsSection() {
             <DomainRouting d={d} domains={domains} targets={targets} busy={busy === d.id} run={(fn, ok) => void run(d.id, fn, () => ok)} />
             {!d.aliasOf && <Disclaimer d={d} busy={busy === d.id} run={(fn, ok) => void run(d.id, fn, () => ok)} />}
             {!d.aliasOf && <BrandLogo d={d} busy={busy === d.id} run={(fn, ok) => void run(d.id, fn, ok)} />}
+            {!d.aliasOf && <MtaSts d={d} busy={busy === d.id} run={(fn, ok) => void run(d.id, fn, ok)} />}
             <DkimSummary d={d} chk={chk} />
             {resolverDown(chk) && <div className="banner" role="alert" style={{ margin: "8px 0" }}>None of the records could be looked up. The server can&apos;t reach its DNS resolver. Check DNS_SERVERS in the server&apos;s .env (and that the server can reach those servers on port 53), then press Check DNS again.</div>}
             <table className="table" style={{ fontSize: 11.5 }}>

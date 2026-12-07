@@ -17,6 +17,10 @@ const config: NextConfig = {
   async headers() {
     return [{ source: "/:path*", headers: securityHeaders }];
   },
+  async rewrites() {
+    // MTA-STS: https://mta-sts.<domain>/.well-known/mta-sts.txt (src/server/mail/mta-sts.ts).
+    return [{ source: "/.well-known/mta-sts.txt", destination: "/api/mta-sts/policy" }];
+  },
 };
 
 export default config;

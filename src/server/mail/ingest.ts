@@ -32,6 +32,7 @@ import { expandGroup, holdForGroup, queueRelay } from "./group-delivery";
 import { regionFor } from "../settings/preferences";
 import { logoEligible, queueBimiLookup } from "./bimi";
 import { activeArchiveOf } from "./group-archive";
+import { ingestReportMail, reportKindOf, type ReportKind } from "../admin/mail-reports";
 
 export interface Envelope {
   mailFrom: string;
@@ -91,7 +92,8 @@ export interface ImportMeta {
 export type RecipientResult = { address: string; mailboxId?: string; status: "delivered" | "duplicate" | "spam" | "quarantined" | "rejected" | "unknown" | "over_quota"; messageId?: string; reason?: string };
 
 export type GroupTarget = { id: string; orgId: string; access: "public" | "org" | "members" | "moderators"; address: string; moderated: boolean; archiveMailboxId?: string | null };
-export type ResolvedRecipient = { mailboxIds: string[]; group?: GroupTarget; /** Group members outside the organization. */ external?: string[]; /** A Streams group's posting address. */ stream?: { groupId: string; orgId: string } };
+export type ResolvedRecipient = { mailboxIds: string[]; group?: GroupTarget; /** Group members outside the organization. */ external?: string[]; /** A Streams group's posting address. */ stream?: { groupId: string; orgId: string };
+  /** A domain's DMARC / TLS report address (admin/mail-reports.ts), when nothing else uses it. */ reports?: { kind: ReportKind; domainId: string } };
 
 /**
  * Resolve an envelope recipient: exact address, alias, group (fan-out to members),
@@ -140,6 +142,8 @@ async function resolveAddress(addr: string, viaDomainAlias: boolean): Promise<Re
   if (stream) return { mailboxIds: [], stream: { groupId: stream.id, orgId: stream.orgId } };
   const domain = await db.query.domains.findFirst({ where: eq(schema.domains.name, domainOf(addr)) });
   if (!domain?.verifiedAt) return null;
+  const reportKind = viaDomainAlias ? null : reportKindOf(addr.slice(0, addr.lastIndexOf("@")));
+  if (reportKind) return { mailboxIds: [], reports: { kind: reportKind, domainId: domain.id } };
   if (domain.aliasOfDomainId) {
     if (viaDomainAlias) return null; // aliases never chain
     const target = await db.query.domains.findFirst({ where: and(eq(schema.domains.id, domain.aliasOfDomainId), eq(schema.domains.orgId, domain.orgId)) });
@@ -341,6 +345,16 @@ export async function ingestRaw(raw: Buffer, envelope: Envelope, opts: IngestOpt
       const { postFromMail } = await import("../apps/stream-email");
       const r = await postFromMail(target.stream.groupId, parsed, ownBox, Boolean(opts.trustedLocal) || auth.dmarc === "pass");
       results.push(r.ok ? { address: rcpt, status: "delivered" } : { address: rcpt, status: "rejected", reason: r.reason });
+      continue;
+    }
+    // DMARC / TLS reports: stored for the admin console, not delivered to a mailbox. Never refused (that
+    // would only make the reporter retry); anything that isn't a report for the domain is dropped.
+    if (target.reports) {
+      if (opts.importToFolderId) { results.push({ address: rcpt, status: "unknown" }); continue; }
+      if (seen.has(`reports:${target.reports.kind}:${target.reports.domainId}`)) continue;
+      seen.add(`reports:${target.reports.kind}:${target.reports.domainId}`);
+      if (!infected) await ingestReportMail(target.reports.kind, target.reports.domainId, parsed).catch((e: unknown) => console.error("[reports] storing a report failed", e));
+      results.push({ address: rcpt, status: "delivered" });
       continue;
     }
     const approved = Boolean(target.group && opts.approvedGroupId === target.group.id);

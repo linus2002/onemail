@@ -21,18 +21,22 @@ import { audit } from "../platform/audit";
 import { env } from "../env";
 import { encryptSecret } from "../security/crypto";
 import { bimiLogoUrl, bimiRecordFor, isBimiRecord, parseBimiRecord } from "../mail/bimi";
+import { DEFAULT_MAX_AGE, fetchPolicyHttps, newPolicyId, parsePolicy, policyHost, stsRecordId } from "../mail/mta-sts";
+import { reportAddress } from "./mail-reports";
 
 type Domain = typeof schema.domains.$inferSelect;
 export type TxtResolver = (name: string) => Promise<string[][]>;
 export type MxResolver = (name: string) => Promise<{ exchange: string; priority: number }[]>;
-export type Resolvers = { txt: TxtResolver; mx: MxResolver };
+/** `policy` fetches https://mta-sts.<domain>/.well-known/mta-sts.txt (tests replace it). */
+export type Resolvers = { txt: TxtResolver; mx: MxResolver; policy?: (domain: string) => Promise<string> };
 // Through dnsResolver() so DNS_SERVERS applies (see platform/dns.ts).
 const systemResolvers: Resolvers = {
   txt: (name) => dnsResolver().resolveTxt(name),
   mx: (name) => dnsResolver().resolveMx(name),
+  policy: fetchPolicyHttps,
 };
 
-export type RecordKey = "ownership" | "mx" | "spf" | "dkim" | "dkimNext" | "dmarc" | "bimi";
+export type RecordKey = "ownership" | "mx" | "spf" | "dkim" | "dkimNext" | "dmarc" | "tlsrpt" | "mtaSts" | "mtaStsHost" | "bimi";
 /** ok: as recommended · warning: works, worth improving · missing · wrong: present but broken · error: lookup failed */
 export type RecordStatus = "ok" | "warning" | "missing" | "wrong" | "error";
 export type RecordCheck = { status: RecordStatus; note?: string };
@@ -53,9 +57,53 @@ export function recordsFor(d: Domain) {
     { key: "spf" as const, purpose: "Sender policy (SPF)", type: "TXT", name: d.name, value: `v=spf1 mx a:${host} -all` },
     ...(d.dkimPublicKey ? [{ key: "dkim" as const, purpose: "Signing key (DKIM)", ...dkim(d.dkimSelector, d.dkimPublicKey) }] : []),
     ...(d.dkimNextSelector && d.dkimNextPublicKey ? [{ key: "dkimNext" as const, purpose: "New signing key (DKIM)", ...dkim(d.dkimNextSelector, d.dkimNextPublicKey) }] : []),
-    { key: "dmarc" as const, purpose: "Reporting policy (DMARC)", type: "TXT", name: `_dmarc.${d.name}`, value: `v=DMARC1; p=quarantine; rua=mailto:postmaster@${d.name}` },
+    { key: "dmarc" as const, purpose: "Reporting policy (DMARC)", type: "TXT", name: `_dmarc.${d.name}`, value: `v=DMARC1; p=quarantine; rua=mailto:${reportAddress("dmarc", d.name)}` },
+    { key: "tlsrpt" as const, purpose: "TLS reporting (TLS-RPT)", type: "TXT", name: `_smtp._tls.${d.name}`, value: `v=TLSRPTv1; rua=mailto:${reportAddress("tls", d.name)}` },
+    ...(d.mtaSts ? [
+      { key: "mtaSts" as const, purpose: "Encryption policy (MTA-STS)", type: "TXT", name: `_mta-sts.${d.name}`, value: `v=STSv1; id=${d.mtaSts.id}` },
+      { key: "mtaStsHost" as const, purpose: "MTA-STS policy address", type: "CNAME", name: `mta-sts.${d.name}`, value: policyHost() },
+    ] : []),
     ...(bimiRecordFor(d) ? [{ key: "bimi" as const, purpose: "Brand logo (BIMI)", ...bimiRecordFor(d)! }] : []),
   ];
+}
+
+/** The mailto: addresses of a reporting record's rua= tag, lowercased. */
+export function ruaAddresses(record: string): string[] {
+  const rua = /(?:^|;)\s*rua\s*=\s*([^;]*)/i.exec(record)?.[1] ?? "";
+  return rua.split(",").map((u) => u.trim()).filter((u) => /^mailto:/i.test(u)).map((u) => u.slice(7).replace(/!.*$/, "").toLowerCase());
+}
+
+function checkTlsRpt(found: Lookup<string>, d: Domain): RecordCheck {
+  if (found.error) return failed(found.error);
+  const records = found.records.filter((r) => /^v=TLSRPTv1\s*(;|$)/.test(r.trim()));
+  if (!records.length) return { status: "missing" };
+  if (records.length > 1) return { status: "wrong", note: "There is more than one TLS-RPT record, so senders ignore them. Keep one." };
+  const rua = ruaAddresses(records[0]!);
+  if (!/(?:^|;)\s*rua\s*=/i.test(records[0]!)) return { status: "wrong", note: "The record has no rua= address, so nobody receives the reports." };
+  return rua.includes(reportAddress("tls", d.name)) ? { status: "ok" }
+    : { status: "ok", note: `Reports go to ${rua.join(", ") || "another address"}. Add mailto:${reportAddress("tls", d.name)} to see them under Reports.` };
+}
+
+/** MTA-STS: the TXT record carries the current policy id, and the policy file is served at mta-sts.<domain>. */
+async function checkMtaSts(found: Lookup<string>, d: Domain, fetchPolicy: (domain: string) => Promise<string>): Promise<{ txt: RecordCheck; host: RecordCheck }> {
+  const sts = d.mtaSts!;
+  const stsRecords = found.records.filter((r) => /^v=STSv1/.test(r.trim()));
+  const txt: RecordCheck = found.error ? failed(found.error)
+    : !stsRecords.length ? { status: "missing" }
+      : stsRecords.length > 1 ? { status: "wrong", note: "There is more than one MTA-STS record, so senders ignore the policy. Keep one." }
+        : stsRecordId(stsRecords) === sts.id ? { status: "ok" }
+          : { status: "wrong", note: `The record has ${stsRecordId(stsRecords) ? `id=${stsRecordId(stsRecords)}` : "no valid id"}. Publish id=${sts.id}, or senders keep using the old policy.` };
+  let host: RecordCheck;
+  try {
+    const policy = parsePolicy(await fetchPolicy(d.name));
+    const mx = env().SMTP_HOSTNAME.toLowerCase();
+    host = !policy ? { status: "wrong", note: `https://mta-sts.${d.name}/.well-known/mta-sts.txt doesn't hold a valid policy.` }
+      : policy.mode !== sts.mode || !policy.mx.includes(mx) ? { status: "warning", note: "The policy served there isn't Relaymail's current one. Point the name at this server only." }
+        : { status: "ok" };
+  } catch (e) {
+    host = { status: "missing", note: `Couldn't fetch https://mta-sts.${d.name}/.well-known/mta-sts.txt (${(e as Error).message}). Point the name at ${policyHost()} and give the web server a TLS certificate for it.` };
+  }
+  return { txt, host };
 }
 
 /** What the admin console shows about signing. */
@@ -132,13 +180,15 @@ export async function checkDomainDns(d: Domain, resolvers: Resolvers = systemRes
   const host = env().SMTP_HOSTNAME.toLowerCase().replace(/\.$/, "");
   const relay = env().SMTP_RELAY_HOST;
   const txt = (name: string) => lookup(async () => (await resolvers.txt(name)).map((parts) => parts.join("")));
-  const [root, mx, dkim, next, dmarc, bimi] = await Promise.all([
+  const [root, mx, dkim, next, dmarc, bimi, tlsrpt, mtaSts] = await Promise.all([
     txt(d.name),
     lookup(() => resolvers.mx(d.name)),
     d.dkimPublicKey ? txt(`${d.dkimSelector}._domainkey.${d.name}`) : Promise.resolve(null),
     d.dkimNextSelector && d.dkimNextPublicKey ? txt(`${d.dkimNextSelector}._domainkey.${d.name}`) : Promise.resolve(null),
     txt(`_dmarc.${d.name}`),
     d.bimi ? txt(`default._bimi.${d.name}`) : Promise.resolve(null),
+    txt(`_smtp._tls.${d.name}`),
+    d.mtaSts ? txt(`_mta-sts.${d.name}`) : Promise.resolve(null),
   ]);
   const details: DnsCheck["details"] = {};
 
@@ -194,6 +244,19 @@ export async function checkDomainDns(d: Domain, resolvers: Resolvers = systemRes
     details.dmarc = !p ? { status: "wrong", note: "The record has no p= policy, so receivers ignore it." }
       : p === "none" ? { status: "warning", note: "p=none only collects reports: forged mail is still delivered. Move to p=quarantine once the reports look clean." }
         : p === "quarantine" || p === "reject" ? { status: "ok" } : { status: "wrong", note: `p=${p} isn't a valid policy (none, quarantine or reject).` };
+    // Aggregate reports show up under Reports only when they come to us.
+    const ours = reportAddress("dmarc", d.name);
+    if (p && (details.dmarc.status === "ok" || details.dmarc.status === "warning") && !ruaAddresses(dmarcs[0]!).includes(ours)) {
+      const extra = `Add mailto:${ours} to rua= to see DMARC reports for this domain in Relaymail.`;
+      details.dmarc = { ...details.dmarc, note: details.dmarc.note ? `${details.dmarc.note} ${extra}` : extra };
+    }
+  }
+
+  details.tlsrpt = checkTlsRpt(tlsrpt, d);
+  if (mtaSts && d.mtaSts) {
+    const r = await checkMtaSts(mtaSts, d, resolvers.policy ?? fetchPolicyHttps);
+    details.mtaSts = r.txt;
+    details.mtaStsHost = r.host;
   }
 
   if (bimi && d.bimi) details.bimi = checkBimiRecord(bimi, d, dmarc.error ? null : dmarcTags);
@@ -272,6 +335,25 @@ export async function generateDkim(ctx: Actor, domainId: string) {
   await getDb().update(schema.domains).set({ dkimPublicKey: key.publicKey, dkimPrivateKeyEnc: key.privateKeyEnc, dkimVerifiedAt: null }).where(eq(schema.domains.id, d.id));
   await audit({ orgId: ctx.orgId, actorUserId: ctx.userId, action: "admin.domain.dkim_generate", targetType: "domain", targetId: d.id, meta: { name: d.name, selector: d.dkimSelector } });
   return { selector: d.dkimSelector, rotation: false };
+}
+
+/**
+ * Turns the domain's MTA-STS policy on (testing or enforce) or off. Every change gets a new policy id,
+ * which the admin publishes in the _mta-sts record so senders fetch the new policy.
+ * Testing is cached by senders for a day, enforce for a week.
+ */
+export async function setMtaSts(ctx: Actor, domainId: string, mode: "off" | "testing" | "enforce") {
+  const d = await domainOf(ctx.orgId, domainId);
+  if (d.aliasOfDomainId && mode !== "off") throw new AppError("invalid_input", "An alias domain's mail goes to the domain it points to; set MTA-STS there");
+  if (mode !== "off" && !d.verifiedAt) throw new AppError("invalid_input", "Verify the domain first");
+  const warnings: string[] = [];
+  if (mode === "enforce" && !(env().SMTP_TLS_KEY && env().SMTP_TLS_CERT)) {
+    warnings.push("This server's incoming mail service has no TLS certificate configured (SMTP_TLS_KEY / SMTP_TLS_CERT). With an enforced policy, senders that honour it won't deliver until it has one valid for " + env().SMTP_HOSTNAME + ".");
+  }
+  const mtaSts = mode === "off" ? null : { mode, id: newPolicyId(), maxAge: mode === "enforce" ? DEFAULT_MAX_AGE : 86_400 };
+  await getDb().update(schema.domains).set({ mtaSts }).where(eq(schema.domains.id, d.id));
+  await audit({ orgId: ctx.orgId, actorUserId: ctx.userId, action: "admin.domain.mta_sts", targetType: "domain", targetId: d.id, meta: { name: d.name, mode } });
+  return { mtaSts, warnings };
 }
 
 /** Abandon a rotation that hasn't completed: the active key keeps signing. */

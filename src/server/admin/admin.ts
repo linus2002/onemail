@@ -34,7 +34,8 @@ import { adminResetLink, adoptInvitationEmail } from "../auth/recovery";
 import { accessFor, assertAllowed, assertCustomRoleTarget, registerRoleRoutes, ruleFor, scopedUserIds } from "./roles";
 import { previewImport, runImport } from "./user-import";
 import { exportUsers } from "./user-export";
-import { cancelDkimRotation, dkimState, generateDkim, recordsFor, verifyDomain } from "./domain-dns";
+import { cancelDkimRotation, dkimState, generateDkim, recordsFor, setMtaSts, verifyDomain } from "./domain-dns";
+import { reportSummary } from "./mail-reports";
 import { registerDirectoryRoutes } from "../directory/routes";
 import { bimiLogoUrl } from "../mail/bimi";
 import { registerSsoRoutes } from "../sso/routes";
@@ -357,6 +358,7 @@ export function registerAdminRoutes(baseRoute: RouteRegistrar) {
       catchAll: d.catchAllMailboxId ? catchAllOf(d.catchAllMailboxId) : null,
       disclaimer: d.disclaimer ?? null,
       bimi: d.bimi ? { url: bimiLogoUrl(d.id), certUrl: d.bimi.certUrl, sha256: d.bimi.sha256, updatedAt: d.bimi.updatedAt } : null,
+      mtaSts: d.mtaSts ? { mode: d.mtaSts.mode } : null,
       lastDnsCheck: d.lastDnsCheck, mailboxes: counts.find((c) => c.domainId === d.id)?.n ?? 0, records: recordsFor(d),
     }));
   });
@@ -371,6 +373,12 @@ export function registerAdminRoutes(baseRoute: RouteRegistrar) {
   route("POST", "admin/domains/:id/verify", async ({ user, params }) => verifyDomain(await adminContext(user.userId), uuid.parse(params.id)));
   route("POST", "admin/domains/:id/dkim", async ({ user, params }) => generateDkim(await adminContext(user.userId), uuid.parse(params.id)));
   route("DELETE", "admin/domains/:id/dkim/next", async ({ user, params }) => { await cancelDkimRotation(await adminContext(user.userId), uuid.parse(params.id)); return { ok: true }; });
+  route("PUT", "admin/domains/:id/mta-sts", async ({ user, params, body }) => setMtaSts(await adminContext(user.userId), uuid.parse(params.id), z.object({ mode: z.enum(["off", "testing", "enforce"]) }).parse(body).mode));
+  /** DMARC aggregate and TLS reports received for the domain (admin/mail-reports.ts). */
+  route("GET", "admin/domains/:id/reports", async ({ user, params, query }) => {
+    const ctx = await adminContext(user.userId);
+    return reportSummary(ctx.orgId, uuid.parse(params.id), z.coerce.number().int().min(1).max(400).default(30).parse(query.get("days") ?? undefined));
+  });
   route("POST", "admin/domains/:id/primary", async ({ user, params }) => {
     const ctx = await adminContext(user.userId);
     const id = uuid.parse(params.id);
