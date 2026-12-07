@@ -15,7 +15,15 @@ interface Settings {
   mfa: { enforce: "off" | "admins" | "everyone" };
   sessions: { idleTimeoutMinutes: number | null; maxLifetimeHours: number | null; maxPerUser: number | null };
   ipRestriction: { enabled: boolean; allowed: string[] };
+  integrations: { apiTokens: boolean; webhooks: boolean; dav: boolean; push: boolean; smime: boolean };
 }
+const INTEGRATIONS: [keyof Settings["integrations"], string, string][] = [
+  ["dav", "Calendar and contacts sync", "Phones and computers sync calendars and contacts (CalDAV / CardDAV) with an app password."],
+  ["push", "Push notifications", "New mail and reminders on people's phones and computers. Sender and subject go through the browser makers' push services, encrypted."],
+  ["smime", "S/MIME", "People import their certificates to sign and encrypt mail."],
+  ["apiTokens", "API tokens", "Scripts and integrations use the API as the person who made the token."],
+  ["webhooks", "Webhooks", "Mail activity (sender, subject, recipients) is sent to addresses people choose."],
+];
 interface Person { userId: string; displayName: string; email: string; role: string; mfa: boolean; mfaRequired: boolean; passwordChangedAt: string; passwordExpired: boolean; mustChangePassword: boolean }
 interface SignIn { id: string; email: string; displayName: string; success: boolean; reason: string | null; ip: string | null; userAgent: string | null; createdAt: string }
 
@@ -128,6 +136,15 @@ export function SecuritySection() {
             {data.currentIp && !ipList.includes(data.currentIp) && <button type="button" className="btn" onClick={() => setIpText((t) => `${t.trim() ? `${t.trim()}\n` : ""}${data.currentIp}`)}><Plus {...I} />Add my address</button>}
           </div>
           <div className="muted" style={{ fontSize: 11.5 }}>To keep you from locking yourself out, the restriction can only be turned on when your current address is in the list. Mail delivery is not affected.</div>
+        </div>
+
+        <div className="admin-card">
+          <h3 style={{ margin: 0 }}>Apps and integrations</h3>
+          {INTEGRATIONS.map(([k, l, help]) => (
+            <label key={k} className="row" style={{ display: "flex", alignItems: "flex-start" }}><input type="checkbox" className="check" checked={s.integrations[k]} onChange={(e) => setS({ ...s, integrations: { ...s.integrations, [k]: e.target.checked } })} />
+              <span><strong>{l}</strong><span className="muted" style={{ display: "block", fontSize: 11.5 }}>{help}</span></span></label>
+          ))}
+          <div className="muted" style={{ fontSize: 11.5 }}>Turning one off stops it at once for everyone (existing tokens, webhooks, devices and certificates stop working); turning it back on restores them.</div>
         </div>
 
         <div className="row" style={{ justifyContent: "flex-end" }}>

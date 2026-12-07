@@ -39,6 +39,14 @@ export const securitySchema = z.object({
     enabled: z.boolean().default(false),
     allowed: z.array(ipEntry).max(200).default([]),
   }).prefault({}),
+  /** Features people can use to connect other apps and devices; an admin can turn each off. */
+  integrations: z.object({
+    apiTokens: z.boolean().default(true),
+    webhooks: z.boolean().default(true),
+    dav: z.boolean().default(true),
+    push: z.boolean().default(true),
+    smime: z.boolean().default(true),
+  }).prefault({}),
 });
 export type SecuritySettings = z.output<typeof securitySchema>;
 export const DEFAULT_SECURITY: SecuritySettings = securitySchema.parse({});
@@ -52,6 +60,17 @@ export async function securityForOrg(orgId: string | null | undefined): Promise<
   if (!orgId) return DEFAULT_SECURITY;
   const org = await getDb().query.organizations.findFirst({ where: eq(schema.organizations.id, orgId) });
   return parseSecurity((org?.policies as { security?: unknown } | undefined)?.security);
+}
+
+export type Integration = keyof SecuritySettings["integrations"];
+const INTEGRATION_NAMES: Record<Integration, string> = { apiTokens: "API tokens", webhooks: "Webhooks", dav: "Calendar and contacts sync (CalDAV / CardDAV)", push: "Push notifications", smime: "S/MIME" };
+/** Whether the person's organization allows this integration. */
+export async function integrationAllowed(userId: string, what: Integration): Promise<boolean> {
+  return (await securityForOrg((await membershipOf(userId))?.orgId)).integrations[what];
+}
+/** Throws when the organization turned this integration off. */
+export async function assertIntegration(userId: string, what: Integration) {
+  if (!(await integrationAllowed(userId, what))) throw new AppError("forbidden", `${INTEGRATION_NAMES[what]} is turned off for your organization`);
 }
 
 export async function membershipOf(userId: string) {

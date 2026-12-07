@@ -30,6 +30,7 @@ import { audit } from "../platform/audit";
 import { decryptSecret, encryptSecret } from "../security/crypto";
 import { CmsError, decryptEnveloped, encryptEnveloped, readPkcs12, signDetached, verifySignedData } from "./smime-cms";
 import { mailboxAddressSet } from "./domain-alias";
+import { assertIntegration, integrationAllowed } from "../auth/security-policy";
 
 // ---------------------------------------------------------------- certificate details
 
@@ -101,6 +102,7 @@ async function ownAddresses(userId: string): Promise<Set<string>> {
 }
 
 export async function importCertificate(userId: string, file: Buffer, password: string) {
+  await assertIntegration(userId, "smime");
   let p12;
   try { p12 = readPkcs12(file, password); } catch (e) { throw new AppError("invalid_input", e instanceof CmsError ? e.message : "Couldn't read this file"); }
   const s = certSummary(p12.cert);
@@ -135,6 +137,9 @@ export async function removeCertificate(userId: string, id: string) {
 
 /** The certificate (with key) that signs mail from this address for these people (newest valid first). */
 async function signingCert(userIds: string[], from: string) {
+  const allowed: string[] = [];
+  for (const id of userIds) if (await integrationAllowed(id, "smime")) allowed.push(id);
+  userIds = allowed;
   if (!userIds.length) return null;
   const rows = await getDb().select().from(schema.smimeCertificates)
     .where(and(inArray(schema.smimeCertificates.userId, userIds), gt(schema.smimeCertificates.notAfter, new Date()), sql`${schema.smimeCertificates.emails} ? ${from.toLowerCase()}`))

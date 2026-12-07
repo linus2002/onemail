@@ -13,12 +13,12 @@ type Device = { id: string; device: string; createdAt: string; lastSuccessAt: st
 /** Settings → Notifications: push notifications on this device and the list of devices that get them. */
 export function PushNotifications({ prefs, update, Row }: { prefs: Preferences; update: (patch: Record<string, unknown>) => Promise<void>; Row: React.ComponentType<{ label: string; children: React.ReactNode }> }) {
   const toast = useToast();
-  const [data, setData] = useState<{ publicKey: string; devices: Device[] } | null>(null);
+  const [data, setData] = useState<{ publicKey: string; devices: Device[]; allowed: boolean } | null>(null);
   const [mine, setMine] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const load = useCallback(async () => {
     try {
-      setData(await api<{ publicKey: string; devices: Device[] }>("me/push"));
+      setData(await api<{ publicKey: string; devices: Device[]; allowed: boolean }>("me/push"));
       setMine((await currentSubscription().catch(() => null))?.endpoint ?? null);
     } catch (e) { toast({ text: errText(e) }); }
   }, [toast]);
@@ -30,7 +30,7 @@ export function PushNotifications({ prefs, update, Row }: { prefs: Preferences; 
     setBusy(true);
     try { await fn(); toast({ text: ok }); } catch (e) { toast({ text: errText(e) }); } finally { setBusy(false); await load(); }
   };
-  const supported = pushSupported();
+  const supported = pushSupported() && data.allowed;
   return (
     <>
       <h2>Notifications</h2>
@@ -39,7 +39,7 @@ export function PushNotifications({ prefs, update, Row }: { prefs: Preferences; 
         <div className="row" style={{ flexWrap: "wrap" }}>
           <BellRing size={18} strokeWidth={1.6} />
           <strong>This device</strong>
-          <span className="muted">{!supported ? "This browser can't receive notifications." : here ? "Notifications are on." : needsHomeScreen() ? "Add Relaymail to the Home Screen first (Share → Add to Home Screen), then open it from there." : "Notifications are off."}</span>
+          <span className="muted">{!data.allowed ? "Push notifications are turned off for your organization." : !supported ? "This browser can't receive notifications." : here ? "Notifications are on." : needsHomeScreen() ? "Add Relaymail to the Home Screen first (Share → Add to Home Screen), then open it from there." : "Notifications are off."}</span>
           {supported && (here
             ? <><button className="btn" disabled={busy} onClick={() => void run(() => api("me/push/test", { method: "POST" }), "Test notification sent")}>Send a test</button>
                 <button className="btn" disabled={busy} onClick={() => void run(disablePush, "Notifications turned off on this device")}>Turn off</button></>

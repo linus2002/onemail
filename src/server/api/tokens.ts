@@ -12,7 +12,7 @@ import { getDb, schema } from "../db";
 import { AppError } from "../platform/errors";
 import { audit } from "../platform/audit";
 import { randomToken, sha256Hex } from "../security/crypto";
-import { parseSecurity, requiredActions, ipAllowed, ipBlockedError } from "../auth/security-policy";
+import { assertIntegration, parseSecurity, requiredActions, ipAllowed, ipBlockedError } from "../auth/security-policy";
 import { secondFactorSql } from "../auth/mfa";
 import { groupRequiresMfaSql } from "../mail/group-policy";
 import type { SessionUser } from "../auth/service";
@@ -26,6 +26,7 @@ export type TokenUser = SessionUser & { apiToken: { id: string; access: TokenAcc
 
 export async function createApiToken(userId: string, input: { name: string; access: TokenAccess; expiresInDays: number | null }) {
   const db = getDb();
+  await assertIntegration(userId, "apiTokens");
   const name = input.name.trim().slice(0, 60);
   if (!name) throw new AppError("invalid_input", "Give the token a name, such as \"CRM sync\"");
   const [{ n }] = await db.select({ n: count() }).from(schema.apiTokens).where(eq(schema.apiTokens.userId, userId)) as [{ n: number }];
@@ -80,6 +81,7 @@ export async function tokenUser(authorization: string, ip: string | null, route:
   if (!tokenAllowedRoute(route.pattern)) throw new AppError("forbidden", "API tokens can't be used for this; sign in on the web instead");
   if (route.method !== "GET" && r.access !== "write") throw new AppError("forbidden", "This API token is read-only");
   const security = parseSecurity((r.policies as { security?: unknown } | null)?.security);
+  if (!security.integrations.apiTokens) throw new AppError("forbidden", "API tokens are turned off for your organization");
   if (!ipAllowed(security.ipRestriction, ip)) throw ipBlockedError(ip);
   const actions = requiredActions(security, { role: r.role, mfaEnabled: Boolean(r.mfaEnabled), groupMfa: Boolean(r.groupMfa),
     mustChangePassword: r.directoryManaged ? false : r.mustChangePassword, passwordChangedAt: r.directoryManaged ? new Date() : r.passwordChangedAt ?? r.userCreatedAt });

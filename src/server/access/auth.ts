@@ -63,6 +63,7 @@ export async function authenticateClient(login: string, password: string, protoc
   if (!app && await passwordSignInBlocked(member.orgId, member.role)) { await record(user.id, false, "sso_required"); throw new ClientAuthError("Your organization uses single sign-on. Create an app password in Settings → Mail apps and use it here."); }
   const security = await securityForOrg(member.orgId);
   if (!ipAllowed(security.ipRestriction, ip)) { await record(user.id, false, "ip_blocked"); throw new ClientAuthError("Your organization doesn't allow sign-in from this network."); }
+  if (protocol === "dav" && !security.integrations.dav) { await record(user.id, false, "disabled"); throw new ClientAuthError("Calendar and contacts sync is turned off for your organization."); }
 
   const mb = (await db.select({ id: schema.mailboxes.id }).from(schema.mailboxAccess).innerJoin(schema.mailboxes, eq(schema.mailboxes.id, schema.mailboxAccess.mailboxId))
     .where(and(eq(schema.mailboxAccess.userId, user.id), eq(schema.mailboxAccess.permission, "owner"), sql`${schema.mailboxes.disabledAt} is null`)).limit(1))[0];
@@ -108,7 +109,7 @@ export async function clientSettings(userId: string) {
       pop: { host, port: port(process.env.POP3S_PORT, 995), security: "SSL/TLS" },
       smtp: { host, port: port(process.env.SUBMISSION_PORT, 587), security: "STARTTLS" },
       /** CalDAV / CardDAV: one address for both (apps find calendars and contacts under it). */
-      dav: { url: davUrl() },
+      dav: { url: davUrl(), allowed: (await securityForOrg((await membershipOf(userId))?.orgId)).integrations.dav },
     },
     appPasswords: passwords,
   };

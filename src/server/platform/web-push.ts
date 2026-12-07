@@ -102,6 +102,8 @@ const MAX_PER_USER = 20;
 
 export async function addSubscription(userId: string, input: { endpoint: string; keys: { p256dh: string; auth: string } }, userAgent: string | null) {
   if (!allowedEndpoint(input.endpoint)) throw new AppError("invalid_input", "This browser's push service isn't supported");
+  const { assertIntegration } = await import("../auth/security-policy");
+  await assertIntegration(userId, "push");
   if (Buffer.from(input.keys.p256dh, "base64url").length !== 65 || Buffer.from(input.keys.auth, "base64url").length !== 16) throw new AppError("invalid_input", "Invalid push subscription");
   const db = getDb();
   // The same browser subscribing again (or after someone else signed out of it) takes the subscription over.
@@ -137,6 +139,10 @@ export function setPushTransport(t: PushTransport | null) { transport = t ?? fet
 
 /** Sends to every device of these people. Gone subscriptions are removed; others that keep failing too. */
 export async function sendPush(userIds: string[], message: PushMessage, opts: { urgency?: "normal" | "high"; ttlSeconds?: number } = {}) {
+  const { integrationAllowed } = await import("../auth/security-policy");
+  const allowed: string[] = [];
+  for (const id of userIds) if (await integrationAllowed(id, "push")) allowed.push(id);
+  userIds = allowed;
   if (!userIds.length) return 0;
   const db = getDb();
   const subs = await db.select().from(schema.pushSubscriptions).where(inArray(schema.pushSubscriptions.userId, userIds));

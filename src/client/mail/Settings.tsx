@@ -94,7 +94,10 @@ function Radio<T extends string | number>({ value, options, onChange }: { value:
 export function Settings(p: Props) {
   const [section, setSection] = useState<Section>("appearance");
   const [find, setFind] = useState("");
-  const shown = SECTIONS.filter(([k, l]) => !find.trim() || `${l} ${KEYWORDS[k] ?? ""}`.toLowerCase().includes(find.trim().toLowerCase()));
+  const [integrations, setIntegrations] = useState<{ apiTokens: boolean; webhooks: boolean; smime: boolean } | null>(null);
+  useEffect(() => { void api<{ integrations: { apiTokens: boolean; webhooks: boolean; smime: boolean } }>("me").then((r) => setIntegrations(r.integrations), () => undefined); }, []);
+  const off = (k: Section) => (k === "api" && integrations && !integrations.apiTokens && !integrations.webhooks) || (k === "smime" && integrations && !integrations.smime);
+  const shown = SECTIONS.filter(([k]) => !off(k)).filter(([k, l]) => !find.trim() || `${l} ${KEYWORDS[k] ?? ""}`.toLowerCase().includes(find.trim().toLowerCase()));
   const toast = useToast();
   const update = async (patch: Record<string, unknown>) => {
     try {

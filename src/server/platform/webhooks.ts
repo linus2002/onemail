@@ -28,6 +28,7 @@ import { audit } from "./audit";
 import { decryptSecret, encryptSecret, randomToken } from "../security/crypto";
 import { isInternalAddress } from "../migration/source";
 import { requireMailbox } from "../auth/authz";
+import { assertIntegration, integrationAllowed } from "../auth/security-policy";
 import { publish } from "./realtime";
 
 export const WEBHOOK_EVENTS = ["message.received", "message.sent", "message.bounced"] as const;
@@ -78,6 +79,7 @@ export async function listWebhooks(userId: string) {
 /** Creates a webhook; the signing secret is returned this once. */
 export async function createWebhook(userId: string, raw: unknown) {
   const v = inputSchema.parse(raw);
+  await assertIntegration(userId, "webhooks");
   await requireMailbox(userId, v.mailboxId, "read");
   await vetUrl(v.url);
   const db = getDb();
@@ -194,6 +196,7 @@ export async function webhookJob(p: Record<string, unknown>, ctx: { attempt: num
     await db.update(schema.webhookDeliveries).set({ attempts: ctx.attempt, error: error.slice(0, 500), responseStatus, ...(final ? { status: "failed" } : {}) }).where(eq(schema.webhookDeliveries.id, d.id));
   };
   if (!w || w.disabledAt) return fail("The webhook is turned off", null, true);
+  if (!(await integrationAllowed(w.userId, "webhooks"))) return fail("Webhooks are turned off for your organization", null, true);
   // The owner must still be able to read the mailbox (shared mailbox access can be taken away).
   try { await requireMailbox(w.userId, w.mailboxId, "read"); } catch { return fail("You no longer have access to this mailbox", null, true); }
   let status: number | null = null;

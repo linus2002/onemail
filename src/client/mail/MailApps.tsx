@@ -11,7 +11,7 @@ const errText = (e: unknown) => (e instanceof ApiError ? e.message : String(e));
 type Server = { host: string; port: number; security: string };
 interface Data {
   imapEnabled: boolean; popEnabled: boolean; popDeleteAction: "keep" | "read" | "trash"; orgAllows: { imap: boolean; pop: boolean }; twoFactor: boolean; username: string;
-  servers: { imap: Server; pop: Server; smtp: Server; dav: { url: string } };
+  servers: { imap: Server; pop: Server; smtp: Server; dav: { url: string; allowed: boolean } };
   appPasswords: { id: string; name: string; createdAt: string; lastUsedAt: string | null; lastUsedIp: string | null }[];
 }
 
@@ -64,10 +64,12 @@ export function MailApps() {
       </table>
       <div className="muted" style={{ fontSize: 11.5 }}>User name: <strong>{d.username}</strong> <CopyText value={d.username} /> · Password: {d.twoFactor ? "an app password (below), because two-factor authentication is on" : "your Relaymail password, or an app password"}. Outgoing mail needs sign-in with the same details.</div>
 
+      {d.servers.dav.allowed && <>
       <h3>Calendars and contacts (CalDAV, CardDAV)</h3>
       <div className="muted" style={{ fontSize: 12.5 }}>Sync your Relaymail calendars and contacts with your phone or computer: on iPhone and Mac add a CalDAV and a CardDAV account, on Android use DAVx⁵, in Thunderbird add a network calendar and address book. Use this address with the same user name and password as above:</div>
       <div className="row" style={{ maxWidth: 620 }}><code style={{ fontSize: 12.5, wordBreak: "break-all" }}>{d.servers.dav.url}</code><CopyText value={d.servers.dav.url} /></div>
       <div className="muted" style={{ fontSize: 11.5 }}>You get your own calendars, calendars shared with you and group calendars, your contacts, and the organization directory (read-only). Events with guests you create on a device are sent as invitations by Relaymail. Contacts you delete on a device go to Trash in Relaymail.</div>
+      </>}
 
       <h3>App passwords</h3>
       <div className="muted" style={{ fontSize: 11.5 }}>A separate password for each mail app. {d.twoFactor ? "Mail apps can't ask for your two-factor code, so they need one of these." : "Recommended: if a device is lost, revoke its password without changing your main one."}</div>

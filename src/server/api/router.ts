@@ -191,6 +191,8 @@ route("GET", "me", async ({ user }) => ({
   user: { id: user.userId, email: user.email, displayName: user.displayName },
   requiredActions: user.requiredActions ?? [],
   passwordRules: passwordRules((user.security ?? DEFAULT_SECURITY).password),
+  /** Which integrations the organization allows (Admin console → Security policies). */
+  integrations: (user.security ?? DEFAULT_SECURITY).integrations,
   orgRole: (await getDb().query.orgMembers.findFirst({ where: eq(schema.orgMembers.userId, user.userId) }))?.role ?? "user",
   adminAccess: await adminContext(user.userId).then(() => true, () => false),
   // Organization logo (version for caching) and the current announcement banner.
@@ -229,7 +231,7 @@ route("POST", "me/app-passwords", async ({ user, body }) => mailApps.createAppPa
 route("DELETE", "me/app-passwords/:id", async ({ user, params }) => { await mailApps.revokeAppPassword(user.userId, uuid.parse(params.id)); return { ok: true }; });
 // ---------------------------------------------------------------- push notifications on this person's devices (platform/web-push.ts)
 // The person's own devices only; the browser matches its own endpoint to show "this device".
-route("GET", "me/push", async ({ user }) => ({ publicKey: (await push.vapidKeys()).publicKey.toString("base64url"), devices: await push.listSubscriptions(user.userId) }));
+route("GET", "me/push", async ({ user }) => ({ publicKey: (await push.vapidKeys()).publicKey.toString("base64url"), devices: await push.listSubscriptions(user.userId), allowed: (user.security ?? DEFAULT_SECURITY).integrations.push }));
 route("POST", "me/push/subscriptions", async ({ user, body, req }) => {
   const v = z.object({ endpoint: z.string().url().max(2000), keys: z.object({ p256dh: z.string().max(200), auth: z.string().max(100) }) }).parse(body);
   return push.addSubscription(user.userId, v, req.headers.get("user-agent"));
