@@ -65,7 +65,9 @@ export const preferencesSchema = z.object({
     newMail: z.boolean().default(true),
     /** Show the sender and subject; off: just "New message". */
     preview: z.boolean().default(true),
-  }).default({ newMail: true, preview: true }),
+    /** Shared mailboxes whose new mail also notifies this person (off unless chosen: team inboxes are busy). */
+    sharedMailboxes: z.array(z.string().uuid()).max(100).default([]),
+  }).default({ newMail: true, preview: true, sharedMailboxes: [] }),
   snoozePresets: z.array(z.object({ label: z.string().trim().min(1, "Give each snooze option a name").max(40), minutes: z.number().int().min(1).max(525600) })).max(7)
     .default([
       { label: "Later today (3 hours)", minutes: 180 },

@@ -50,7 +50,7 @@ export interface Preferences {
   general: { timezone: string; language: string; keyboardShortcuts: boolean; desktopNotifications: boolean; startup: "inbox" | "last" };
   region: { timeZone: string; locale: string; dateOrder: "auto" | "dmy" | "mdy" | "ymd"; weekStart: "auto" | "0" | "1" | "6"; deviceTimeZone: string };
   snoozePresets: { label: string; minutes: number }[];
-  notifications: { newMail: boolean; preview: boolean };
+  notifications: { newMail: boolean; preview: boolean; sharedMailboxes: string[] };
 }
 
 export type View =

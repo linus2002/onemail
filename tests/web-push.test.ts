@@ -138,3 +138,27 @@ describe("what gets pushed", () => {
     expect(await listSubscriptions(userId)).toHaveLength(0);
   });
 });
+
+describe("shared mailboxes", () => {
+  it("notify only the members who chose that mailbox", async () => {
+    const { adminContext } = await import("@/server/admin/admin");
+    const { createShared } = await import("@/server/admin/shared");
+    const ctx = await adminContext(userId);
+    const domainId = (await getDb().query.domains.findFirst({ where: eq(schema.domains.orgId, ctx.orgId) }))!.id;
+    const shared = await createShared(ctx, { displayName: "Sales", localPart: "sales", domainId, members: [{ userId, access: "read" }] });
+    const b = browser();
+    await addSubscription(userId, { endpoint: "https://fcm.googleapis.com/fcm/send/pia-laptop", keys: b.keys }, null);
+    const toSales = async (subject: string) => {
+      const raw = await new MailComposer({ from: "Lead <lead@outside.example>", to: "sales@push.test", subject, text: "hi" }).compile().build();
+      await ingestRaw(raw, { mailFrom: "lead@outside.example", rcptTo: ["sales@push.test"] }, { authenticator: async () => ({ spf: "pass", dkim: "pass", dmarc: "pass" }) });
+      await drainJobs();
+    };
+    sent.length = 0;
+    await toSales("Quote please");
+    expect(sent).toHaveLength(0);
+    await updatePreferences(userId, { notifications: { sharedMailboxes: [shared.id] } });
+    await toSales("Second lead");
+    expect(sent).toHaveLength(1);
+    expect(b.decrypt(sent[0]!.body)).toMatchObject({ title: "Lead → Sales", body: "Second lead" });
+  });
+});

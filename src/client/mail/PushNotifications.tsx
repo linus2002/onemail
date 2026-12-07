@@ -16,6 +16,8 @@ export function PushNotifications({ prefs, update, Row }: { prefs: Preferences; 
   const [data, setData] = useState<{ publicKey: string; devices: Device[]; allowed: boolean } | null>(null);
   const [mine, setMine] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [shared, setShared] = useState<{ id: string; address: string; displayName: string }[]>([]);
+  useEffect(() => { void api<{ mailboxes: { id: string; address: string; displayName: string; kind: string }[] }>("me").then((r) => setShared(r.mailboxes.filter((m) => m.kind === "shared")), () => undefined); }, []);
   const load = useCallback(async () => {
     try {
       setData(await api<{ publicKey: string; devices: Device[]; allowed: boolean }>("me/push"));
@@ -48,6 +50,10 @@ export function PushNotifications({ prefs, update, Row }: { prefs: Preferences; 
       </div>
       <Row label="New mail"><label className="row"><input type="checkbox" checked={prefs.notifications.newMail} onChange={(e) => void update({ notifications: { newMail: e.target.checked } })} /> Notify me when mail arrives in my Inbox</label></Row>
       <Row label="Show in notifications"><label className="row"><input type="checkbox" checked={prefs.notifications.preview} onChange={(e) => void update({ notifications: { preview: e.target.checked } })} /> The sender and subject (off: just &quot;New message&quot;, for lock screens others can see)</label></Row>
+      {shared.length > 0 && <Row label="Shared mailboxes"><div style={{ display: "grid", gap: 4 }}>
+        {shared.map((m) => <label key={m.id} className="row"><input type="checkbox" checked={prefs.notifications.sharedMailboxes.includes(m.id)}
+          onChange={(e) => void update({ notifications: { sharedMailboxes: e.target.checked ? [...prefs.notifications.sharedMailboxes, m.id] : prefs.notifications.sharedMailboxes.filter((x) => x !== m.id) } })} /> New mail to {m.displayName} ({m.address})</label>)}
+      </div></Row>}
       <h3>Devices</h3>
       {data.devices.length === 0
         ? <div className="muted">No devices get notifications yet.</div>
