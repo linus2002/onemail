@@ -2,7 +2,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { CalendarPlus, ChevronLeft, ChevronRight, MoreVertical, Plus } from "lucide-react";
 import { api, ApiError } from "../api";
-import { Modal, useMenu, useToast } from "../mail/ui";
+import { Modal, useMenu, useToast, pressable } from "../mail/ui";
 import { fmt as fmtDate, fromInput, fromWallDate, hourLabel, overrideZone, toInput, toWallDate, weekStart, zone } from "../time";
 import { askChoice, askConfirm, askPrompt, errText } from "./dialogs";
 
@@ -77,10 +77,10 @@ export function CalendarApp({ openEventId, openAt, onOpenedEvent }: { openEventI
   const importTarget = useRef<string | null>(null);
   const { from, to, days } = useMemo(() => range(view, cursor), [view, cursor, zoneTick]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const loadCalendars = useCallback(() => api<Calendar[]>("calendars").then(setCalendars, (e: Error) => toast({ text: e.message })), [toast]);
+  const loadCalendars = useCallback(() => api<Calendar[]>("calendars").then(setCalendars, (e: Error) => toast({ text: e.message, kind: "error" })), [toast]);
   const load = useCallback(() => {
     api<Occ[]>(`calendar/events?from=${fromWallDate(from).toISOString()}&to=${fromWallDate(to).toISOString()}`)
-      .then((list) => setEvents(list.map((e) => ({ ...e, ws: toWallDate(e.startsAt), we: toWallDate(e.endsAt) }))), (e: Error) => toast({ text: e.message }));
+      .then((list) => setEvents(list.map((e) => ({ ...e, ws: toWallDate(e.startsAt), we: toWallDate(e.endsAt) }))), (e: Error) => toast({ text: e.message, kind: "error" }));
   }, [from, to, toast]);
   useEffect(() => { void loadCalendars(); }, [loadCalendars]);
   useEffect(() => { load(); }, [load, calendars]);
@@ -101,7 +101,7 @@ export function CalendarApp({ openEventId, openAt, onOpenedEvent }: { openEventI
       if (!pick) { toast({ text: "That event wasn't found. It may have been deleted." }); return; }
       setCursor(toWallDate(pick.startsAt));
       setEdit(pick);
-    }, (e: Error) => toast({ text: e.message })).finally(() => {
+    }, (e: Error) => toast({ text: e.message, kind: "error" })).finally(() => {
       onOpenedEvent?.();
       if (urlEvent && typeof window !== "undefined") { const u = new URL(window.location.href); u.searchParams.delete("event"); window.history.replaceState(window.history.state, "", u); }
     });
@@ -133,7 +133,7 @@ export function CalendarApp({ openEventId, openAt, onOpenedEvent }: { openEventI
       const r = await api<{ imported: number }>(`calendars/${importTarget.current}/import`, { body: { text: await file.text() } });
       toast({ text: `Imported ${r.imported} events` });
       load();
-    } catch (e) { toast({ text: (e as Error).message }); }
+    } catch (e) { toast({ text: (e as Error).message, kind: "error" }); }
   }
 
   return (
@@ -144,20 +144,20 @@ export function CalendarApp({ openEventId, openAt, onOpenedEvent }: { openEventI
           const name = await askPrompt("Calendar name");
           if (!name) return;
           const colors = ["#16a34a", "#d92d20", "#9334e6", "#e8710a", "#0891b2", "#2563eb"];
-          try { await api("calendars", { body: { name, color: colors[calendars.length % colors.length] } }); await loadCalendars(); } catch (e) { toast({ text: (e as Error).message }); }
+          try { await api("calendars", { body: { name, color: colors[calendars.length % colors.length] } }); await loadCalendars(); } catch (e) { toast({ text: (e as Error).message, kind: "error" }); }
         }}><Plus size={16} strokeWidth={1.6} /></button></div>
         <div className="cal-list">
           {calendars.filter((c) => !c.access || c.access === "owner").map((c) => (
             <label key={c.id}>
-              <input type="checkbox" className="check" checked={c.visible} style={{ accentColor: c.color }} onChange={async (e) => { try { await api(`calendars/${c.id}`, { method: "PATCH", body: { visible: e.target.checked } }); await loadCalendars(); } catch (err) { toast({ text: errText(err) }); } }} />
+              <input type="checkbox" className="check" checked={c.visible} style={{ accentColor: c.color }} onChange={async (e) => { try { await api(`calendars/${c.id}`, { method: "PATCH", body: { visible: e.target.checked } }); await loadCalendars(); } catch (err) { toast({ text: errText(err), kind: "error" }); } }} />
               <span className="grow ellipsis" style={{ flex: 1 }}>{c.name}</span>
               <button className="icon-btn sm" title="Calendar options" onClick={(e) => { e.preventDefault(); menu.openAt(e.currentTarget, [
                 { label: "Export as .ics", onClick: () => { window.location.href = `/api/calendars/${c.id}/export`; } },
                 { label: "Import .ics file…", onClick: () => { importTarget.current = c.id; fileRef.current?.click(); } },
-                { label: "Rename…", onClick: async () => { const name = (await askPrompt("Calendar name", c.name))?.trim(); if (name) { try { await api(`calendars/${c.id}`, { method: "PATCH", body: { name } }); await loadCalendars(); } catch (err) { toast({ text: errText(err) }); } } } },
+                { label: "Rename…", onClick: async () => { const name = (await askPrompt("Calendar name", c.name))?.trim(); if (name) { try { await api(`calendars/${c.id}`, { method: "PATCH", body: { name } }); await loadCalendars(); } catch (err) { toast({ text: errText(err), kind: "error" }); } } } },
                 { label: "Share…", onClick: () => setSharing(c) },
                 { label: c.feed ? "Subscription link (on)…" : "Subscription link…", onClick: () => setFeedFor(c) },
-                ...(c.isDefault ? [] : [{ label: "Delete calendar", danger: true, onClick: async () => { if (await askConfirm(`Delete "${c.name}" and all its events?`)) { await api(`calendars/${c.id}`, { method: "DELETE" }).then(loadCalendars, (err) => toast({ text: errText(err) })); } } }]),
+                ...(c.isDefault ? [] : [{ label: "Delete calendar", danger: true, onClick: async () => { if (await askConfirm(`Delete "${c.name}" and all its events?`)) { await api(`calendars/${c.id}`, { method: "DELETE" }).then(loadCalendars, (err) => toast({ text: errText(err), kind: "error" })); } } }]),
               ]); }}><MoreVertical size={17} strokeWidth={1.6} /></button>
             </label>
           ))}
@@ -166,7 +166,7 @@ export function CalendarApp({ openEventId, openAt, onOpenedEvent }: { openEventI
         <div className="cal-list">
           {calendars.filter((c) => c.group).map((c) => (
             <label key={c.id} title={`Calendar of the group ${c.owner?.email ?? ""} · ${c.access === "edit" ? "you can add and change events" : "you can view it"}`}>
-              <input type="checkbox" className="check" checked={c.visible} style={{ accentColor: c.color }} onChange={async (e) => { try { await api(`calendars/${c.id}/shared-visibility`, { method: "PATCH", body: { visible: e.target.checked } }); await loadCalendars(); load(); } catch (err) { toast({ text: errText(err) }); } }} />
+              <input type="checkbox" className="check" checked={c.visible} style={{ accentColor: c.color }} onChange={async (e) => { try { await api(`calendars/${c.id}/shared-visibility`, { method: "PATCH", body: { visible: e.target.checked } }); await loadCalendars(); load(); } catch (err) { toast({ text: errText(err), kind: "error" }); } }} />
               <span className="grow ellipsis" style={{ flex: 1 }}>{c.name}</span>
             </label>
           ))}
@@ -175,10 +175,10 @@ export function CalendarApp({ openEventId, openAt, onOpenedEvent }: { openEventI
         <div className="cal-list">
           {calendars.filter((c) => c.access && c.access !== "owner" && !c.group).map((c) => (
             <label key={c.id} title={`${c.owner?.name ?? ""} <${c.owner?.email ?? ""}> · ${c.access === "free_busy" ? "busy times only" : c.access === "edit" ? "can edit" : "can view"}`}>
-              <input type="checkbox" className="check" checked={c.visible} style={{ accentColor: c.color }} onChange={async (e) => { try { await api(`calendars/${c.id}/shared-visibility`, { method: "PATCH", body: { visible: e.target.checked } }); await loadCalendars(); } catch (err) { toast({ text: errText(err) }); } }} />
+              <input type="checkbox" className="check" checked={c.visible} style={{ accentColor: c.color }} onChange={async (e) => { try { await api(`calendars/${c.id}/shared-visibility`, { method: "PATCH", body: { visible: e.target.checked } }); await loadCalendars(); } catch (err) { toast({ text: errText(err), kind: "error" }); } }} />
               <span className="grow ellipsis" style={{ flex: 1 }}>{c.owner?.name}: {c.name}</span>
               <button className="icon-btn sm" title="Options" onClick={(e) => { e.preventDefault(); menu.openAt(e.currentTarget, [
-                { label: "Remove from my list", onClick: async () => { if (await askConfirm(`Stop seeing "${c.name}"?`)) { await api(`calendars/${c.id}/shares/me`, { method: "DELETE" }).catch((err) => toast({ text: errText(err) })); await loadCalendars(); load(); } } },
+                { label: "Remove from my list", onClick: async () => { if (await askConfirm(`Stop seeing "${c.name}"?`)) { await api(`calendars/${c.id}/shares/me`, { method: "DELETE" }).catch((err) => toast({ text: errText(err), kind: "error" })); await loadCalendars(); load(); } } },
               ]); }}><MoreVertical size={17} strokeWidth={1.6} /></button>
             </label>
           ))}
@@ -236,7 +236,7 @@ export function CalendarApp({ openEventId, openAt, onOpenedEvent }: { openEventI
                   <div key={d.toISOString()}>
                     <div className="group-head" style={{ position: "static" }}>{fmtWall(d, "weekday")}, {fmtWall(d, "dateLong")}</div>
                     {list.map((e) => (
-                      <div key={e.id + e.occurrence} className="item-row" onClick={() => setEdit(e)}>
+                      <div key={e.id + e.occurrence} className="item-row" {...pressable(() => setEdit(e))}>
                         <span className="dot" style={{ width: 10, height: 10, borderRadius: 5, background: e.color }} />
                         <span style={{ width: 160 }} className="muted">{e.allDay ? "All day" : `${fmtDate(e.startsAt, "time")} – ${fmtDate(e.endsAt, "time")}`}</span>
                         <span className="grow ellipsis">{e.title}{e.location && <span className="muted"> · {e.location}</span>}</span>
@@ -369,7 +369,7 @@ function EventEditor({ calendars, initial, onClose, onSaved }: { calendars: Cale
       await api(`calendar/events/${initial.id}${onlyThis ? `?occurrence=${encodeURIComponent(initial.occurrence!)}` : ""}`, { method: "DELETE" });
       onSaved();
       toast({ text: "Event deleted" });
-    } catch (e) { setError(errText(e)); toast({ text: `Couldn't delete the event: ${errText(e)}` }); }
+    } catch (e) { setError(errText(e)); toast({ text: `Couldn't delete the event: ${errText(e)}`, kind: "error" }); }
     finally { setBusy(false); }
   }
   const setDate = (key: "start" | "end", v: string) => { const d = fromInput(f.allDay ? `${v}T00:00` : v); if (d) setF((x) => ({ ...x, [key]: d, ...(key === "start" && d >= x.end ? { end: new Date(d.getTime() + 3600_000) } : {}) })); };
@@ -489,7 +489,7 @@ function ShareCalendar({ calendar, onClose }: { calendar: Calendar; onClose: () 
   const [email, setEmail] = useState("");
   const [permission, setPermission] = useState<"free_busy" | "view" | "edit">("view");
   const [busy, setBusy] = useState(false);
-  const load = useCallback(() => api<typeof list>(`calendars/${calendar.id}/shares`).then(setList, (e: Error) => toast({ text: e.message })), [calendar.id, toast]);
+  const load = useCallback(() => api<typeof list>(`calendars/${calendar.id}/shares`).then(setList, (e: Error) => toast({ text: e.message, kind: "error" })), [calendar.id, toast]);
   useEffect(() => { void load(); }, [load]);
   const LABEL = { free_busy: "Busy times only", view: "See all details", edit: "Make changes" } as const;
   return (
@@ -514,10 +514,10 @@ function ShareCalendar({ calendar, onClose }: { calendar: Calendar; onClose: () 
           <div key={s.userId} className="row" style={{ justifyContent: "space-between" }}>
             <span>{s.displayName} <span className="muted">{s.email}</span></span>
             <span className="row">
-              <select className="input" style={{ width: "auto" }} value={s.permission} onChange={async (e) => { try { await api(`calendars/${calendar.id}/shares`, { body: { email: s.email, permission: e.target.value } }); await load(); } catch (err) { toast({ text: errText(err) }); } }}>
+              <select className="input" style={{ width: "auto" }} value={s.permission} onChange={async (e) => { try { await api(`calendars/${calendar.id}/shares`, { body: { email: s.email, permission: e.target.value } }); await load(); } catch (err) { toast({ text: errText(err), kind: "error" }); } }}>
                 {(Object.keys(LABEL) as (keyof typeof LABEL)[]).map((k) => <option key={k} value={k}>{LABEL[k]}</option>)}
               </select>
-              <button className="btn btn-ghost" onClick={async () => { if (!await askConfirm(`Stop sharing "${calendar.name}" with ${s.displayName}?`, { ok: "Stop sharing" })) return; try { await api(`calendars/${calendar.id}/shares/${s.userId}`, { method: "DELETE" }); await load(); } catch (err) { toast({ text: errText(err) }); } }}>Remove</button>
+              <button className="btn btn-ghost" onClick={async () => { if (!await askConfirm(`Stop sharing "${calendar.name}" with ${s.displayName}?`, { ok: "Stop sharing" })) return; try { await api(`calendars/${calendar.id}/shares/${s.userId}`, { method: "DELETE" }); await load(); } catch (err) { toast({ text: errText(err), kind: "error" }); } }}>Remove</button>
             </span>
           </div>
         ))}
@@ -567,11 +567,11 @@ function FeedLink({ calendar, onClose }: { calendar: Calendar; onClose: () => vo
   const [on, setOn] = useState(Boolean(calendar.feed));
   const make = async () => {
     if (on && !await askConfirm("Make a new link? The current link stops working, and apps subscribed to it need the new one.")) return;
-    try { const r = await api<{ url: string }>(`calendars/${calendar.id}/feed`, { body: { detail } }); setUrl(r.url); setOn(true); } catch (e) { toast({ text: (e as Error).message }); }
+    try { const r = await api<{ url: string }>(`calendars/${calendar.id}/feed`, { body: { detail } }); setUrl(r.url); setOn(true); } catch (e) { toast({ text: (e as Error).message, kind: "error" }); }
   };
   const off = async () => {
     if (!await askConfirm("Turn the link off? Apps subscribed to it stop getting updates.")) return;
-    try { await api(`calendars/${calendar.id}/feed`, { method: "DELETE" }); setOn(false); setUrl(null); toast({ text: "Subscription link turned off" }); } catch (e) { toast({ text: errText(e) }); }
+    try { await api(`calendars/${calendar.id}/feed`, { method: "DELETE" }); setOn(false); setUrl(null); toast({ text: "Subscription link turned off" }); } catch (e) { toast({ text: errText(e), kind: "error" }); }
   };
   return (
     <Modal title={`Subscription link: ${calendar.name}`} onClose={onClose}>

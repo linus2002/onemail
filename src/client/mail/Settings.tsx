@@ -72,7 +72,7 @@ interface Props {
 /** Runs an action and shows a toast if it fails (so a click never fails silently). */
 function useAttempt() {
   const toast = useToast();
-  return async (fn: () => Promise<unknown>, failPrefix = "") => { try { await fn(); } catch (e) { toast({ text: `${failPrefix}${errText(e)}` }); } };
+  return async (fn: () => Promise<unknown>, failPrefix = "") => { try { await fn(); } catch (e) { toast({ text: `${failPrefix}${errText(e)}`, kind: "error" }); } };
 }
 
 /**
@@ -106,7 +106,7 @@ export function Settings(p: Props) {
     try {
       p.onPrefs(await api<Preferences>("me/preferences", { method: "PATCH", body: patch }));
     } catch (e) {
-      toast({ text: (e as Error).message });
+      toast({ text: (e as Error).message, kind: "error" });
     }
   };
   const pr = p.prefs;
@@ -200,7 +200,7 @@ function Signatures({ address, mailboxId }: { address: string; mailboxId: string
   const [addresses, setAddresses] = useState<string[]>([address]);
   const toast = useToast();
   const [saving, setSaving] = useState(false);
-  const load = () => api<Sig[]>("signatures").then(setList, (e) => toast({ text: `Couldn't load signatures: ${errText(e)}` }));
+  const load = () => api<Sig[]>("signatures").then(setList, (e) => toast({ text: `Couldn't load signatures: ${errText(e)}`, kind: "error" }));
   useEffect(() => { void load(); }, []); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {
     void api<{ mailboxes: { id: string; address: string; aliases?: string[]; domainAliasAddresses?: string[]; sendAs?: string[] }[] }>("me").then((r) => {
@@ -217,7 +217,7 @@ function Signatures({ address, mailboxId }: { address: string; mailboxId: string
       await api(edit.id ? `signatures/${edit.id}` : "signatures", { method: edit.id ? "PUT" : "POST", body });
       setEdit(null);
       await load();
-    } catch (e) { toast({ text: (e as Error).message }); }
+    } catch (e) { toast({ text: (e as Error).message, kind: "error" }); }
     finally { setSaving(false); }
   }
   return (
@@ -234,7 +234,7 @@ function Signatures({ address, mailboxId }: { address: string; mailboxId: string
             </td>
             <td style={{ whiteSpace: "nowrap" }}>
               <button className="btn" onClick={() => setEdit(s)}>Edit</button>{" "}
-              <button className="btn btn-danger" onClick={async () => { if (!await askConfirm(`Delete the signature "${s.name}"?`)) return; try { await api(`signatures/${s.id}`, { method: "DELETE" }); await load(); toast({ text: "Signature deleted" }); } catch (e) { toast({ text: `Couldn't delete the signature: ${errText(e)}` }); } }}>Delete</button>
+              <button className="btn btn-danger" onClick={async () => { if (!await askConfirm(`Delete the signature "${s.name}"?`)) return; try { await api(`signatures/${s.id}`, { method: "DELETE" }); await load(); toast({ text: "Signature deleted" }); } catch (e) { toast({ text: `Couldn't delete the signature: ${errText(e)}`, kind: "error" }); } }}>Delete</button>
             </td>
           </tr>
         ))}
@@ -300,7 +300,7 @@ function Filters({ mailboxId, folders, tags }: { mailboxId: string; folders: Fol
   const toast = useToast();
   const attempt = useAttempt();
   const [saving, setSaving] = useState(false);
-  const load = () => api<FilterRow[]>(`mailboxes/${mailboxId}/filters`).then(setRows, (e) => toast({ text: `Couldn't load filters: ${errText(e)}` }));
+  const load = () => api<FilterRow[]>(`mailboxes/${mailboxId}/filters`).then(setRows, (e) => toast({ text: `Couldn't load filters: ${errText(e)}`, kind: "error" }));
   async function runNow() {
     if (!runFor) return;
     setRunFor({ ...runFor, busy: true });
@@ -463,7 +463,7 @@ function Vacation({ mailboxId }: { mailboxId: string }) {
   const save = async () => {
     if (saving) return;
     setSaving(true);
-    try { await api(`mailboxes/${mailboxId}/vacation`, { method: "PUT", body: v }); toast({ text: "Vacation reply saved" }); } catch (e) { toast({ text: (e as Error).message }); }
+    try { await api(`mailboxes/${mailboxId}/vacation`, { method: "PUT", body: v }); toast({ text: "Vacation reply saved" }); } catch (e) { toast({ text: (e as Error).message, kind: "error" }); }
     finally { setSaving(false); }
   };
   return (
@@ -509,7 +509,7 @@ function AntiSpam({ mailboxId }: { mailboxId: string }) {
   const toast = useToast();
   const attempt = useAttempt();
   const [adding, setAdding] = useState(false);
-  const load = () => api<typeof rows>(`mailboxes/${mailboxId}/sender-lists`).then(setRows, (e) => toast({ text: `Couldn't load the lists: ${errText(e)}` }));
+  const load = () => api<typeof rows>(`mailboxes/${mailboxId}/sender-lists`).then(setRows, (e) => toast({ text: `Couldn't load the lists: ${errText(e)}`, kind: "error" }));
   useEffect(() => { void load(); }, [mailboxId]); // eslint-disable-line react-hooks/exhaustive-deps
   const labels: Record<string, string> = { allow: "Allowlist (never spam)", block: "Blocklist (to Spam)", trusted: "Trusted (skip all checks)", reject: "Rejected (bounce)" };
   return (
@@ -519,7 +519,7 @@ function AntiSpam({ mailboxId }: { mailboxId: string }) {
         e.preventDefault();
         if (adding) return;
         setAdding(true);
-        try { await api(`mailboxes/${mailboxId}/sender-lists`, { body: { listType: type, value } }); setValue(""); await load(); } catch (err) { toast({ text: (err as Error).message }); }
+        try { await api(`mailboxes/${mailboxId}/sender-lists`, { body: { listType: type, value } }); setValue(""); await load(); } catch (err) { toast({ text: (err as Error).message, kind: "error" }); }
         finally { setAdding(false); }
       }}>
         <select className="input" style={{ width: 230 }} aria-label="List" value={type} onChange={(e) => setType(e.target.value)}>{Object.entries(labels).map(([k, l]) => <option key={k} value={k}>{l}</option>)}</select>
@@ -548,7 +548,7 @@ function RecoveryEmail() {
   const [editing, setEditing] = useState(false);
   const [f, setF] = useState({ email: "", password: "" });
   const [busy, setBusy] = useState(false);
-  const load = () => { void api<{ email: string | null; verified: boolean }>("me/recovery-email").then(setS, (e) => toast({ text: `Couldn't load the recovery email: ${errText(e)}` })); };
+  const load = () => { void api<{ email: string | null; verified: boolean }>("me/recovery-email").then(setS, (e) => toast({ text: `Couldn't load the recovery email: ${errText(e)}`, kind: "error" })); };
   useEffect(load, []);
   const run = async (fn: () => Promise<unknown>, ok: string) => {
     setBusy(true);
@@ -600,9 +600,9 @@ function Security() {
   const [sessions, setSessions] = useState<{ current: string; sessions: { id: string; ip: string | null; userAgent: string | null; createdAt: string; lastSeenAt: string }[] } | null>(null);
   const [history, setHistory] = useState<{ id: string; success: boolean; reason: string | null; ip: string | null; createdAt: string }[]>([]);
   const [pw, setPw] = useState({ current: "", next: "" });
-  const load = () => { void api<typeof sessions>("me/sessions").then(setSessions, (e) => toast({ text: `Couldn't load sessions: ${errText(e)}` })); void api<typeof history>("me/login-history").then(setHistory, () => undefined); };
+  const load = () => { void api<typeof sessions>("me/sessions").then(setSessions, (e) => toast({ text: `Couldn't load sessions: ${errText(e)}`, kind: "error" })); void api<typeof history>("me/login-history").then(setHistory, () => undefined); };
   useEffect(load, []);
-  const run = async (fn: () => Promise<unknown>, ok: string) => { try { await fn(); toast({ text: ok }); load(); } catch (e) { toast({ text: (e as Error).message }); } };
+  const run = async (fn: () => Promise<unknown>, ok: string) => { try { await fn(); toast({ text: ok }); load(); } catch (e) { toast({ text: (e as Error).message, kind: "error" }); } };
   return (
     <>
       <h2>{t("Security & sessions")}</h2>
@@ -626,7 +626,7 @@ function Security() {
         {sessions?.sessions.map((s) => (
           <tr key={s.id}>
             <td title={s.userAgent ?? undefined}>{deviceName(s.userAgent)}<div className="muted">{s.ip ?? "unknown IP"} · signed in {fmtDate(s.createdAt)} · last active {fmtDate(s.lastSeenAt)}</div></td>
-            <td>{s.id === sessions.current ? <span className="muted">This device</span> : <button className="btn" onClick={() => void run(() => api(`me/sessions/${s.id}`, { method: "DELETE" }), "Session signed out")}>Sign out</button>}</td>
+            <td>{s.id === sessions.current ? <span className="muted">This device</span> : <button className="btn" onClick={() => void askConfirm("Sign out this device? It will need to sign in again.", { title: "Sign out device", ok: "Sign out" }).then((yes) => { if (yes) void run(() => api(`me/sessions/${s.id}`, { method: "DELETE" }), "Session signed out"); })}>Sign out</button>}</td>
           </tr>
         ))}
       </tbody></table>
@@ -689,7 +689,7 @@ function AutoArchive({ mailboxId, folders }: { mailboxId: string; folders: Folde
   const usable = folders.filter((f) => !["drafts", "outbox", "trash", "spam", "snoozed"].includes(f.kind) && !templateFolderIds(folders).has(f.id));
   const [draft, setDraft] = useState({ folderId: "", olderThanDays: 90, skipUnread: true, skipFlagged: true });
   const attempt = useAttempt();
-  const load = () => api<ArchiveRule[]>(`mailboxes/${mailboxId}/auto-archive`).then(setRules, (e) => toast({ text: `Couldn't load auto-archive rules: ${errText(e)}` }));
+  const load = () => api<ArchiveRule[]>(`mailboxes/${mailboxId}/auto-archive`).then(setRules, (e) => toast({ text: `Couldn't load auto-archive rules: ${errText(e)}`, kind: "error" }));
   useEffect(() => { void load(); }, [mailboxId]); // eslint-disable-line react-hooks/exhaustive-deps
   const save = async (body: typeof draft) => {
     try {

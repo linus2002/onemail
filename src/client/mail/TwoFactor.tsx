@@ -96,7 +96,7 @@ export function TwoFactorSettings() {
   const [confirmAction, setConfirmAction] = useState<null | { title: string; text: string; confirm: string; danger?: boolean; run: (pw: string | undefined) => Promise<unknown>; ok: string }>(null);
   const [busy, setBusy] = useState(false);
   const webauthn = typeof window !== "undefined" && browserSupportsWebAuthn();
-  const load = useCallback(() => { void api<MfaStatus>("me/security").then(setSt, (e) => toast({ text: errText(e) })); }, [toast]);
+  const load = useCallback(() => { void api<MfaStatus>("me/security").then(setSt, (e) => toast({ text: errText(e), kind: "error" })); }, [toast]);
   useEffect(load, [load]);
   if (!st) return <LoadingMail compact />;
 
@@ -105,7 +105,7 @@ export function TwoFactorSettings() {
   const guarded = async (a: NonNullable<typeof confirmAction>) => {
     if (st.passwordRequired) { setConfirmAction(a); return; }
     if (!await askConfirm(`${a.title}? ${a.text}`)) return;
-    void a.run(undefined).then(() => { toast({ text: a.ok }); load(); }, (e) => toast({ text: errText(e) }));
+    void a.run(undefined).then(() => { toast({ text: a.ok }); load(); }, (e) => toast({ text: errText(e), kind: "error" }));
   };
   const lastOne = (st.totp ? 1 : 0) + st.passkeys.length === 1;
   const lastWarning = lastOne ? (st.required ? " Your organization requires two-factor, so add another method first." : " This is your last method: two-factor turns off and your recovery codes stop working.") : "";
@@ -116,7 +116,7 @@ export function TwoFactorSettings() {
     const password = await askPassword("Your password", { title: "Confirm it's you", ok: "Continue" });
     if (password === null) return;
     setBusy(true);
-    try { withCodes(await addPasskey(name.trim(), password)); toast({ text: "Passkey added" }); load(); } catch (e) { toast({ text: errText(e) }); } finally { setBusy(false); }
+    try { withCodes(await addPasskey(name.trim(), password)); toast({ text: "Passkey added" }); load(); } catch (e) { toast({ text: errText(e), kind: "error" }); } finally { setBusy(false); }
   };
 
   return (
@@ -142,7 +142,7 @@ export function TwoFactorSettings() {
               <tr key={p.id}>
                 <td>{p.name}<div className="muted" style={{ fontSize: 11.5 }}>{p.deviceType === "multiDevice" ? "Synced passkey" : "Security key or single-device passkey"} · added {fmtDate(p.createdAt)}{p.lastUsedAt ? ` · last used ${fmtDate(p.lastUsedAt)}` : " · not used yet"}</div></td>
                 <td style={{ whiteSpace: "nowrap", textAlign: "right" }}>
-                  <button className="icon-btn sm" title="Rename" onClick={async () => { const name = await askPrompt("Name", p.name); if (name?.trim()) void api(`me/passkeys/${p.id}`, { method: "PATCH", body: { name } }).then(load, (e) => toast({ text: errText(e) })); }}><Pencil size={15} /></button>
+                  <button className="icon-btn sm" title="Rename" onClick={async () => { const name = await askPrompt("Name", p.name); if (name?.trim()) void api(`me/passkeys/${p.id}`, { method: "PATCH", body: { name } }).then(load, (e) => toast({ text: errText(e), kind: "error" })); }}><Pencil size={15} /></button>
                   <button className="icon-btn sm" title="Remove" onClick={() => guarded({ title: `Remove “${p.name}”`, text: `You won't be able to sign in with it any more.${lastWarning}`, confirm: "Remove", danger: true, ok: "Passkey removed",
                     run: (password) => api(`me/passkeys/${p.id}`, { method: "DELETE", body: { password } }) })}><Trash2 size={15} /></button>
                 </td>
@@ -158,7 +158,7 @@ export function TwoFactorSettings() {
           <strong className="row" style={{ gap: 6 }}><Smartphone {...I} />Authenticator app</strong>
           {st.totp ? <button className="btn btn-danger" onClick={() => guarded({ title: "Remove the authenticator app", text: `Codes from the app will no longer be accepted.${lastWarning}`, confirm: "Remove", danger: true, ok: "Authenticator app removed",
               run: (password) => api("me/mfa/disable", { body: { password } }) })}>Remove</button>
-            : !totpSetup && <button className="btn" onClick={() => void api<{ secret: string; uri: string }>("me/mfa/setup", { method: "POST" }).then(setTotpSetup, (e) => toast({ text: errText(e) }))}>Set up</button>}
+            : !totpSetup && <button className="btn" onClick={() => void api<{ secret: string; uri: string }>("me/mfa/setup", { method: "POST" }).then(setTotpSetup, (e) => toast({ text: errText(e), kind: "error" }))}>Set up</button>}
         </div>
         <div className="muted" style={{ fontSize: 12 }}>{st.totp ? "On. Enter the 6-digit code from the app when you sign in." : "A 6-digit code from Google Authenticator, Microsoft Authenticator, 1Password or similar."}</div>
         {totpSetup && (
@@ -166,7 +166,7 @@ export function TwoFactorSettings() {
             e.preventDefault();
             if (busy) return;
             setBusy(true);
-            try { withCodes(await api<{ recoveryCodes?: string[] }>("me/mfa/confirm", { body: { code } })); setTotpSetup(null); setCode(""); toast({ text: "Authenticator app set up" }); load(); } catch (err) { toast({ text: errText(err) }); }
+            try { withCodes(await api<{ recoveryCodes?: string[] }>("me/mfa/confirm", { body: { code } })); setTotpSetup(null); setCode(""); toast({ text: "Authenticator app set up" }); load(); } catch (err) { toast({ text: errText(err), kind: "error" }); }
             finally { setBusy(false); }
           }}>
             <div>Add this key to your authenticator app (or open the link on your phone), then enter the 6-digit code it shows:</div>

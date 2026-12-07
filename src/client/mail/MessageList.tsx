@@ -1,5 +1,5 @@
 "use client";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Archive, Clock, Flag, Mail, MailOpen, Paperclip, Trash2 } from "lucide-react";
 import { EmptyState, LoadingList } from "./ui";
 import { displayFrom, formatSize, type ListItem, type Preferences, type Tag } from "./types";
@@ -21,6 +21,10 @@ export interface ListProps {
   tags: Tag[];
   prefs: Preferences;
   emptyText: string;
+  /** Which picture the empty list shows (search results or a folder). */
+  emptyKind?: "search" | "inbox";
+  /** Changes when another folder or search is shown: the list scrolls back to the top. */
+  resetKey?: string;
   onSelect: (ids: Set<string>, anchorId: string) => void;
   onOpen: (item: ListItem) => void;
   onContextMenu: (e: React.MouseEvent, item: ListItem) => void;
@@ -55,6 +59,9 @@ type Entry = { kind: "group"; label: string; top: number; h: number } | { kind: 
 /** Windowed list: only rows near the viewport render, so large folders stay fast. */
 export function MessageList(p: ListProps) {
   const ref = useRef<HTMLDivElement>(null);
+  // The list element comes and goes (skeleton, empty state): a callback ref attaches the size observer whenever it appears.
+  const [listEl, setListEl] = useState<HTMLDivElement | null>(null);
+  const setRef = useCallback((el: HTMLDivElement | null) => { ref.current = el; setListEl(el); }, []);
   const [scroll, setScroll] = useState({ top: 0, height: 800 });
   const anchor = useRef<string | null>(null);
   /** Keyboard cursor (the list is one tab stop; arrow keys move this, Enter opens, Space selects). */
@@ -81,12 +88,16 @@ export function MessageList(p: ListProps) {
   }, [p.items, rowH, grouped]);
 
   useEffect(() => {
-    const el = ref.current;
+    const el = listEl;
     if (!el) return;
     const ro = new ResizeObserver(() => setScroll({ top: el.scrollTop, height: el.clientHeight }));
     ro.observe(el);
     return () => ro.disconnect();
-  }, []);
+  }, [listEl]);
+  useEffect(() => {
+    const el = ref.current;
+    if (el) { el.scrollTop = 0; setScroll((s) => ({ ...s, top: 0 })); }
+  }, [p.resetKey]);
 
   const reveal = (id: string | null) => {
     // Keep the opened (or keyboard-focused) row visible.
@@ -170,10 +181,10 @@ export function MessageList(p: ListProps) {
   }
 
   if (p.loading && p.items.length === 0) return <div className="list"><LoadingList rowHeight={rowH} rows={Math.min(10, Math.max(4, Math.round(scroll.height / rowH)))} /></div>;
-  if (!p.loading && p.items.length === 0) return <div className="list"><EmptyState kind={p.emptyText.includes("search") ? "search" : "inbox"} text={p.emptyText} /></div>;
+  if (!p.loading && p.items.length === 0) return <div className="list"><EmptyState kind={p.emptyKind ?? "inbox"} text={p.emptyText} /></div>;
 
   return (
-    <div className={`list density-${p.prefs.appearance.density}`} ref={ref} onScroll={onScroll} role="listbox" aria-multiselectable="true" aria-label="Messages"
+    <div className={`list density-${p.prefs.appearance.density}`} ref={setRef} onScroll={onScroll} role="listbox" aria-multiselectable="true" aria-label="Messages"
       tabIndex={0} aria-activedescendant={cursorId ? `mrow-${cursorId}` : undefined} onKeyDown={onKeyDown}>
       <div style={{ height: total, position: "relative" }}>
         {visible.map((e) => {
@@ -203,11 +214,13 @@ export function MessageList(p: ListProps) {
                 {item.hasAttachments && <Paperclip size={15} strokeWidth={1.6} className="muted" aria-label="Has attachments" />}
                 {item.snoozedUntil && <span title={`Snoozed until ${fmtDate(item.snoozedUntil)}`}><Clock size={15} strokeWidth={1.6} className="muted" /></span>}
               </div>
-              {!p.readOnly && <div className="c-hover" onClick={(ev) => ev.stopPropagation()}>
+              {/* Mouse shortcuts: the same actions are on the keyboard (shortcuts, context menu), so screen readers skip them inside the option. */}
+              {!p.readOnly && <div className="c-hover" aria-hidden="true" onClick={(ev) => ev.stopPropagation()}>
                 {!p.inTrash && <button className="icon-btn sm" tabIndex={-1} title="Archive" onClick={() => p.onQuickAction(item, "archive")}><Archive size={16} strokeWidth={1.6} /></button>}
                 <button className="icon-btn sm" tabIndex={-1} title={p.inTrash ? "Delete permanently" : "Delete"} onClick={() => p.onQuickAction(item, p.inTrash ? "delete_forever" : "trash")}><Trash2 size={16} strokeWidth={1.6} /></button>
               </div>}
-              <button tabIndex={-1} disabled={p.readOnly} className={`flagbtn c-flag flag-${item.flag}`} title={item.flag === "none" ? "Flag" : `Flag: ${item.flag}`} onClick={(ev) => { ev.stopPropagation(); p.onToggleFlag(item, ev); }}>
+              {item.flag !== "none" && <span className="sr-only">Flagged ({item.flag}). </span>}
+              <button tabIndex={-1} aria-hidden="true" disabled={p.readOnly} className={`flagbtn c-flag flag-${item.flag}`} title={item.flag === "none" ? "Flag" : `Flag: ${item.flag}`} onClick={(ev) => { ev.stopPropagation(); p.onToggleFlag(item, ev); }}>
                 <Flag size={16} strokeWidth={1.6} fill={item.flag === "none" ? "none" : "currentColor"} />
               </button>
               <div className="c-subj">

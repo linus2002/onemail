@@ -53,7 +53,7 @@ export function SingleSignOnSection() {
   const c = d.config;
   const ro = !d.canEdit;
   const set = <K extends keyof Form>(k: K, v: Form[K]) => setF({ ...f, [k]: v });
-  const act = async (key: string, fn: () => Promise<unknown>, ok?: string) => { setBusy(key); try { await fn(); if (ok) toast({ text: ok }); } catch (e) { toast({ text: errText(e) }); } finally { setBusy(null); } };
+  const act = async (key: string, fn: () => Promise<unknown>, ok?: string) => { setBusy(key); try { await fn(); if (ok) toast({ text: ok }); } catch (e) { toast({ text: errText(e), kind: "error" }); } finally { setBusy(null); } };
   const save = (patch: Partial<Form> = {}) => act("save", async () => {
     const body = { ...f, ...patch, emailAttribute: (patch.emailAttribute ?? f.emailAttribute) || null, nameAttribute: (patch.nameAttribute ?? f.nameAttribute) || null, idpSloUrl: (patch.idpSloUrl ?? f.idpSloUrl) || null };
     await api("admin/sso", { method: "PUT", body });

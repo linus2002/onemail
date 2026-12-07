@@ -41,13 +41,13 @@ export function ApiSettings() {
     try {
       const [t, h, me] = await Promise.all([api<Token[]>("me/api-tokens"), api<Hook[]>("webhooks"), api<{ mailboxes: Mailbox[] }>("me")]);
       setTokens(t); setHooks(h); setMailboxes(me.mailboxes);
-    } catch (e) { toast({ text: errText(e) }); }
+    } catch (e) { toast({ text: errText(e), kind: "error" }); }
   }, [toast]);
   useEffect(() => { void load(); }, [load]);
   const run = async <T,>(fn: () => Promise<T>, ok?: (r: T) => string | void) => {
     if (busy) return;
     setBusy(true);
-    try { const r = await fn(); const text = ok?.(r); if (text) toast({ text }); await load(); } catch (e) { toast({ text: errText(e) }); } finally { setBusy(false); }
+    try { const r = await fn(); const text = ok?.(r); if (text) toast({ text }); await load(); } catch (e) { toast({ text: errText(e), kind: "error" }); } finally { setBusy(false); }
   };
   if (!tokens) return <LoadingMail compact />;
   const mailboxName = (id: string) => mailboxes.find((m) => m.id === id)?.address ?? "a mailbox you no longer have";
@@ -100,7 +100,7 @@ export function ApiSettings() {
               {h.disabledAt ? <span className="att-status declined">Turned off</span> : <span className="att-status accepted">On</span>}</div>
             <div className="row" style={{ flexWrap: "wrap" }}>
               <button className="btn" disabled={busy} onClick={() => void run(() => api<{ ok: boolean; status: number | null; error?: string }>(`webhooks/${h.id}/test`, { method: "POST" }), (r) => (r.ok ? `Test delivered (${r.status})` : `Test failed: ${r.error ?? `the endpoint answered ${r.status}`}`))}><Send size={15} />Send test</button>
-              <button className="btn" disabled={busy} onClick={() => void api<Delivery[]>(`webhooks/${h.id}/deliveries`).then((rows) => setLog({ hook: h, rows }), (e) => toast({ text: errText(e) }))}>Deliveries</button>
+              <button className="btn" disabled={busy} onClick={() => void api<Delivery[]>(`webhooks/${h.id}/deliveries`).then((rows) => setLog({ hook: h, rows }), (e) => toast({ text: errText(e), kind: "error" }))}>Deliveries</button>
               <button className="btn" disabled={busy} onClick={() => void run(() => api(`webhooks/${h.id}`, { method: "PATCH", body: { enabled: Boolean(h.disabledAt) } }), () => (h.disabledAt ? "Webhook turned on" : "Webhook turned off"))}>{h.disabledAt ? "Turn on" : "Turn off"}</button>
               <button className="btn" disabled={busy} onClick={async () => { if (await askConfirm("Create a new secret? Update your endpoint, because the old secret stops working now.")) void run(() => api<{ secret: string }>(`webhooks/${h.id}/secret`, { method: "POST" }), (r) => { setSecret({ title: "New webhook secret", value: r.secret, note: "Use it to check the X-Relaymail-Signature header." }); }); }}>New secret</button>
               <button className="icon-btn sm" title="Delete" aria-label={`Delete webhook ${h.url}`} onClick={async () => { if (await askConfirm("Delete this webhook?")) void run(() => api(`webhooks/${h.id}`, { method: "DELETE" }), () => "Webhook deleted"); }}><Trash2 size={15} /></button>

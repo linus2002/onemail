@@ -140,6 +140,18 @@ function Workspace() {
   const [query, setQuery] = useState("");
   const [activeQuery, setActiveQuery] = useState("");
   const [items, setItems] = useState<ListItem[]>([]);
+  const itemsRef = useRef(items);
+  itemsRef.current = items;
+  // Selected messages that are no longer listed (moved, deleted, gone in a refresh) are unselected, so bulk
+  // actions never touch messages the person can't see.
+  useEffect(() => {
+    setSelected((s) => {
+      if (!s.size) return s;
+      const shown = new Set(items.map((i) => i.id));
+      const kept = [...s].filter((id) => shown.has(id));
+      return kept.length === s.size ? s : new Set(kept);
+    });
+  }, [items]);
   const [cursor, setCursor] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [searchErrors, setSearchErrors] = useState<string[]>([]);
@@ -324,12 +336,16 @@ function Workspace() {
     void api<ListPage>(`mailboxes/${mailboxId}/messages?${p}`).then((r) => { if (!listCache.current.has(key)) listCache.current.set(key, r); }, () => undefined);
   }, [mailboxId, listParams]);
 
-  const loadList = useCallback(async (append: boolean) => {
+  /**
+   * append: the next page. live: a refresh after an action or a live update, which keeps what is shown
+   * (no cached copy flashing back, pages already scrolled to stay) and updates the first page in place.
+   */
+  const loadList = useCallback(async (append: boolean, live = false) => {
     if (!mailboxId || !view || !prefs) return;
     const version = append ? listVersion.current : ++listVersion.current;
     const base = listParams(view, activeQuery)!;
     const key = cacheKey(mailboxId, base);
-    if (!append) {
+    if (!append && !live) {
       // Show the last copy of this list right away (or nothing, so the skeleton shows, never another folder's mail).
       const hit = listCache.current.get(key);
       setItems(hit?.items ?? []);
@@ -345,7 +361,19 @@ function Workspace() {
         listCache.current.set(key, r);
         if (listCache.current.size > 40) listCache.current.delete(listCache.current.keys().next().value!); // keep it small
       }
-      setItems((cur) => (append ? [...cur, ...r.items.filter((i) => !cur.some((c) => c.id === i.id))] : r.items));
+      const cur = itemsRef.current;
+      if (append) setItems([...cur, ...r.items.filter((i) => !cur.some((c) => c.id === i.id))]);
+      else if (!live || cur.length <= r.items.length) setItems(r.items);
+      else {
+        // Live refresh of a list scrolled past the first page: the fresh first page, then what was loaded
+        // after its last message (anything that moved into the first page isn't repeated).
+        const fresh = new Set(r.items.map((i) => i.id));
+        let after = -1;
+        for (let k = r.items.length - 1; k >= 0 && after < 0; k--) after = cur.findIndex((c) => c.id === r.items[k]!.id);
+        const tail = cur.slice(after < 0 ? r.items.length : after + 1).filter((c) => !fresh.has(c.id));
+        setItems([...r.items, ...tail]);
+        if (tail.length) { setSearchErrors(r.errors ?? []); return; } // the cursor still points past the tail
+      }
       setCursor(r.nextCursor);
       setSearchErrors(r.errors ?? []);
       if (!append) setSearchHighlight(r.highlight);
@@ -386,7 +414,7 @@ function Workspace() {
 
   const refresh = useCallback(() => {
     loadFolders().catch(() => undefined); // quiet: runs on every live update
-    void loadList(false);
+    void loadList(false, true);
     setReloadKey((k) => k + 1);
   }, [loadFolders, loadList]);
   const refreshRef = useRef(refresh);
@@ -878,12 +906,19 @@ function Workspace() {
 
   const messageTab = tabs.find((t) => t.id === activeTab && t.kind === "message") as Extract<Tab, { kind: "message" }> | undefined;
   const readerFor = (messageId: string, conversationId: string | null, onClose: () => void, highlight: ReturnType<typeof matchers> = null) => (
-    <Reader
+    // Keyed by message: a new message starts empty, so the toolbar can never act on the previous one while this one loads.
+    <Reader key={messageId}
       mailboxId={mailbox.id} shared={mailbox.kind === "shared"} userId={userId ?? null} messageId={messageId} conversationId={conversationId} conversationMode={prefs.conversation.enabled}
       folders={folders} tags={tags} prefs={prefs} reloadKey={reloadKey} onAction={(ids, a, l) => void act(ids, a, l)}
       highlight={highlight} onReply={(id, mode) => void reply(id, mode)} onForwardAsAttachment={(ids) => void forwardAsAttachment(ids)} onEditDraft={openDraft} openMenu={menu.openAt} onClose={onClose} snoozeItems={snoozeItems} readOnly={!canOrganize}
     />
   );
+  // A draft closes like its Close button: saved first, and kept open if that fails.
+  const closeTabOf = (t: Tab) => {
+    if (t.kind === "compose") { setActiveTab(t.id); setCloseSignals((c) => ({ ...c, [t.id]: (c[t.id] ?? 0) + 1 })); return; }
+    if (t.kind === "search") { closeSearch(); return; }
+    closeTab(t.id);
+  };
   const openSettings = () => { if (!tabs.some((t) => t.kind === "settings")) setTabs((t) => [...t, { id: "settings", kind: "settings" }]); setActiveTab("settings"); };
   const initials = me.user.displayName.split(/\s+/).map((w) => w[0]).join("").slice(0, 2).toUpperCase() || "?";
   const paneCycle: Preferences["appearance"]["readingPane"][] = ["vertical", "horizontal", "off"];
@@ -929,7 +964,8 @@ function Workspace() {
         <div className={`tabs${app === "mail" && tabs.length > 1 ? "" : " single"}`} role="tablist">
           {app !== "mail" && (() => { const A = APPS.find((a) => a.key === app)!; return <button role="tab" aria-selected className="tab active"><span className="tab-ico"><A.Icon size={16} strokeWidth={1.6} /></span><span>{tr(A.label)}</span></button>; })()}
           {app === "mail" && tabs.map((t) => (
-            <button key={t.id} role="tab" aria-selected={activeTab === t.id} className={`tab${activeTab === t.id ? " active" : ""}`} onClick={() => {
+            <button key={t.id} role="tab" aria-selected={activeTab === t.id} className={`tab${activeTab === t.id ? " active" : ""}`}
+              onKeyDown={(e) => { if (e.key === "Delete" && t.kind !== "mail") { e.preventDefault(); closeTabOf(t); } }} onClick={() => {
               // Mail shows the folder (the Search tab keeps its query); Search brings the results back.
               if (t.kind === "mail" && activeQuery) { setActiveQuery(""); setQuery(""); }
               if (t.kind === "search" && activeQuery !== t.query) { setQuery(t.query); setActiveQuery(t.query); }
@@ -937,13 +973,9 @@ function Workspace() {
             }}>
               <span className="tab-ico">{t.kind === "mail" ? <Inbox size={16} strokeWidth={1.6} /> : t.kind === "settings" ? <SettingsIcon size={16} strokeWidth={1.6} /> : t.kind === "compose" ? <PenLine size={16} strokeWidth={1.6} /> : t.kind === "search" ? <Search size={16} strokeWidth={1.6} /> : <Mail size={16} strokeWidth={1.6} />}</span>
               <span>{t.kind === "mail" ? tr("Mail") : t.kind === "settings" ? tr("Settings") : t.kind === "search" ? tr("Search: {query}", { query: t.query.length > 24 ? `${t.query.slice(0, 24)}…` : t.query }) : t.title}</span>
-              {t.kind !== "mail" && <span className="x" role="button" aria-label={tr("Close tab")} onClick={(e) => {
-                e.stopPropagation();
-                // A draft closes like its Close button: saved first, and kept open if that fails.
-                if (t.kind === "compose") { setActiveTab(t.id); setCloseSignals((c) => ({ ...c, [t.id]: (c[t.id] ?? 0) + 1 })); return; }
-                if (t.kind === "search") { closeSearch(); return; }
-                closeTab(t.id);
-              }}><X size={15} /></span>}
+              {t.kind !== "mail" && <span className="x" role="button" tabIndex={0} aria-label={tr("Close tab")}
+                onClick={(e) => { e.stopPropagation(); closeTabOf(t); }}
+                onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); e.stopPropagation(); closeTabOf(t); } }}><X size={15} /></span>}
             </button>
           ))}
         </div>
@@ -1202,7 +1234,8 @@ function Workspace() {
               <LoadingBar active={loading && items.length > 0} />
               <MessageList grouped={sort.startsWith("date")} items={items} loading={loading} hasMore={Boolean(cursor)} loadMore={() => void loadList(true)} selected={selected} openId={open?.id ?? null} tags={tags} prefs={prefs}
                 highlight={activeQuery ? hl : null}
-                emptyText={activeQuery ? tr("No messages match your search.") : tr("No messages in {name}.", { name: title })}
+                emptyText={activeQuery ? tr("No messages match your search.") : tr("No messages in {name}.", { name: title })} emptyKind={activeQuery ? "search" : "inbox"}
+                resetKey={`${mailbox.id}:${JSON.stringify(view)}:${activeQuery}:${sort}`}
                 onSelect={(s) => setSelected(s)} onOpen={openItem} onContextMenu={listMenu}
                 inTrash={currentFolder?.kind === "trash" && !activeQuery} readOnly={!canOrganize}
                 onQuickAction={(item, op) => { if (op === "delete_forever") void deleteForever([item.id]); else void act([item.id], { op }, tr(op === "trash" ? "Moved to Trash" : "Archived")); }}

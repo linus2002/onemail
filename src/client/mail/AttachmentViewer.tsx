@@ -1,5 +1,6 @@
 "use client";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { useDialogFocus } from "./ui";
 import { ChevronLeft, ChevronRight, Download, ExternalLink, X } from "lucide-react";
 import { previewOf } from "../../lib/attachment-preview";
 import { formatSize, type Attachment } from "./types";
@@ -25,10 +26,12 @@ export function AttachmentViewer({ mailboxId, base, attachments, start, onClose 
   // A result belongs to one file: while the next one loads, show "Loading" rather than the previous text.
   const loaded: Loaded = result?.url === url ? result : { state: "loading" };
 
+  // Focus moves into the viewer and back when it closes; Esc closes it; Tab stays inside.
+  const box = useRef<HTMLDivElement>(null);
+  const trap = useDialogFocus(box, onClose);
   useEffect(() => {
     const k = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-      else if (n > 1 && e.key === "ArrowLeft") setI((x) => (x - 1 + n) % n);
+      if (n > 1 && e.key === "ArrowLeft") setI((x) => (x - 1 + n) % n);
       else if (n > 1 && e.key === "ArrowRight") setI((x) => (x + 1) % n);
     };
     window.addEventListener("keydown", k);
@@ -69,7 +72,7 @@ export function AttachmentViewer({ mailboxId, base, attachments, start, onClose 
   );
 
   return (
-    <div className="att-viewer" role="dialog" aria-modal="true" aria-label={`Preview of ${a.filename}`}>
+    <div ref={box} className="att-viewer" role="dialog" aria-modal="true" aria-label={`Preview of ${a.filename}`} tabIndex={-1} onKeyDown={trap}>
       <div className="att-viewer-bar">
         <div className="att-viewer-title"><strong title={a.filename}>{a.filename}</strong><span>{formatSize(a.sizeBytes)}{n > 1 ? ` · ${i + 1} of ${n}` : ""}</span></div>
         {n > 1 && <button className="icon-btn" title="Previous (←)" onClick={() => go(-1)}><ChevronLeft {...I} /></button>}

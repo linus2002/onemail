@@ -122,7 +122,7 @@ function Console() {
       clearAllHistory();
       const r = await api<{ next: { email: string } | null; redirect?: string | null }>("auth/logout", { method: "POST" });
       window.location.href = r.redirect ?? (r.next ? "/mail" : "/login");
-    } catch (e) { setSigningOut(false); toast({ text: `Couldn't sign out: ${errText(e)}` }); }
+    } catch (e) { setSigningOut(false); toast({ text: `Couldn't sign out: ${errText(e)}`, kind: "error" }); }
   };
   const ALL: [Section, string, typeof Users][] = [["dashboard", "Dashboard", LayoutDashboard], ["users", "Users", Users], ["groups", "Groups", UsersRound], ["shared", "Shared mailboxes", Inbox], ["aliases", "Email aliases", AtSign], ["policies", "Mail policies", FileLock2], ["spam", "Spam control", ShieldAlert], ["security", "Security policies", LockKeyhole], ["reports", "Reports", BarChart3], ["status", "Status", Activity], ["retention", "Retention", Archive], ["ediscovery", "eDiscovery", FileSearch], ["migration", "Migration", ArrowLeftRight], ["backups", "Backups", DatabaseBackup], ["domains", "Domains", Globe], ["audit", "Audit log", ScrollText], ["org", "Organization", Building2], ["directory", "Directory sync", FolderSync], ["sso", "Single sign-on", LogIn], ["roles", "Admin roles", KeyRound]];
   // Each section needs a permission; the server checks the same table for every request.
@@ -263,7 +263,7 @@ function UsersSection() {
                 u.status === "active" ? { label: "Suspend (signs them out)", onClick: () => void run(() => api(`admin/users/${u.id}`, { method: "PATCH", body: { status: "suspended" } }), "User suspended") }
                   : { label: "Restore access", onClick: () => void run(() => api(`admin/users/${u.id}`, { method: "PATCH", body: { status: "active" } }), "Access restored") },
                 ...(u.mailboxId ? [{ label: "Email aliases…", onClick: () => setAliasUser(u) }] : []),
-                { label: "Create password reset link…", onClick: () => void api<{ url: string; emailedTo: string | null }>(`admin/users/${u.id}/password-reset`, { method: "POST" }).then((r) => setResetLink({ address: u.email, ...r }), (e: Error) => toast({ text: e.message })) },
+                { label: "Create password reset link…", onClick: () => void api<{ url: string; emailedTo: string | null }>(`admin/users/${u.id}/password-reset`, { method: "POST" }).then((r) => setResetLink({ address: u.email, ...r }), (e: Error) => toast({ text: e.message, kind: "error" })) },
                 { label: "Require password change", onClick: () => void run(() => api(`admin/users/${u.id}/require-password-change`, { method: "POST" }), "They will choose a new password next time they open Mail") },
                 { label: "Sign out of all devices", onClick: () => void run(() => api(`admin/users/${u.id}/sign-out`, { method: "POST" }), "Signed out everywhere") },
                 { label: "Reset two-factor…", onClick: async () => { if (await askConfirm(`Reset two-factor for ${u.displayName}? Their authenticator app, passkeys and recovery codes are removed and they are signed out everywhere. Only do this after confirming who is asking (for example by phone): anyone with their password could then sign in with it alone.`)) void run(() => api(`admin/users/${u.id}/reset-mfa`, { method: "POST" }), "Two-factor reset. They were emailed and can set it up again."); } },
@@ -285,7 +285,7 @@ function UsersSection() {
               <td>{ROLE[v.role]}</td>
               <td className={v.expired ? "error" : "muted"}>{v.expired ? "Expired" : `Expires ${fmtDate(v.expiresAt, "dateLong")}`}</td>
               <td style={{ whiteSpace: "nowrap" }}>
-                <button className="btn" onClick={() => void api<{ url: string; emailed: boolean }>(`admin/invitations/${v.id}/resend`, { method: "POST" }).then((r) => { setLink({ address: v.address, ...r }); load(); }, (e: Error) => toast({ text: e.message }))}><RefreshCw {...I} />New link</button>{" "}
+                <button className="btn" onClick={() => void api<{ url: string; emailed: boolean }>(`admin/invitations/${v.id}/resend`, { method: "POST" }).then((r) => { setLink({ address: v.address, ...r }); load(); }, (e: Error) => toast({ text: e.message, kind: "error" }))}><RefreshCw {...I} />New link</button>{" "}
                 <button className="btn btn-danger" onClick={async () => { if (await askConfirm(`Revoke the invitation for ${v.address}?`)) void run(() => api(`admin/invitations/${v.id}`, { method: "DELETE" }), "Invitation revoked"); }}><X {...I} />Revoke</button>
               </td>
             </tr>
@@ -616,7 +616,7 @@ function DomainsSection() {
   useEffect(() => { void load(); void api<MailboxTarget[]>("admin/domains/catch-all-targets").then(setTargets).catch(() => undefined); }, [load]);
   const run = async (id: string, fn: () => Promise<unknown>, ok?: (r: unknown) => string) => {
     setBusy(id);
-    try { const r = await fn(); if (ok) toast({ text: ok(r) }); await load(); } catch (e) { toast({ text: (e as Error).message }); } finally { setBusy(null); }
+    try { const r = await fn(); if (ok) toast({ text: ok(r) }); await load(); } catch (e) { toast({ text: (e as Error).message, kind: "error" }); } finally { setBusy(null); }
   };
   const checked = (r: unknown) => {
     if (resolverDown(r as DnsCheck)) return "DNS couldn't be checked: the server can't reach its DNS resolver";
@@ -722,7 +722,7 @@ function AuditSection() {
     const retentionDays = v === "" ? null : Number(v);
     if (retentionDays && !await askConfirm(`Delete audit entries older than ${retentionDays} days? Older entries are removed within the hour and can't be recovered.`)) return;
     try { await api("admin/audit/settings", { method: "PUT", body: { retentionDays } }); setSettings((s) => s && { ...s, retentionDays }); toast({ text: "Audit log retention saved" }); }
-    catch (e) { toast({ text: (e as Error).message }); }
+    catch (e) { toast({ text: (e as Error).message, kind: "error" }); }
   };
   return (
     <div className="admin-page">
@@ -744,7 +744,7 @@ function AuditSection() {
         </div>
       )}
       {error ? <LoadError error={error} onRetry={load} what="the audit log" /> : <AuditTable rows={rows} />}
-      {rows.length >= 100 && rows.length % 100 === 0 && <button className="btn" disabled={loadingMore} onClick={() => { setLoadingMore(true); void api<AuditRow[]>(`admin/audit?before=${encodeURIComponent(rows[rows.length - 1]!.createdAt)}${filter ? `&action=${filter}` : ""}`).then((more) => setRows([...rows, ...more]), (e) => toast({ text: errText(e) })).finally(() => setLoadingMore(false)); }}>{loadingMore ? "Loading…" : "Load older"}</button>}
+      {rows.length >= 100 && rows.length % 100 === 0 && <button className="btn" disabled={loadingMore} onClick={() => { setLoadingMore(true); void api<AuditRow[]>(`admin/audit?before=${encodeURIComponent(rows[rows.length - 1]!.createdAt)}${filter ? `&action=${filter}` : ""}`).then((more) => setRows([...rows, ...more]), (e) => toast({ text: errText(e), kind: "error" })).finally(() => setLoadingMore(false)); }}>{loadingMore ? "Loading…" : "Load older"}</button>}
     </div>
   );
 }
@@ -760,7 +760,7 @@ function OrgSection({ onName }: { onName: (n: string) => void }) {
     <div className="admin-page">
       <h2>Organization</h2>
       {error && <LoadError error={error} onRetry={load} what="the organization" />}
-      <form className="row" onSubmit={async (e) => { e.preventDefault(); if (busy) return; setBusy(true); try { await api("admin/org", { method: "PATCH", body: { name } }); onName(name); toast({ text: "Organization updated" }); } catch (err) { toast({ text: (err as Error).message }); } finally { setBusy(false); } }}>
+      <form className="row" onSubmit={async (e) => { e.preventDefault(); if (busy) return; setBusy(true); try { await api("admin/org", { method: "PATCH", body: { name } }); onName(name); toast({ text: "Organization updated" }); } catch (err) { toast({ text: (err as Error).message, kind: "error" }); } finally { setBusy(false); } }}>
         <label htmlFor="org-name" className="muted">Name</label>
         <input id="org-name" className="input" style={{ maxWidth: 360 }} value={name} onChange={(e) => setName(e.target.value)} />
         <button className="btn btn-primary" disabled={busy || !name.trim()}>{busy ? "Saving…" : "Save"}</button>
@@ -779,7 +779,7 @@ function Branding() {
   const [busy, setBusy] = useState(false);
   const load = () => api<NonNullable<typeof b>>("admin/org/branding").then((r) => { setB(r); setError(null); }, (e) => setError(errText(e)));
   useEffect(() => { void load(); }, []);
-  const run = async (fn: () => Promise<unknown>, ok: string) => { if (busy) return; setBusy(true); try { await fn(); toast({ text: ok }); await load(); } catch (e) { toast({ text: (e as Error).message }); } finally { setBusy(false); } };
+  const run = async (fn: () => Promise<unknown>, ok: string) => { if (busy) return; setBusy(true); try { await fn(); toast({ text: ok }); await load(); } catch (e) { toast({ text: (e as Error).message, kind: "error" }); } finally { setBusy(false); } };
   if (error) return <LoadError error={error} onRetry={() => void load()} what="the logo and announcement" />;
   if (!b) return null;
   return (

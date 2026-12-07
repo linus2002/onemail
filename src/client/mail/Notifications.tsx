@@ -41,7 +41,7 @@ export function NotificationPanel({ notes, recent, onReload, onOpenNote, onOpenM
       const more = await api<Note[]>(`notifications?before=${encodeURIComponent(last.createdAt)}`);
       setOlder((o) => [...o, ...more]);
       if (more.length < 30) setEnd(true);
-    } catch (e) { toast({ text: `Couldn't load older notifications: ${errText(e)}` }); }
+    } catch (e) { toast({ text: `Couldn't load older notifications: ${errText(e)}`, kind: "error" }); }
   };
   const open = async (n: Note) => {
     if (!n.readAt) await api(`notifications/${n.id}/read`, { method: "POST" }).catch(() => undefined);
@@ -50,7 +50,7 @@ export function NotificationPanel({ notes, recent, onReload, onOpenNote, onOpenM
     onClose();
   };
   const dismiss = async (n: Note) => {
-    try { await api(`notifications/${n.id}`, { method: "DELETE" }); } catch (e) { toast({ text: errText(e) }); return; }
+    try { await api(`notifications/${n.id}`, { method: "DELETE" }); } catch (e) { toast({ text: errText(e), kind: "error" }); return; }
     setOlder((o) => o.filter((x) => x.id !== n.id));
     onReload();
   };
@@ -90,8 +90,8 @@ export function NotificationPanel({ notes, recent, onReload, onOpenNote, onOpenM
         {filter === "all" && all.length >= 30 && !end && <button className="btn btn-ghost" style={{ width: "100%" }} onClick={() => void loadOlder()}>Show older</button>}
       </div>
       <div className="notif-foot">
-        <button className="btn btn-ghost" disabled={!unread} onClick={async () => { try { await api("notifications/read", { method: "POST" }); setOlder((o) => o.map((x) => ({ ...x, readAt: x.readAt ?? new Date().toISOString() }))); onReload(); } catch (e) { toast({ text: errText(e) }); } }}>Mark all as read</button>
-        <button className="btn btn-ghost" disabled={!all.length} onClick={async () => { if (!await askConfirm("Clear all notifications?")) return; try { await api("notifications", { method: "DELETE" }); setOlder([]); onReload(); } catch (e) { toast({ text: errText(e) }); } }}>Clear all</button>
+        <button className="btn btn-ghost" disabled={!unread} onClick={async () => { try { await api("notifications/read", { method: "POST" }); setOlder((o) => o.map((x) => ({ ...x, readAt: x.readAt ?? new Date().toISOString() }))); onReload(); } catch (e) { toast({ text: errText(e), kind: "error" }); } }}>Mark all as read</button>
+        <button className="btn btn-ghost" disabled={!all.length} onClick={async () => { if (!await askConfirm("Clear all notifications?")) return; try { await api("notifications", { method: "DELETE" }); setOlder([]); onReload(); } catch (e) { toast({ text: errText(e), kind: "error" }); } }}>Clear all</button>
       </div>
     </div>
   );

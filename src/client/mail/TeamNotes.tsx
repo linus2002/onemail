@@ -20,7 +20,7 @@ export function TeamNotes({ mailboxId, messageId, me }: { mailboxId: string; mes
     if (!text.trim() || busy) return;
     setBusy(true);
     try { await api(`mailboxes/${mailboxId}/messages/${messageId}/notes`, { body: { body: text } }); setText(""); load(); }
-    catch (e) { toast({ text: errText(e) }); } finally { setBusy(false); }
+    catch (e) { toast({ text: errText(e), kind: "error" }); } finally { setBusy(false); }
   };
   if (!notes) return null;
   return (
@@ -29,7 +29,7 @@ export function TeamNotes({ mailboxId, messageId, me }: { mailboxId: string; mes
       {notes.map((n) => (
         <div key={n.id} style={{ fontSize: 13, margin: "6px 0", whiteSpace: "pre-wrap" }}>
           <strong>{n.author}</strong> <span className="muted" style={{ fontSize: 11 }}>{fmtDate(n.createdAt)}</span>
-          {n.userId === me && <button className="icon-btn sm" title="Delete note" aria-label="Delete note" onClick={() => void api(`mailboxes/${mailboxId}/notes/${n.id}`, { method: "DELETE" }).then(load, (e) => toast({ text: errText(e) }))}><Trash2 size={13} /></button>}
+          {n.userId === me && <button className="icon-btn sm" title="Delete note" aria-label="Delete note" onClick={() => void api(`mailboxes/${mailboxId}/notes/${n.id}`, { method: "DELETE" }).then(load, (e) => toast({ text: errText(e), kind: "error" }))}><Trash2 size={13} /></button>}
           <div>{n.body}</div>
         </div>
       ))}

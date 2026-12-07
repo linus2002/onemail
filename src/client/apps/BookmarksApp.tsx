@@ -2,7 +2,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Bookmark, BookmarkPlus, Download, ExternalLink, FolderPlus, Globe, Pencil, Search, Share2, Star, Trash2, Upload, Users, X } from "lucide-react";
 import { api, ApiError } from "../api";
-import { Modal, useToast } from "../mail/ui";
+import { Modal, useToast, pressable } from "../mail/ui";
 import { askConfirm, askPrompt, errText } from "./dialogs";
 import { useEmptyNames } from "./emptyNames";
 
@@ -35,10 +35,10 @@ export function BookmarksApp() {
         const needle = q.trim().toLowerCase();
         setSharedItems(needle ? items.filter((b) => `${b.title} ${b.url} ${b.description} ${b.tags.join(" ")}`.toLowerCase().includes(needle)) : items);
       } else setAll(await api<Bm[]>(`bookmarks${q ? `?q=${encodeURIComponent(q)}` : ""}`));
-    } catch (e) { toast({ text: (e as Error).message }); }
+    } catch (e) { toast({ text: (e as Error).message, kind: "error" }); }
   }, [q, toast, filter]);
   useEffect(() => { const t = setTimeout(() => void load(), 200); return () => clearTimeout(t); }, [load]);
-  useEffect(() => { void loadShared().catch((e: Error) => toast({ text: e.message })); }, [loadShared, toast]);
+  useEffect(() => { void loadShared().catch((e: Error) => toast({ text: e.message, kind: "error" })); }, [loadShared, toast]);
   // A remembered empty collection that now holds bookmarks (or a sub-collection with some) is on the server now.
   useEffect(() => { if (!q && all.length) setExtra((x) => x.filter((c) => !all.some((b) => b.collection === c || b.collection.startsWith(`${c}/`)))); }, [all, q, setExtra]);
 
@@ -123,25 +123,25 @@ export function BookmarksApp() {
           {filter.kind === "collection" && filter.name !== "Unsorted" && <button className="btn btn-ghost" onClick={() => void renameCollection(filter.name)}><Pencil {...I} />Rename or move</button>}
           {filter.kind === "collection" && <button className="btn btn-ghost" onClick={() => setSharing(filter.name)}><Share2 {...I} />Share</button>}
           {share && <span className="muted" style={{ fontSize: 12 }}>{share.canEdit ? "You can add and change bookmarks here" : "View only"}</span>}
-          {share && <button className="btn btn-ghost" onClick={async () => { if (!await askConfirm(`Remove "${share.collection}" from your list? ${share.ownerName} can share it again.`)) return; try { await api(`bookmarks/collection-shares/${share.id}`, { method: "DELETE" }); setFilter({ kind: "all" }); await loadShared(); } catch (e) { toast({ text: errText(e) }); } }}><X {...I} />Remove from my list</button>}
+          {share && <button className="btn btn-ghost" onClick={async () => { if (!await askConfirm(`Remove "${share.collection}" from your list? ${share.ownerName} can share it again.`)) return; try { await api(`bookmarks/collection-shares/${share.id}`, { method: "DELETE" }); setFilter({ kind: "all" }); await loadShared(); } catch (e) { toast({ text: errText(e), kind: "error" }); } }}><X {...I} />Remove from my list</button>}
           <div className="search" style={{ marginLeft: "auto", width: 320 }}><Search size={16} strokeWidth={1.6} /><input placeholder="Search bookmarks" value={q} onChange={(e) => setQ(e.target.value)} /></div>
         </div>
         <div className="app-body">
           <div className="card-grid">
             {shown.map((b) => (
-              <div key={b.id} className="card" onClick={() => window.open(b.url, "_blank", "noopener,noreferrer")}>
+              <div key={b.id} className="card" {...pressable(() => window.open(b.url, "_blank", "noopener,noreferrer"))}>
                 <div className="row"><Globe size={16} strokeWidth={1.6} className="muted" /><span className="muted ellipsis" style={{ fontSize: 11 }}>{host(b.url)}</span></div>
                 <h4 className="ellipsis">{b.title}</h4>
                 {b.description && <p>{b.description}</p>}
                 <div>{b.tags.map((t) => <span key={t} className="tag-pill">{t}</span>)}</div>
                 <div className="row" style={{ marginTop: "auto" }} onClick={(e) => e.stopPropagation()}>
                   <span className="muted" style={{ fontSize: 10.5, flex: 1 }}>{b.collection}</span>
-                  {filter.kind !== "shared" && <button className="icon-btn sm" title={b.favorite ? "Remove from favourites" : "Add to favourites"} onClick={async () => { try { await api(`bookmarks/${b.id}`, { method: "PUT", body: { ...b, favorite: !b.favorite } }); await load(); } catch (e) { toast({ text: errText(e) }); } }}>
+                  {filter.kind !== "shared" && <button className="icon-btn sm" title={b.favorite ? "Remove from favourites" : "Add to favourites"} onClick={async () => { try { await api(`bookmarks/${b.id}`, { method: "PUT", body: { ...b, favorite: !b.favorite } }); await load(); } catch (e) { toast({ text: errText(e), kind: "error" }); } }}>
                     <Star size={17} strokeWidth={1.6} fill={b.favorite ? "#f5b400" : "none"} color={b.favorite ? "#f5b400" : "currentColor"} />
                   </button>}
                   <button className="icon-btn sm" title="Open" onClick={() => window.open(b.url, "_blank", "noopener,noreferrer")}><ExternalLink {...I} /></button>
                   {canChange && <button className="icon-btn sm" title="Edit" onClick={() => setEdit(b)}><Pencil {...I} /></button>}
-                  {canChange && <button className="icon-btn sm" title="Delete" onClick={async () => { if (await askConfirm(`Delete "${b.title}"?`)) { try { await api(bmUrl(b.id), { method: "DELETE" }); await load(); } catch (e) { toast({ text: errText(e) }); } } }}><Trash2 {...I} /></button>}
+                  {canChange && <button className="icon-btn sm" title="Delete" onClick={async () => { if (await askConfirm(`Delete "${b.title}"?`)) { try { await api(bmUrl(b.id), { method: "DELETE" }); await load(); } catch (e) { toast({ text: errText(e), kind: "error" }); } } }}><Trash2 {...I} /></button>}
                 </div>
               </div>
             ))}
@@ -176,7 +176,7 @@ function ShareCollection({ collection, onClose }: { collection: string; onClose:
   const [list, setList] = useState<{ id: string; name: string; email: string; canEdit: boolean }[]>([]);
   const [email, setEmail] = useState("");
   const [canEdit, setCanEdit] = useState(false);
-  const load = useCallback(() => api<typeof list>(`bookmarks/collection-shares?collection=${encodeURIComponent(collection)}`).then(setList, (e: Error) => toast({ text: e.message })), [collection, toast]);
+  const load = useCallback(() => api<typeof list>(`bookmarks/collection-shares?collection=${encodeURIComponent(collection)}`).then(setList, (e: Error) => toast({ text: e.message, kind: "error" })), [collection, toast]);
   useEffect(() => { void load(); }, [load]);
   const [busy, setBusy] = useState(false);
   const add = async (e: React.FormEvent) => {
@@ -199,7 +199,7 @@ function ShareCollection({ collection, onClose }: { collection: string; onClose:
         {list.length === 0 ? <div className="muted">Not shared with anyone.</div> : list.map((x) => (
           <div key={x.id} className="row" style={{ justifyContent: "space-between" }}>
             <span>{x.name} <span className="muted">{x.email} · {x.canEdit ? "can add and change" : "can view"}</span></span>
-            <button className="btn btn-ghost" onClick={async () => { try { await api(`bookmarks/collection-shares/${x.id}`, { method: "DELETE" }); await load(); } catch (err) { toast({ text: errText(err) }); } }}>Remove</button>
+            <button className="btn btn-ghost" onClick={async () => { if (!(await askConfirm("Stop sharing this collection with them?", { title: "Remove", ok: "Remove", danger: true }))) return; try { await api(`bookmarks/collection-shares/${x.id}`, { method: "DELETE" }); await load(); } catch (err) { toast({ text: errText(err), kind: "error" }); } }}>Remove</button>
           </div>
         ))}
       </div>

@@ -31,7 +31,7 @@ export function SharedMailboxesSection() {
   const [rows, setRows] = useState<Row[] | null>(null);
   const [open, setOpen] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
-  const load = useCallback(() => { void api<Row[]>("admin/shared-mailboxes").then(setRows, (e) => toast({ text: errText(e) })); }, [toast]);
+  const load = useCallback(() => { void api<Row[]>("admin/shared-mailboxes").then(setRows, (e) => toast({ text: errText(e), kind: "error" })); }, [toast]);
   useEffect(() => { if (!open) load(); }, [open, load]);
   if (open) return <SharedDetail id={open} onBack={() => setOpen(null)} />;
   return (
@@ -94,7 +94,7 @@ function SharedDetail({ id, onBack }: { id: string; onBack: () => void }) {
   const [loadErr, setLoadErr] = useState<string | null>(null);
   const load = useCallback(() => { void api<Detail>(base).then(setD, (e) => setLoadErr(errText(e))); }, [base, toast]);
   useEffect(load, [load]);
-  const run = async (fn: () => Promise<unknown>, ok: string) => { try { await fn(); toast({ text: ok }); load(); } catch (e) { toast({ text: errText(e) }); } };
+  const run = async (fn: () => Promise<unknown>, ok: string) => { try { await fn(); toast({ text: ok }); load(); } catch (e) { toast({ text: errText(e), kind: "error" }); } };
   const memberIds = useMemo(() => new Set(d?.members.map((m) => m.userId) ?? []), [d]);
   if (loadErr && (!d)) return <LoadError error={loadErr} onRetry={() => { setLoadErr(null); load(); }} />;
   if (!d) return <LoadingMail />;
@@ -107,7 +107,7 @@ function SharedDetail({ id, onBack }: { id: string; onBack: () => void }) {
           <button className="btn" onClick={async () => { const gb = await askPrompt("Storage quota in GB", String(Math.round(d.quotaBytes / 1024 ** 3)), { title: `Storage quota for ${d.address}` }); if (gb && !(Number(gb) > 0)) { toast({ text: "Enter a number of GB greater than 0" }); return; } if (gb && Number(gb) > 0) void run(() => api(base, { method: "PATCH", body: { quotaGb: Number(gb) } }), "Quota updated"); }}>Change quota</button>
           {d.disabled && <button className="btn btn-danger" onClick={async () => {
             const typed = await askPrompt(`Delete ${d.address} and all its mail for good? This can't be undone.\n\nType the address to confirm:`, "", { title: "Delete shared mailbox", ok: "Delete for good" });
-            if (typed !== null) void api(base, { method: "DELETE", body: { confirm: typed } }).then(() => { toast({ text: "Shared mailbox deleted" }); onBack(); }, (e) => toast({ text: errText(e) }));
+            if (typed !== null) void api(base, { method: "DELETE", body: { confirm: typed } }).then(() => { toast({ text: "Shared mailbox deleted" }); onBack(); }, (e) => toast({ text: errText(e), kind: "error" }));
           }}>Delete for good</button>}
           <button className={d.disabled ? "btn btn-primary" : "btn btn-danger"} onClick={async () => { if (d.disabled || await askConfirm(`Turn off ${d.address}? It stops receiving mail (senders get a bounce) and members can no longer open it. Its mail is kept, and you can turn it back on.`)) void run(() => api(base, { method: "PATCH", body: { disabled: !d.disabled } }), d.disabled ? "Turned on" : "Turned off"); }}>{d.disabled ? "Turn on" : "Turn off"}</button>
         </div>

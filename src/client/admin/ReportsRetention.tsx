@@ -41,7 +41,7 @@ export function ReportsSection() {
   const [r, setR] = useState<Report | null>(null);
   const [sort, setSort] = useState<"received" | "sent" | "usedBytes" | "name">("received");
   const [scheduling, setScheduling] = useState(false);
-  const load = useCallback(() => { setR(null); void api<Report>(`admin/reports?days=${days}`).then(setR, (e) => toast({ text: errText(e) })); }, [days, toast]);
+  const load = useCallback(() => { setR(null); void api<Report>(`admin/reports?days=${days}`).then(setR, (e) => toast({ text: errText(e), kind: "error" })); }, [days, toast]);
   useEffect(load, [load]);
 
   const users = useMemo(() => {
@@ -151,7 +151,7 @@ function ScheduleModal({ days, onClose }: { days: number; onClose: () => void })
   const [s, setS] = useState<Schedule | null>(null);
   const [picked, setPicked] = useState<Set<string>>(new Set());
   const [busy, setBusy] = useState(false);
-  useEffect(() => { void api<Schedule>("admin/reports/schedule").then(setS, (e) => toast({ text: errText(e) })); }, [toast]);
+  useEffect(() => { void api<Schedule>("admin/reports/schedule").then(setS, (e) => toast({ text: errText(e), kind: "error" })); }, [toast]);
   // The picker works with mailbox ids; the schedule stores email addresses.
   useEffect(() => { if (s && people.length) setPicked(new Set(people.filter((p) => s.recipients.includes(p.email.toLowerCase())).map((p) => p.mailboxId!))); }, [s, people]);
   const emails = () => people.filter((p) => picked.has(p.mailboxId!)).map((p) => p.email);
@@ -159,7 +159,7 @@ function ScheduleModal({ days, onClose }: { days: number; onClose: () => void })
     if (!s) return;
     setBusy(true);
     try { setS(await api<Schedule>("admin/reports/schedule", { method: "PUT", body: { frequency: s.frequency, recipients: emails() } })); toast({ text: s.frequency === "off" ? "Scheduled report turned off" : "Saved" }); onClose(); }
-    catch (e) { toast({ text: errText(e) }); } finally { setBusy(false); }
+    catch (e) { toast({ text: errText(e), kind: "error" }); } finally { setBusy(false); }
   };
   const sendNow = async () => {
     setBusy(true);
@@ -167,7 +167,7 @@ function ScheduleModal({ days, onClose }: { days: number; onClose: () => void })
       await api("admin/reports/schedule", { method: "PUT", body: { frequency: s?.frequency ?? "off", recipients: emails() } });
       const r = await api<{ sent: number }>("admin/reports/schedule/send-now", { body: { days } });
       toast({ text: r.sent ? `Report for the last ${days} days sent to ${r.sent} ${r.sent === 1 ? "person" : "people"}` : "Nobody to send it to" });
-    } catch (e) { toast({ text: errText(e) }); } finally { setBusy(false); }
+    } catch (e) { toast({ text: errText(e), kind: "error" }); } finally { setBusy(false); }
   };
   return (
     <Modal title="Email this report" onClose={onClose}>
@@ -308,7 +308,7 @@ export function RetentionSection() {
   const [loadErr, setLoadErr] = useState<string | null>(null);
   const load = useCallback(() => { void api<NonNullable<typeof data>>("admin/retention").then((r) => { setData(r); setMinDays(r.settings.minimumDays); }, (e) => setLoadErr(errText(e))); }, [toast]);
   useEffect(load, [load]);
-  const run = async (fn: () => Promise<unknown>, ok: string) => { try { await fn(); toast({ text: ok }); load(); } catch (e) { toast({ text: errText(e) }); } };
+  const run = async (fn: () => Promise<unknown>, ok: string) => { try { await fn(); toast({ text: ok }); load(); } catch (e) { toast({ text: errText(e), kind: "error" }); } };
   const nameOf = (id: string) => people.find((p) => p.mailboxId === id)?.displayName ?? "1 person";
   if (loadErr && (!data)) return <LoadError error={loadErr} onRetry={() => { setLoadErr(null); load(); }} />;
   if (!data) return <LoadingMail />;
@@ -340,7 +340,7 @@ export function RetentionSection() {
       <div className="row" style={{ justifyContent: "space-between", flexWrap: "wrap" }}>
         <h3>Retention rules</h3>
         <div className="row">
-          {data.rules.some((r) => r.enabled) && <button className="btn" onClick={async () => { if (await askConfirm("Run all turned-on rules now? Matching mail is permanently deleted and cannot be recovered.")) void api<{ deleted: number }>("admin/retention/run", { method: "POST" }).then((r) => { toast({ text: `Permanently deleted ${fmt(r.deleted)} message${r.deleted === 1 ? "" : "s"}` }); load(); }, (e) => toast({ text: errText(e) })); }}><Play {...I} />Run all now</button>}
+          {data.rules.some((r) => r.enabled) && <button className="btn" onClick={async () => { if (await askConfirm("Run all turned-on rules now? Matching mail is permanently deleted and cannot be recovered.")) void api<{ deleted: number }>("admin/retention/run", { method: "POST" }).then((r) => { toast({ text: `Permanently deleted ${fmt(r.deleted)} message${r.deleted === 1 ? "" : "s"}` }); load(); }, (e) => toast({ text: errText(e), kind: "error" })); }}><Play {...I} />Run all now</button>}
           <button className="btn btn-primary" onClick={() => setEditing("new")}><Plus {...I} />Create rule</button>
         </div>
       </div>
@@ -360,7 +360,7 @@ export function RetentionSection() {
                 <td style={{ width: 1 }}><button className="btn" onClick={(e) => menu.openAt(e.currentTarget, [
                   { label: "Edit…", onClick: () => setEditing(r) },
                   { label: r.enabled ? "Turn off" : "Turn on", onClick: () => void run(() => api(`admin/retention/rules/${r.id}`, { method: "PATCH", body: { enabled: !r.enabled } }), r.enabled ? "Rule turned off" : "Rule turned on") },
-                  ...(r.enabled ? [{ label: "Run now", onClick: async () => { if (await askConfirm(`Permanently delete the ${fmt(r.matching)} matching messages now? This cannot be undone.`)) void api<{ deleted: number }>(`admin/retention/rules/${r.id}/run`, { method: "POST" }).then((x) => { toast({ text: `Permanently deleted ${fmt(x.deleted)} message${x.deleted === 1 ? "" : "s"}` }); load(); }, (e) => toast({ text: errText(e) })); } }] : []),
+                  ...(r.enabled ? [{ label: "Run now", onClick: async () => { if (await askConfirm(`Permanently delete the ${fmt(r.matching)} matching messages now? This cannot be undone.`)) void api<{ deleted: number }>(`admin/retention/rules/${r.id}/run`, { method: "POST" }).then((x) => { toast({ text: `Permanently deleted ${fmt(x.deleted)} message${x.deleted === 1 ? "" : "s"}` }); load(); }, (e) => toast({ text: errText(e), kind: "error" })); } }] : []),
                   { divider: true, label: "" },
                   { label: "Delete rule", danger: true, onClick: async () => { if (await askConfirm(`Delete the rule "${r.name}"? Mail it would have deleted is kept.`)) void run(() => api(`admin/retention/rules/${r.id}`, { method: "DELETE" }), "Rule deleted"); } },
                 ])}>Manage</button></td>

@@ -2,7 +2,7 @@
 :root {
   --bg: #ffffff; --bg-pane: #ffffff; --bg-soft: #f4f5f7; --bg-group: #f1f2f4; --rail: #16181d;
   --hit-bg: #ffe58a;
-  --fg: #1f2329; --fg-muted: #6b7280; --fg-soft: #8a919c; --border: #e6e8eb; --hover: #f5f6f8; --selected: #eceef1;
+  --fg: #1f2329; --fg-muted: #6b7280; --fg-soft: #6c737e; --border: #e6e8eb; --hover: #f5f6f8; --selected: #eceef1;
   --accent: #2563eb; --accent-soft: #eaf1ff; --accent-fg: #ffffff; --danger: #d92d20; --unread: #111418;
   --shadow: 0 8px 28px rgba(16, 24, 40, .14);
   --flag-important: #d92d20; --flag-info: #2563eb; --flag-followup: #16a34a;
@@ -63,7 +63,7 @@ svg.lucide { flex: none; }
 .icon-btn:hover { background: var(--hover); color: var(--fg); }
 .icon-btn.sm { width: 26px; height: 26px; }
 .input { border: 1px solid var(--border); background: var(--bg); padding: 6px 9px; border-radius: 6px; width: 100%; }
-.input:focus { border-color: var(--accent); outline: none; }
+.input:focus { border-color: var(--accent); outline: none; box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 35%, transparent); }
 .muted { color: var(--fg-muted); }
 .error { color: var(--danger); }
 .row { display: flex; gap: 8px; align-items: center; }
@@ -76,7 +76,7 @@ svg.lucide { flex: none; }
 .brand { display: flex; align-items: center; gap: 10px; font-size: 18px; color: var(--fg); }
 
 /* ---------- workspace shell */
-.ws { display: grid; grid-template-columns: 70px auto 1fr 48px; grid-template-rows: 54px 1fr; height: 100vh; overflow: hidden; background: var(--bg); }
+.ws { display: grid; grid-template-columns: 70px auto 1fr 48px; grid-template-rows: 54px 1fr; height: 100vh; height: 100dvh; overflow: hidden; background: var(--bg); }
 .ws-brand { grid-column: 1 / 3; display: flex; align-items: center; gap: 12px; padding: 0 20px; border-bottom: 1px solid var(--border); font-size: 18px; }
 .ws-brand.narrow { grid-column: 1 / 2; padding: 0; justify-content: center; }
 .ws-head { grid-column: 3 / 5; display: flex; align-items: flex-end; gap: 12px; padding: 0 16px 0 0; border-bottom: 1px solid var(--border); }
@@ -125,7 +125,7 @@ mark.hit { background: var(--hit-bg); color: inherit; border-radius: 2px; }
 /* Vintage theme: warm paper tones, sepia accents. */
 :root[data-theme="vintage"] {
   --bg: #fbf6ec; --bg-pane: #fbf6ec; --bg-soft: #f3ead8; --bg-group: #efe4cf; --rail: #3b2f22;
-  --fg: #3a2f24; --fg-muted: #7a6a55; --fg-soft: #998770; --border: #e3d5bb; --hover: #f2e8d3; --selected: #eadcc0;
+  --fg: #3a2f24; --fg-muted: #7a6a55; --fg-soft: #7d6c55; --border: #e3d5bb; --hover: #f2e8d3; --selected: #eadcc0;
   --accent: #9a5b2a; --accent-soft: #f1e1cc; --unread: #2a2118; --hit-bg: #f3d98b; color-scheme: light;
 }
 /* White theme: light everything, including the app bar, with darker app colours that read on white. */
@@ -295,7 +295,10 @@ mark.hit { background: var(--hit-bg); color: inherit; border-radius: 2px; }
 .composer .field { display: grid; grid-template-columns: 76px 1fr auto; align-items: center; gap: 8px; padding: 2px 24px; border-bottom: 1px solid var(--border); position: relative; }
 .composer .field label { color: var(--fg-muted); }
 .composer .field input, .composer .field select { border: 0; padding: 10px 0; background: transparent; outline: none; width: 100%; }
-.suggest { position: absolute; left: 100px; top: 100%; z-index: 20; background: var(--bg); border: 1px solid var(--border); box-shadow: var(--shadow); border-radius: 8px; min-width: 320px; padding: 4px 0; }
+/* The fields have no box of their own: the row shows where the keyboard is. */
+.composer .field:focus-within { box-shadow: inset 0 -2px 0 var(--accent); }
+.suggest { position: absolute; left: 100px; top: 100%; z-index: 20; background: var(--bg); border: 1px solid var(--border); box-shadow: var(--shadow); border-radius: 8px; min-width: min(320px, calc(100vw - 16px)); max-width: calc(100vw - 16px); padding: 4px 0; }
+@media (max-width: 600px) { .suggest { left: 8px; right: 8px; min-width: 0; } }
 .suggest button { display: block; width: 100%; text-align: left; border: 0; background: none; padding: 8px 12px; }
 .suggest button.on, .suggest button:hover { background: var(--hover); }
 .fmtbar { display: flex; gap: 2px; padding: 6px 18px; border-bottom: 1px solid var(--border); flex-wrap: wrap; align-items: center; }
@@ -610,3 +613,6 @@ button.notif-item, .notif-open { display: grid; grid-template-columns: 12px 1fr 
 
 /* Dialogs take focus themselves when they have nothing focusable; no ring around the whole box. */
 .modal:focus { outline: none; }
+
+/* Text for screen readers only. */
+.sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }

@@ -37,7 +37,7 @@ export function ShareFolderDialog({ mailboxId, folder, onClose, onChanged }: { m
   const [email, setEmail] = useState("");
   const [permission, setPermission] = useState<FolderSharePermission>("read");
   const [busy, setBusy] = useState(false);
-  const load = useCallback(() => api<ShareRow[]>(`mailboxes/${mailboxId}/folders/${folder.id}/shares`).then(setRows, (e) => { toast({ text: errText(e) }); setRows([]); }), [mailboxId, folder.id, toast]);
+  const load = useCallback(() => api<ShareRow[]>(`mailboxes/${mailboxId}/folders/${folder.id}/shares`).then(setRows, (e) => { toast({ text: errText(e), kind: "error" }); setRows([]); }), [mailboxId, folder.id, toast]);
   useEffect(() => { void load(); }, [load]);
 
   const add = async (e: React.FormEvent) => {
@@ -49,13 +49,13 @@ export function ShareFolderDialog({ mailboxId, folder, onClose, onChanged }: { m
       setEmail("");
       toast({ text: "Shared; they've been notified" });
       await load(); onChanged();
-    } catch (err) { toast({ text: errText(err) }); } finally { setBusy(false); }
+    } catch (err) { toast({ text: errText(err), kind: "error" }); } finally { setBusy(false); }
   };
   const change = async (r: ShareRow, p: FolderSharePermission) => {
-    try { await api(`mailboxes/${mailboxId}/folder-shares/${r.id}`, { method: "PATCH", body: { permission: p } }); await load(); } catch (err) { toast({ text: errText(err) }); }
+    try { await api(`mailboxes/${mailboxId}/folder-shares/${r.id}`, { method: "PATCH", body: { permission: p } }); await load(); } catch (err) { toast({ text: errText(err), kind: "error" }); }
   };
   const remove = async (r: ShareRow) => {
-    try { await api(`mailboxes/${mailboxId}/folder-shares/${r.id}`, { method: "DELETE" }); await load(); onChanged(); } catch (err) { toast({ text: errText(err) }); }
+    try { await api(`mailboxes/${mailboxId}/folder-shares/${r.id}`, { method: "DELETE" }); await load(); onChanged(); } catch (err) { toast({ text: errText(err), kind: "error" }); }
   };
 
   return (
@@ -151,7 +151,7 @@ export function SharedFolderView({ share, prefs, onLeave, onChanged, liveTick = 
   useEffect(() => {
     if (!openId) { setDetail(null); return; }
     let cancelled = false;
-    api<MessageDetail>(`${base}/messages/${openId}`).then((m) => !cancelled && setDetail(m), (e) => { if (!cancelled) { toast({ text: errText(e) }); setOpenId(null); } });
+    api<MessageDetail>(`${base}/messages/${openId}`).then((m) => !cancelled && setDetail(m), (e) => { if (!cancelled) { toast({ text: errText(e), kind: "error" }); setOpenId(null); } });
     return () => { cancelled = true; };
   }, [base, openId, toast]);
 
@@ -163,7 +163,7 @@ export function SharedFolderView({ share, prefs, onLeave, onChanged, liveTick = 
       if (action.op === "trash") { setSelected(new Set()); if (openId && ids.includes(openId)) setOpenId(null); }
       await load(); onChanged();
       if (openId && action.op !== "trash") setDetail((d) => d && ids.includes(d.id) ? { ...d, isRead: action.op === "mark_read" ? true : action.op === "mark_unread" ? false : d.isRead, flag: action.op === "flag" ? action.flag : d.flag } : d);
-    } catch (e) { toast({ text: errText(e) }); }
+    } catch (e) { toast({ text: errText(e), kind: "error" }); }
   };
   const flagItems = (ids: string[]): MenuItem[] => [
     { label: "Flag: Important", onClick: () => void act(ids, { op: "flag", flag: "important" }, "Flagged") },
@@ -196,7 +196,7 @@ export function SharedFolderView({ share, prefs, onLeave, onChanged, liveTick = 
               {activeQ && <button type="button" className="icon-btn sm" title="Clear search" onClick={() => { setQ(""); setActiveQ(""); }}><X size={15} /></button>}
             </form>
             <button className="icon-btn" title="Refresh" onClick={() => void load()}><RefreshCw {...I} /></button>
-            <button className="icon-btn" title="Remove from my list" onClick={async () => { if (await askConfirm(`Remove “${share.folderName}” from your list? ${share.ownerName} can share it with you again.`)) void api(base, { method: "DELETE" }).then(onLeave, (e) => toast({ text: errText(e) })); }}><X {...I} /></button>
+            <button className="icon-btn" title="Remove from my list" onClick={async () => { if (await askConfirm(`Remove “${share.folderName}” from your list? ${share.ownerName} can share it with you again.`)) void api(base, { method: "DELETE" }).then(onLeave, (e) => toast({ text: errText(e), kind: "error" })); }}><X {...I} /></button>
           </div>
         </div>
         <div className="listtools">

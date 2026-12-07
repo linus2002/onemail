@@ -61,6 +61,7 @@ export default function LoginPage() {
       window.location.href = `/api/auth/sso/start?email=${encodeURIComponent(email)}&returnTo=${encodeURIComponent(returnTo)}`;
       return; // stays busy while the page changes
     }
+    let leaving = false; // signed in: the button stays busy while the next page loads
     try {
       if (step === "password") {
         const r = await api<{ status: string; methods?: Methods }>("auth/login", { body: { email, password } });
@@ -68,13 +69,14 @@ export default function LoginPage() {
       } else {
         await api("auth/mfa", { body: useRecovery ? { recoveryCode: code } : { code } });
       }
+      leaving = true;
       window.location.href = returnTo;
     } catch (err) {
       // The organization requires single sign-on: offer it straight away.
       if (err instanceof ApiError && (err.details as { sso?: boolean } | undefined)?.sso) { setStep("sso"); setPassword(""); }
       handle(err);
     } finally {
-      setBusy(false);
+      if (!leaving) setBusy(false);
     }
   }
 

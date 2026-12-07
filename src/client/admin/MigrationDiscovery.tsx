@@ -2,7 +2,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ArrowLeft, Download, FileSearch, Gavel, Paperclip, Play, Plug, Plus, RefreshCw, Search, Square, Trash2, Upload } from "lucide-react";
 import { api, ApiError } from "../api";
-import { Modal, useMenu, useToast, LoadingMail } from "../mail/ui";
+import { Modal, useMenu, useToast, LoadingMail, pressable } from "../mail/ui";
 import { formatSize } from "../mail/types";
 import { PeoplePicker, toggleIn, usePeople } from "./GroupsAliases";
 import { fmt as fmtDate, num } from "../time";
@@ -42,7 +42,7 @@ export function MigrationSection() {
   const [rows, setRows] = useState<MigrationRow[] | null>(null);
   const [open, setOpen] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
-  const load = useCallback(() => { void api<MigrationRow[]>("admin/migrations").then(setRows, (e) => toast({ text: errText(e) })); }, [toast]);
+  const load = useCallback(() => { void api<MigrationRow[]>("admin/migrations").then(setRows, (e) => toast({ text: errText(e), kind: "error" })); }, [toast]);
   useEffect(() => { if (!open) load(); }, [open, load]);
   useEffect(() => {
     if (open || !rows?.some((r) => r.active)) return;
@@ -125,10 +125,10 @@ function MigrationDetailView({ id, onBack }: { id: string; onBack: () => void })
   useEffect(load, [load]);
   const active = d?.accounts.some((a) => a.status === "queued" || a.status === "running");
   useEffect(() => { if (!active) return; const t = setInterval(load, 3000); return () => clearInterval(t); }, [active, load]);
-  const run = async (fn: () => Promise<unknown>, ok: string | ((r: unknown) => string)) => { try { const r = await fn(); toast({ text: typeof ok === "string" ? ok : ok(r) }); load(); } catch (e) { toast({ text: errText(e) }); } };
+  const run = async (fn: () => Promise<unknown>, ok: string | ((r: unknown) => string)) => { try { const r = await fn(); toast({ text: typeof ok === "string" ? ok : ok(r) }); load(); } catch (e) { toast({ text: errText(e), kind: "error" }); } };
   const runTest = async (title: string, body: unknown) => {
     setTest({ title, r: null });
-    try { setTest({ title, r: await api<TestResult>(`admin/migrations/${id}/test`, { body }) }); } catch (e) { setTest(null); toast({ text: errText(e) }); }
+    try { setTest({ title, r: await api<TestResult>(`admin/migrations/${id}/test`, { body }) }); } catch (e) { setTest(null); toast({ text: errText(e), kind: "error" }); }
   };
   if (loadErr && (!d)) return <LoadError error={loadErr} onRetry={() => { setLoadErr(null); load(); }} />;
   if (!d) return <LoadingMail />;
@@ -141,7 +141,7 @@ function MigrationDetailView({ id, onBack }: { id: string; onBack: () => void })
         <div className="row"><button className="btn" onClick={onBack}><ArrowLeft {...I} />All migrations</button><h2 style={{ margin: 0 }}>{d.name}</h2></div>
         <div className="row">
           <button className="btn" onClick={() => setEditing(true)}>Settings</button>
-          <button className="btn btn-danger" onClick={async () => { if (await askConfirm(`Delete "${d.name}"? Copying stops and saved passwords are deleted. Mail already copied stays in people's mailboxes.`)) void api(`admin/migrations/${id}`, { method: "DELETE" }).then(onBack, (e) => toast({ text: errText(e) })); }}><Trash2 {...I} />Delete</button>
+          <button className="btn btn-danger" onClick={async () => { if (await askConfirm(`Delete "${d.name}"? Copying stops and saved passwords are deleted. Mail already copied stays in people's mailboxes.`)) void api(`admin/migrations/${id}`, { method: "DELETE" }).then(onBack, (e) => toast({ text: errText(e), kind: "error" })); }}><Trash2 {...I} />Delete</button>
         </div>
       </div>
       <div className="muted">{d.host}:{d.port} · {d.secure ? "SSL/TLS" : "STARTTLS"}{d.options.skipSpamTrash ? " · Spam and Trash skipped" : ""}{d.options.since ? ` · mail since ${d.options.since}` : ""}{d.options.excludeFolders.length ? ` · leaving out ${d.options.excludeFolders.join(", ")}` : ""}</div>
@@ -286,7 +286,7 @@ export function EdiscoverySection() {
   const [denied, setDenied] = useState(false);
   const [open, setOpen] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
-  const load = useCallback(() => { void api<Case[]>("admin/ediscovery/cases").then(setCases, (e) => { if (e instanceof ApiError && e.status === 403) setDenied(true); else toast({ text: errText(e) }); }); }, [toast]);
+  const load = useCallback(() => { void api<Case[]>("admin/ediscovery/cases").then(setCases, (e) => { if (e instanceof ApiError && e.status === 403) setDenied(true); else toast({ text: errText(e), kind: "error" }); }); }, [toast]);
   useEffect(() => { if (!open) load(); }, [open, load]);
 
   if (denied) return <div className="admin-page"><h2>eDiscovery</h2><div className="admin-card"><strong>Super admin access needed</strong><div className="muted">eDiscovery lets you search and export anyone's mail, so only super admins can use it.</div></div></div>;
@@ -380,7 +380,7 @@ function CaseView({ id, onBack }: { id: string; onBack: () => void }) {
   useEffect(load, [load]);
   const pending = d?.exports.some((e) => e.status === "pending" || e.status === "running");
   useEffect(() => { if (!pending) return; const t = setInterval(load, 3000); return () => clearInterval(t); }, [pending, load]);
-  const run = async (fn: () => Promise<unknown>, ok: string) => { try { await fn(); toast({ text: ok }); load(); } catch (e) { toast({ text: errText(e) }); } };
+  const run = async (fn: () => Promise<unknown>, ok: string) => { try { await fn(); toast({ text: ok }); load(); } catch (e) { toast({ text: errText(e), kind: "error" }); } };
   if (loadErr && (!d)) return <LoadError error={loadErr} onRetry={() => { setLoadErr(null); load(); }} />;
   if (!d) return <LoadingMail />;
   const c = d.case, isOpen = c.status === "open";
@@ -398,7 +398,7 @@ function CaseView({ id, onBack }: { id: string; onBack: () => void }) {
             { label: "Edit name and description…", onClick: () => setEditingCase(true) },
             isOpen ? { label: "Close case", onClick: async () => { if (await askConfirm("Close this case? Searches, viewing and downloads are turned off until it is reopened. Legal holds stay in place; release them under Retention.")) void run(() => api(`admin/ediscovery/cases/${id}`, { method: "PATCH", body: { status: "closed" } }), "Case closed"); } }
               : { label: "Reopen case", onClick: () => void run(() => api(`admin/ediscovery/cases/${id}`, { method: "PATCH", body: { status: "open" } }), "Case reopened") },
-            ...(!isOpen ? [{ divider: true, label: "" }, { label: "Delete case", danger: true, onClick: async () => { if (await askConfirm(`Delete "${c.name}" with its searches and exports? The audit log keeps its history. Mail itself is not affected.`)) void api(`admin/ediscovery/cases/${id}`, { method: "DELETE" }).then(onBack, (e) => toast({ text: errText(e) })); } }] : []),
+            ...(!isOpen ? [{ divider: true, label: "" }, { label: "Delete case", danger: true, onClick: async () => { if (await askConfirm(`Delete "${c.name}" with its searches and exports? The audit log keeps its history. Mail itself is not affected.`)) void api(`admin/ediscovery/cases/${id}`, { method: "DELETE" }).then(onBack, (e) => toast({ text: errText(e), kind: "error" })); } }] : []),
           ])}>Case</button>
         </div>
       </div>
@@ -418,7 +418,7 @@ function CaseView({ id, onBack }: { id: string; onBack: () => void }) {
                 {isOpen && <button className="btn" onClick={() => setSelected(s.id)}><Search {...I} />Results</button>}{" "}
                 <button className="btn" onClick={(e) => menu.openAt(e.currentTarget, [
                   ...(isOpen ? [
-                    { label: "Export results (mbox)", onClick: () => void api<{ messages: number }>(`admin/ediscovery/cases/${id}/searches/${s.id}/export`, { method: "POST" }).then((r) => { toast({ text: `Preparing an export of ${fmt(r.messages)} messages` }); load(); }, (e) => toast({ text: errText(e) })) },
+                    { label: "Export results (mbox)", onClick: () => void api<{ messages: number }>(`admin/ediscovery/cases/${id}/searches/${s.id}/export`, { method: "POST" }).then((r) => { toast({ text: `Preparing an export of ${fmt(r.messages)} messages` }); load(); }, (e) => toast({ text: errText(e), kind: "error" })) },
                     { label: "Edit search…", onClick: () => setEditingSearch(s) },
                   ] : []),
                   { label: "Delete search", danger: true, onClick: async () => { if (await askConfirm(`Delete the search "${s.name}"? Exports made from it are kept.`)) void run(() => api(`admin/ediscovery/cases/${id}/searches/${s.id}`, { method: "DELETE" }), "Search deleted").then(() => selected === s.id && setSelected(null)); } },
@@ -501,17 +501,17 @@ function Results({ caseId, search, onRan }: { caseId: string; search: SavedSearc
   const url = `admin/ediscovery/cases/${caseId}/searches/${search.id}/results`;
   const setTag = async (id: string, tag: string) => {
     try { await api(`admin/ediscovery/cases/${caseId}/review/${id}`, { method: "PUT", body: { tag: tag || null } }); setItems((x) => x && x.map((h) => (h.id === id ? { ...h, reviewTag: tag || null } : h))); }
-    catch (e) { toast({ text: errText(e) }); }
+    catch (e) { toast({ text: errText(e), kind: "error" }); }
   };
   useEffect(() => {
-    void api<{ items: Hit[]; nextCursor: string | null; total: { count: number; bytes: number } }>(url).then((r) => { setItems(r.items); setCursor(r.nextCursor); setTotal(r.total); onRan(); }, (e) => { setItems([]); toast({ text: errText(e) }); });
+    void api<{ items: Hit[]; nextCursor: string | null; total: { count: number; bytes: number } }>(url).then((r) => { setItems(r.items); setCursor(r.nextCursor); setTotal(r.total); onRan(); }, (e) => { setItems([]); toast({ text: errText(e), kind: "error" }); });
     // onRan refreshes counts in the parent; running once per search is intended.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [url]);
   const more = async () => {
     setBusy(true);
     try { const r = await api<{ items: Hit[]; nextCursor: string | null }>(`${url}?cursor=${encodeURIComponent(cursor!)}`); setItems((x) => [...(x ?? []), ...r.items]); setCursor(r.nextCursor); }
-    catch (e) { toast({ text: errText(e) }); } finally { setBusy(false); }
+    catch (e) { toast({ text: errText(e), kind: "error" }); } finally { setBusy(false); }
   };
   return (
     <div className="admin-card">
@@ -528,7 +528,7 @@ function Results({ caseId, search, onRan }: { caseId: string; search: SavedSearc
           <table className="table" style={{ fontSize: 12.5 }}>
             <thead><tr><th>Date</th><th>Mailbox</th><th>From</th><th>Subject</th><th>Folder</th><th>Review</th></tr></thead>
             <tbody>{items.filter((h) => !tagFilter || (tagFilter === "untagged" ? !h.reviewTag : h.reviewTag === tagFilter)).map((h) => (
-              <tr key={h.id} style={{ cursor: "pointer" }} onClick={() => setViewing(h.id)}>
+              <tr key={h.id} style={{ cursor: "pointer" }} {...pressable(() => setViewing(h.id))}>
                 <td className="muted" style={{ whiteSpace: "nowrap" }}>{fmtDate(h.receivedAt, "dateLong")}</td>
                 <td>{h.owner}<div className="muted" style={{ fontSize: 11 }}>{h.address}</div></td>
                 <td style={{ wordBreak: "break-all" }}>{h.fromName || h.fromAddress}</td>
@@ -561,7 +561,7 @@ function MessageViewer({ caseId, messageId, onClose }: { caseId: string; message
   const frame = useRef<HTMLIFrameElement>(null);
   const [height, setHeight] = useState(200);
   const base = `/api/admin/ediscovery/cases/${caseId}/messages/${messageId}`;
-  useEffect(() => { void api<Viewed>(`admin/ediscovery/cases/${caseId}/messages/${messageId}`).then(setM, (e) => { toast({ text: errText(e) }); onClose(); }); }, [caseId, messageId, toast, onClose]);
+  useEffect(() => { void api<Viewed>(`admin/ediscovery/cases/${caseId}/messages/${messageId}`).then(setM, (e) => { toast({ text: errText(e), kind: "error" }); onClose(); }); }, [caseId, messageId, toast, onClose]);
   const html = useMemo(() => {
     if (!m) return "";
     const byCid = new Map(m.attachments.filter((a) => a.contentId).map((a) => [a.contentId!.replace(/^<|>$/g, ""), a.id]));

@@ -116,18 +116,23 @@ export function StreamsApp({ tick, focusGroupId }: { tick: number; focusGroupId:
   const [meId, setMeId] = useState("");
   useEffect(() => { api<{ user: { id: string } }>("me").then((r) => setMeId(r.user.id), () => undefined); }, []);
 
-  const loadGroups = useCallback(() => api<Group[]>("streams/groups").then(setGroups, (e: Error) => toast({ text: e.message })), [toast]);
+  const loadGroups = useCallback(() => api<Group[]>("streams/groups").then(setGroups, (e: Error) => toast({ text: e.message, kind: "error" })), [toast]);
+  // Each load gets a number: an answer for a group that is no longer shown (switching quickly) is dropped.
+  const feedVersion = useRef(0);
   const loadFeed = useCallback(async (more = false) => {
     const qs = new URLSearchParams({ ...(groupId ? { groupId } : {}), ...(more && nextBefore ? { before: nextBefore } : {}) });
+    const version = more ? feedVersion.current : ++feedVersion.current;
     try {
       const r = await api<{ posts: Post[]; nextBefore: string | null }>(`streams/feed?${qs}`);
+      if (version !== feedVersion.current) return;
       setPosts((cur) => (more ? [...cur, ...r.posts] : r.posts));
       setNextBefore(r.nextBefore);
-    } catch (e) { toast({ text: (e as Error).message }); if (groupId) setGroupId(null); }
+    } catch (e) { toast({ text: (e as Error).message, kind: "error" }); if (groupId) setGroupId(null); }
   }, [groupId, nextBefore, toast]);
 
   useEffect(() => { if (focusGroupId) setGroupId(focusGroupId); }, [focusGroupId]);
   useEffect(() => { void loadGroups(); }, [loadGroups, tick]);
+  useEffect(() => { setPosts([]); setNextBefore(null); }, [groupId]); // another group's posts never show under this one
   useEffect(() => { void loadFeed(false); }, [groupId, tick]); // eslint-disable-line react-hooks/exhaustive-deps
   const target = groupId ?? postGroup;
   useEffect(() => {
@@ -190,15 +195,15 @@ export function StreamsApp({ tick, focusGroupId }: { tick: number; focusGroupId:
               <button className="btn" onClick={() => setManaging(true)}><Users {...I} />{group.memberCount} {group.memberCount === 1 ? "member" : "members"}</button>
               <button className="icon-btn" title="Group options" onClick={(e) => menu.openAt(e.currentTarget, [
                 ...(group.role === "moderator" ? [
-                  { label: "Rename group…", onClick: async () => { const name = (await askPrompt("Group name", group.name))?.trim(); if (name) { try { await api(`streams/groups/${group.id}`, { method: "PATCH", body: { name } }); await loadGroups(); } catch (err) { toast({ text: errText(err) }); } } } },
-                  { label: "Edit description…", onClick: async () => { const description = await askPrompt("Description", group.description, { required: false }); if (description !== null) { try { await api(`streams/groups/${group.id}`, { method: "PATCH", body: { description } }); await loadGroups(); } catch (err) { toast({ text: errText(err) }); } } } },
-                  { label: "Delete group", danger: true, onClick: async () => { if (await askConfirm(`Delete "${group.name}" and all its posts?`)) { try { await api(`streams/groups/${group.id}`, { method: "DELETE" }); setGroupId(null); await loadGroups(); } catch (err) { toast({ text: errText(err) }); } } } },
+                  { label: "Rename group…", onClick: async () => { const name = (await askPrompt("Group name", group.name))?.trim(); if (name) { try { await api(`streams/groups/${group.id}`, { method: "PATCH", body: { name } }); await loadGroups(); } catch (err) { toast({ text: errText(err), kind: "error" }); } } } },
+                  { label: "Edit description…", onClick: async () => { const description = await askPrompt("Description", group.description, { required: false }); if (description !== null) { try { await api(`streams/groups/${group.id}`, { method: "PATCH", body: { description } }); await loadGroups(); } catch (err) { toast({ text: errText(err), kind: "error" }); } } } },
+                  { label: "Delete group", danger: true, onClick: async () => { if (await askConfirm(`Delete "${group.name}" and all its posts?`)) { try { await api(`streams/groups/${group.id}`, { method: "DELETE" }); setGroupId(null); await loadGroups(); } catch (err) { toast({ text: errText(err), kind: "error" }); } } } },
                 ] : []),
                 { label: "Post by email…", onClick: () => setEmailing(true) },
                 { label: "Leave group", danger: true, onClick: async () => {
                   if (!await askConfirm(`Leave "${group.name}"?`)) return;
                   try { await api(`streams/groups/${group.id}/members/${meId}`, { method: "DELETE" }); setGroupId(null); await loadGroups(); }
-                  catch (err) { toast({ text: (err as Error).message }); }
+                  catch (err) { toast({ text: (err as Error).message, kind: "error" }); }
                 } },
               ])}><Settings2 {...I} /></button>
             </div>
@@ -247,7 +252,7 @@ function PostCard({ post, showGroup, members, onChanged, onEdit, openMenu }: {
   const [mentions, setMentions] = useState<string[]>([]);
   const [showComments, setShowComments] = useState(post.comments.length > 0 && post.comments.length <= 3);
   const [open, setOpen] = useState(false);
-  const fail = useCallback((e: unknown) => toast({ text: errText(e) }), [toast]);
+  const fail = useCallback((e: unknown) => toast({ text: errText(e), kind: "error" }), [toast]);
   const items = useMemo(() => [
     ...(post.canModerate ? [{ label: post.pinned ? "Unpin post" : "Pin to top", onClick: () => void api(`streams/posts/${post.id}/pin`, { body: { pinned: !post.pinned } }).then(onChanged, fail) }] : []),
     ...(post.mine ? [{ label: "Edit post", onClick: onEdit }] : []),
@@ -258,7 +263,7 @@ function PostCard({ post, showGroup, members, onChanged, onEdit, openMenu }: {
     if (!comment.trim() || sending) return;
     setSending(true);
     try { await api(`streams/posts/${post.id}/comments`, { body: { text: comment, mentions } }); setComment(""); setMentions([]); setShowComments(true); await onChanged(); }
-    catch (e) { toast({ text: (e as Error).message }); }
+    catch (e) { toast({ text: (e as Error).message, kind: "error" }); }
     finally { setSending(false); }
   };
   return (
@@ -317,7 +322,7 @@ function PostByEmail({ group, onClose, onChanged }: { group: Group; onClose: () 
   const set = async (on: boolean) => {
     setBusy(true);
     try { await api(`streams/groups/${group.id}/post-by-email`, { method: "PUT", body: { on } }); await onChanged(); }
-    catch (e) { toast({ text: (e as Error).message }); }
+    catch (e) { toast({ text: (e as Error).message, kind: "error" }); }
     finally { setBusy(false); }
   };
   return (
@@ -360,7 +365,7 @@ function CreateGroup({ onClose, onCreated }: { onClose: () => void; onCreated: (
           const r = await api<{ group: { id: string }; missing: string[] }>("streams/groups", { body: { name, description, memberEmails: picked.map((p) => p.email) } });
           if (r.missing.length) toast({ text: `Not added (not in your organization): ${r.missing.join(", ")}` });
           onCreated(r.group.id);
-        } catch (err) { toast({ text: (err as Error).message }); }
+        } catch (err) { toast({ text: (err as Error).message, kind: "error" }); }
         finally { setBusy(false); }
       }}>
         <input className="input" placeholder="Group name" required value={name} onChange={(e) => setName(e.target.value)} autoFocus />
@@ -385,7 +390,7 @@ function ManageMembers({ group, members, onClose, onChanged }: { group: Group; m
   const [email, setEmail] = useState("");
   const mod = group.role === "moderator";
   const [busy, setBusy] = useState(false);
-  const run = async (fn: () => Promise<unknown>) => { if (busy) return; setBusy(true); try { await fn(); await onChanged(); } catch (e) { toast({ text: (e as Error).message }); } finally { setBusy(false); } };
+  const run = async (fn: () => Promise<unknown>) => { if (busy) return; setBusy(true); try { await fn(); await onChanged(); } catch (e) { toast({ text: (e as Error).message, kind: "error" }); } finally { setBusy(false); } };
   return (
     <Modal title={`Members of ${group.name}`} onClose={onClose}>
       <div style={{ display: "grid", gap: 4, maxHeight: 360, overflowY: "auto" }}>
@@ -420,7 +425,7 @@ function EditPost({ post, members, onClose, onSaved }: { post: Post; members: Me
       <MentionInput value={text} onChange={setText} members={members} onMentions={(ids) => setMentions((cur) => [...new Set([...cur.filter((id) => text.includes(`@${members.find((m) => m.userId === id)?.displayName}`)), ...ids])])} placeholder="" rows={5} />
       <div className="row" style={{ justifyContent: "flex-end" }}>
         <button className="btn" onClick={onClose}>Cancel</button>
-        <button className="btn btn-primary" disabled={busy} onClick={async () => { if (busy) return; setBusy(true); try { await api(`streams/posts/${post.id}`, { method: "PATCH", body: { text, mentions } }); onSaved(); } catch (e) { toast({ text: (e as Error).message }); } finally { setBusy(false); } }}>{busy ? "Saving…" : "Save"}</button>
+        <button className="btn btn-primary" disabled={busy} onClick={async () => { if (busy) return; setBusy(true); try { await api(`streams/posts/${post.id}`, { method: "PATCH", body: { text, mentions } }); onSaved(); } catch (e) { toast({ text: (e as Error).message, kind: "error" }); } finally { setBusy(false); } }}>{busy ? "Saving…" : "Save"}</button>
       </div>
     </Modal>
   );
@@ -433,7 +438,7 @@ export function ShareToStreams({ mailboxId, messageId, subject, onClose }: { mai
   const [groupId, setGroupId] = useState("");
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
-  useEffect(() => { api<Group[]>("streams/groups").then((g) => { setGroups(g); setGroupId(g[0]?.id ?? ""); }, (e: Error) => toast({ text: e.message })); }, [toast]);
+  useEffect(() => { api<Group[]>("streams/groups").then((g) => { setGroups(g); setGroupId(g[0]?.id ?? ""); }, (e: Error) => toast({ text: e.message, kind: "error" })); }, [toast]);
   return (
     <Modal title="Share to Streams" onClose={onClose}>
       {groups.length === 0 ? <div className="muted">You are not in any Streams group yet. Create one in Streams first.</div> : (
@@ -442,7 +447,7 @@ export function ShareToStreams({ mailboxId, messageId, subject, onClose }: { mai
           if (busy) return;
           setBusy(true);
           try { await api("streams/posts", { body: { groupId, text, mentions: [], share: { mailboxId, messageId } } }); toast({ text: "Shared to Streams" }); onClose(); }
-          catch (err) { toast({ text: (err as Error).message }); }
+          catch (err) { toast({ text: (err as Error).message, kind: "error" }); }
           finally { setBusy(false); }
         }}>
           <div className="banner"><Mail size={16} strokeWidth={1.6} />{subject || "(no subject)"}</div>

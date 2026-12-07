@@ -25,7 +25,7 @@ const errText = (e: unknown) => (e instanceof ApiError ? e.message : String(e));
 export function useDomains() {
   const [domains, setDomains] = useState<DomainOpt[]>([]);
   const toast = useToast();
-  useEffect(() => { void api<DomainOpt[]>("admin/domains").then(setDomains, (e) => toast({ text: `Couldn't load domains: ${errText(e)}` })); }, [toast]);
+  useEffect(() => { void api<DomainOpt[]>("admin/domains").then(setDomains, (e) => toast({ text: `Couldn't load domains: ${errText(e)}`, kind: "error" })); }, [toast]);
   return domains;
 }
 
@@ -63,7 +63,7 @@ export function AliasesModal({ user, onClose, onChanged }: { user: AliasUser; on
     try {
       await api(`admin/users/${user.id}/aliases/${encodeURIComponent(address)}`, { method: "DELETE" });
       setAliases((a) => a.filter((x) => x !== address)); onChanged(); toast({ text: `Removed ${address}` });
-    } catch (err) { toast({ text: errText(err) }); }
+    } catch (err) { toast({ text: errText(err), kind: "error" }); }
   }
 
   return (
@@ -117,7 +117,7 @@ export function GroupsSection() {
   const [groups, setGroups] = useState<Group[] | null>(null);
   const [creating, setCreating] = useState(false);
   const [openId, setOpenId] = useState<string | null>(null);
-  const load = useCallback(() => { void api<Group[]>("admin/groups").then(setGroups, (e) => toast({ text: errText(e) })); }, [toast]);
+  const load = useCallback(() => { void api<Group[]>("admin/groups").then(setGroups, (e) => toast({ text: errText(e), kind: "error" })); }, [toast]);
   useEffect(load, [load]);
 
   if (openId) return <GroupDetail id={openId} onBack={() => { setOpenId(null); load(); }} />;
@@ -148,7 +148,7 @@ export function GroupsSection() {
 export function usePeople() {
   const [people, setPeople] = useState<AliasUser[]>([]);
   const toast = useToast();
-  useEffect(() => { void api<AliasUser[]>("admin/users").then((u) => setPeople(u.filter((x) => x.status === "active" && x.mailboxId)), (e) => toast({ text: `Couldn't load people: ${errText(e)}` })); }, [toast]);
+  useEffect(() => { void api<AliasUser[]>("admin/users").then((u) => setPeople(u.filter((x) => x.status === "active" && x.mailboxId)), (e) => toast({ text: `Couldn't load people: ${errText(e)}`, kind: "error" })); }, [toast]);
   return people;
 }
 
@@ -217,7 +217,7 @@ function GroupPolicies({ g, onSaved }: { g: Group; onSaved: () => void }) {
     try {
       await api(`admin/groups/${g.id}/policies`, { method: "PUT", body: { policyId: f.policyId || null, requireMfa: f.requireMfa, spamThreshold: f.spam === "" ? null : Number(f.spam) } });
       toast({ text: "Group policies saved" }); onSaved();
-    } catch (e) { toast({ text: errText(e) }); }
+    } catch (e) { toast({ text: errText(e), kind: "error" }); }
   };
   return (
     <div className="admin-card">
@@ -253,7 +253,7 @@ function GroupDetail({ id, onBack }: { id: string; onBack: () => void }) {
     void api<Group & { members: Member[] }>(`admin/groups/${id}`).then((r) => { setG(r); setEdit({ name: r.name, description: r.description, access: r.access }); }, (e) => setLoadErr(errText(e)));
   }, [id, toast]);
   useEffect(load, [load]);
-  const run = async (fn: () => Promise<unknown>, ok: string) => { try { await fn(); toast({ text: ok }); load(); } catch (e) { toast({ text: errText(e) }); } };
+  const run = async (fn: () => Promise<unknown>, ok: string) => { try { await fn(); toast({ text: ok }); load(); } catch (e) { toast({ text: errText(e), kind: "error" }); } };
   if (loadErr && (!g)) return <LoadError error={loadErr} onRetry={() => { setLoadErr(null); load(); }} />;
   if (!g) return <LoadingMail />;
   const dirty = edit.name !== g.name || edit.description !== g.description || edit.access !== g.access;
@@ -263,7 +263,7 @@ function GroupDetail({ id, onBack }: { id: string; onBack: () => void }) {
       <div className="row"><button className="btn btn-ghost" onClick={onBack}><ArrowLeft {...I} />All groups</button></div>
       <div className="row" style={{ justifyContent: "space-between" }}>
         <div><h2>{g.name}</h2><div className="muted">{g.address}</div></div>
-        <button className="btn btn-danger" onClick={async () => { if (await askConfirm(`Delete the group ${g.address}? Mail sent to it will be rejected.`)) void api(`admin/groups/${g.id}`, { method: "DELETE" }).then(() => { toast({ text: "Group deleted" }); onBack(); }, (e) => toast({ text: errText(e) })); }}><Trash2 {...I} />Delete group</button>
+        <button className="btn btn-danger" onClick={async () => { if (await askConfirm(`Delete the group ${g.address}? Mail sent to it will be rejected.`)) void api(`admin/groups/${g.id}`, { method: "DELETE" }).then(() => { toast({ text: "Group deleted" }); onBack(); }, (e) => toast({ text: errText(e), kind: "error" })); }}><Trash2 {...I} />Delete group</button>
       </div>
 
       <form className="admin-card" onSubmit={(e) => { e.preventDefault(); void run(() => api(`admin/groups/${g.id}`, { method: "PATCH", body: edit }), "Group updated"); }}>
@@ -291,7 +291,7 @@ function GroupDetail({ id, onBack }: { id: string; onBack: () => void }) {
                   m.role === "member" ? { label: "Make moderator", onClick: () => void run(() => api(`admin/groups/${g.id}/members/${m.mailboxId}`, { method: "PATCH", body: { role: "moderator" } }), "Role updated") }
                     : { label: "Make regular member", onClick: () => void run(() => api(`admin/groups/${g.id}/members/${m.mailboxId}`, { method: "PATCH", body: { role: "member" } }), "Role updated") },
                   { divider: true, label: "" },
-                  { label: "Remove from group", danger: true, onClick: () => void run(() => api(`admin/groups/${g.id}/members/${m.mailboxId}`, { method: "DELETE" }), "Member removed") },
+                  { label: "Remove from group", danger: true, onClick: () => void askConfirm("Remove this member from the group? They stop getting the group's mail.", { title: "Remove member", ok: "Remove", danger: true }).then((yes) => { if (yes) void run(() => api(`admin/groups/${g.id}/members/${m.mailboxId}`, { method: "DELETE" }), "Member removed"); }) },
                 ])}>Manage</button></td>
               </tr>
             ))}
@@ -328,19 +328,19 @@ function GroupExtras({ groupId }: { groupId: string }) {
   const [all, setAll] = useState<{ id: string; name: string; address: string; archive?: boolean; archived?: number; calendarAccess?: "view" | "edit" | null }[]>([]);
   const [email, setEmail] = useState("");
   const [pick, setPick] = useState("");
-  const load = () => api<NonNullable<typeof x>>(`admin/groups/${groupId}/extras`).then(setX, (e) => toast({ text: errText(e) }));
-  const loadAll = () => api<typeof all>("admin/groups").then(setAll, (e) => toast({ text: errText(e) }));
+  const load = () => api<NonNullable<typeof x>>(`admin/groups/${groupId}/extras`).then(setX, (e) => toast({ text: errText(e), kind: "error" }));
+  const loadAll = () => api<typeof all>("admin/groups").then(setAll, (e) => toast({ text: errText(e), kind: "error" }));
   useEffect(() => { void load(); void loadAll(); }, [groupId]); // eslint-disable-line react-hooks/exhaustive-deps
   const me = all.find((c) => c.id === groupId);
   const setCalendar = async (access: "off" | "view" | "edit") => {
     if (access === "off" && !await askConfirm("Turn the group calendar off? Members stop seeing it; its events are kept and come back if you turn it on again.")) return;
-    try { await api(`admin/groups/${groupId}/calendar`, { method: "PUT", body: { access } }); toast({ text: access === "off" ? "Group calendar turned off" : "Group calendar saved" }); await loadAll(); } catch (e) { toast({ text: errText(e) }); }
+    try { await api(`admin/groups/${groupId}/calendar`, { method: "PUT", body: { access } }); toast({ text: access === "off" ? "Group calendar turned off" : "Group calendar saved" }); await loadAll(); } catch (e) { toast({ text: errText(e), kind: "error" }); }
   };
   const setArchive = async (enabled: boolean) => {
     if (!enabled && !await askConfirm("Stop keeping the archive? Members lose access to it; the mail already kept isn't deleted, and turning the archive on again brings it back.")) return;
-    try { await api(`admin/groups/${groupId}/archive`, { method: "PUT", body: { enabled } }); toast({ text: enabled ? "The group now keeps an archive" : "Archive turned off" }); await loadAll(); } catch (e) { toast({ text: errText(e) }); }
+    try { await api(`admin/groups/${groupId}/archive`, { method: "PUT", body: { enabled } }); toast({ text: enabled ? "The group now keeps an archive" : "Archive turned off" }); await loadAll(); } catch (e) { toast({ text: errText(e), kind: "error" }); }
   };
-  const patch = async (body: Record<string, unknown>, ok: string) => { try { setX(await api(`admin/groups/${groupId}/extras`, { method: "PATCH", body })); toast({ text: ok }); } catch (e) { toast({ text: errText(e) }); } };
+  const patch = async (body: Record<string, unknown>, ok: string) => { try { setX(await api(`admin/groups/${groupId}/extras`, { method: "PATCH", body })); toast({ text: ok }); } catch (e) { toast({ text: errText(e), kind: "error" }); } };
   if (!x) return null;
   return (
     <div className="admin-card" style={{ marginTop: 16 }}>

@@ -2,7 +2,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Download, Mail, Merge, Search, Star, Trash2, Upload, UserPlus, Users, X } from "lucide-react";
 import { api, ApiError } from "../api";
-import { Modal, useMenu, useToast, LoadingMail } from "../mail/ui";
+import { Modal, useMenu, useToast, LoadingMail, pressable } from "../mail/ui";
 import { askConfirm, errText } from "./dialogs";
 
 interface Contact {
@@ -36,7 +36,7 @@ export function ContactsApp({ onCompose }: { onCompose: (to: string) => void }) 
   const load = useCallback(() => Promise.all([
     api<Contact[]>(`contacts${q ? `?q=${encodeURIComponent(q)}` : ""}`).then(setAll),
     api<Contact[]>(`contacts?trash=1${q ? `&q=${encodeURIComponent(q)}` : ""}`).then(setTrash),
-  ]).catch((e: Error) => toast({ text: e.message })), [q, toast]);
+  ]).catch((e: Error) => toast({ text: e.message, kind: "error" })), [q, toast]);
   const inTrash = filter.kind === "trash";
   useEffect(() => { const t = setTimeout(() => void load(), 200); return () => clearTimeout(t); }, [load]);
 
@@ -45,7 +45,7 @@ export function ContactsApp({ onCompose }: { onCompose: (to: string) => void }) 
   const current = edit?.id ? all.find((c) => c.id === edit.id) : null;
   const [saving, setSaving] = useState(false);
   /** Runs an action, showing a toast if it fails. */
-  const attempt = async (fn: () => Promise<unknown>) => { try { await fn(); } catch (e) { toast({ text: errText(e) }); } };
+  const attempt = async (fn: () => Promise<unknown>) => { try { await fn(); } catch (e) { toast({ text: errText(e), kind: "error" }); } };
 
   async function save() {
     if (!edit || saving) return;
@@ -66,7 +66,7 @@ export function ContactsApp({ onCompose }: { onCompose: (to: string) => void }) 
       const r = await api<{ imported: number; skipped: number }>("contacts/import", { body: { text: await file.text(), format } });
       toast({ text: `Imported ${r.imported} contacts${r.skipped ? ` (${r.skipped} skipped)` : ""}` });
       await load();
-    } catch (e) { toast({ text: (e as Error).message }); }
+    } catch (e) { toast({ text: (e as Error).message, kind: "error" }); }
   }
   const nav = (f: Filter, label: string, n: number) => (
     <button key={label} className={`navitem${JSON.stringify(f) === JSON.stringify(filter) ? " active" : ""}`} onClick={() => setFilter(f)}><span>{label}</span>{n > 0 && <span className="count">{n}</span>}</button>
@@ -92,7 +92,7 @@ export function ContactsApp({ onCompose }: { onCompose: (to: string) => void }) 
           { label: "Export as vCard (.vcf)", onClick: () => { window.location.href = "/api/contacts/export?format=vcf"; } },
           { label: "Export as CSV", onClick: () => { window.location.href = "/api/contacts/export?format=csv"; } },
         ])}><Download {...I} />Export</button>
-        <button className="navitem" onClick={() => void api<Contact[][]>("contacts/duplicates").then(setDupes, (e: Error) => toast({ text: e.message }))}><Merge {...I} />Find duplicates</button>
+        <button className="navitem" onClick={() => void api<Contact[][]>("contacts/duplicates").then(setDupes, (e: Error) => toast({ text: e.message, kind: "error" }))}><Merge {...I} />Find duplicates</button>
         <input ref={fileRef} type="file" accept=".vcf,.vcard,.csv,.ldif,.ldi,text/vcard,text/csv" hidden onChange={(e) => { const f = e.target.files?.[0]; if (f) void importFile(f); e.target.value = ""; }} />
       </aside>
       <div className="app-main">
@@ -116,12 +116,12 @@ export function ContactsApp({ onCompose }: { onCompose: (to: string) => void }) 
         </div>
         {filter.kind === "directory" ? <Directory q={q} onCompose={onCompose} onAdd={async (e) => {
           try { await api("contacts", { body: { displayName: e.name, emails: [e.email] } }); toast({ text: `${e.name} added to your contacts` }); await load(); }
-          catch (err) { toast({ text: (err as Error).message }); }
+          catch (err) { toast({ text: (err as Error).message, kind: "error" }); }
         }} /> : (
         <div className={edit ? "split-view" : ""} style={{ flex: 1, minHeight: 0 }}>
           <div className="app-body">
             {shown.map((c) => (
-              <div key={c.id} className={`item-row${edit?.id === c.id ? " on" : ""}`} onClick={() => { if (!inTrash) setEdit({ ...c, emails: c.emails.length ? c.emails : [""], phones: c.phones.length ? c.phones : [""] }); }}>
+              <div key={c.id} className={`item-row${edit?.id === c.id ? " on" : ""}`} {...pressable(() => { if (!inTrash) setEdit({ ...c, emails: c.emails.length ? c.emails : [""], phones: c.phones.length ? c.phones : [""] }); })}>
                 <input className="check" type="checkbox" checked={selected.has(c.id)} onClick={(e) => e.stopPropagation()} onChange={() => setSelected((s) => { const n = new Set(s); if (n.has(c.id)) n.delete(c.id); else n.add(c.id); return n; })} aria-label={`Select ${c.displayName}`} />
                 <Avatar c={c} />
                 <div className="grow"><div className="ellipsis">{c.displayName}</div><div className="muted ellipsis" style={{ fontSize: 11.5 }}>{c.emails[0] ?? c.phones[0] ?? ""}</div></div>
@@ -145,7 +145,7 @@ export function ContactsApp({ onCompose }: { onCompose: (to: string) => void }) 
                     const f = e.target.files?.[0]; e.target.value = "";
                     if (!f) return;
                     const form = new FormData(); form.append("file", f);
-                    try { await api(`contacts/${current.id}/photo`, { method: "PUT", form }); await load(); } catch (err) { toast({ text: (err as Error).message }); }
+                    try { await api(`contacts/${current.id}/photo`, { method: "PUT", form }); await load(); } catch (err) { toast({ text: (err as Error).message, kind: "error" }); }
                   }} /></label>}
                   {current?.photoKey && <button type="button" className="btn btn-ghost" style={{ fontSize: 11.5 }} onClick={() => attempt(async () => { await api(`contacts/${current.id}/photo`, { method: "DELETE" }); await load(); })}>Remove photo</button>}
                 </div>

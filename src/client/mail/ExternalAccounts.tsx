@@ -35,10 +35,10 @@ export function ExternalAccounts({ mailboxId }: { mailboxId: string }) {
   const [d, setD] = useState<List | null>(null);
   const [adding, setAdding] = useState(false);
   const base = `mailboxes/${mailboxId}/external-accounts`;
-  const load = useCallback(() => { void api<List>(base).then(setD, (e) => toast({ text: errText(e) })); }, [base, toast]);
+  const load = useCallback(() => { void api<List>(base).then(setD, (e) => toast({ text: errText(e), kind: "error" })); }, [base, toast]);
   useEffect(load, [load]);
   useEffect(() => { const t = setInterval(load, 15_000); return () => clearInterval(t); }, [load]);
-  const run = async (fn: () => Promise<unknown>, ok: string) => { try { await fn(); toast({ text: ok }); load(); } catch (e) { toast({ text: errText(e) }); } };
+  const run = async (fn: () => Promise<unknown>, ok: string) => { try { await fn(); toast({ text: ok }); load(); } catch (e) { toast({ text: errText(e), kind: "error" }); } };
   if (!d) return <LoadingMail compact />;
 
   return (

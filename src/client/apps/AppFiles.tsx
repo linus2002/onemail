@@ -22,7 +22,7 @@ export function AppFiles({ kind, id, readOnly = false }: { kind: "notes" | "task
     setBusy(true);
     for (const f of Array.from(list)) {
       const form = new FormData(); form.append("file", f);
-      try { await api(base, { method: "POST", form }); } catch (e) { toast({ text: `${f.name}: ${(e as Error).message}` }); }
+      try { await api(base, { method: "POST", form }); } catch (e) { toast({ text: `${f.name}: ${(e as Error).message}`, kind: "error" }); }
     }
     setBusy(false); load();
   }
@@ -34,7 +34,7 @@ export function AppFiles({ kind, id, readOnly = false }: { kind: "notes" | "task
         <span key={f.id} className="tag-pill" style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
           <a href={`/api/${base}/${f.id}`} target="_blank" rel="noreferrer" title={`${f.filename} (${size(f.sizeBytes)})`}>{f.filename.length > 32 ? `${f.filename.slice(0, 30)}…` : f.filename}</a>
           <span className="muted" style={{ fontSize: 11 }}>{size(f.sizeBytes)}</span>
-          {!readOnly && <button className="icon-btn sm" title={`Remove ${f.filename}`} onClick={async () => { if (!await askConfirm(`Remove ${f.filename}?`)) return; try { await api(`${base}/${f.id}`, { method: "DELETE" }); load(); } catch (e) { toast({ text: (e as Error).message }); } }}><X size={12} /></button>}
+          {!readOnly && <button className="icon-btn sm" title={`Remove ${f.filename}`} onClick={async () => { if (!await askConfirm(`Remove ${f.filename}?`)) return; try { await api(`${base}/${f.id}`, { method: "DELETE" }); load(); } catch (e) { toast({ text: (e as Error).message, kind: "error" }); } }}><X size={12} /></button>}
         </span>
       ))}
       {readOnly && files.length === 0 && <span className="muted" style={{ fontSize: 12 }}>No files</span>}

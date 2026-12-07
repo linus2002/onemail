@@ -18,7 +18,7 @@ export function SmimeSettings() {
   const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false);
   const [filter, setFilter] = useState("");
-  const load = useCallback(() => { void api<{ certificates: Own[]; people: Other[] }>("me/smime").then(setData, (e) => toast({ text: errText(e) })); }, [toast]);
+  const load = useCallback(() => { void api<{ certificates: Own[]; people: Other[] }>("me/smime").then(setData, (e) => toast({ text: errText(e), kind: "error" })); }, [toast]);
   useEffect(load, [load]);
   if (!data) return <LoadingMail compact />;
   const upload = async () => {
@@ -32,7 +32,7 @@ export function SmimeSettings() {
       const c = await api<Own>("me/smime", { method: "POST", form });
       toast({ text: `Certificate for ${c.emails.join(", ")} imported` });
       setFile(null); setPassword(""); load();
-    } catch (e) { toast({ text: errText(e) }); } finally { setBusy(false); }
+    } catch (e) { toast({ text: errText(e), kind: "error" }); } finally { setBusy(false); }
   };
   const now = new Date();
   const people = data.people.filter((p) => !filter.trim() || `${p.email} ${p.name}`.toLowerCase().includes(filter.trim().toLowerCase()));
@@ -52,7 +52,7 @@ export function SmimeSettings() {
                 <td className={expired ? "error" : "muted"} style={{ fontSize: 11.5 }}>{expired ? "Expired" : "Valid until"} {fmtDate(c.notAfter, "dateLong")}{expired ? " (still decrypts older mail)" : ""}</td>
                 <td style={{ width: 1 }}><button className="icon-btn sm" title="Remove" aria-label={`Remove the certificate for ${c.emails.join(", ")}`} onClick={async () => {
                   if (await askConfirm("Remove this certificate and its private key? Mail encrypted to it can no longer be read in Relaymail (keep a copy of the .p12 file).")) {
-                    try { await api(`me/smime/${c.id}`, { method: "DELETE" }); toast({ text: "Certificate removed" }); load(); } catch (e) { toast({ text: errText(e) }); }
+                    try { await api(`me/smime/${c.id}`, { method: "DELETE" }); toast({ text: "Certificate removed" }); load(); } catch (e) { toast({ text: errText(e), kind: "error" }); }
                   }
                 }}><Trash2 size={15} /></button></td>
               </tr>

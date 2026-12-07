@@ -1,5 +1,6 @@
 "use client";
 /** Reader → Share link: create a permalink to one message, copy it, see and revoke existing ones. */
+import { askConfirm } from "../apps/dialogs";
 import { useCallback, useEffect, useState } from "react";
 import { Copy } from "lucide-react";
 import { api, ApiError } from "../api";
@@ -62,7 +63,7 @@ export function ShareLinksDialog({ mailboxId, messageId, subject, canShare, onCl
             <div key={l.id} className="row" style={{ justifyContent: "space-between", fontSize: 12.5, opacity: dead ? 0.6 : 1 }}>
               <span>{l.access === "anyone" ? "Anyone with the link" : "Organization"}{l.includeAttachments ? " · with attachments" : ""}
                 <span className="muted"> · {dead ?? (l.expiresAt ? `until ${fmtDate(l.expiresAt)}` : "no end")} · opened {l.viewCount}×</span></span>
-              {!dead && canShare && <button className="btn btn-ghost btn-danger" onClick={async () => { try { await api(`mailboxes/${mailboxId}/shares/${l.id}`, { method: "DELETE" }); await load(); } catch (e) { toast({ text: e instanceof Error ? e.message : String(e) }); } }}>Turn off</button>}
+              {!dead && canShare && <button className="btn btn-ghost btn-danger" onClick={async () => { if (!(await askConfirm("Turn off this link? Anyone who has it won't be able to open it any more.", { title: "Turn off link", ok: "Turn off", danger: true }))) return; try { await api(`mailboxes/${mailboxId}/shares/${l.id}`, { method: "DELETE" }); await load(); } catch (e) { toast({ text: e instanceof Error ? e.message : String(e) }); } }}>Turn off</button>}
             </div>
           );
         })}

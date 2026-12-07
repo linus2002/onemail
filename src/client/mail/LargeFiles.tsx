@@ -13,11 +13,11 @@ const STATUS: Record<Row["status"], string> = { uploading: "Uploading", ready: "
 export function LargeFiles({ mailboxId }: { mailboxId: string }) {
   const toast = useToast();
   const [rows, setRows] = useState<Row[] | null>(null);
-  const load = useCallback(() => api<Row[]>(`mailboxes/${mailboxId}/large-files`).then(setRows, (e: Error) => { toast({ text: e.message }); setRows([]); }), [mailboxId, toast]);
+  const load = useCallback(() => api<Row[]>(`mailboxes/${mailboxId}/large-files`).then(setRows, (e: Error) => { toast({ text: e.message, kind: "error" }); setRows([]); }), [mailboxId, toast]);
   useEffect(() => { void load(); }, [load]);
   const revoke = async (r: Row) => {
     if (!await askConfirm(`Revoke the link to “${r.filename}”? People who haven't downloaded it yet won't be able to.`)) return;
-    try { await api(`mailboxes/${mailboxId}/large-files/${r.id}`, { method: "DELETE" }); toast({ text: "Link revoked and file deleted" }); void load(); } catch (e) { toast({ text: (e as Error).message }); }
+    try { await api(`mailboxes/${mailboxId}/large-files/${r.id}`, { method: "DELETE" }); toast({ text: "Link revoked and file deleted" }); void load(); } catch (e) { toast({ text: (e as Error).message, kind: "error" }); }
   };
   return (
     <div style={{ display: "grid", gap: 12 }}>

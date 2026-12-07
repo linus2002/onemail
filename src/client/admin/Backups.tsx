@@ -37,14 +37,14 @@ export function BackupsSection() {
   const run = async (fn: () => Promise<unknown>, ok: string) => {
     if (busy) return;
     setBusy(true);
-    try { await fn(); toast({ text: ok }); load(); } catch (e) { toast({ text: errText(e) }); } finally { setBusy(false); }
+    try { await fn(); toast({ text: ok }); load(); } catch (e) { toast({ text: errText(e), kind: "error" }); } finally { setBusy(false); }
   };
   const open = async (m: Overview["mailboxes"][number]) => {
     try {
       const snaps = await api<Snap[]>(`admin/backups/${m.mailboxId}/snapshots`);
       setPick({ mailboxId: m.mailboxId, address: m.address, snaps });
       setChoice({ snapshotId: snaps[0]?.id ?? "", mail: true, contacts: true, calendar: true });
-    } catch (e) { toast({ text: errText(e) }); }
+    } catch (e) { toast({ text: errText(e), kind: "error" }); }
   };
   const address = (id: string) => d?.mailboxes.find((m) => m.mailboxId === id)?.address ?? "a mailbox";
   return (

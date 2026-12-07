@@ -57,7 +57,7 @@ export function MailPoliciesSection() {
   const [policies, setPolicies] = useState<Policy[] | null>(null);
   const [openId, setOpenId] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
-  const load = useCallback(() => { void api<Policy[]>("admin/mail-policies").then(setPolicies, (e) => toast({ text: errText(e) })); }, [toast]);
+  const load = useCallback(() => { void api<Policy[]>("admin/mail-policies").then(setPolicies, (e) => toast({ text: errText(e), kind: "error" })); }, [toast]);
   useEffect(load, [load]);
   const defaultId = policies?.find((p) => p.isDefault)?.id ?? "";
 
@@ -182,7 +182,7 @@ function PolicyDetail({ id, defaultId, onBack }: { id: string; defaultId: string
   if (!p || !edit) return <LoadingMail />;
   const r = edit.rules;
   const setRules = (patch: Partial<Rules>) => setEdit({ ...edit, rules: { ...r, ...patch } });
-  const run = async (fn: () => Promise<unknown>, ok: string, after?: () => void) => { try { await fn(); toast({ text: ok }); after ? after() : load(); } catch (e) { toast({ text: errText(e) }); } };
+  const run = async (fn: () => Promise<unknown>, ok: string, after?: () => void) => { try { await fn(); toast({ text: ok }); after ? after() : load(); } catch (e) { toast({ text: errText(e), kind: "error" }); } };
 
   async function save(e: React.FormEvent) {
     e.preventDefault(); setBusy(true);
@@ -361,7 +361,7 @@ function SpamSettingsForm({ settings, onSaved }: { settings: SpamSettings; onSav
   return (
     <form style={{ display: "grid", gap: 14 }} onSubmit={async (e) => {
       e.preventDefault(); setBusy(true);
-      try { await api("admin/spam", { method: "PATCH", body: s }); toast({ text: "Spam settings saved" }); onSaved(); } catch (err) { toast({ text: errText(err) }); } finally { setBusy(false); }
+      try { await api("admin/spam", { method: "PATCH", body: s }); toast({ text: "Spam settings saved" }); onSaved(); } catch (err) { toast({ text: errText(err), kind: "error" }); } finally { setBusy(false); }
     }}>
       <div className="admin-card">
         <h3 style={{ margin: 0 }}>Spam sensitivity</h3>
@@ -441,7 +441,7 @@ function ListCard({ list, title, hint, entries, onChanged }: { list: "allow" | "
           {shown.map((e) => (
             <tr key={e.id}>
               <td>{e.value}</td><td className="muted">{KIND[e.kind]}</td><td className="muted">{e.note}</td>
-              <td style={{ width: 1 }}><button className="icon-btn sm" title="Remove" aria-label={`Remove ${e.value}`} onClick={() => void api(`admin/spam/lists/${e.id}`, { method: "DELETE" }).then(() => { toast({ text: `Removed ${e.value}` }); onChanged(); }, (err) => toast({ text: errText(err) }))}><Trash2 {...I} /></button></td>
+              <td style={{ width: 1 }}><button className="icon-btn sm" title="Remove" aria-label={`Remove ${e.value}`} onClick={() => void api(`admin/spam/lists/${e.id}`, { method: "DELETE" }).then(() => { toast({ text: `Removed ${e.value}` }); onChanged(); }, (err) => toast({ text: errText(err), kind: "error" }))}><Trash2 {...I} /></button></td>
             </tr>
           ))}
         </tbody></table>
@@ -455,7 +455,7 @@ function QuarantineList({ onChanged }: { onChanged: () => void }) {
   const menu = useMenu();
   const [rows, setRows] = useState<Quarantined[] | null>(null);
   const [open, setOpen] = useState<Quarantined | null>(null);
-  const load = useCallback(() => { void api<Quarantined[]>("admin/quarantine").then(setRows, (e) => toast({ text: errText(e) })); }, [toast]);
+  const load = useCallback(() => { void api<Quarantined[]>("admin/quarantine").then(setRows, (e) => toast({ text: errText(e), kind: "error" })); }, [toast]);
   useEffect(load, [load]);
   const act = async (q: Quarantined, kind: "release" | "allow" | "delete") => {
     try {
@@ -465,7 +465,7 @@ function QuarantineList({ onChanged }: { onChanged: () => void }) {
         toast({ text: r.status === "delivered" || r.status === "duplicate" ? `Delivered to ${q.recipient}` : `Released, but delivery was refused (${r.status.replace("_", " ")})` });
       }
       setOpen(null); load(); onChanged();
-    } catch (e) { toast({ text: errText(e) }); }
+    } catch (e) { toast({ text: errText(e), kind: "error" }); }
   };
   const actions = (q: Quarantined) => [
     { label: "Release to inbox", onClick: () => void act(q, "release") },

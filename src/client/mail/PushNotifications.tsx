@@ -23,7 +23,7 @@ export function PushNotifications({ prefs, update, Row }: { prefs: Preferences; 
     try {
       setData(await api<{ publicKey: string; devices: Device[]; allowed: boolean }>("me/push"));
       setMine((await currentSubscription().catch(() => null))?.endpoint ?? null);
-    } catch (e) { toast({ text: errText(e) }); }
+    } catch (e) { toast({ text: errText(e), kind: "error" }); }
   }, [toast]);
   useEffect(() => { void load(); }, [load]);
   if (!data) return <LoadingMail compact />;
@@ -31,7 +31,7 @@ export function PushNotifications({ prefs, update, Row }: { prefs: Preferences; 
   const run = async (fn: () => Promise<unknown>, ok: string) => {
     if (busy) return;
     setBusy(true);
-    try { await fn(); toast({ text: ok }); } catch (e) { toast({ text: errText(e) }); } finally { setBusy(false); await load(); }
+    try { await fn(); toast({ text: ok }); } catch (e) { toast({ text: errText(e), kind: "error" }); } finally { setBusy(false); await load(); }
   };
   const supported = pushSupported() && data.allowed;
   return (

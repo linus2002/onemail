@@ -137,7 +137,11 @@ export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTit
   /** "Remind me if no reply": days after it goes out (0 = off). */
   const [remindDays, setRemindDays] = useState(0);
   const [uploads, setUploads] = useState<Upload[]>(init.attachments?.map((a) => ({ ...a, progress: 1 })) ?? []);
-  const [draftId, setDraftId] = useState<string | undefined>(init.draftId);
+  const [draftId, setDraftIdState] = useState<string | undefined>(init.draftId);
+  // Read through a ref when saving or sending: a save started while another was finishing must use the id
+  // that one got back, not the one from an earlier render (that made duplicate and orphan drafts).
+  const draftIdRef = useRef(init.draftId);
+  const setDraftId = (id: string | undefined) => { draftIdRef.current = id; setDraftIdState(id); };
   const [status, setStatus] = useState<string>("");
   const [busy, setBusy] = useState(false);
   /** A send is in flight (Ctrl+Enter twice, or Enter then a click, must not send twice). */
@@ -153,6 +157,24 @@ export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTit
   const fileInput = useRef<HTMLInputElement>(null);
   const imageInput = useRef<HTMLInputElement>(null);
   const [templates, setTemplates] = useState<{ id: string; subject: string; snippet: string; category: string }[] | null>(null);
+  // The template menu closes on Esc or a click elsewhere, and arrow keys move through it.
+  const tplBox = useRef<HTMLSpanElement>(null);
+  useEffect(() => {
+    if (!templates) return;
+    const key = (e: KeyboardEvent) => { if (e.key === "Escape") { e.preventDefault(); setTemplates(null); } };
+    const down = (e: MouseEvent) => { if (!tplBox.current?.contains(e.target as Node)) setTemplates(null); };
+    window.addEventListener("keydown", key);
+    window.addEventListener("mousedown", down);
+    return () => { window.removeEventListener("keydown", key); window.removeEventListener("mousedown", down); };
+  }, [templates]);
+  const menuKeys = (e: React.KeyboardEvent<HTMLElement>) => {
+    if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
+    e.preventDefault();
+    const items = [...(tplBox.current?.querySelectorAll<HTMLElement>("[role=menuitem]") ?? [])];
+    if (!items.length) return;
+    const i = items.indexOf(document.activeElement as HTMLElement);
+    items[(i + (e.key === "ArrowDown" ? 1 : -1) + items.length) % items.length]!.focus();
+  };
   const savedRange = useRef<Range | null>(null);
 
   useEffect(() => { onTitle(subject || "New message"); }, [subject, onTitle]);
@@ -210,11 +232,11 @@ export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTit
     return tmp.innerHTML;
   }, [plain, plainBody]);
   const payload = useCallback((extra: Record<string, unknown> = {}) => ({
-    draftId, from, to, cc, bcc, subject, html: body(), plainText: plain, priority, requestReadReceipt: receipt,
+    draftId: draftIdRef.current, from, to, cc, bcc, subject, html: body(), plainText: plain, priority, requestReadReceipt: receipt,
     attachmentIds: uploads.filter((u) => u.id && !u.linkId).map((u) => u.id!),
     inReplyToMessageId: init.inReplyToMessageId, forwardOfMessageId: init.forwardOfMessageId, replyMode: init.replyMode,
     smime: canSmime ? smime : { sign: false, encrypt: false }, ...extra,
-  }), [draftId, from, to, cc, bcc, subject, body, plain, priority, receipt, uploads, init, canSmime, smime]);
+  }), [from, to, cc, bcc, subject, body, plain, priority, receipt, uploads, init, canSmime, smime]);
 
   const saveDraft = useCallback(async (manual = false) => {
     if (saving.current) await saving.current;
@@ -256,9 +278,15 @@ export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTit
 
   async function send(scheduledAt?: string) {
     if (sending.current) return;
+    // Attachments still uploading would be left out without a word.
+    if (uploads.some((u) => !u.error && (u.progress < 1 || (!u.id && !u.linkId)))) {
+      toast({ text: tr("Wait until the attachments finish uploading"), kind: "error" });
+      return;
+    }
     sending.current = true;
     setBusy(true);
     try {
+      if (saving.current) await saving.current.catch(() => undefined); // its draft id is the one to send
       const r = await api<{ messageId: string; sendAt: string }>(`mailboxes/${mailboxId}/send`, {
         body: {
           message: payload(), scheduledAt: scheduledAt ? fromInput(scheduledAt)?.toISOString() : undefined,
@@ -330,11 +358,13 @@ Download link, available until ${until}.
       xhr.open("POST", `/api/mailboxes/${mailboxId}/attachments`);
       xhr.upload.onprogress = (e) => { if (e.lengthComputable && !inline) { entry.progress = e.loaded / e.total; setUploads((u) => [...u]); } };
       xhr.onload = () => {
-        const data = JSON.parse(xhr.responseText || "{}");
-        if (xhr.status >= 300) entry.error = data?.error?.message ?? "Upload failed";
+        // A proxy in between can answer with an HTML page (413, 502): that is an error, not a crash that leaves the upload hanging.
+        let data: { id?: string; error?: { message?: string } } | null = null;
+        try { data = JSON.parse(xhr.responseText || "{}"); } catch { data = null; }
+        if (xhr.status >= 300 || !data) entry.error = data?.error?.message ?? (xhr.status === 413 ? "The file is too large" : "Upload failed");
         else { entry.id = data.id; entry.progress = 1; dirty.current = true; }
         setUploads((u) => [...u]);
-        resolve(xhr.status < 300 ? { ...entry, ...data } : undefined);
+        resolve(xhr.status < 300 && data ? ({ ...entry, ...(data as object) } as Upload) : undefined);
       };
       xhr.onerror = () => { entry.error = "Network error"; setUploads((u) => [...u]); resolve(undefined); };
       xhr.send(form);
@@ -510,15 +540,15 @@ Download link, available until ${until}.
 
   /** A mail merge took over this message: the draft goes away quietly. */
   async function closeAfterMerge() {
-    if (draftId) await api(`mailboxes/${mailboxId}/drafts/${draftId}`, { method: "DELETE" }).catch(() => undefined);
+    if (draftIdRef.current) await api(`mailboxes/${mailboxId}/drafts/${draftIdRef.current}`, { method: "DELETE" }).catch(() => undefined);
     dirty.current = false;
     onClose();
   }
 
   async function discard() {
-    if ((draftId || unsaved.current()) && !(await askConfirm("Discard this message? The draft will be deleted.", { title: "Discard draft", ok: "Discard", danger: true }))) return;
-    if (draftId) {
-      try { await api(`mailboxes/${mailboxId}/drafts/${draftId}`, { method: "DELETE" }); }
+    if ((draftIdRef.current || unsaved.current()) && !(await askConfirm("Discard this message? The draft will be deleted.", { title: "Discard draft", ok: "Discard", danger: true }))) return;
+    if (draftIdRef.current) {
+      try { await api(`mailboxes/${mailboxId}/drafts/${draftIdRef.current}`, { method: "DELETE" }); }
       catch (e) { if (!(e instanceof ApiError && e.status === 404)) { toast({ text: `Couldn't delete the draft: ${(e as Error).message}`, kind: "error" }); return; } }
     }
     dirty.current = false;
@@ -667,7 +697,7 @@ Download link, available until ${until}.
             dirty.current = true;
           } catch (e) { toast({ text: e instanceof ApiError ? e.message : "Couldn't attach the vCard", kind: "error" }); }
         }}>vCard</button>
-        <span style={{ position: "relative" }}>
+        <span ref={tplBox} style={{ position: "relative" }} onKeyDown={menuKeys}>
           <button className="btn" onMouseDown={(e) => e.preventDefault()} onClick={() => void openTemplates()} aria-expanded={Boolean(templates)} title={tr("Insert a template at the cursor")}><FileText {...I} />{tr("Template")}</button>
           {templates && (
             <div className="menu" role="menu" style={{ position: "absolute", bottom: "100%", left: 0, zIndex: 20, minWidth: 260, maxHeight: 320, overflowY: "auto" }}>

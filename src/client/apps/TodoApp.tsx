@@ -3,7 +3,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { Bell, BellOff, CalendarDays, CheckCircle2, Circle, CircleDot, Flag, ListPlus, ListTodo, Plus, Trash2, X } from "lucide-react";
 import { api } from "../api";
 import { AppFiles } from "./AppFiles";
-import { useToast } from "../mail/ui";
+import { useToast, pressable } from "../mail/ui";
 import { fmt as fmtDate, fromInput, fromWallDate, toInput, toWallDate } from "../time";
 import { askConfirm, askPrompt, errText } from "./dialogs";
 import { useEmptyNames } from "./emptyNames";
@@ -28,7 +28,7 @@ export function TodoApp() {
   const [quick, setQuick] = useState("");
   const [extraLists, setExtraLists] = useEmptyNames("todo-lists");
   const [adding, setAdding] = useState(false);
-  const load = useCallback(() => api<Task[]>("tasks").then(setTasks, (e: Error) => toast({ text: e.message })), [toast]);
+  const load = useCallback(() => api<Task[]>("tasks").then(setTasks, (e: Error) => toast({ text: e.message, kind: "error" })), [toast]);
   useEffect(() => { void load(); }, [load]);
   // A remembered empty list that now has tasks on the server doesn't need remembering any more.
   useEffect(() => { if (tasks.length) setExtraLists((x) => x.filter((l) => !tasks.some((t) => t.list === l))); }, [tasks, setExtraLists]);
@@ -54,7 +54,7 @@ export function TodoApp() {
 
   const patch = async (id: string, body: Partial<Task>) => {
     setTasks((cur) => cur.map((t) => (t.id === id ? { ...t, ...body } : t)));
-    try { await api(`tasks/${id}`, { method: "PATCH", body }); } catch (e) { toast({ text: (e as Error).message }); }
+    try { await api(`tasks/${id}`, { method: "PATCH", body }); } catch (e) { toast({ text: (e as Error).message, kind: "error" }); }
     void load();
   };
   const add = async (title: string, parentId: string | null = null) => {
@@ -62,7 +62,7 @@ export function TodoApp() {
     const list = filter.kind === "list" ? filter.list : "Personal";
     const dueAt = filter.kind === "today" ? new Date(today.getTime() + 17 * 3600_000).toISOString() : null;
     setAdding(true);
-    try { await api("tasks", { body: { title, parentId, list, dueAt } }); await load(); } catch (e) { toast({ text: (e as Error).message }); } finally { setAdding(false); }
+    try { await api("tasks", { body: { title, parentId, list, dueAt } }); await load(); } catch (e) { toast({ text: (e as Error).message, kind: "error" }); } finally { setAdding(false); }
   };
   const toggle = (t: Task) => void patch(t.id, { status: t.status === "completed" ? "open" : "completed" });
   const open = tasks.find((t) => t.id === openId) ?? null;
@@ -116,7 +116,7 @@ export function TodoApp() {
               const subs = tasks.filter((s) => s.parentId === t.id);
               const overdue = t.dueAt && t.status !== "completed" && new Date(t.dueAt) < today;
               return (
-                <div key={t.id} className={`item-row${openId === t.id ? " on" : ""}`} onClick={() => setOpenId(t.id)}>
+                <div key={t.id} className={`item-row${openId === t.id ? " on" : ""}`} {...pressable(() => setOpenId(t.id))}>
                   <button className="icon-btn sm" title={t.status === "completed" ? "Mark as open" : "Mark as completed"} onClick={(e) => { e.stopPropagation(); toggle(t); }}>
                     {t.status === "completed" ? <CheckCircle2 {...I} color="var(--flag-followup)" /> : t.status === "in_progress" ? <CircleDot {...I} color="var(--accent)" /> : <Circle {...I} />}
                   </button>
@@ -137,7 +137,7 @@ export function TodoApp() {
           </div>
           )}
           {open && <TaskDetail key={open.id} task={open} subs={tasks.filter((s) => s.parentId === open.id)} lists={lists} onPatch={patch} onAddSub={(title) => add(title, open.id)} onToggle={toggle}
-            onDelete={async () => { try { await api(`tasks/${open.id}`, { method: "DELETE" }); setOpenId(null); await load(); toast({ text: "Task deleted" }); } catch (e) { toast({ text: `Couldn't delete the task: ${errText(e)}` }); } }} onClose={() => setOpenId(null)} />}
+            onDelete={async () => { try { await api(`tasks/${open.id}`, { method: "DELETE" }); setOpenId(null); await load(); toast({ text: "Task deleted" }); } catch (e) { toast({ text: `Couldn't delete the task: ${errText(e)}`, kind: "error" }); } }} onClose={() => setOpenId(null)} />}
         </div>
       </div>
     </div>

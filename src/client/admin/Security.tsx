@@ -70,10 +70,10 @@ function TrustedCas() {
       <div className="muted" style={{ fontSize: 12 }}>Signed mail is shown as trusted when its certificate comes from a well-known authority. Add your organization&apos;s own authority (or a partner&apos;s) here to trust certificates it issues too.</div>
       {list.map((c) => (
         <div key={c.id} className="row" style={{ fontSize: 12.5 }}><strong>{c.name}</strong><span className="muted">valid until {new Date(c.notAfter).toLocaleDateString()} · {c.fingerprint.slice(0, 16)}…</span>
-          <button type="button" className="icon-btn sm" title="Stop trusting" onClick={async () => { if (await askConfirm(`Stop trusting ${c.name}?`)) void api(`admin/security/smime-cas/${c.id}`, { method: "DELETE" }).then(load, (e) => toast({ text: errText(e) })); }}><Trash2 size={14} /></button></div>
+          <button type="button" className="icon-btn sm" title="Stop trusting" onClick={async () => { if (await askConfirm(`Stop trusting ${c.name}?`)) void api(`admin/security/smime-cas/${c.id}`, { method: "DELETE" }).then(load, (e) => toast({ text: errText(e), kind: "error" })); }}><Trash2 size={14} /></button></div>
       ))}
       <textarea className="input" rows={3} placeholder="-----BEGIN CERTIFICATE-----" value={pem} onChange={(e) => setPem(e.target.value)} style={{ fontFamily: "monospace", fontSize: 11 }} />
-      <div><button type="button" className="btn" disabled={!pem.trim()} onClick={() => void api("admin/security/smime-cas", { body: { pem } }).then(() => { setPem(""); toast({ text: "Authority added" }); load(); }, (e) => toast({ text: errText(e) }))}>Trust this authority</button></div>
+      <div><button type="button" className="btn" disabled={!pem.trim()} onClick={() => void api("admin/security/smime-cas", { body: { pem } }).then(() => { setPem(""); toast({ text: "Authority added" }); load(); }, (e) => toast({ text: errText(e), kind: "error" }))}>Trust this authority</button></div>
     </div>
   );
 }
@@ -102,7 +102,7 @@ export function SecuritySection() {
   async function save(e: React.FormEvent) {
     e.preventDefault(); setBusy(true);
     try { await api("admin/security", { method: "PUT", body: next }); toast({ text: "Security policies saved" }); load(); }
-    catch (err) { toast({ text: errText(err) }); } finally { setBusy(false); }
+    catch (err) { toast({ text: errText(err), kind: "error" }); } finally { setBusy(false); }
   }
 
   return (
@@ -224,7 +224,7 @@ function SignInActivity() {
   const toast = useToast();
   const [failed, setFailed] = useState(false);
   const [rows, setRows] = useState<SignIn[] | null>(null);
-  const load = useCallback(() => { void api<SignIn[]>(`admin/security/sign-ins${failed ? "?failed=1" : ""}`).then(setRows, (e) => toast({ text: errText(e) })); }, [failed, toast]);
+  const load = useCallback(() => { void api<SignIn[]>(`admin/security/sign-ins${failed ? "?failed=1" : ""}`).then(setRows, (e) => toast({ text: errText(e), kind: "error" })); }, [failed, toast]);
   useEffect(load, [load]);
   return (
     <>

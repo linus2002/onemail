@@ -30,9 +30,9 @@ export function StorageView({ mailboxId, canChange, onShowFolder }: { mailboxId:
   const [d, setD] = useState<Overview | null>(null);
   const [picked, setPicked] = useState<Set<string>>(new Set());
   const [busy, setBusy] = useState(false);
-  const load = useCallback(() => { setPicked(new Set()); void api<Overview>(`mailboxes/${mailboxId}/storage`).then(setD, (e) => toast({ text: errText(e) })); }, [mailboxId, toast]);
+  const load = useCallback(() => { setPicked(new Set()); void api<Overview>(`mailboxes/${mailboxId}/storage`).then(setD, (e) => toast({ text: errText(e), kind: "error" })); }, [mailboxId, toast]);
   useEffect(load, [load]);
-  const run = async (fn: () => Promise<unknown>, ok: string) => { setBusy(true); try { await fn(); toast({ text: ok }); load(); } catch (e) { toast({ text: errText(e) }); } finally { setBusy(false); } };
+  const run = async (fn: () => Promise<unknown>, ok: string) => { setBusy(true); try { await fn(); toast({ text: ok }); load(); } catch (e) { toast({ text: errText(e), kind: "error" }); } finally { setBusy(false); } };
   if (!d) return <LoadingMail compact />;
 
   const pct = d.quotaBytes ? Math.round((d.usedBytes / d.quotaBytes) * 100) : 0;

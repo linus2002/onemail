@@ -76,6 +76,17 @@ const modalStack: object[] = [];
 /** True while any modal dialog is on screen (global keyboard shortcuts stay quiet then). */
 export const isModalOpen = () => typeof document !== "undefined" && document.querySelector('[aria-modal="true"]') !== null;
 const FOCUSABLE = 'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"]), [contenteditable="true"]';
+/**
+ * Props that make a row or card that opens something usable from the keyboard: focusable, announced as a
+ * button, Enter or Space act like a click (only on the row itself, not on buttons inside it).
+ */
+export function pressable(onActivate: () => void) {
+  return {
+    role: "button", tabIndex: 0, onClick: onActivate,
+    onKeyDown: (e: React.KeyboardEvent) => { if ((e.key === "Enter" || e.key === " ") && e.target === e.currentTarget) { e.preventDefault(); onActivate(); } },
+  } as const;
+}
+
 const focusables = (root: HTMLElement) => [...root.querySelectorAll<HTMLElement>(FOCUSABLE)].filter((el) => el.offsetParent !== null || el === document.activeElement);
 
 /**
@@ -84,11 +95,13 @@ const focusables = (root: HTMLElement) => [...root.querySelectorAll<HTMLElement>
  * `dirty`: the dialog holds unsaved edits, so a backdrop click does nothing and Esc asks before closing
  * (`confirmClose` is the question; a default is used if omitted).
  */
-export function Modal({ title, children, onClose, dirty = false, confirmClose }: { title: string; children: React.ReactNode; onClose: () => void; dirty?: boolean; confirmClose?: string }) {
-  const ref = useRef<HTMLDivElement>(null);
-  const [asking, setAsking] = useState(false);
-  const live = useRef({ onClose, dirty });
-  live.current = { onClose, dirty };
+/**
+ * Dialog behaviour for any dialog element: focus moves in when it opens and back to what opened it when it
+ * closes, Esc calls onEscape (only for the topmost dialog), and Tab stays inside. Returns the Tab handler.
+ */
+export function useDialogFocus(ref: React.RefObject<HTMLElement | null>, onEscape: () => void) {
+  const live = useRef(onEscape);
+  live.current = onEscape;
   const [opener] = useState(() => (typeof document === "undefined" ? null : document.activeElement as HTMLElement | null));
   useEffect(() => {
     const me = {};
@@ -98,7 +111,7 @@ export function Modal({ title, children, onClose, dirty = false, confirmClose }:
     const k = (e: KeyboardEvent) => {
       if (e.key !== "Escape" || modalStack[modalStack.length - 1] !== me) return;
       e.preventDefault();
-      if (live.current.dirty) setAsking(true); else live.current.onClose();
+      live.current();
     };
     window.addEventListener("keydown", k);
     return () => {
@@ -108,8 +121,8 @@ export function Modal({ title, children, onClose, dirty = false, confirmClose }:
       const now = document.activeElement;
       if (opener && opener.isConnected && (!now || now === document.body)) opener.focus({ preventScroll: true });
     };
-  }, [opener]);
-  const trap = (e: React.KeyboardEvent) => {
+  }, [opener, ref]);
+  return (e: React.KeyboardEvent) => {
     if (e.key !== "Tab" || !ref.current) return;
     const list = focusables(ref.current);
     if (!list.length) { e.preventDefault(); return; }
@@ -118,6 +131,12 @@ export function Modal({ title, children, onClose, dirty = false, confirmClose }:
     if (e.shiftKey && (active === first || active === ref.current)) { e.preventDefault(); last.focus(); }
     else if (!e.shiftKey && active === last) { e.preventDefault(); first.focus(); }
   };
+}
+
+export function Modal({ title, children, onClose, dirty = false, confirmClose }: { title: string; children: React.ReactNode; onClose: () => void; dirty?: boolean; confirmClose?: string }) {
+  const ref = useRef<HTMLDivElement>(null);
+  const [asking, setAsking] = useState(false);
+  const trap = useDialogFocus(ref, () => { if (dirty) setAsking(true); else onClose(); });
   return (
     <div className="modal-back" onMouseDown={(e) => { if (e.target === e.currentTarget && !dirty) onClose(); }}>
       <div ref={ref} className="modal" role="dialog" aria-modal="true" aria-label={title} tabIndex={-1} onKeyDown={trap}>

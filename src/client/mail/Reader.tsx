@@ -49,7 +49,9 @@ interface Props {
 }
 
 function buildSrcDoc(html: string, allowRemote: boolean): string {
-  const csp = `default-src 'none'; style-src 'unsafe-inline'; font-src data:; img-src 'self' data: blob:${allowRemote ? " https: http:" : ""};`;
+  const csp = `default-src 'none'; form-action 'none'; style-src 'unsafe-inline'; font-src data:; img-src 'self' data: blob:${allowRemote ? " https: http:" : ""};`;
+  // Already cleaned on the server; a second layer here: no <meta> (a refresh could send the frame elsewhere) and no <base>.
+  html = html.replace(/<\s*(meta|base)\b[^>]*>/gi, "");
   return `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${csp}"><base target="_blank">
 <style>body{margin:0;font:13px/1.5 "Segoe UI",system-ui,Arial,sans-serif;color:#1d2330;word-wrap:break-word;overflow-wrap:anywhere}img{max-width:100%;height:auto}blockquote{border-left:2px solid #ccc;margin:0 0 0 4px;padding-left:10px;color:#555}pre{white-space:pre-wrap}mark.rm-hit{background:#ffe58a;color:inherit;border-radius:2px}</style>
 </head><body>${html}</body></html>`;
@@ -208,6 +210,8 @@ export function Reader(p: Props) {
   const [unsubscribing, setUnsubscribing] = useState<MessageDetail | null>(null);
   const [reminding, setReminding] = useState<MessageDetail | null>(null);
 
+  // Only the Trash folder matters to loading (the folder list is a new array after every update).
+  const trashId = p.folders.find((f) => f.kind === "trash")?.id;
   useEffect(() => {
     let cancelled = false;
     setError(null);
@@ -216,7 +220,7 @@ export function Reader(p: Props) {
       : api<MessageDetail>(`mailboxes/${p.mailboxId}/messages/${p.messageId}`).then((m) => [m]);
     load.then((list) => {
       if (cancelled) return;
-      const trash = p.folders.find((f) => f.kind === "trash")?.id;
+      const trash = trashId;
       const current = list.find((x) => x.id === p.messageId);
       // Hide trashed messages from a conversation unless we are looking at Trash.
       const visible = list.filter((x) => x.folderId !== trash || current?.folderId === trash);
@@ -225,7 +229,7 @@ export function Reader(p: Props) {
       setExpanded((prev) => (prev.size ? prev : new Set([p.messageId, ...visible.filter((x) => !x.isRead).map((x) => x.id)])));
     }, (e: Error) => !cancelled && setError(e.message));
     return () => { cancelled = true; };
-  }, [p.mailboxId, p.messageId, p.conversationId, p.conversationMode, p.reloadKey, p.folders, p.prefs.conversation.latestOnTop]);
+  }, [p.mailboxId, p.messageId, p.conversationId, p.conversationMode, p.reloadKey, trashId, p.prefs.conversation.latestOnTop]);
 
   useEffect(() => setExpanded(new Set()), [p.messageId]);
 
@@ -246,8 +250,7 @@ export function Reader(p: Props) {
       + "Copies already read, and mail sent outside your organization, can't be recalled.\n\nShould the people who received it get a short notice that you recalled it?", [
       { value: "notify", label: "Recall and notify them", primary: true },
       { value: "quiet", label: "Recall without a notice" },
-      { value: "cancel", label: "Cancel" },
-    ], { title: "Recall this message?" });
+    ], { title: "Recall this message?" }); // the dialog has its own Cancel
     if (choice !== "notify" && choice !== "quiet") return;
     const notify = choice === "notify";
     try {
@@ -324,8 +327,8 @@ export function Reader(p: Props) {
           { label: "Add to ToDo", onClick: () => void api(`mailboxes/${p.mailboxId}/messages/${primary.id}/to-task`, { method: "POST" }).then(() => toast({ text: "Added to ToDo" }), (e: Error) => toast({ text: e.message, kind: "error" })) },
           { label: "Share to Streams…", onClick: () => setSharing(true) },
           { label: "Add as note", onClick: () => void api(`mailboxes/${p.mailboxId}/messages/${primary.id}/to-note`, { method: "POST" }).then(() => toast({ text: "Saved to Notes" }), (e: Error) => toast({ text: e.message, kind: "error" })) },
-          { label: "Print", onClick: () => void printPage(`/api/mailboxes/${p.mailboxId}/messages/${primary.id}/printable`) },
-          ...(messages.length > 1 ? [{ label: `Print conversation (${messages.length})`, onClick: () => void printPage(`/api/mailboxes/${p.mailboxId}/messages/${primary.id}/printable?conversation=1`) }] : []),
+          { label: "Print", onClick: () => void printPage(`/api/mailboxes/${p.mailboxId}/messages/${primary.id}/printable`).catch((e: Error) => toast({ text: e.message, kind: "error" })) },
+          ...(messages.length > 1 ? [{ label: `Print conversation (${messages.length})`, onClick: () => void printPage(`/api/mailboxes/${p.mailboxId}/messages/${primary.id}/printable?conversation=1`).catch((e: Error) => toast({ text: e.message, kind: "error" })) }] : []),
           { label: "Save as HTML", onClick: () => { window.location.href = `/api/mailboxes/${p.mailboxId}/messages/${primary.id}/printable?download=1${messages.length > 1 ? "&conversation=1" : ""}`; } },
           ...(typeof window !== "undefined" && window.location.pathname === "/mail" ? [{ label: "Open in new window", onClick: () => window.open(`/mail/message?mb=${encodeURIComponent(p.mailboxId)}&id=${encodeURIComponent(primary.id)}`, "_blank", "popup,width=960,height=820") }] : []),
           { label: "Show original", onClick: () => window.open(`/api/mailboxes/${p.mailboxId}/messages/${primary.id}/original`, "_blank", "noopener") },
@@ -339,9 +342,11 @@ export function Reader(p: Props) {
       </div>
       {messages.map((m) => {
         const open = expanded.has(m.id) || messages.length === 1;
+        const toggle = (id: string) => { if (messages.length > 1) setExpanded((s) => { const n = new Set(s); if (n.has(id)) n.delete(id); else n.add(id); return n; }); };
         return (
           <article className="msg" key={m.id}>
-            <div className="hdr" onClick={() => messages.length > 1 && setExpanded((s) => { const n = new Set(s); if (n.has(m.id)) n.delete(m.id); else n.add(m.id); return n; })} style={{ cursor: messages.length > 1 ? "pointer" : "default" }}>
+            <div className="hdr" onClick={() => toggle(m.id)}
+              {...(messages.length > 1 ? { role: "button", tabIndex: 0, "aria-expanded": open, onKeyDown: (e: React.KeyboardEvent) => { if ((e.key === "Enter" || e.key === " ") && e.target === e.currentTarget) { e.preventDefault(); toggle(m.id); } } } : {})} style={{ cursor: messages.length > 1 ? "pointer" : "default" }}>
               <SenderAvatar m={m} />
               <div style={{ flex: 1, minWidth: 0 }}>
                 <div><strong>{displayFrom(m)}</strong> {m.fromName && <span className="muted">&lt;{m.fromAddress}&gt;</span>}
@@ -402,7 +407,7 @@ const REPEAT_LABEL = { daily: "every day", weekdays: "every weekday", weekly: "e
 /** Prints server-built printable HTML from a hidden frame: same-origin (so print() can be called) but no scripts. */
 async function printPage(url: string) {
   const res = await fetch(url, { credentials: "same-origin" });
-  if (!res.ok) return;
+  if (!res.ok) throw new Error(res.status === 401 ? "Please sign in again" : "Couldn't prepare the message for printing");
   const frame = document.createElement("iframe");
   frame.setAttribute("sandbox", "allow-same-origin allow-modals");
   frame.style.cssText = "position:fixed;width:0;height:0;border:0;right:0;bottom:0";

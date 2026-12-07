@@ -48,7 +48,7 @@ export function RolesSection() {
               <td className="num">{r.members}</td>
               <td style={{ whiteSpace: "nowrap", width: 1 }}>
                 <button className="icon-btn sm" title="Edit" onClick={() => setEditing(r)}><Pencil size={15} /></button>{" "}
-                <button className="icon-btn sm" title="Delete" onClick={async () => { if (await askConfirm(`Delete "${r.name}"? ${r.members ? `${r.members} ${r.members === 1 ? "person loses" : "people lose"} this admin access right away.` : ""}`)) void api(`admin/roles/${r.id}`, { method: "DELETE" }).then(() => { toast({ text: "Role deleted" }); load(); }, (e) => toast({ text: errText(e) })); }}><Trash2 size={15} /></button>
+                <button className="icon-btn sm" title="Delete" onClick={async () => { if (await askConfirm(`Delete "${r.name}"? ${r.members ? `${r.members} ${r.members === 1 ? "person loses" : "people lose"} this admin access right away.` : ""}`)) void api(`admin/roles/${r.id}`, { method: "DELETE" }).then(() => { toast({ text: "Role deleted" }); load(); }, (e) => toast({ text: errText(e), kind: "error" })); }}><Trash2 size={15} /></button>
               </td>
             </tr>
           ))}</tbody>

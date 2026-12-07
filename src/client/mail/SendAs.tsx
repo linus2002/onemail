@@ -26,9 +26,9 @@ export function SendAs({ mailboxId, defaultName, canChange }: { mailboxId: strin
   const [smtpFor, setSmtpFor] = useState<Row | null>(null);
   const [codes, setCodes] = useState<Record<string, string>>({});
   const base = `mailboxes/${mailboxId}/send-as`;
-  const load = useCallback(() => { void api<List>(base).then(setD, (e) => toast({ text: errText(e) })); }, [base, toast]);
+  const load = useCallback(() => { void api<List>(base).then(setD, (e) => toast({ text: errText(e), kind: "error" })); }, [base, toast]);
   useEffect(load, [load]);
-  const run = async (fn: () => Promise<unknown>, ok: string) => { try { await fn(); toast({ text: ok }); load(); } catch (e) { toast({ text: errText(e) }); } };
+  const run = async (fn: () => Promise<unknown>, ok: string) => { try { await fn(); toast({ text: ok }); load(); } catch (e) { toast({ text: errText(e), kind: "error" }); } };
   if (!d) return <LoadingMail compact />;
 
   return (

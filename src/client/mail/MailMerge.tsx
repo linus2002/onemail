@@ -19,7 +19,7 @@ export function MailMergeDialog({ mailboxId, from, subject, html, attachmentIds,
   const [busy, setBusy] = useState(false);
   useEffect(() => {
     if (!csv) { setPreview(null); return; }
-    void api<Preview>(`mailboxes/${mailboxId}/merges/preview`, { body: { from, subject, html, csv: csv.text } }).then(setPreview, (e) => { setPreview(null); toast({ text: errText(e) }); });
+    void api<Preview>(`mailboxes/${mailboxId}/merges/preview`, { body: { from, subject, html, csv: csv.text } }).then(setPreview, (e) => { setPreview(null); toast({ text: errText(e), kind: "error" }); });
   }, [csv, mailboxId, from, subject, html, toast]);
   const start = async () => {
     if (!csv || !preview || busy) return;
@@ -29,7 +29,7 @@ export function MailMergeDialog({ mailboxId, from, subject, html, attachmentIds,
       await api(`mailboxes/${mailboxId}/merges`, { body: { from, subject, html, attachmentIds, csv: csv.text, name: csv.name.replace(/\.csv$/i, "") } });
       toast({ text: `Mail merge started for ${preview.recipients} recipients. Follow it in Settings → Mail merges.` });
       onStarted();
-    } catch (e) { toast({ text: errText(e) }); } finally { setBusy(false); }
+    } catch (e) { toast({ text: errText(e), kind: "error" }); } finally { setBusy(false); }
   };
   return (
     <Modal title="Mail merge" onClose={onClose}>
@@ -65,9 +65,9 @@ export function MailMerges({ mailboxId }: { mailboxId: string }) {
   const toast = useToast();
   const [list, setList] = useState<Merge[] | null>(null);
   const [report, setReport] = useState<Report | null>(null);
-  const load = useCallback(() => { void api<Merge[]>(`mailboxes/${mailboxId}/merges`).then(setList, (e) => toast({ text: errText(e) })); }, [mailboxId, toast]);
+  const load = useCallback(() => { void api<Merge[]>(`mailboxes/${mailboxId}/merges`).then(setList, (e) => toast({ text: errText(e), kind: "error" })); }, [mailboxId, toast]);
   useEffect(() => { load(); const t = setInterval(load, 10_000); return () => clearInterval(t); }, [load]);
-  const open = (id: string) => void api<Report>(`mailboxes/${mailboxId}/merges/${id}`).then(setReport, (e) => toast({ text: errText(e) }));
+  const open = (id: string) => void api<Report>(`mailboxes/${mailboxId}/merges/${id}`).then(setReport, (e) => toast({ text: errText(e), kind: "error" }));
   if (!list) return <LoadingMail compact />;
   return (
     <>
@@ -79,7 +79,7 @@ export function MailMerges({ mailboxId }: { mailboxId: string }) {
             <td><button className="link" onClick={() => open(m.id)}>{m.name}</button><div className="muted" style={{ fontSize: 11 }}>{fmtDate(m.createdAt)}</div></td>
             <td>{m.sent} of {m.total} sent</td>
             <td className="muted">{STATUS[m.status] ?? m.status}{m.note ? ` · ${m.note}` : ""}</td>
-            <td style={{ width: 1 }}>{["queued", "sending", "paused"].includes(m.status) && <button className="btn" title="Stop sending the rest" onClick={async () => { if (await askConfirm("Stop this mail merge? Messages already sent aren't recalled.")) void api(`mailboxes/${mailboxId}/merges/${m.id}/cancel`, { method: "POST" }).then(load, (e) => toast({ text: errText(e) })); }}><Square size={14} />Stop</button>}</td>
+            <td style={{ width: 1 }}>{["queued", "sending", "paused"].includes(m.status) && <button className="btn" title="Stop sending the rest" onClick={async () => { if (await askConfirm("Stop this mail merge? Messages already sent aren't recalled.")) void api(`mailboxes/${mailboxId}/merges/${m.id}/cancel`, { method: "POST" }).then(load, (e) => toast({ text: errText(e), kind: "error" })); }}><Square size={14} />Stop</button>}</td>
           </tr>
         ))}</tbody></table>
       )}

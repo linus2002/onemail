@@ -70,7 +70,7 @@ export function DirectorySection() {
   if (loadErr && (!d || !f)) return <LoadError error={loadErr} onRetry={() => { setLoadErr(null); load(); }} />;
   if (!d || !f) return <LoadingMail />;
   const c = d.config;
-  const act = async (key: string, fn: () => Promise<unknown>, ok?: string) => { setBusy(key); try { await fn(); if (ok) toast({ text: ok }); } catch (e) { toast({ text: errText(e) }); } finally { setBusy(null); } };
+  const act = async (key: string, fn: () => Promise<unknown>, ok?: string) => { setBusy(key); try { await fn(); if (ok) toast({ text: ok }); } catch (e) { toast({ text: errText(e), kind: "error" }); } finally { setBusy(null); } };
   const save = (enabled = f.enabled) => act("save", async () => {
     const body = { ...f, enabled, groupDn: f.groupDn || null, groupFilter: f.groupFilter || null, bindPassword: f.bindPassword || undefined };
     await api("admin/directory", { method: "PUT", body });

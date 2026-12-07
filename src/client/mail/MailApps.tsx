@@ -27,9 +27,9 @@ export function MailApps() {
   const [name, setName] = useState("");
   const [created, setCreated] = useState<{ name: string; password: string } | null>(null);
   const [creating, setCreating] = useState(false);
-  const load = useCallback(() => { void api<Data>("me/mail-apps").then(setD, (e) => toast({ text: errText(e) })); }, [toast]);
+  const load = useCallback(() => { void api<Data>("me/mail-apps").then(setD, (e) => toast({ text: errText(e), kind: "error" })); }, [toast]);
   useEffect(load, [load]);
-  const save = (patch: Partial<Data>, ok: string) => void api("me/mail-apps", { method: "PATCH", body: patch }).then(() => { toast({ text: ok }); load(); }, (e) => toast({ text: errText(e) }));
+  const save = (patch: Partial<Data>, ok: string) => void api("me/mail-apps", { method: "PATCH", body: patch }).then(() => { toast({ text: ok }); load(); }, (e) => toast({ text: errText(e), kind: "error" }));
   if (!d) return <LoadingMail compact />;
   const row = (label: string, s: Server) => (
     <tr><td>{label}</td><td>{s.host} <CopyText value={s.host} /></td><td>{s.port}</td><td className="muted">{s.security}</td></tr>
@@ -80,12 +80,12 @@ export function MailApps() {
             <tr key={p.id}>
               <td><KeyRound size={14} style={{ marginRight: 6 }} />{p.name}</td>
               <td className="muted" style={{ fontSize: 11.5 }}>Created {fmtDate(p.createdAt, "dateLong")} · {p.lastUsedAt ? `last used ${fmtDate(p.lastUsedAt)}${p.lastUsedIp ? ` from ${p.lastUsedIp}` : ""}` : "never used"}</td>
-              <td style={{ width: 1 }}><button className="icon-btn sm" title="Revoke" onClick={async () => { if (await askConfirm(`Revoke "${p.name}"? Apps using it will stop working until you give them a new one.`)) void api(`me/app-passwords/${p.id}`, { method: "DELETE" }).then(() => { toast({ text: "Revoked" }); load(); }, (e) => toast({ text: errText(e) })); }}><Trash2 size={15} /></button></td>
+              <td style={{ width: 1 }}><button className="icon-btn sm" title="Revoke" onClick={async () => { if (await askConfirm(`Revoke "${p.name}"? Apps using it will stop working until you give them a new one.`)) void api(`me/app-passwords/${p.id}`, { method: "DELETE" }).then(() => { toast({ text: "Revoked" }); load(); }, (e) => toast({ text: errText(e), kind: "error" })); }}><Trash2 size={15} /></button></td>
             </tr>
           ))}
         </tbody></table>
       )}
-      <form className="row" style={{ maxWidth: 480 }} onSubmit={(e) => { e.preventDefault(); if (creating) return; setCreating(true); void api<{ name: string; password: string }>("me/app-passwords", { body: { name } }).then((r) => { setCreated(r); setName(""); load(); }, (err) => toast({ text: errText(err) })).finally(() => setCreating(false)); }}>
+      <form className="row" style={{ maxWidth: 480 }} onSubmit={(e) => { e.preventDefault(); if (creating) return; setCreating(true); void api<{ name: string; password: string }>("me/app-passwords", { body: { name } }).then((r) => { setCreated(r); setName(""); load(); }, (err) => toast({ text: errText(err), kind: "error" })).finally(() => setCreating(false)); }}>
         <input className="input" required maxLength={60} placeholder="App name, such as iPhone Mail" value={name} onChange={(e) => setName(e.target.value)} />
         <button className="btn btn-primary" disabled={creating}><KeyRound {...I} />{creating ? "Creating…" : "Create"}</button>
       </form>

@@ -3,7 +3,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Bell, Bold, Pencil, Share2, UserMinus, Italic, Link2, List, ListOrdered, NotebookPen, Pin, PinOff, Plus, Search, Trash2, Underline, X } from "lucide-react";
 import { api } from "../api";
 import { AppFiles } from "./AppFiles";
-import { useToast } from "../mail/ui";
+import { useDialogFocus, useToast, pressable } from "../mail/ui";
 import { fmt as fmtDate, fromInput, toInput } from "../time";
 import { askConfirm, askPrompt, errText } from "./dialogs";
 import { useEmptyNames } from "./emptyNames";
@@ -21,7 +21,7 @@ export function NotesApp() {
   const [extraBooks, setExtraBooks] = useEmptyNames("notebooks");
   const [creating, setCreating] = useState(false);
   const [open, setOpen] = useState<Note | null>(null);
-  const load = useCallback(() => api<Note[]>(`notes${q ? `?q=${encodeURIComponent(q)}` : ""}`).then(setNotes, (e: Error) => toast({ text: e.message })), [q, toast]);
+  const load = useCallback(() => api<Note[]>(`notes${q ? `?q=${encodeURIComponent(q)}` : ""}`).then(setNotes, (e: Error) => toast({ text: e.message, kind: "error" })), [q, toast]);
   useEffect(() => { const t = setTimeout(() => void load(), 200); return () => clearTimeout(t); }, [load]);
   // Once a saved-empty notebook has notes on the server, it no longer needs remembering here.
   useEffect(() => { if (!q && notes.length) setExtraBooks((x) => x.filter((b) => !notes.some((n) => n.notebook === b))); }, [notes, q, setExtraBooks]);
@@ -33,7 +33,7 @@ export function NotesApp() {
       const n = await api<Note>("notes", { body: { title: "", html: "", notebook: book ?? "Notes" } });
       setOpen(n);
       void load();
-    } catch (e) { toast({ text: errText(e) }); } finally { setCreating(false); }
+    } catch (e) { toast({ text: errText(e), kind: "error" }); } finally { setCreating(false); }
   };
   const isMine = (n: Note) => (n.role ?? "owner") === "owner";
   const books = [...new Set(["Notes", ...notes.filter(isMine).map((n) => n.notebook), ...extraBooks])].sort((a, b) => a.localeCompare(b));
@@ -47,7 +47,7 @@ export function NotesApp() {
       setExtraBooks((x) => x.map((b) => (b === from ? to : b)));
       setBook(to);
       await load();
-    } catch (e) { toast({ text: errText(e) }); }
+    } catch (e) { toast({ text: errText(e), kind: "error" }); }
   };
 
   return (
@@ -78,7 +78,7 @@ export function NotesApp() {
         <div className="app-body">
           <div className="card-grid">
             {shown.map((n) => (
-              <div key={n.id} className={`card${n.color !== "default" ? ` note-${n.color}` : ""}`} onClick={() => setOpen(n)}>
+              <div key={n.id} className={`card${n.color !== "default" ? ` note-${n.color}` : ""}`} {...pressable(() => setOpen(n))}>
                 {n.pinned && <Pin size={16} strokeWidth={1.6} className="pin" />}
                 <h4>{n.title || "Untitled note"}</h4>
                 <p>{n.text || "Empty note"}</p>
@@ -108,22 +108,30 @@ function NoteEditor({ note, allBooks, onClose, onDeleted }: { note: Note; allBoo
   const timer = useRef<ReturnType<typeof setTimeout>>(undefined);
   useEffect(() => { if (ed.current) ed.current.innerHTML = note.html; }, [note.html]);
 
-  const save = useCallback(async (extra: Record<string, unknown> = {}) => {
+  /** True when saved (or nothing to save). */
+  const save = useCallback(async (extra: Record<string, unknown> = {}): Promise<boolean> => {
+    if (ro) return true;
     setStatus("Saving…");
     try {
-      if (ro) return;
       await api(`notes/${note.id}`, { method: "PATCH", body: owner ? { title, html: ed.current?.innerHTML ?? "", color, pinned, ...extra } : { title, html: ed.current?.innerHTML ?? "" } });
       setStatus("Saved");
-    } catch (e) { setStatus((e as Error).message); }
+      return true;
+    } catch (e) { setStatus(`Not saved: ${(e as Error).message}`); return false; }
   }, [note.id, title, color, pinned, owner, ro]);
   const schedule = () => { clearTimeout(timer.current); timer.current = setTimeout(() => void save(), 800); };
   const exec = (c: string, v?: string) => { ed.current?.focus(); document.execCommand(c, false, v); schedule(); };
-  const close = async () => { clearTimeout(timer.current); await save(); onClose(); };
+  // A failed save keeps the editor open (with the reason shown), unless the person chooses to lose the changes.
+  const close = async () => {
+    clearTimeout(timer.current);
+    if (await save() || await askConfirm("The note couldn't be saved. Close it and lose the changes?", { title: "Not saved", ok: "Close without saving", danger: true })) onClose();
+  };
+  const box = useRef<HTMLDivElement>(null);
+  const trap = useDialogFocus(box, () => void close());
   const bg = COLORS.find(([k]) => k === color)?.[1];
 
   return (
     <div className="modal-back" onMouseDown={(e) => e.target === e.currentTarget && void close()}>
-      <div className="modal" style={{ maxWidth: 760, background: bg, color: color === "default" ? undefined : "#1f2329" }} role="dialog" aria-label="Edit note">
+      <div ref={box} className="modal" style={{ maxWidth: 760, background: bg, color: color === "default" ? undefined : "#1f2329" }} role="dialog" aria-modal="true" aria-label="Edit note" tabIndex={-1} onKeyDown={trap}>
         <div className="row">
           <input className="input" style={{ fontSize: 15, border: 0, background: "transparent", padding: 0 }} placeholder="Title" value={title} readOnly={ro} onChange={(e) => { setTitle(e.target.value); schedule(); }} autoFocus={!note.title} />
           {owner && <button className="icon-btn" title="Share" onClick={() => setSharing(!sharing)}><Share2 {...I} /></button>}
@@ -172,10 +180,10 @@ function NoteSharing({ noteId }: { noteId: string }) {
   const [shares, setShares] = useState<Share[]>([]);
   const [email, setEmail] = useState("");
   const [canEdit, setCanEdit] = useState(false);
-  const load = useCallback(() => { void api<Share[]>(`notes/${noteId}/shares`).then(setShares, (e: Error) => toast({ text: e.message })); }, [noteId, toast]);
+  const load = useCallback(() => { void api<Share[]>(`notes/${noteId}/shares`).then(setShares, (e: Error) => toast({ text: e.message, kind: "error" })); }, [noteId, toast]);
   useEffect(load, [load]);
   const [busy, setBusy] = useState(false);
-  const add = async (addr: string, edit: boolean) => { if (busy) return; setBusy(true); try { await api(`notes/${noteId}/shares`, { body: { email: addr, canEdit: edit } }); setEmail(""); load(); } catch (e) { toast({ text: (e as Error).message }); } finally { setBusy(false); } };
+  const add = async (addr: string, edit: boolean) => { if (busy) return; setBusy(true); try { await api(`notes/${noteId}/shares`, { body: { email: addr, canEdit: edit } }); setEmail(""); load(); } catch (e) { toast({ text: (e as Error).message, kind: "error" }); } finally { setBusy(false); } };
   return (
     <div style={{ display: "grid", gap: 6, border: "1px solid var(--border)", borderRadius: 8, padding: 10 }}>
       <form className="row" onSubmit={(e) => { e.preventDefault(); if (email.trim()) void add(email.trim(), canEdit); }}>
@@ -189,7 +197,7 @@ function NoteSharing({ noteId }: { noteId: string }) {
           <span>{s.name || s.email} <span className="muted">{s.email}</span></span>
           <span className="row">
             <select className="input" style={{ width: "auto" }} value={s.canEdit ? "edit" : "view"} onChange={(e) => void add(s.email, e.target.value === "edit")}><option value="view">Can view</option><option value="edit">Can edit</option></select>
-            <button className="icon-btn sm" title={`Stop sharing with ${s.name || s.email}`} onClick={async () => { try { await api(`notes/${noteId}/shares/${s.userId}`, { method: "DELETE" }); load(); } catch (e) { toast({ text: errText(e) }); } }}><X size={14} /></button>
+            <button className="icon-btn sm" title={`Stop sharing with ${s.name || s.email}`} onClick={async () => { if (!(await askConfirm(`Stop sharing this note with ${s.name || s.email}?`, { title: "Stop sharing", ok: "Stop sharing", danger: true }))) return; try { await api(`notes/${noteId}/shares/${s.userId}`, { method: "DELETE" }); load(); } catch (e) { toast({ text: errText(e), kind: "error" }); } }}><X size={14} /></button>
           </span>
         </div>
       ))}
