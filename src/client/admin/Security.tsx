@@ -1,10 +1,11 @@
 "use client";
 import { useCallback, useEffect, useState } from "react";
-import { CheckCircle2, Plus, RefreshCw } from "lucide-react";
+import { CheckCircle2, Plus, RefreshCw, Trash2 } from "lucide-react";
 import { api, ApiError } from "../api";
 import { useToast, LoadingMail } from "../mail/ui";
 import { fmt as fmtDate } from "../time";
 import { LoadError } from "./LoadError";
+import { askConfirm } from "../apps/dialogs";
 
 const I = { size: 16, strokeWidth: 1.6 } as const;
 const errText = (e: unknown) => (e instanceof ApiError ? e.message : String(e));
@@ -53,6 +54,27 @@ function Select<T extends string | number | null>({ value, options, onChange }: 
       {!known && <option value="custom">{String(value)}</option>}
       {options.map(([l], i) => <option key={l} value={i}>{l}</option>)}
     </select>
+  );
+}
+
+/** S/MIME: authorities the organization trusts besides the built-in ones (its own CA, a partner's). */
+function TrustedCas() {
+  const toast = useToast();
+  const [list, setList] = useState<{ id: string; name: string; fingerprint: string; notAfter: string }[]>([]);
+  const [pem, setPem] = useState("");
+  const load = useCallback(() => { void api<typeof list>("admin/security/smime-cas").then(setList, () => undefined); }, []);
+  useEffect(load, [load]);
+  return (
+    <div className="admin-card">
+      <h3 style={{ margin: 0 }}>S/MIME certificate authorities</h3>
+      <div className="muted" style={{ fontSize: 12 }}>Signed mail is shown as trusted when its certificate comes from a well-known authority. Add your organization&apos;s own authority (or a partner&apos;s) here to trust certificates it issues too.</div>
+      {list.map((c) => (
+        <div key={c.id} className="row" style={{ fontSize: 12.5 }}><strong>{c.name}</strong><span className="muted">valid until {new Date(c.notAfter).toLocaleDateString()} · {c.fingerprint.slice(0, 16)}…</span>
+          <button type="button" className="icon-btn sm" title="Stop trusting" onClick={async () => { if (await askConfirm(`Stop trusting ${c.name}?`)) void api(`admin/security/smime-cas/${c.id}`, { method: "DELETE" }).then(load, (e) => toast({ text: errText(e) })); }}><Trash2 size={14} /></button></div>
+      ))}
+      <textarea className="input" rows={3} placeholder="-----BEGIN CERTIFICATE-----" value={pem} onChange={(e) => setPem(e.target.value)} style={{ fontFamily: "monospace", fontSize: 11 }} />
+      <div><button type="button" className="btn" disabled={!pem.trim()} onClick={() => void api("admin/security/smime-cas", { body: { pem } }).then(() => { setPem(""); toast({ text: "Authority added" }); load(); }, (e) => toast({ text: errText(e) }))}>Trust this authority</button></div>
+    </div>
   );
 }
 
@@ -153,6 +175,7 @@ export function SecuritySection() {
         </div>
       </form>
 
+      <TrustedCas />
       <h3>People</h3>
       <table className="table">
         <thead><tr><th>Name</th><th>Role</th><th>Two-factor</th><th>Password last changed</th></tr></thead>

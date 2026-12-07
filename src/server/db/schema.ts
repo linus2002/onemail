@@ -1347,6 +1347,18 @@ export const smimeCertificates = pgTable("smime_certificates", {
   createdAt: createdAt(),
 }, (t) => [uniqueIndex("smime_certificates_fp_idx").on(t.userId, t.fingerprint)]);
 
+/** Certificate authorities an organization trusts for S/MIME, besides the built-in roots (e.g. its own CA). */
+export const smimeTrustedCas = pgTable("smime_trusted_cas", {
+  id: id(),
+  orgId: uuid("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+  name: text("name").notNull(),
+  fingerprint: text("fingerprint").notNull(),
+  certPem: text("cert_pem").notNull(),
+  notAfter: ts("not_after").notNull(),
+  addedBy: uuid("added_by").references(() => users.id, { onDelete: "set null" }),
+  createdAt: createdAt(),
+}, (t) => [uniqueIndex("smime_trusted_cas_idx").on(t.orgId, t.fingerprint)]);
+
 /** Other people's S/MIME certificates, collected from correctly signed mail, for encrypting to them. */
 export const smimePublicCerts = pgTable("smime_public_certs", {
   id: id(),

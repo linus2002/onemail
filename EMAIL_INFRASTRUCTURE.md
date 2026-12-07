@@ -66,7 +66,9 @@ Admin → Domains lists these records with copy buttons and checks them live (`s
   - **Encrypted:** whether it could be opened.
   - **Signature:** valid or tampered, whether it chains to a trusted authority, and whether the certificate belongs to the From address.
   - **Trust anchors:** Node's built-in roots plus an optional PEM bundle in `SMIME_EXTRA_CA_FILE` (for an organization's own CA).
-- **Not yet:** ECDH (elliptic-curve) recipients, AuthEnvelopedData (AES-GCM), certificate revocation checks (CRL/OCSP), and an admin-managed trust list.
+- **Elliptic-curve recipients:** encryption to EC certificates uses ephemeral-static ECDH (RFC 5753: X9.63 KDF with SHA-256, AES-256 key wrap). Decryption also accepts the SHA-1 to SHA-512 KDF variants OpenSSL and Outlook use.
+- **Trust and revocation:** admins add their organization's own authorities in Admin console → Security policies → S/MIME certificate authorities. For a signer whose certificate chains to a trusted authority, the authority's CRL is downloaded (cached 6 hours; public addresses only, 10 MB at most). A revoked certificate isn't trusted, and isn't kept for encrypting to its owner. CRL addresses from untrusted certificates are never fetched.
+- **Not yet:** AuthEnvelopedData (AES-GCM) and OCSP.
 
 ## Not yet implemented (needs infrastructure decisions)
 - **Production spam filtering.** The heuristic classifier is a baseline; plan an rspamd adapter behind the `Classifier` interface.

@@ -14,7 +14,7 @@
  *    pbeWithSHAAnd3-KeyTripleDES-CBC. RC2 / RC4 encrypted files are refused with an explanation.
  */
 import * as asn1 from "asn1js";
-import { createCipheriv, createDecipheriv, createHash, createHmac, createPrivateKey, createPublicKey, pbkdf2Sync, privateDecrypt, publicEncrypt, randomBytes, sign, verify, constants, X509Certificate, type KeyObject } from "node:crypto";
+import { createCipheriv, createDecipheriv, createECDH, createHash, createHmac, createPrivateKey, createPublicKey, pbkdf2Sync, privateDecrypt, publicEncrypt, randomBytes, sign, verify, constants, X509Certificate, type KeyObject } from "node:crypto";
 
 export const OID = {
   data: "1.2.840.113549.1.7.1", signedData: "1.2.840.113549.1.7.2", envelopedData: "1.2.840.113549.1.7.3", encryptedData: "1.2.840.113549.1.7.6",
@@ -222,6 +222,86 @@ export function verifySignedData(p7: Buffer, detached: Buffer | null): VerifyRes
   return fail("The signer's certificate isn't in the message", { certificates });
 }
 
+// ---------------------------------------------------------------- ECDH key agreement (RFC 5753)
+
+/** dhSinglePass-stdDH-*kdf-scheme OIDs and their hashes (ANSI X9.63 KDF). */
+const ECDH_KDF: Record<string, string> = {
+  "1.3.133.16.840.63.0.2": "sha1", "1.3.132.1.11.0": "sha224", "1.3.132.1.11.1": "sha256", "1.3.132.1.11.2": "sha384", "1.3.132.1.11.3": "sha512",
+};
+const ECDH_SHA256 = "1.3.132.1.11.1";
+const WRAP: Record<string, { cipher: string; bytes: number }> = {
+  "2.16.840.1.101.3.4.1.5": { cipher: "id-aes128-wrap", bytes: 16 }, "2.16.840.1.101.3.4.1.25": { cipher: "id-aes192-wrap", bytes: 24 }, "2.16.840.1.101.3.4.1.45": { cipher: "id-aes256-wrap", bytes: 32 },
+};
+const AES256_WRAP = "2.16.840.1.101.3.4.1.45";
+const WRAP_IV = Buffer.from("A6A6A6A6A6A6A6A6", "hex");
+const CURVES: Record<string, string> = { "P-256": "prime256v1", "P-384": "secp384r1", "P-521": "secp521r1" };
+
+/** The uncompressed point and curve name of an EC key (public, or the public half of a private one). */
+function ecPoint(key: KeyObject): { point: Buffer; curve: string } {
+  const jwk = key.export({ format: "jwk" }) as { crv?: string; x?: string; y?: string };
+  const curve = CURVES[jwk.crv ?? ""];
+  if (!curve || !jwk.x || !jwk.y) throw new CmsError("Unsupported elliptic curve");
+  return { point: Buffer.concat([Buffer.from([4]), Buffer.from(jwk.x, "base64url"), Buffer.from(jwk.y, "base64url")]), curve };
+}
+
+/** ANSI X9.63 KDF with the ECC-CMS-SharedInfo of RFC 5753 §7.2. */
+function x963Kdf(hash: string, z: Buffer, wrapOid: string, keyBytes: number, ukm: Buffer | null): Buffer {
+  const sharedInfo = seq(algId(wrapOid), ...(ukm ? [explicit(0, octet(ukm))] : []), explicit(2, octet(Buffer.from([0, 0, (keyBytes * 8) >> 8, (keyBytes * 8) & 0xff]))));
+  const out: Buffer[] = [];
+  for (let counter = 1; Buffer.concat(out).length < keyBytes; counter++) {
+    const c = Buffer.alloc(4); c.writeUInt32BE(counter);
+    out.push(createHash(hash).update(z).update(c).update(sharedInfo).digest());
+  }
+  return Buffer.concat(out).subarray(0, keyBytes);
+}
+
+/** A KeyAgreeRecipientInfo ([1] IMPLICIT) for an EC certificate: ephemeral-static ECDH, SHA-256 KDF, AES-256 key wrap. */
+function kariFor(cert: X509Certificate, cek: Buffer): Buffer {
+  const { point: recipientPoint, curve } = ecPoint(cert.publicKey);
+  const eph = createECDH(curve);
+  eph.generateKeys();
+  const kek = x963Kdf("sha256", eph.computeSecret(recipientPoint), AES256_WRAP, 32, null);
+  const w = createCipheriv("id-aes256-wrap", kek, WRAP_IV);
+  const wrapped = Buffer.concat([w.update(cek), w.final()]);
+  const { issuer, serial } = issuerAndSerial(cert.raw);
+  const originatorKey = tlv(0xa1, Buffer.concat([algId(OID.ecPublicKey), tlv(0x03, Buffer.concat([Buffer.from([0]), eph.getPublicKey()]))])); // [1] OriginatorPublicKey
+  return tlv(0xa1, Buffer.concat([
+    int(3), explicit(0, originatorKey), algId(ECDH_SHA256, algId(AES256_WRAP)),
+    seq(seq(seq(raw(issuer), raw(serial)), octet(wrapped))),
+  ]));
+}
+
+/** The content key from a KeyAgreeRecipientInfo, when it has an entry for this EC certificate. */
+function kariDecrypt(kari: Node, mine: { cert: X509Certificate; key: KeyObject }[]): Buffer | null {
+  const f = kids(kari);
+  let i = 1;
+  const originator = kids(f[i++])[0]; // [0] EXPLICIT OriginatorIdentifierOrKey
+  const ukm = isCtx(f[i], 1) ? octets(kids(f[i++])[0]) : null;
+  const kea = kids(f[i++]);
+  const reks = kids(f[i]);
+  const hash = ECDH_KDF[oidOf(kea[0])];
+  const wrapOid = oidOf(kids(kea[1])[0]);
+  const wrap = WRAP[wrapOid];
+  if (!hash || !wrap || !isCtx(originator, 1)) throw new CmsError("The message uses a key agreement Relaymail doesn't support");
+  // An uncompressed point (04 | x | y) has an odd length; drop a leading unused-bits byte if the parser kept it.
+  let ephPoint = octets(kids(originator)[1]);
+  if (ephPoint.length % 2 === 0 && ephPoint[0] === 0) ephPoint = ephPoint.subarray(1);
+  for (const rek of reks) {
+    const [rid, encKey] = kids(rek);
+    const k = mine.find((m) => m.key.asymmetricKeyType === "ec" && identifies(rid!, m.cert));
+    if (!k) continue;
+    const { curve } = ecPoint(k.cert.publicKey);
+    const ecdh = createECDH(curve);
+    ecdh.setPrivateKey(Buffer.from((k.key.export({ format: "jwk" }) as { d: string }).d, "base64url"));
+    const kek = x963Kdf(hash, ecdh.computeSecret(Buffer.from(ephPoint)), wrapOid, wrap.bytes, ukm);
+    try {
+      const d = createDecipheriv(wrap.cipher, kek, WRAP_IV);
+      return Buffer.concat([d.update(octets(encKey)), d.final()]);
+    } catch { throw new CmsError("The message key couldn't be decrypted with your certificate"); }
+  }
+  return null;
+}
+
 // ---------------------------------------------------------------- encryption
 
 /** EnvelopedData for these recipients' certificates (RSA). AES-256-CBC, PKCS #1 v1.5 key transport. */
@@ -230,12 +310,14 @@ export function encryptEnveloped(content: Buffer, recipients: X509Certificate[])
   const c = createCipheriv("aes-256-cbc", cek, iv);
   const encrypted = Buffer.concat([c.update(content), c.final()]);
   const infos = recipients.map((cert) => {
-    if (!isRsa(cert.publicKey)) throw new CmsError(`${cert.subject.replace(/\n/g, ", ")} has a certificate type (${cert.publicKey.asymmetricKeyType}) Relaymail can't encrypt to yet`);
+    if (cert.publicKey.asymmetricKeyType === "ec") return kariFor(cert, cek);
+    if (!isRsa(cert.publicKey)) throw new CmsError(`${cert.subject.replace(/\n/g, ", ")} has a certificate type (${cert.publicKey.asymmetricKeyType}) Relaymail can't encrypt to`);
     const { issuer, serial } = issuerAndSerial(cert.raw);
     const key = publicEncrypt({ key: cert.publicKey, padding: constants.RSA_PKCS1_PADDING }, cek);
     return seq(int(0), seq(raw(issuer), raw(serial)), algId(OID.rsaEncryption, nul()), octet(key));
   });
-  const enveloped = seq(int(0), set(...infos), seq(oid(OID.data), algId(OID.aes256cbc, octet(iv)), implicitOctets(0, encrypted)));
+  const anyKari = recipients.some((c) => c.publicKey.asymmetricKeyType === "ec");
+  const enveloped = seq(int(anyKari ? 2 : 0), set(...infos), seq(oid(OID.data), algId(OID.aes256cbc, octet(iv)), implicitOctets(0, encrypted)));
   return seq(oid(OID.envelopedData), explicit(0, enveloped));
 }
 
@@ -248,8 +330,20 @@ export function envelopedFor(p7: Buffer, certs: X509Certificate[]): X509Certific
     if (oidOf(type) !== OID.envelopedData) return [];
     const ed = kids(kids(wrapped)[0]);
     const infos = kids(isCtx(ed[1], 0) ? ed[2] : ed[1]);
-    return certs.filter((c) => infos.some((ri) => tagOf(ri)?.tagClass === 1 && identifies(kids(ri)[1]!, c)));
+    const rids = infos.flatMap((ri) => isCtx(ri, 1) ? kids(kids(ri).at(-1)).map((rek) => kids(rek)[0]!) : tagOf(ri)?.tagClass === 1 ? [kids(ri)[1]!] : []);
+    return certs.filter((c) => rids.some((rid) => identifies(rid, c)));
   } catch { return []; }
+}
+
+function decryptContent(eci: Node[], cek: Buffer): Buffer {
+  const [, contentAlg, encrypted] = eci;
+  const calg = kids(contentAlg);
+  const cipher = CONTENT_CIPHER[oidOf(calg[0])];
+  if (!cipher) throw new CmsError("The message uses an encryption algorithm Relaymail doesn't support");
+  try {
+    const d = createDecipheriv(cipher, cek, octets(calg[1]));
+    return Buffer.concat([d.update(octets(encrypted)), d.final()]);
+  } catch { throw new CmsError("The message couldn't be decrypted"); }
 }
 
 /** Decrypts EnvelopedData with the first key whose certificate it was encrypted for. */
@@ -261,12 +355,18 @@ export function decryptEnveloped(p7: Buffer, keys: { cert: X509Certificate; key:
   const infos = kids(hasOriginator ? ed[2] : ed[1]);
   const eci = kids(hasOriginator ? ed[3] : ed[2]);
   for (const ri of infos) {
-    if (tagOf(ri)?.tagClass !== 1) continue; // only KeyTransRecipientInfo (a SEQUENCE)
+    let cek: Buffer;
+    if (isCtx(ri, 1)) {
+      const k = kariDecrypt(ri, keys);
+      if (!k) continue;
+      cek = k;
+      return decryptContent(eci, cek);
+    }
+    if (tagOf(ri)?.tagClass !== 1) continue; // otherwise only KeyTransRecipientInfo (a SEQUENCE)
     const [, rid, keyAlg, encKey] = kids(ri);
     const mine = keys.find((k) => identifies(rid!, k.cert));
     if (!mine) continue;
     const alg = kids(keyAlg);
-    let cek: Buffer;
     try {
       if (oidOf(alg[0]) === OID.rsaOaep) {
         const params = kids(alg[1]);
@@ -275,14 +375,7 @@ export function decryptEnveloped(p7: Buffer, keys: { cert: X509Certificate; key:
         cek = privateDecrypt({ key: mine.key, padding: constants.RSA_PKCS1_OAEP_PADDING, oaepHash }, octets(encKey));
       } else cek = privateDecrypt({ key: mine.key, padding: constants.RSA_PKCS1_PADDING }, octets(encKey));
     } catch { throw new CmsError("The message key couldn't be decrypted with your certificate"); }
-    const [, contentAlg, encrypted] = eci;
-    const calg = kids(contentAlg);
-    const cipher = CONTENT_CIPHER[oidOf(calg[0])];
-    if (!cipher) throw new CmsError("The message uses an encryption algorithm Relaymail doesn't support");
-    try {
-      const d = createDecipheriv(cipher, cek, octets(calg[1]));
-      return Buffer.concat([d.update(octets(encrypted)), d.final()]);
-    } catch { throw new CmsError("The message couldn't be decrypted"); }
+    return decryptContent(eci, cek);
   }
   throw new CmsError("The message wasn't encrypted for any of your certificates");
 }
@@ -403,4 +496,57 @@ export function readPkcs12(file: Buffer, password: string): Pkcs12 {
   const cert = certs.find((c) => Buffer.from(c.publicKey.export({ format: "der", type: "spki" })).equals(Buffer.from(pub)));
   if (!cert) throw new CmsError("The file has no certificate for its private key");
   return { key: keys[0]!, cert, chain: certs.filter((c) => c !== cert) };
+}
+
+// ---------------------------------------------------------------- revocation (CRL, RFC 5280 §5)
+
+/** The http(s) addresses in a certificate's CRL distribution points extension (2.5.29.31). */
+export function crlUrls(cert: X509Certificate): string[] {
+  const tbs = kids(kids(parseDer(cert.raw))[0]);
+  const exts = tbs.find((n) => isCtx(n, 3));
+  for (const ext of kids(kids(exts)[0])) {
+    const [id, ...rest] = kids(ext);
+    if (oidOf(id) !== "2.5.29.31") continue;
+    const urls: string[] = [];
+    const walk = (n: Node) => {
+      // GeneralName uniformResourceIdentifier is [6] IA5String (primitive, context class).
+      if (isCtx(n, 6) && !tagOf(n)?.isConstructed) urls.push(octets(n).toString("latin1"));
+      for (const c of kids(n)) walk(c);
+    };
+    walk(parseDer(octets(rest[rest.length - 1])));
+    return urls.filter((u) => /^https?:\/\//i.test(u));
+  }
+  return [];
+}
+
+export type CrlCheck = { ok: true; revoked: boolean; nextUpdate: Date | null } | { ok: false; reason: string };
+
+/** Checks a CRL: issued (and signed) by `issuer`, and whether it lists `cert`'s serial number. */
+export function checkCrl(crlDer: Buffer, cert: X509Certificate, issuer: X509Certificate, now = new Date()): CrlCheck {
+  let f: Node[];
+  try { f = kids(parseDer(crlDer)); } catch { return { ok: false, reason: "The revocation list isn't valid" }; }
+  const [tbs, sigAlg, sigValue] = f;
+  if (!tbs || !sigAlg || !sigValue) return { ok: false, reason: "The revocation list isn't valid" };
+  const t = kids(tbs);
+  let i = t[0] instanceof asn1.Integer ? 1 : 0; // version
+  i++; // signature algorithm
+  const crlIssuer = t[i++]!;
+  const time = (n: Node | undefined) => (n instanceof asn1.UTCTime || n instanceof asn1.GeneralizedTime ? n.toDate() : null);
+  time(t[i++]); // thisUpdate
+  const nextUpdate = time(t[i]);
+  if (nextUpdate) i++;
+  const revoked = t[i] && tagOf(t[i])?.tagClass === 1 ? kids(t[i]) : [];
+  if (!encodingOf(crlIssuer).equals(issuerAndSerial(cert.raw).issuer)) return { ok: false, reason: "The revocation list is from another authority" };
+  const alg = oidOf(kids(sigAlg)[0]);
+  const hash = HASH_BY_OID[alg];
+  if (!hash) return { ok: false, reason: "The revocation list uses an unsupported signature" };
+  let valid = false;
+  try {
+    const sig = octets(sigValue);
+    valid = isRsa(issuer.publicKey) ? verify(hash, encodingOf(tbs), { key: issuer.publicKey, padding: constants.RSA_PKCS1_PADDING }, sig) : verify(hash, encodingOf(tbs), issuer.publicKey, sig);
+  } catch { valid = false; }
+  if (!valid) return { ok: false, reason: "The revocation list's signature doesn't match its authority" };
+  if (nextUpdate && nextUpdate.getTime() + 7 * 86400_000 < now.getTime()) return { ok: false, reason: "The revocation list is out of date" };
+  const serial = encodingOf(kids(kids(parseDer(cert.raw))[0])[isCtx(kids(kids(parseDer(cert.raw))[0])[0], 0) ? 1 : 0]!);
+  return { ok: true, revoked: revoked.some((r) => encodingOf(kids(r)[0]!).equals(serial)), nextUpdate };
 }

@@ -28,8 +28,9 @@ import { getDb, schema } from "../db";
 import { AppError, notFound } from "../platform/errors";
 import { audit } from "../platform/audit";
 import { decryptSecret, encryptSecret } from "../security/crypto";
-import { CmsError, decryptEnveloped, encryptEnveloped, readPkcs12, signDetached, verifySignedData } from "./smime-cms";
+import { CmsError, checkCrl, crlUrls, decryptEnveloped, encryptEnveloped, readPkcs12, signDetached, verifySignedData } from "./smime-cms";
 import { mailboxAddressSet } from "./domain-alias";
+import { isInternalAddress } from "../migration/source";
 import { assertIntegration, integrationAllowed } from "../auth/security-policy";
 
 // ---------------------------------------------------------------- certificate details
@@ -51,7 +52,7 @@ const usableFor = (c: X509Certificate, use: "sign" | "encrypt") => {
   // Key usage, when present, must allow the operation; extended key usage, when present, must include email protection.
   const eku = c.keyUsage; // Node reports *extended* key usage OIDs here
   if (eku && eku.length && !eku.includes("1.3.6.1.5.5.7.3.4") && !eku.includes("2.5.29.37.0")) return false;
-  return use === "sign" || c.publicKey.asymmetricKeyType === "rsa";
+  return use === "sign" || c.publicKey.asymmetricKeyType === "rsa" || c.publicKey.asymmetricKeyType === "ec";
 };
 
 // ---------------------------------------------------------------- trust
@@ -69,21 +70,102 @@ function trustRoots(): X509Certificate[] {
 /** Tests: trust these too. */
 export function setExtraTrustRoots(pems: string[]) { roots = [...trustRoots(), ...pems.map((p) => new X509Certificate(p))]; }
 
-/** Whether a certificate chains (through the given intermediates) to a trust anchor, valid at `at`. */
-export function chainsToTrusted(cert: X509Certificate, intermediates: X509Certificate[], at: Date): boolean {
-  const anchors = trustRoots();
+/**
+ * The chain from a certificate (through the given intermediates) to a trust anchor, valid at `at`:
+ * [cert, …, anchor], or null when it doesn't reach one. `extraAnchors`: the organization's own trusted CAs.
+ */
+export function trustedChain(cert: X509Certificate, intermediates: X509Certificate[], at: Date, extraAnchors: X509Certificate[] = []): X509Certificate[] | null {
+  const anchors = [...trustRoots(), ...extraAnchors];
   const validAt = (c: X509Certificate) => new Date(c.validFrom) <= at && at <= new Date(c.validTo);
+  const chain = [cert];
   let cur = cert;
   for (let depth = 0; depth < 6; depth++) {
-    if (!validAt(cur)) return false;
+    if (!validAt(cur)) return null;
+    if (anchors.some((a) => a.fingerprint256 === cur.fingerprint256)) return chain;
     const anchor = anchors.find((a) => cur.checkIssued(a) && cur.verify(a.publicKey));
-    if (anchor) return validAt(anchor);
-    if (anchors.some((a) => a.fingerprint256 === cur.fingerprint256)) return true;
+    if (anchor) return validAt(anchor) ? [...chain, anchor] : null;
     const next = intermediates.find((i) => i.fingerprint256 !== cur.fingerprint256 && cur.checkIssued(i) && cur.verify(i.publicKey) && i.ca);
-    if (!next) return false;
+    if (!next) return null;
+    chain.push(next);
     cur = next;
   }
-  return false;
+  return null;
+}
+export const chainsToTrusted = (cert: X509Certificate, intermediates: X509Certificate[], at: Date, extra: X509Certificate[] = []) => trustedChain(cert, intermediates, at, extra) !== null;
+
+// ---------------------------------------------------------------- organizations' own trusted authorities
+
+async function orgAnchors(orgIds: string[]): Promise<X509Certificate[]> {
+  if (!orgIds.length) return [];
+  const rows = await getDb().select({ certPem: schema.smimeTrustedCas.certPem }).from(schema.smimeTrustedCas).where(inArray(schema.smimeTrustedCas.orgId, orgIds));
+  return rows.flatMap((r) => { try { return [new X509Certificate(r.certPem)]; } catch { return []; } });
+}
+
+export async function listTrustedCas(orgId: string) {
+  const t = schema.smimeTrustedCas;
+  return getDb().select({ id: t.id, name: t.name, fingerprint: t.fingerprint, notAfter: t.notAfter, createdAt: t.createdAt }).from(t).where(eq(t.orgId, orgId)).orderBy(t.name);
+}
+
+/** Admin: trust a certificate authority (PEM) for S/MIME in the organization. Only CA certificates. */
+export async function addTrustedCa(ctx: { orgId: string; userId: string }, pem: string) {
+  const m = pem.match(/-----BEGIN CERTIFICATE-----[\s\S]+?-----END CERTIFICATE-----/);
+  let c: X509Certificate;
+  try { c = new X509Certificate(m ? m[0] : pem.trim()); } catch { throw new AppError("invalid_input", "That isn't a certificate (paste the PEM text, -----BEGIN CERTIFICATE----- …)"); }
+  if (!c.ca) throw new AppError("invalid_input", "That certificate isn't a certificate authority");
+  if (new Date(c.validTo) < new Date()) throw new AppError("invalid_input", "That certificate has expired");
+  const s = certSummary(c);
+  const [row] = await getDb().insert(schema.smimeTrustedCas).values({ orgId: ctx.orgId, name: s.name || c.subject.split("\n")[0]!, fingerprint: s.fingerprint, certPem: c.toString(), notAfter: s.notAfter, addedBy: ctx.userId })
+    .onConflictDoNothing().returning();
+  await audit({ orgId: ctx.orgId, actorUserId: ctx.userId, action: "admin.smime.trust_add", targetType: "certificate", targetId: s.fingerprint, meta: { name: s.name } });
+  return row ?? null;
+}
+
+export async function removeTrustedCa(ctx: { orgId: string; userId: string }, id: string) {
+  const [row] = await getDb().delete(schema.smimeTrustedCas).where(and(eq(schema.smimeTrustedCas.id, id), eq(schema.smimeTrustedCas.orgId, ctx.orgId))).returning();
+  if (!row) throw notFound("Trusted authority");
+  await audit({ orgId: ctx.orgId, actorUserId: ctx.userId, action: "admin.smime.trust_remove", targetType: "certificate", targetId: row.fingerprint, meta: { name: row.name } });
+}
+
+// ---------------------------------------------------------------- revocation
+
+export type CrlFetcher = (url: string) => Promise<Buffer>;
+/** Downloads a CRL: public addresses only (checked when connecting), no redirects, 10 MB, 15 seconds. */
+const httpFetchCrl: CrlFetcher = async (url) => {
+  const u = new URL(url);
+  const { lookup } = await import("node:dns/promises");
+  const addrs = await lookup(u.hostname, { all: true });
+  if (!addrs.length || addrs.some((a) => isInternalAddress(a.address))) throw new Error("The revocation list is on an internal address");
+  const res = await fetch(u, { redirect: "error", signal: AbortSignal.timeout(15_000) });
+  if (res.status !== 200) throw new Error(`answered ${res.status}`);
+  const len = Number(res.headers.get("content-length") ?? 0);
+  if (len > 10 * 1024 * 1024) throw new Error("too large");
+  const buf = Buffer.from(await res.arrayBuffer());
+  if (buf.length > 10 * 1024 * 1024) throw new Error("too large");
+  return buf;
+};
+let fetchCrl: CrlFetcher = httpFetchCrl;
+/** Tests: replace the CRL download (null restores it). */
+export function setCrlFetcher(f: CrlFetcher | null) { fetchCrl = f ?? httpFetchCrl; crlCache.clear(); }
+const crlCache = new Map<string, { der: Buffer; until: number }>();
+
+/** Whether a certificate is revoked, from its authority's CRL: "good", "revoked" or "unknown" (no CRL, or it couldn't be checked). */
+export async function revocationStatus(cert: X509Certificate, issuer: X509Certificate): Promise<"good" | "revoked" | "unknown"> {
+  for (const url of crlUrls(cert).slice(0, 3)) {
+    try {
+      let hit = crlCache.get(url);
+      if (!hit || hit.until < Date.now()) {
+        const der = await fetchCrl(url);
+        hit = { der, until: Date.now() + 6 * 3600_000 };
+        crlCache.set(url, hit);
+        if (crlCache.size > 200) crlCache.delete(crlCache.keys().next().value!);
+      }
+      const r = checkCrl(hit.der, cert, issuer);
+      if (r.ok) return r.revoked ? "revoked" : "good";
+    } catch (e) {
+      console.warn(`[smime] revocation list ${url}: ${(e as Error).message}`);
+    }
+  }
+  return "unknown";
 }
 
 // ---------------------------------------------------------------- the person's own certificates
@@ -271,7 +353,7 @@ export async function protectOutgoing(raw: Buffer, req: SmimeRequest, ctx: { use
 
 export type SmimeStatus = {
   encrypted?: { decrypted: boolean; reason?: string };
-  signed?: { valid: boolean; trusted: boolean; reason?: string; signer: { name: string; emails: string[]; issuer: string; notAfter: string; fingerprint: string } | null; fromMatches: boolean };
+  signed?: { valid: boolean; trusted: boolean; reason?: string; revocation?: "good" | "revoked" | "unknown"; signer: { name: string; emails: string[]; issuer: string; notAfter: string; fingerprint: string } | null; fromMatches: boolean };
 };
 
 /** Quick check on the top-level Content-Type, so ordinary mail skips all of this. */
@@ -344,9 +426,14 @@ async function signedStatus(v: ReturnType<typeof verifySignedData>, ctx: { orgId
   const signer = v.signer ? certSummary(v.signer) : null;
   const at = v.signingTime && v.signingTime < new Date() ? v.signingTime : new Date();
   const fromMatches = Boolean(signer && ctx.from && signer.emails.includes(ctx.from.toLowerCase()));
-  const trusted = Boolean(v.valid && v.signer && chainsToTrusted(v.signer, v.certificates, at));
+  const chain = v.valid && v.signer ? trustedChain(v.signer, v.certificates, at, await orgAnchors(ctx.orgIds)) : null;
+  // Revocation is checked only for certificates from a trusted authority (its CRL address can then be trusted too).
+  const revocation = chain && chain.length > 1 ? await revocationStatus(chain[0]!, chain[1]!) : undefined;
+  const trusted = Boolean(chain) && revocation !== "revoked";
+  let reason = v.reason;
+  if (revocation === "revoked") reason = "The signer's certificate was revoked by its authority";
   // Remember the sender's certificate, so replies can be encrypted to them.
-  if (v.valid && v.signer && fromMatches && usableFor(v.signer, "encrypt") && new Date(v.signer.validTo) > new Date()) {
+  if (v.valid && v.signer && fromMatches && revocation !== "revoked" && usableFor(v.signer, "encrypt") && new Date(v.signer.validTo) > new Date()) {
     const s = certSummary(v.signer);
     for (const orgId of ctx.orgIds) {
       await getDb().insert(schema.smimePublicCerts).values({ orgId, email: ctx.from!.toLowerCase(), name: s.name, issuer: s.issuer, fingerprint: s.fingerprint, notAfter: s.notAfter, certPem: pemOf(v.signer), trusted })
@@ -354,5 +441,5 @@ async function signedStatus(v: ReturnType<typeof verifySignedData>, ctx: { orgId
         .catch((e: unknown) => console.warn("[smime] couldn't save a sender's certificate", e));
     }
   }
-  return { valid: v.valid, trusted, reason: v.reason, fromMatches, signer: signer ? { name: signer.name, emails: signer.emails, issuer: signer.issuer, notAfter: signer.notAfter.toISOString(), fingerprint: signer.fingerprint } : null };
+  return { valid: v.valid, trusted, reason, fromMatches, revocation, signer: signer ? { name: signer.name, emails: signer.emails, issuer: signer.issuer, notAfter: signer.notAfter.toISOString(), fingerprint: signer.fingerprint } : null };
 }

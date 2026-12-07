@@ -25,7 +25,7 @@ export interface MessageDetail extends Omit<ListItem, "threadCount" | "tagIds"> 
   /** S/MIME (server: mail/smime.ts): what was asked for when sending, and what was found when receiving. */
   smime?: { request?: { sign: boolean; encrypt: boolean }; status?: {
     encrypted?: { decrypted: boolean; reason?: string };
-    signed?: { valid: boolean; trusted: boolean; reason?: string; fromMatches: boolean; signer: { name: string; emails: string[]; issuer: string; notAfter: string } | null };
+    signed?: { valid: boolean; trusted: boolean; reason?: string; revocation?: "good" | "revoked" | "unknown"; fromMatches: boolean; signer: { name: string; emails: string[]; issuer: string; notAfter: string } | null };
   } } | null;
   attachments: Attachment[]; tagIds: string[]; deliveries: { recipient: string; state: string; lastError: string | null }[]; scheduledSendAt: string | null;
   sendRepeat?: { freq: "daily" | "weekdays" | "weekly" | "monthly"; endsOn?: string; remaining?: number } | null;

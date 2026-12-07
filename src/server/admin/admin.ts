@@ -39,6 +39,7 @@ import { reportSummary } from "./mail-reports";
 import * as backups from "./backups";
 import { systemStatus } from "./status";
 import { setWarmup, warmupCap } from "../mail/reputation";
+import { addTrustedCa, listTrustedCas, removeTrustedCa } from "../mail/smime";
 import { registerDirectoryRoutes } from "../directory/routes";
 import { bimiLogoUrl } from "../mail/bimi";
 import { registerSsoRoutes } from "../sso/routes";
@@ -377,6 +378,10 @@ export function registerAdminRoutes(baseRoute: RouteRegistrar) {
   route("POST", "admin/domains/:id/verify", async ({ user, params }) => verifyDomain(await adminContext(user.userId), uuid.parse(params.id)));
   route("POST", "admin/domains/:id/dkim", async ({ user, params }) => generateDkim(await adminContext(user.userId), uuid.parse(params.id)));
   route("DELETE", "admin/domains/:id/dkim/next", async ({ user, params }) => { await cancelDkimRotation(await adminContext(user.userId), uuid.parse(params.id)); return { ok: true }; });
+  // S/MIME authorities the organization trusts (mail/smime.ts); part of security policies.
+  route("GET", "admin/security/smime-cas", async ({ user }) => listTrustedCas((await adminContext(user.userId)).orgId));
+  route("POST", "admin/security/smime-cas", async ({ user, body }) => addTrustedCa(await adminContext(user.userId), z.object({ pem: z.string().max(20_000) }).parse(body).pem));
+  route("DELETE", "admin/security/smime-cas/:id", async ({ user, params }) => { await removeTrustedCa(await adminContext(user.userId), uuid.parse(params.id)); return { ok: true }; });
   route("GET", "admin/status", async ({ user }) => systemStatus(await adminContext(user.userId)));
   // ---------------- backups and restore (./backups.ts)
   route("GET", "admin/backups", async ({ user }) => backups.backupOverview(await adminContext(user.userId)));

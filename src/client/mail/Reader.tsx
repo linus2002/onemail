@@ -425,7 +425,8 @@ function SmimeBanner({ m }: { m: MessageDetail }) {
       {enc && (enc.decrypted
         ? <div className="banner"><ShieldCheck {...I} />Encrypted with S/MIME: only the recipients could read it.</div>
         : <div className="banner error"><AlertTriangle {...I} />This message is encrypted and couldn&apos;t be opened: {enc.reason ?? "no matching certificate"}. Import the certificate it was encrypted for in Settings → S/MIME.</div>)}
-      {sig && (!sig.valid
+      {sig?.revocation === "revoked" && <div className="banner error"><AlertTriangle {...I} />Signed by {who}, but that certificate was revoked by {sig.signer?.issuer}: don&apos;t trust this signature.</div>}
+      {sig && sig.revocation !== "revoked" && (!sig.valid
         ? <div className="banner error"><AlertTriangle {...I} />The digital signature isn&apos;t valid: {sig.reason ?? "it doesn't match the message"}. The message may have been changed.</div>
         : !sig.fromMatches
           ? <div className="banner error"><AlertTriangle {...I} />Signed by {who}, not by the sender shown. Be careful.</div>

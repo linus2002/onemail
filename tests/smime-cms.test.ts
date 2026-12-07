@@ -74,3 +74,19 @@ describe("encryption", () => {
     expect(() => decryptEnveloped(only, [{ cert: a.cert, key: a.key }])).toThrow(/wasn't encrypted for any of your certificates/);
   });
 });
+
+describe("elliptic-curve recipients (ECDH, RFC 5753)", () => {
+  it("decrypts what OpenSSL encrypted to an EC certificate", () => {
+    const d = readPkcs12(fixture("dave-ec.p12"), "dave-pass");
+    expect(d.key.asymmetricKeyType).toBe("ec");
+    expect(decryptEnveloped(p7Body(fixture("to-dave-ec.mime")), [{ cert: d.cert, key: d.key }]).toString()).toContain("Hello Dave, elliptic curves.");
+  });
+
+  it("encrypts to RSA and EC recipients together; each can decrypt", () => {
+    const a = alice(), d = readPkcs12(fixture("dave-ec.p12"), "dave-pass");
+    const p7 = encryptEnveloped(Buffer.from("mixed"), [a.cert, d.cert]);
+    expect(decryptEnveloped(p7, [{ cert: d.cert, key: d.key }]).toString()).toBe("mixed");
+    expect(decryptEnveloped(p7, [{ cert: a.cert, key: a.key }]).toString()).toBe("mixed");
+    expect(envelopedFor(p7, [a.cert, d.cert])).toHaveLength(2);
+  });
+});

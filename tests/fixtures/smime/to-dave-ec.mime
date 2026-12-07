@@ -1,0 +1,17 @@
+To: dave@smime.test
+From: bob@smime.test
+Subject: To Dave (EC)
+MIME-Version: 1.0
+Content-Disposition: attachment; filename="smime.p7m"
+Content-Type: application/pkcs7-mime; smime-type=enveloped-data; name="smime.p7m"
+Content-Transfer-Encoding: base64
+
+MIIBdQYJKoZIhvcNAQcDoIIBZjCCAWICAQIxgd6hgdsCAQOgUaFPMAkGByqGSM49
+AgEDQgAE77cQxNa+xfd+QcRzulFy0hOA/Ctza7CBHdvdZBqVbN3uC8Sl2fubqJbU
+jUOhNUG3JedFbI+zugH0gc0PrPGU5zAYBgkrgQUQhkg/AAIwCwYJYIZIAWUDBAEt
+MGkwZzA7MCMxITAfBgNVBAMMGFJlbGF5bWFpbCBUZXN0IFMtTUlNRSBDQQIUU0yz
+fi33mw7R22+KyxCaG6u6fc4EKNygv1bKxFLR6qJXrTOVTjThjqpd/E8xDdWbQrX8
+RP4Yt7Gl7ruG/wgwfAYJKoZIhvcNAQcBMB0GCWCGSAFlAwQBKgQQWCD8TNWqvuCy
+yVi5Ghiu6IBQMBnMlaJex8vTEa+WOtjjSxrRpkIbVOgW9GG7myt3OIqAqsD77m7o
+RQ95DtxYeXQZIPpNLXbdFkD71nAU3HY+MfADE+xWSNOQwYP3Tnns7ug=
+
