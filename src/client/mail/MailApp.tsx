@@ -29,6 +29,7 @@ import { NotificationPanel, type Note } from "./Notifications";
 import { AppLauncher } from "./AppLauncher";
 import { Logo } from "../Logo";
 import { registerServiceWorker } from "../pwa";
+import { TeamStats } from "./TeamNotes";
 import { ShareFolderDialog, SharedFolderView, type SharedFolder } from "./SharedFolders";
 
 const VIEWS: [View, string, boolean?][] = [
@@ -209,6 +210,7 @@ function Workspace() {
   // Account switching: every account signed in on this browser (active one first).
   const [accountList, setAccountList] = useState<{ userId: string; email: string; displayName: string; active: boolean }[]>([]);
   useEffect(() => { void api<typeof accountList>("auth/accounts").then(setAccountList, () => undefined); }, []);
+  const [teamStatsOpen, setTeamStatsOpen] = useState(false);
   // Installable app and push notifications (Settings → Notifications).
   useEffect(() => { void registerServiceWorker(); }, []);
   const loadSharedWithMe = useCallback(() => api<SharedFolder[]>("shared-folders").then(setSharedWithMe, () => undefined), []);
@@ -876,7 +878,7 @@ function Workspace() {
   const messageTab = tabs.find((t) => t.id === activeTab && t.kind === "message") as Extract<Tab, { kind: "message" }> | undefined;
   const readerFor = (messageId: string, conversationId: string | null, onClose: () => void, highlight: ReturnType<typeof matchers> = null) => (
     <Reader
-      mailboxId={mailbox.id} shared={mailbox.kind === "shared"} messageId={messageId} conversationId={conversationId} conversationMode={prefs.conversation.enabled}
+      mailboxId={mailbox.id} shared={mailbox.kind === "shared"} userId={userId ?? null} messageId={messageId} conversationId={conversationId} conversationMode={prefs.conversation.enabled}
       folders={folders} tags={tags} prefs={prefs} reloadKey={reloadKey} onAction={(ids, a, l) => void act(ids, a, l)}
       highlight={highlight} onReply={(id, mode) => void reply(id, mode)} onForwardAsAttachment={(ids) => void forwardAsAttachment(ids)} onEditDraft={openDraft} openMenu={menu.openAt} onClose={onClose} snoozeItems={snoozeItems} readOnly={!canOrganize}
     />
@@ -1100,6 +1102,7 @@ function Workspace() {
           {mailbox.kind === "shared" && ([[{ kind: "assigned", who: "me" }, "Assigned to me"], [{ kind: "assigned", who: "none" }, "Unassigned"], [{ kind: "assigned", who: "open" }, "Not handled yet"]] as [View, string][]).map(([v, l]) => (
             <button key={l} className={`navitem${isView(v) ? " active" : ""}`} onClick={() => goView(v)}><span>{l}</span></button>
           ))}
+          {mailbox.kind === "shared" && <button className="navitem" onClick={() => setTeamStatsOpen(true)}><span>Team figures</span></button>}
           {VIEWS.map(([v, l, unreadCount]) => (
             <button key={l} className={`navitem${isView(v) ? " active" : ""}`} onClick={() => goView(v)} onMouseEnter={() => prefetchView(v)}>
               <span className={l.startsWith("  ") ? "sub" : undefined} style={l.startsWith("  ") ? { paddingLeft: 14 } : undefined}>{l.trim()}</span>
@@ -1240,6 +1243,7 @@ function Workspace() {
           </div>
         </Modal>
       )}
+      {teamStatsOpen && mailbox && <TeamStats mailboxId={mailbox.id} name={mailbox.displayName} onClose={() => setTeamStatsOpen(false)} />}
       {shareDialog && mailbox && <ShareFolderDialog mailboxId={mailbox.id} folder={shareDialog} onClose={() => setShareDialog(null)}
         onChanged={() => void api<string[]>(`mailboxes/${mailbox.id}/folder-shares`).then((ids) => setMySharedIds(new Set(ids)), () => undefined)} />}
       {tplPicker !== null && (

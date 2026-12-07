@@ -18,11 +18,14 @@ import { ShareLinksDialog } from "./ShareLinks";
 import { Assignment } from "./Assignment";
 import { BellRing, BellOff, MailMinus } from "lucide-react";
 import { muteConversation, ReplyReminderDialog, UnsubscribeDialog } from "./MailExtras";
+import { TeamNotes } from "./TeamNotes";
 
 interface Props {
   mailboxId: string;
   /** Shared mailbox: show assignment and "handled" controls. */
   shared?: boolean;
+  /** The signed-in person (their own team notes can be deleted). */
+  userId?: string | null;
   messageId: string;
   conversationId: string | null;
   conversationMode: boolean;
@@ -280,6 +283,7 @@ export function Reader(p: Props) {
     <div className="reader">
       {shareOpen && <ShareLinksDialog mailboxId={p.mailboxId} messageId={primary.id} subject={primary.subject} canShare onClose={() => setShareOpen(false)} />}
       {p.shared && !isDraft && <Assignment mailboxId={p.mailboxId} message={primary} onChanged={() => setMessages((list) => list && [...list])} />}
+      {p.shared && !isDraft && <TeamNotes key={primary.id} mailboxId={p.mailboxId} messageId={primary.id} me={p.userId ?? null} />}
       <div className="reader-toolbar">
         <button className="icon-btn" onClick={p.onClose} title="Close (Esc)"><X size={16} strokeWidth={1.6} /></button>
         {isDraft ? <button className="btn btn-primary" onClick={() => p.onEditDraft(primary)}><Pencil {...I} />Edit draft</button> : (

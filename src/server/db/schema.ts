@@ -1232,6 +1232,18 @@ export const webhookDeliveries = pgTable("webhook_deliveries", {
   deliveredAt: ts("delivered_at"),
 }, (t) => [index("webhook_deliveries_hook_idx").on(t.webhookId, t.createdAt)]);
 
+/** Shared mailboxes: internal notes on a conversation, visible to the mailbox's members only (mail/assignment.ts). */
+export const messageNotes = pgTable("message_notes", {
+  id: id(),
+  mailboxId: uuid("mailbox_id").notNull().references(() => mailboxes.id, { onDelete: "cascade" }),
+  /** The conversation the note belongs to (or, without one, the message). */
+  conversationId: uuid("conversation_id"),
+  messageId: uuid("message_id").notNull().references(() => messages.id, { onDelete: "cascade" }),
+  userId: uuid("user_id").references(() => users.id, { onDelete: "set null" }),
+  body: text("body").notNull(),
+  createdAt: createdAt(),
+}, (t) => [index("message_notes_conv_idx").on(t.mailboxId, t.conversationId), index("message_notes_msg_idx").on(t.messageId)]);
+
 /** Each running service process says it's alive every minute (platform/heartbeat.ts), for Admin console → Status. */
 export const serviceHeartbeats = pgTable("service_heartbeats", {
   instance: text("instance").primaryKey(),

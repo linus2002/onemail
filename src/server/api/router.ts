@@ -370,6 +370,10 @@ route("POST", "mailboxes/:mb/messages/:id/handled", async (c) => {
   const { handled } = z.object({ handled: z.boolean() }).parse(c.body);
   return assignment.setHandled(await mb(c, "write"), c.user.userId, uuid.parse(c.params.id), handled);
 });
+route("GET", "mailboxes/:mb/messages/:id/notes", async (c) => assignment.listNotes(await mb(c, "read"), uuid.parse(c.params.id)));
+route("POST", "mailboxes/:mb/messages/:id/notes", async (c) => assignment.addNote(await mb(c, "read"), c.user.userId, uuid.parse(c.params.id), z.object({ body: z.string().max(10_000) }).parse(c.body).body));
+route("DELETE", "mailboxes/:mb/notes/:id", async (c) => { await assignment.deleteNote(await mb(c, "read"), c.user.userId, uuid.parse(c.params.id)); return { ok: true }; });
+route("GET", "mailboxes/:mb/team-stats", async (c) => assignment.teamStats((await mb(c, "read")).mailboxId, z.coerce.number().int().min(1).max(365).default(30).parse(c.query.get("days") ?? undefined)));
 route("GET", "mailboxes/:mb/messages/:id", async (c) => { const x = await mb(c, "read"); return mail.getMessage(x.mailboxId, uuid.parse(c.params.id)); });
 route("GET", "mailboxes/:mb/conversations/:id", async (c) => { const x = await mb(c, "read"); return mail.getConversation(x.mailboxId, uuid.parse(c.params.id)); });
 route("POST", "mailboxes/:mb/messages/actions", async (c) => {
