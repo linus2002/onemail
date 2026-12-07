@@ -31,6 +31,7 @@ import { enqueue } from "../platform/jobs";
 import { publish } from "../platform/realtime";
 import { blobStore } from "../platform/storage";
 import { openBuffer, randomToken, sealBuffer } from "../security/crypto";
+import { createHash } from "node:crypto";
 import { ingestRaw } from "../mail/ingest";
 import type { AdminCtx } from "./admin";
 
@@ -154,7 +155,13 @@ export async function pruneBackups(now = new Date()) {
 
 // ---------------------------------------------------------------- admin
 
+/** Backups cover every mailbox: an administrator limited to some domains or groups can't see or restore them. */
+function assertWholeOrg(ctx: AdminCtx) {
+  if (ctx.scope) throw new AppError("forbidden", "Backups need an administrator for the whole organization");
+}
+
 export async function backupOverview(ctx: AdminCtx) {
+  assertWholeOrg(ctx);
   const db = getDb();
   const s = schema.backupSnapshots;
   const latest = await db.execute<{ mailbox_id: string; address: string; display_name: string; snapshots: number; last_at: string; message_count: number; size: string; disabled: boolean | null; exists: boolean }>(sql`
@@ -176,6 +183,7 @@ export async function backupOverview(ctx: AdminCtx) {
 }
 
 export async function listSnapshots(ctx: AdminCtx, mailboxId: string) {
+  assertWholeOrg(ctx);
   const s = schema.backupSnapshots;
   return getDb().select({ id: s.id, createdAt: s.createdAt, messageCount: s.messageCount, contactCount: s.contactCount, eventCount: s.eventCount, sizeBytes: s.sizeBytes })
     .from(s).where(and(eq(s.orgId, ctx.orgId), eq(s.mailboxId, mailboxId))).orderBy(desc(s.createdAt)).limit(400);
@@ -183,6 +191,7 @@ export async function listSnapshots(ctx: AdminCtx, mailboxId: string) {
 
 /** Admin: back up one mailbox now (e.g. before a risky change). */
 export async function backupNow(ctx: AdminCtx, mailboxId: string) {
+  assertWholeOrg(ctx);
   const mb = await getDb().query.mailboxes.findFirst({ where: and(eq(schema.mailboxes.id, mailboxId), eq(schema.mailboxes.orgId, ctx.orgId)) });
   if (!mb) throw notFound("Mailbox");
   const snap = await snapshotMailbox(mb.id);
@@ -191,6 +200,7 @@ export async function backupNow(ctx: AdminCtx, mailboxId: string) {
 }
 
 export async function startRestore(ctx: AdminCtx, snapshotId: string, parts: { mail: boolean; contacts: boolean; calendar: boolean }) {
+  assertWholeOrg(ctx);
   const db = getDb();
   const snap = await db.query.backupSnapshots.findFirst({ where: and(eq(schema.backupSnapshots.id, snapshotId), eq(schema.backupSnapshots.orgId, ctx.orgId)) });
   if (!snap) throw notFound("Snapshot");
@@ -204,16 +214,19 @@ export async function startRestore(ctx: AdminCtx, snapshotId: string, parts: { m
 }
 
 /** Job: puts back what the snapshot had and the mailbox no longer has. */
-export async function restoreJob(p: Record<string, unknown>) {
+export async function restoreJob(p: Record<string, unknown>, ctx?: { attempt?: number }) {
   const db = getDb();
   const r = await db.query.backupRestores.findFirst({ where: eq(schema.backupRestores.id, String(p.restoreId ?? "")) });
-  if (!r || r.status !== "pending") return;
+  // A restore the worker died in the middle of is picked up again (restoring skips what is already back).
+  if (!r || !(r.status === "pending" || (r.status === "running" && (ctx?.attempt ?? 1) > 1))) return;
   await db.update(schema.backupRestores).set({ status: "running" }).where(eq(schema.backupRestores.id, r.id));
   const restored = { messages: 0, contacts: 0, events: 0, skipped: 0 };
   let folderName: string | null = null;
   try {
     const snapRow = (await db.query.backupSnapshots.findFirst({ where: eq(schema.backupSnapshots.id, r.snapshotId) }))!;
     const snap = await readSnapshot(snapRow);
+    // A snapshot file is only ever used for its own mailbox (files swapped in the backup folder are refused).
+    if (snap.mailbox.id !== snapRow.mailboxId) throw new AppError("invalid_input", "This snapshot file belongs to another mailbox");
     if (r.parts.mail) {
       const m = schema.messages;
       const current = await db.select({ messageId: m.messageIdHeader, blob: m.rawBlobKey }).from(m).where(eq(m.mailboxId, r.mailboxId));
@@ -238,6 +251,8 @@ export async function restoreJob(p: Record<string, unknown>) {
         for (const x of missing) {
           try {
             const raw = openBuffer(PURPOSE, await readFile(blobPath(x.blob)));
+            // Message files are named by their content's hash: one that doesn't match was replaced, so it is skipped.
+            if (createHash("sha256").update(raw).digest("hex") !== x.blob) { restored.skipped++; continue; }
             const [res] = await ingestRaw(raw, { mailFrom: "", rcptTo: [] }, { importToFolderId: await folderFor(x.folderId), importMailboxId: r.mailboxId,
               importMeta: { receivedAt: new Date(x.receivedAt), isRead: x.isRead, flagged: x.flagged, answered: x.answered, direction: x.direction === "outbound" ? "outbound" : "inbound", silent: true } });
             if (res?.status === "delivered") restored.messages++;
@@ -288,6 +303,7 @@ function revive(row: Record<string, unknown>) {
 
 /** Brings a deleted person back: account, membership and mailbox on again, with everything they had. */
 export async function restoreDeletedUser(ctx: AdminCtx, userId: string) {
+  assertWholeOrg(ctx);
   const db = getDb();
   const u = await db.query.users.findFirst({ where: eq(schema.users.id, userId) });
   const member = await db.query.orgMembers.findFirst({ where: and(eq(schema.orgMembers.orgId, ctx.orgId), eq(schema.orgMembers.userId, userId)) });

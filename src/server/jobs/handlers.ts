@@ -3,7 +3,7 @@
  * possible because the job engine guarantees at-least-once execution.
  */
 import { pruneVanished } from "../access/imap-store";
-import { and, eq, inArray, sql } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, sql } from "drizzle-orm";
 import MailComposer from "nodemailer/lib/mail-composer";
 import { getDb, schema } from "../db";
 import type { JobHandler } from "../platform/jobs";
@@ -30,7 +30,7 @@ import { queueNextOccurrence } from "../mail/send-repeat";
 import { mailToAppJob } from "../apps/mail-to-app";
 import { purgeAuditLogs } from "../admin/audit-log";
 import { tlsReportJob, ACCOUNT_EMAIL_QUEUE, BOUNCE_QUEUE, bounceJob, deliverAccountEmail, deliverGroupRelay, deliverLocal, deliverRedirect, deliverRemote, LOCAL_DELIVERY_QUEUE } from "../mail/delivery";
-import { REDIRECT_QUEUE } from "../mail/forwarding";
+import { LOOP_HEADER, MAX_LOOP_HOPS, REDIRECT_QUEUE } from "../mail/forwarding";
 import { REPLY_REMINDER_QUEUE, replyReminderJob } from "../mail/reply-reminders";
 import { resolveRecipient } from "../mail/ingest";
 import { purgeOldTrash } from "../mail/mailbox-service";
@@ -197,14 +197,27 @@ const forward: JobHandler = async (p) => {
   const msg = await db.query.messages.findFirst({ where: and(eq(m.id, str(p.messageId)), eq(m.mailboxId, str(p.mailboxId))) });
   const mailbox = await db.query.mailboxes.findFirst({ where: eq(schema.mailboxes.id, str(p.mailboxId)) });
   if (!msg?.rawBlobKey || !mailbox) return;
+  const to = str(p.to).toLowerCase();
+  // Never to itself, and not round and round: the loop header travels on each forwarded copy, as with account forwarding.
+  if ((await mailboxAddressSet(mailbox)).some((a) => a.toLowerCase() === to)) return;
+  const hops = (msg.headers ?? []).filter(([k]) => k.toLowerCase() === LOOP_HEADER)
+    .flatMap(([, v]) => v.replace(/^[^:]*:\s*/, "").split(",")).map((h) => h.trim().toLowerCase()).filter(Boolean);
+  if (hops.length >= MAX_LOOP_HOPS || hops.includes(mailbox.address.toLowerCase())) return;
+  const internal = (await orgDomainNames(mailbox.orgId)).has(domainOf(to));
   const { rules } = await policyForMailbox(mailbox.id);
-  if (!rules.externalForwarding && !(await orgDomainNames(mailbox.orgId)).has(domainOf(str(p.to)))) return; // blocked by mail policy
+  if (!rules.externalForwarding && !internal) return; // blocked by mail policy
+  // Outside the organization only to an address the owner confirmed (Settings → Forwarding), so a filter
+  // set up by someone else (or a leaked token) can't quietly send mail away.
+  if (!internal) {
+    const ok = await db.query.forwardingAddresses.findFirst({ where: and(eq(schema.forwardingAddresses.mailboxId, mailbox.id), eq(schema.forwardingAddresses.address, to), isNotNull(schema.forwardingAddresses.verifiedAt)) });
+    if (!ok) { console.warn(`[forward] ${mailbox.address}: ${to} isn't a confirmed forwarding address; not forwarded`); return; }
+  }
   const original = await blobStore().get(msg.rawBlobKey);
   // Forward as an attached message/rfc822 to preserve the original intact (avoids SPF/DMARC breakage of re-sending as the sender).
   const raw = await compose({
     from: mailbox.address, to: str(p.to), subject: `Fwd: ${msg.subject}`,
     text: `Automatically forwarded message from ${msg.fromAddress ?? "unknown sender"}.`,
-    headers: { "Auto-Submitted": "auto-forwarded" },
+    headers: { "Auto-Submitted": "auto-forwarded", [LOOP_HEADER]: [...hops, mailbox.address.toLowerCase()].join(", ") },
     attachments: [{ filename: "forwarded.eml", contentType: "message/rfc822", content: original }],
   });
   await sendSystemMessage(mailbox.id, raw, mailbox.address, [str(p.to)]);
@@ -226,6 +239,14 @@ const autoReply: JobHandler = async (p) => {
   const msg = await db.query.messages.findFirst({ where: and(eq(m.id, str(p.messageId)), eq(m.mailboxId, str(p.mailboxId))) });
   const mailbox = await db.query.mailboxes.findFirst({ where: eq(schema.mailboxes.id, str(p.mailboxId)) });
   if (!msg || !mailbox || !shouldAutoReply(msg, mailbox.address)) return;
+  // At most one filter reply a day to each sender (as the vacation reply does), so forged senders can't
+  // turn this mailbox into a mail cannon. Recorded first, atomically, so parallel jobs can't both send.
+  const key = `filter:${msg.fromAddress!.toLowerCase()}`;
+  const now = new Date();
+  const fresh = await db.insert(schema.vacationLog).values({ mailboxId: mailbox.id, sender: key, lastSentAt: now })
+    .onConflictDoUpdate({ target: [schema.vacationLog.mailboxId, schema.vacationLog.sender], set: { lastSentAt: now }, setWhere: sql`${schema.vacationLog.lastSentAt} < now() - interval '1 day'` })
+    .returning({ at: schema.vacationLog.lastSentAt });
+  if (!fresh.length) return;
   const raw = await compose({
     from: mailbox.address, to: msg.fromAddress!, subject: str(p.subject) || `Re: ${msg.subject}`, text: str(p.body),
     inReplyTo: msg.messageIdHeader ?? undefined, references: msg.messageIdHeader ?? undefined, headers: { "Auto-Submitted": "auto-replied" },

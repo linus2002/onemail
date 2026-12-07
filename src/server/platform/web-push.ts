@@ -141,7 +141,9 @@ export function setPushTransport(t: PushTransport | null) { transport = t ?? fet
 export async function sendPush(userIds: string[], message: PushMessage, opts: { urgency?: "normal" | "high"; ttlSeconds?: number } = {}) {
   const { integrationAllowed } = await import("../auth/security-policy");
   const allowed: string[] = [];
-  for (const id of userIds) if (await integrationAllowed(id, "push")) allowed.push(id);
+  // Suspended or deleted people get nothing more on their devices.
+  const active = new Set(userIds.length ? (await getDb().select({ id: schema.users.id }).from(schema.users).where(and(inArray(schema.users.id, userIds), eq(schema.users.status, "active")))).map((u) => u.id) : []);
+  for (const id of userIds) if (active.has(id) && await integrationAllowed(id, "push")) allowed.push(id);
   userIds = allowed;
   if (!userIds.length) return 0;
   const db = getDb();

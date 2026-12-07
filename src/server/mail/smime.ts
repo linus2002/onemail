@@ -30,7 +30,6 @@ import { audit } from "../platform/audit";
 import { decryptSecret, encryptSecret } from "../security/crypto";
 import { CmsError, checkCrl, crlUrls, decryptEnveloped, encryptEnveloped, readPkcs12, signDetached, verifySignedData } from "./smime-cms";
 import { mailboxAddressSet } from "./domain-alias";
-import { isInternalAddress } from "../migration/source";
 import { assertIntegration, integrationAllowed } from "../auth/security-policy";
 
 // ---------------------------------------------------------------- certificate details
@@ -131,17 +130,10 @@ export async function removeTrustedCa(ctx: { orgId: string; userId: string }, id
 export type CrlFetcher = (url: string) => Promise<Buffer>;
 /** Downloads a CRL: public addresses only (checked when connecting), no redirects, 10 MB, 15 seconds. */
 const httpFetchCrl: CrlFetcher = async (url) => {
-  const u = new URL(url);
-  const { lookup } = await import("node:dns/promises");
-  const addrs = await lookup(u.hostname, { all: true });
-  if (!addrs.length || addrs.some((a) => isInternalAddress(a.address))) throw new Error("The revocation list is on an internal address");
-  const res = await fetch(u, { redirect: "error", signal: AbortSignal.timeout(15_000) });
+  const { safeRequest } = await import("../platform/safe-http");
+  const res = await safeRequest(url, { timeoutMs: 15_000, maxBytes: 10 * 1024 * 1024 });
   if (res.status !== 200) throw new Error(`answered ${res.status}`);
-  const len = Number(res.headers.get("content-length") ?? 0);
-  if (len > 10 * 1024 * 1024) throw new Error("too large");
-  const buf = Buffer.from(await res.arrayBuffer());
-  if (buf.length > 10 * 1024 * 1024) throw new Error("too large");
-  return buf;
+  return res.body;
 };
 let fetchCrl: CrlFetcher = httpFetchCrl;
 /** Tests: replace the CRL download (null restores it). */

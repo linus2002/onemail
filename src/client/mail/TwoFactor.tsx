@@ -9,7 +9,7 @@ import { Copy, Download, Fingerprint, KeyRound, Pencil, ShieldCheck, Smartphone,
 import { api, ApiError } from "../api";
 import { Modal, useToast, LoadingMail } from "./ui";
 import { fmt as fmtDate } from "../time";
-import { askConfirm, askPrompt } from "../apps/dialogs";
+import { askConfirm, askPassword, askPrompt } from "../apps/dialogs";
 
 const I = { size: 16, strokeWidth: 1.6 } as const;
 export const errText = (e: unknown) =>
@@ -30,8 +30,8 @@ export function deviceName(ua: string | null | undefined): string {
 }
 
 /** Registers a passkey or security key on this device. Returns recovery codes when it was the first two-factor method. */
-export async function addPasskey(name: string): Promise<{ recoveryCodes?: string[] }> {
-  const optionsJSON = await api<Parameters<typeof startRegistration>[0]["optionsJSON"]>("me/passkeys/options", { method: "POST" });
+export async function addPasskey(name: string, password: string): Promise<{ recoveryCodes?: string[] }> {
+  const optionsJSON = await api<Parameters<typeof startRegistration>[0]["optionsJSON"]>("me/passkeys/options", { body: { password } });
   const response = await startRegistration({ optionsJSON });
   return api<{ recoveryCodes?: string[] }>("me/passkeys", { body: { name, response } });
 }
@@ -113,8 +113,10 @@ export function TwoFactorSettings() {
   const onAddPasskey = async () => {
     const name = await askPrompt("Name this passkey or security key", deviceName(navigator.userAgent));
     if (!name?.trim()) return;
+    const password = await askPassword("Your password", { title: "Confirm it's you", ok: "Continue" });
+    if (password === null) return;
     setBusy(true);
-    try { withCodes(await addPasskey(name.trim())); toast({ text: "Passkey added" }); load(); } catch (e) { toast({ text: errText(e) }); } finally { setBusy(false); }
+    try { withCodes(await addPasskey(name.trim(), password)); toast({ text: "Passkey added" }); load(); } catch (e) { toast({ text: errText(e) }); } finally { setBusy(false); }
   };
 
   return (

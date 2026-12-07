@@ -6,6 +6,7 @@ import { browserSupportsWebAuthn } from "@simplewebauthn/browser";
 import { addPasskey, deviceName, errText as mfaErrText, RecoveryCodes } from "./TwoFactor";
 import { api, ApiError } from "../api";
 import { PasswordStrength } from "../PasswordStrength";
+import { askPassword } from "../apps/dialogs";
 import { Logo } from "@/client/Logo";
 
 type Action = "password_change" | "mfa_setup";
@@ -81,8 +82,11 @@ function MfaStep({ onDone }: { onDone: () => void }) {
           <div className="muted" style={{ fontSize: 11.5 }}>Choose how you&apos;ll confirm it&apos;s you after your password. A passkey uses your fingerprint, face, screen lock or a security key. An authenticator app (Google Authenticator, Microsoft Authenticator, 1Password…) shows a 6-digit code.</div>
           {typeof window !== "undefined" && browserSupportsWebAuthn() && (
             <button className="btn btn-primary" disabled={busy} onClick={async () => {
-              setError(null); setBusy(true);
-              try { finish(await addPasskey(deviceName(navigator.userAgent))); } catch (err) { setError(mfaErrText(err)); } finally { setBusy(false); }
+              setError(null);
+              const password = await askPassword("Your password", { title: "Confirm it's you", ok: "Continue" });
+              if (password === null) return;
+              setBusy(true);
+              try { finish(await addPasskey(deviceName(navigator.userAgent), password)); } catch (err) { setError(mfaErrText(err)); } finally { setBusy(false); }
             }}><Fingerprint {...I} />{busy ? "Waiting for your device…" : "Use a passkey or security key"}</button>
           )}
           <button className="btn" onClick={() => void api<{ secret: string; uri: string }>("me/mfa/setup", { method: "POST" }).then(setSetup, (e) => setError(errText(e)))}><Smartphone {...I} />Use an authenticator app</button>

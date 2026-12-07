@@ -398,9 +398,16 @@ export async function applyAction(mailboxId: string, ids: string[], action: Mess
       }
       case "copy": {
         const target = await assertFolder(tx, mailboxId, action.folderId);
-        const full = await tx.select().from(m).where(where);
+        // Copies take space: checked against the quota first (the mailbox row locked, so parallel copies can't
+        // both pass), then copied one message at a time so a large selection isn't all held in memory.
+        const sizes = await tx.select({ id: m.id, sizeBytes: m.sizeBytes }).from(m).where(where);
+        const needed = sizes.reduce((s, r) => s + r.sizeBytes, 0);
+        const [box] = await tx.select({ used: schema.mailboxes.usedBytes, quota: schema.mailboxes.quotaBytes }).from(schema.mailboxes).where(eq(schema.mailboxes.id, mailboxId)).for("update");
+        if (box && box.used + needed > box.quota) throw new AppError("quota_exceeded", "There isn't enough space in this mailbox for the copies. Free up space or ask for more storage.");
         let added = 0;
-        for (const row of full) {
+        for (const { id: copyId } of sizes) {
+          const [row] = await tx.select().from(m).where(eq(m.id, copyId));
+          if (!row) continue;
           const { id: oldId, searchVector: _sv, createdAt: _c, ...copy } = row;
           const [ins] = await tx.insert(m).values({ ...copy, folderId: target.id, messageIdHeader: copy.messageIdHeader }).returning({ id: m.id });
           const atts = await tx.select().from(schema.attachments).where(eq(schema.attachments.messageId, oldId));

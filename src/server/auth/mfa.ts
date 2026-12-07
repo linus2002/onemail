@@ -189,8 +189,10 @@ async function takeChallenge(sessionId: string, purpose: "register" | "authentic
 }
 
 // ================================================================ passkeys: adding and managing (signed in)
-export async function passkeyRegistrationOptions(userId: string, sessionId: string) {
+/** A passkey signs in on its own, so adding one needs the password (a stolen session can't plant one to keep access). */
+export async function passkeyRegistrationOptions(userId: string, sessionId: string, password: string | undefined) {
   const user = await loadUser(userId);
+  await assertPassword(user, password);
   const existing = await getDb().select({ id: C.credentialId, transports: C.transports }).from(C).where(eq(C.userId, userId));
   if (existing.length >= MAX_PASSKEYS) throw new AppError("invalid_input", `You can add up to ${MAX_PASSKEYS} passkeys and security keys`);
   const rp = relyingParty();

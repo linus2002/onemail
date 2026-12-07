@@ -196,6 +196,8 @@ export async function webhookJob(p: Record<string, unknown>, ctx: { attempt: num
     await db.update(schema.webhookDeliveries).set({ attempts: ctx.attempt, error: error.slice(0, 500), responseStatus, ...(final ? { status: "failed" } : {}) }).where(eq(schema.webhookDeliveries.id, d.id));
   };
   if (!w || w.disabledAt) return fail("The webhook is turned off", null, true);
+  const owner = await db.query.users.findFirst({ where: eq(schema.users.id, w.userId), columns: { status: true } });
+  if (owner?.status !== "active") return fail("The webhook's owner is no longer active", null, true);
   if (!(await integrationAllowed(w.userId, "webhooks"))) return fail("Webhooks are turned off for your organization", null, true);
   // The owner must still be able to read the mailbox (shared mailbox access can be taken away).
   try { await requireMailbox(w.userId, w.mailboxId, "read"); } catch { return fail("You no longer have access to this mailbox", null, true); }

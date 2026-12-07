@@ -115,10 +115,13 @@ const TYPE_MX = 15, TYPE_TLSA = 52;
  * (then TLS is still required, RFC 7672 §2.2, but not authenticated).
  */
 export async function daneFor(domain: string, mxHost: string): Promise<{ records: Tlsa[]; unusable: boolean } | null> {
-  const mx = await rawDns(domain, TYPE_MX);
-  if (!mx.secure) return null;
+  const mx = await rawDns(domain, TYPE_MX).catch(() => null);
+  if (!mx?.secure) return null;
   const host = mxHost.replace(/\.$/, "");
-  const r = await rawDns(`_25._tcp.${host}`, TYPE_TLSA);
+  // The MX answer is signed: a TLSA lookup that fails (SERVFAIL, timeout) must not quietly drop DANE, since
+  // an attacker can cause exactly that. The host is then unusable for now (RFC 7672 §2.2); NXDOMAIN means no DANE.
+  const r = await rawDns(`_25._tcp.${host}`, TYPE_TLSA).catch((e: unknown) => { throw Object.assign(new Error(`The DANE (TLSA) lookup for ${host} failed: ${(e as Error).message}`), { resultType: "tlsa-invalid", daneLookup: true }); });
+  if (r.rcode !== 0 && r.rcode !== 3) throw Object.assign(new Error(`The DANE (TLSA) lookup for ${host} failed (DNS error ${r.rcode})`), { resultType: "tlsa-invalid", daneLookup: true });
   if (!r.secure || r.rcode !== 0) return null;
   const records = r.records.filter((x) => x.type === TYPE_TLSA && x.data.length > 3).map((x) => ({ usage: x.data[0]!, selector: x.data[1]!, matching: x.data[2]!, data: Buffer.from(x.data.subarray(3)) }));
   if (!records.length) return null;
@@ -211,13 +214,13 @@ export async function daneTlsOptions(domain: string, host: string, records: Tlsa
   if (!matchesTlsa(probe.chain, records, names)) throw Object.assign(new Error(`The server's certificate doesn't match its DANE (TLSA) records`), { resultType: "validation-failure" });
   const leaf = probe.chain[0]!;
   const fingerprint = leaf.fingerprint256;
-  const selfSigned = leaf.checkIssued(leaf);
-  if (!probe.authorized && !selfSigned) throw Object.assign(new Error("Can't pin the server's certificate (an unknown authority that isn't self-signed)"), { resultType: "certificate-not-trusted" });
   return {
     requireTLS: true, opportunisticTLS: false,
     tls: {
       servername: host.replace(/\.$/, ""), rejectUnauthorized: true, minVersion: "TLSv1.2" as const,
-      ...(probe.authorized ? {} : { ca: [leaf.toString()] }),
+      // A certificate from a private authority (valid for DANE): the exact certificate checked above becomes the
+      // trust anchor for this connection, and checkServerIdentity pins it.
+      ...(probe.authorized ? {} : { ca: [leaf.toString()], allowPartialTrustChain: true }),
       // The certificate on this connection must be the one we checked (names don't matter for DANE-EE).
       checkServerIdentity: (_h: string, cert: { raw?: Buffer }) => (cert.raw && new X509Certificate(cert.raw).fingerprint256 === fingerprint ? undefined
         : Object.assign(new Error("The server presented a different certificate than its DANE records allow"), { code: "ERR_DANE_MISMATCH" })),

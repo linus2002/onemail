@@ -35,7 +35,9 @@ const handler: http.RequestListener = (req, res) => {
     const headers = Object.fromEntries(Object.entries(req.headers).map(([k, v]) => [k.toLowerCase(), Array.isArray(v) ? v.join(", ") : v]));
     const forwarded = new Headers();
     if (typeof headers["x-forwarded-for"] === "string") forwarded.set("x-forwarded-for", headers["x-forwarded-for"]);
-    const ip = clientIp(forwarded) ?? req.socket.remoteAddress ?? null;
+    // Terminating TLS itself means nothing sits in front: a forwarded-for header then comes from the client
+    // and is ignored (it could otherwise dodge the allowed-IP list and sign-in throttling).
+    const ip = (tls ? null : clientIp(forwarded)) ?? req.socket.remoteAddress ?? null;
     const body = tooBig ? Buffer.alloc(MAX_BODY) : Buffer.concat(chunks);
     handleDav({ method: req.method ?? "GET", path: req.url ?? "/", headers, body, ip }).then((r) => {
       res.writeHead(r.status, r.headers);

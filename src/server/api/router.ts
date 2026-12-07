@@ -275,7 +275,7 @@ route("POST", "me/mfa/setup", async ({ user }) => auth.beginTotpSetup(user.userI
 route("POST", "me/mfa/confirm", async ({ user, body }) => ({ ok: true, ...(await auth.confirmTotpSetup(user.userId, z.object({ code: z.string() }).parse(body).code)) }), { restricted: true });
 // ---------------------------------------------------------------- two-factor: overview, passkeys, recovery codes
 route("GET", "me/security", async ({ user }) => mfa.mfaStatus(user.userId), { restricted: true });
-route("POST", "me/passkeys/options", async ({ user }) => mfa.passkeyRegistrationOptions(user.userId, user.sessionId), { restricted: true });
+route("POST", "me/passkeys/options", async ({ user, body }) => mfa.passkeyRegistrationOptions(user.userId, user.sessionId, z.object({ password: z.string().max(1024).optional() }).optional().parse(body)?.password), { restricted: true });
 route("POST", "me/passkeys", async ({ user, body }) => {
   const v = z.object({ name: z.string(), response: z.object({ id: z.string().max(1024) }).passthrough() }).parse(body);
   return mfa.addPasskey(user.userId, user.sessionId, v.name, v.response as never);
@@ -552,7 +552,8 @@ route("GET", "mailboxes/:mb/messages/:id/printable", async (c) => {
   const download = c.query.get("download") === "1";
   return new NextResponse(html, { headers: {
     "Content-Type": "text/html; charset=utf-8",
-    "Content-Disposition": `${download ? "attachment" : "inline"}; filename="${filename.replace(/"/g, "")}"; filename*=UTF-8''${encodeURIComponent(filename)}`,
+    // The subject becomes the file name: only printable ASCII in the plain form (line breaks would break the header).
+    "Content-Disposition": `${download ? "attachment" : "inline"}; filename="${filename.replace(/["\\\r\n]/g, "").replace(/[^\x20-\x7e]/g, "_")}"; filename*=UTF-8''${encodeURIComponent(filename)}`,
     // Opened directly, the page can't run anything or load anything (images are embedded).
     "Content-Security-Policy": "default-src 'none'; img-src data:; style-src 'unsafe-inline'; sandbox allow-modals",
     "X-Content-Type-Options": "nosniff", "Cache-Control": "private, no-store",
@@ -837,16 +838,22 @@ function match(pattern: string, path: string): Record<string, string> | null {
   if (p.length !== s.length) return null;
   const params: Record<string, string> = {};
   for (let i = 0; i < p.length; i++) {
-    if (p[i]!.startsWith(":")) params[p[i]!.slice(1)] = decodeURIComponent(s[i]!);
+    if (p[i]!.startsWith(":")) {
+      try { params[p[i]!.slice(1)] = decodeURIComponent(s[i]!); } catch { throw new AppError("invalid_input", "Malformed address"); }
+    }
     else if (p[i] !== s[i]) return null;
   }
   return params;
 }
 
-/** JSON bodies are read with a size cap so a huge body can't exhaust memory. */
+/**
+ * JSON bodies are read with a size cap so a huge body can't exhaust memory: small for routes anyone can call
+ * without signing in, larger (imports, mail merges) once signed in.
+ */
 const MAX_JSON_BYTES = 50 * 1024 * 1024;
-async function readJson(req: NextRequest): Promise<unknown> {
-  const buf = await readBodyLimited(req, MAX_JSON_BYTES, "This request is too large");
+const MAX_PUBLIC_JSON_BYTES = 1024 * 1024;
+async function readJson(req: NextRequest, limit = MAX_JSON_BYTES): Promise<unknown> {
+  const buf = await readBodyLimited(req, limit, "This request is too large");
   // A JSON content type with no body (a bare POST from a script or proxy) means "no body", not an error.
   if (!buf.toString("utf8").trim()) return undefined;
   try { return JSON.parse(buf.toString("utf8")); } catch { throw new AppError("invalid_input", "Malformed JSON"); }
@@ -872,7 +879,7 @@ export async function dispatch(req: NextRequest, segments: string[]): Promise<Ne
       : viaToken ? await tokenUser(bearer!, clientInfo(req).ip, { pattern: found.r.pattern, method: req.method })
         : await sessionUser(req, { allowRestricted: found.r.restricted });
     const isJson = req.headers.get("content-type")?.includes("application/json");
-    const body = ["POST", "PUT", "PATCH", "DELETE"].includes(req.method) && isJson ? await readJson(req) : undefined;
+    const body = ["POST", "PUT", "PATCH", "DELETE"].includes(req.method) && isJson ? await readJson(req, found.r.public ? MAX_PUBLIC_JSON_BYTES : MAX_JSON_BYTES) : undefined;
     const result = await found.r.handler({ req, params: found.params, user, body, query: req.nextUrl.searchParams });
     if (result instanceof NextResponse) return result;
     return NextResponse.json(result ?? { ok: true }, { headers: { "Cache-Control": "private, no-store" } });

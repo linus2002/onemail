@@ -99,6 +99,12 @@ const server = new SMTPServer({
             return cb(Object.assign(new Error(reason), { responseCode: rejected[0]!.reason?.startsWith("552") ? 552 : 550 }));
           }
           if (results.every((r) => r.status === "over_quota")) return cb(Object.assign(new Error("4.2.2 Mailbox full"), { responseCode: 452 }));
+          // Nobody got it (some refused by policy, the rest full or unknown): refuse it, so the sender's server bounces.
+          if (rejected.length && !results.some((r) => ["delivered", "duplicate", "spam", "quarantined"].includes(r.status))) {
+            return cb(Object.assign(new Error((rejected[0]!.reason ?? "550 5.7.1 Message rejected by recipient policy").replace(/^\d{3}\s+/, "")), { responseCode: 550 }));
+          }
+          // Some refused after DATA: SMTP can't answer per recipient here, so it is logged (as with full mailboxes).
+          if (rejected.length) console.warn(`[smtp] refused by policy after DATA for: ${rejected.map((r) => `${r.address} (${r.reason ?? "policy"})`).join(", ")}`);
           // Full mailboxes are normally refused at RCPT TO; one that filled up in between (or a group member's) can't be
           // reported per recipient after DATA, so it is logged rather than bounced (bouncing to an unverified sender is backscatter).
           const full = results.filter((r) => r.status === "over_quota");

@@ -56,6 +56,8 @@ export async function revokeApiToken(userId: string, id: string) {
 const TOKEN_DENIED = [
   /^auth\//, /^admin\//, /^scim\//, /^me\/(password|mfa|passkeys|recovery-codes|recovery-email|sessions|login-history|app-passwords|api-tokens|security|mail-apps|push|smime)/,
   /^mailboxes\/:mb\/external-accounts/, /^mailboxes\/:mb\/send-as/, /^mailboxes\/:mb\/forwarding/,
+  // Filters can forward and auto-reply: changing them is as sensitive as forwarding.
+  /^mailboxes\/:mb\/filters/, /^mailboxes\/:mb\/sieve/,
 ];
 export const tokenAllowedRoute = (pattern: string) => !TOKEN_DENIED.some((re) => re.test(pattern));
 

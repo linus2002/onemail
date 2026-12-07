@@ -104,6 +104,26 @@ function parseCommand(buf: Buffer, maxLiteral: number): { toks: Tok[]; used: num
   }
 }
 
+/**
+ * IMAP LIST wildcards: "*" matches anything, "%" anything but the "/" separator. Dynamic programming over
+ * pattern and name (bounded work for any pattern; a regex built from it could backtrack for ages).
+ */
+export function listMatch(pattern: string, name: string): boolean {
+  let prev = new Array<boolean>(name.length + 1).fill(false);
+  prev[0] = true;
+  for (const c of pattern) {
+    const cur = new Array<boolean>(name.length + 1).fill(false);
+    if (c === "*" || c === "%") {
+      cur[0] = prev[0]!;
+      for (let j = 1; j <= name.length; j++) cur[j] = prev[j]! || (cur[j - 1]! && (c === "*" || name[j - 1] !== "/"));
+    } else {
+      for (let j = 1; j <= name.length; j++) cur[j] = prev[j - 1]! && name[j - 1] === c;
+    }
+    prev = cur;
+  }
+  return prev[name.length]!;
+}
+
 const tv = (t: Tok | undefined): string => (!t ? "" : t.t === "lit" ? t.v.toString("utf8") : t.t === "list" ? "" : t.v);
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 function imapDate(d: Date) {
@@ -182,6 +202,11 @@ class Session {
     return c.join(" ");
   }
   private write(s: string | Buffer) { if (!this.closed) this.socket.write(s); }
+  /** Waits while a lot is still queued for a slow client, so a big FETCH doesn't pile the mailbox up in memory. */
+  private async drained() {
+    if (this.closed || this.socket.writableLength < 4 * 1024 * 1024) return;
+    await new Promise<void>((resolve) => { const done = () => { this.socket.off("drain", done); this.socket.off("close", done); resolve(); }; this.socket.on("drain", done); this.socket.on("close", done); });
+  }
   private touch() {
     clearTimeout(this.timer);
     this.timer = setTimeout(() => { this.write("* BYE Autologout; idle for too long\r\n"); this.socket.end(); }, this.idle ? IDLE_TIMEOUT_MS : this.user ? SESSION_TIMEOUT_MS : AUTH_TIMEOUT_MS);
@@ -389,7 +414,9 @@ class Session {
     const ref = tv(a[0]);
     const pattern = ref + tv(a[1]);
     if (cmd === "LIST" && pattern === "") { this.write(`* LIST (\\Noselect) "/" ""\r\n${tag} OK Done\r\n`); return; }
-    const re = new RegExp(`^${pattern.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/%/g, "[^/]*")}$`, /^inbox/i.test(pattern) ? "i" : "");
+    if (pattern.length > 1000) throw new ParseError("Pattern too long");
+    const ci = /^inbox/i.test(pattern);
+    const re = { test: (path: string) => listMatch(ci ? pattern.toLowerCase() : pattern, ci ? path.toLowerCase() : path) };
     const out: (string | Buffer)[] = [];
     for (const b of await store.listBoxes(this.user!.userId)) {
       const path = b.kind === "inbox" && !b.path.includes("/") ? "INBOX" : b.path;
@@ -453,7 +480,7 @@ class Session {
     });
     const max = sel.snap.length ? sel.snap[sel.snap.length - 1]!.uid : 0;
     const added = now.filter((s) => s.uid > max);
-    if (added.length) { sel.snap.push(...added); lines.push(`* ${sel.snap.length} EXISTS`); }
+    if (added.length) { sel.snap.push(...added); this.seqCache = null; lines.push(`* ${sel.snap.length} EXISTS`); }
     if (lines.length) this.write(lines.join("\r\n") + "\r\n");
   }
 
@@ -468,7 +495,13 @@ class Session {
     const ranges = parseSequenceSet(set, snap.length);
     return snap.filter((_s, i) => inSet(ranges, i + 1)).map((s) => s.uid);
   }
-  private seqOf(uid: number) { return this.sel!.snap.findIndex((s) => s.uid === uid) + 1; }
+  /** Position of each UID in the selected folder, built once per change of the snapshot (a scan per message would be quadratic). */
+  private seqCache: { snap: store.Snap[]; map: Map<number, number> } | null = null;
+  private seqOf(uid: number) {
+    const snap = this.sel!.snap;
+    if (this.seqCache?.snap !== snap) this.seqCache = { snap, map: new Map(snap.map((s, i) => [s.uid, i + 1])) };
+    return this.seqCache.map.get(uid) ?? 0;
+  }
 
   // ---------------------------------------------------------------- FETCH
   private async fetch(tag: string, a: Tok[], byUid: boolean) {
@@ -558,10 +591,11 @@ class Session {
       parts.forEach((p, i) => { if (i) joined.push(" "); joined.push(p); });
       joined.push(")\r\n");
       this.write(joinParts(joined));
+      await this.drained();
     }
     if (markSeen.length) {
       await store.storeFlags(sel.box, markSeen, "add", ["\\Seen"]);
-      for (const u of markSeen) { const s = sel.snap.find((x) => x.uid === u); if (s) s.seen = true; }
+      for (const u of markSeen) { const s = sel.snap[this.seqOf(u) - 1]; if (s) s.seen = true; }
     }
     this.write(`${tag} OK FETCH completed\r\n`);
   }
@@ -678,7 +712,7 @@ class Session {
     const fresh = new Map((await store.snapshot(sel.box.folderId!)).map((s) => [s.uid, s]));
     const lines: string[] = [];
     for (const u of uids) {
-      const i = sel.snap.findIndex((s) => s.uid === u);
+      const i = this.seqOf(u) - 1;
       const cur = fresh.get(u);
       if (i < 0 || !cur) continue;
       sel.snap[i] = cur;
@@ -721,6 +755,7 @@ class Session {
       uids.push(sel.snap[i]!.uid);
       lines.push(`* ${i + 1} EXPUNGE`);
       sel.snap.splice(i, 1);
+      this.seqCache = null;
     }
     if (this.qresync) return uids.length ? [`* VANISHED ${toSequenceSet(uids)}`] : [];
     return lines;

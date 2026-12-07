@@ -120,11 +120,11 @@ const enc = (s: string) => encodeURIComponent(s);
 const href = {
   principal: (u: string) => `${BASE}/principals/${u}/`,
   calendarHome: (u: string) => `${BASE}/calendars/${u}/`,
-  calendar: (u: string, c: string) => `${BASE}/calendars/${u}/${c}/`,
-  event: (u: string, c: string, n: string) => `${BASE}/calendars/${u}/${c}/${enc(n)}`,
+  calendar: (u: string, c: string) => `${BASE}/calendars/${u}/${enc(c)}/`,
+  event: (u: string, c: string, n: string) => `${BASE}/calendars/${u}/${enc(c)}/${enc(n)}`,
   bookHome: (u: string) => `${BASE}/addressbooks/${u}/`,
-  book: (u: string, b: string) => `${BASE}/addressbooks/${u}/${b}/`,
-  card: (u: string, b: string, n: string) => `${BASE}/addressbooks/${u}/${b}/${enc(n)}`,
+  book: (u: string, b: string) => `${BASE}/addressbooks/${u}/${enc(b)}/`,
+  card: (u: string, b: string, n: string) => `${BASE}/addressbooks/${u}/${enc(b)}/${enc(n)}`,
 };
 
 // ---------------------------------------------------------------- sync tokens
@@ -139,10 +139,11 @@ async function syncFloor(): Promise<number> {
   const r = await getDb().query.davSyncState.findFirst();
   return r?.floor ?? 0;
 }
-/** Changes to a collection after a sync token: the latest state of each resource name. */
+const MAX_SYNC_CHANGES = 10_000;
+/** Changes to a collection after a sync token: the latest state of each resource name (one more than the limit means "too many"). */
 async function changesSince(collection: string, seq: number) {
   const r = await getDb().execute<{ name: string; deleted: boolean }>(sql`
-    select distinct on (name) name, deleted from dav_changes where collection = ${collection} and seq > ${seq} order by name, seq desc limit 10000`);
+    select distinct on (name) name, deleted from dav_changes where collection = ${collection} and seq > ${seq} order by name, seq desc limit ${MAX_SYNC_CHANGES + 1}`);
   return r.rows;
 }
 
@@ -176,12 +177,10 @@ const segOf = (c: { id: string; davSlug: string | null }) => c.davSlug ?? c.id;
 /** The calendar at a URL segment (an id, or the name a device chose for a calendar it created). */
 async function calendarOf(userId: string, seg: string): Promise<Cal> {
   try {
-    let calendarId = seg;
-    if (!UUID.test(seg)) {
-      const own = await getDb().query.calendars.findFirst({ where: and(eq(schema.calendars.userId, userId), eq(schema.calendars.davSlug, seg)) });
-      if (!own) throw new DavError(404, "Not found");
-      calendarId = own.id;
-    }
+    // A name the device chose comes first: iPhone, Mac and DAVx5 pick UUIDs for calendars they create.
+    const own = await getDb().query.calendars.findFirst({ where: and(eq(schema.calendars.userId, userId), eq(schema.calendars.davSlug, seg)) });
+    if (!own && !UUID.test(seg)) throw new DavError(404, "Not found");
+    const calendarId = own ? own.id : seg;
     const a = await calendarAccess(userId, calendarId);
     if (a.level === "free_busy") throw new DavError(404, "Not found");
     return a;
@@ -496,6 +495,8 @@ async function syncCollection(user: ClientUser, t: Target, root: Element, pr: Pr
     const seq = Number(given.slice(TOKEN_PREFIX.length));
     if (!Number.isInteger(seq) || seq < 0 || seq > current || (seq < (await syncFloor()) && seq !== current)) throw invalid();
     const changes = await changesSince(collection, seq);
+    // Too far behind to list every change: the device starts over with a full sync (RFC 6578 §3.2).
+    if (changes.length > MAX_SYNC_CHANGES) throw invalid();
     const live = changes.filter((c) => !c.deleted).map((c) => c.name);
     const found = live.length ? await resources(live) : [];
     const foundNames = new Set(found.map((r) => decodeURIComponent(r.href.slice(r.href.lastIndexOf("/") + 1))));
@@ -680,7 +681,9 @@ async function proppatch(user: ClientUser, t: Target, req: DavRequest): Promise<
 /** MKCALENDAR (RFC 4791 §5.3.1): a device creates a calendar at a URL of its choosing. */
 async function mkcalendar(user: ClientUser, t: Target, req: DavRequest): Promise<DavResponse> {
   if (t.kind !== "calendar") throw new DavError(403, "Calendars can only be created in your calendar home", davError(NS.d, "need-privileges"));
-  if (UUID.test(t.calendarId) || await getDb().query.calendars.findFirst({ where: and(eq(schema.calendars.userId, user.userId), eq(schema.calendars.davSlug, t.calendarId)) })) {
+  const taken = await getDb().query.calendars.findFirst({ where: and(eq(schema.calendars.userId, user.userId), eq(schema.calendars.davSlug, t.calendarId)) })
+    || (UUID.test(t.calendarId) && await getDb().query.calendars.findFirst({ where: eq(schema.calendars.id, t.calendarId) }));
+  if (taken) {
     throw new DavError(405, "Something already exists at this address", davError(NS.d, "resource-must-be-null"));
   }
   const root = parseBody(req);

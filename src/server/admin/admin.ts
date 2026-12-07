@@ -5,7 +5,7 @@
  * every mutation is written to the audit log.
  */
 import { NextResponse } from "next/server";
-import { and, desc, eq, gt, inArray, isNull, lt, sql } from "drizzle-orm";
+import { and, desc, eq, gt, inArray, isNull, lt, ne, sql } from "drizzle-orm";
 import { z } from "zod";
 import { getDb, schema } from "../db";
 import { AppError, notFound } from "../platform/errors";
@@ -196,6 +196,12 @@ export async function deleteUser(ctx: AdminCtx, targetId: string) {
     const owned = await tx.select({ id: schema.mailboxAccess.mailboxId }).from(schema.mailboxAccess).where(and(eq(schema.mailboxAccess.userId, targetId), eq(schema.mailboxAccess.permission, "owner")));
     if (owned.length) await tx.update(schema.mailboxes).set({ disabledAt: new Date() }).where(inArray(schema.mailboxes.id, owned.map((o) => o.id)));
     await tx.delete(schema.streamMembers).where(eq(schema.streamMembers.userId, targetId));
+    // Nothing keeps flowing to someone who left: shared-mailbox access, devices, webhooks, app passwords, tokens.
+    await tx.delete(schema.mailboxAccess).where(and(eq(schema.mailboxAccess.userId, targetId), ne(schema.mailboxAccess.permission, "owner")));
+    await tx.delete(schema.pushSubscriptions).where(eq(schema.pushSubscriptions.userId, targetId));
+    await tx.update(schema.webhooks).set({ disabledAt: new Date() }).where(and(eq(schema.webhooks.userId, targetId), isNull(schema.webhooks.disabledAt)));
+    await tx.delete(schema.appPasswords).where(eq(schema.appPasswords.userId, targetId));
+    await tx.delete(schema.apiTokens).where(eq(schema.apiTokens.userId, targetId));
     await audit({ orgId: ctx.orgId, actorUserId: ctx.userId, action: "admin.user.delete", targetType: "user", targetId }, tx);
   });
 }

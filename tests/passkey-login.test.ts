@@ -27,7 +27,7 @@ beforeAll(async () => {
   const s = await login("ann@pk.test", PW, client);
   const sessionId = (await resolveSession(s.token))!.sessionId;
   key = new SoftKey();
-  const opts = await passkeyRegistrationOptions(userId, sessionId);
+  const opts = await passkeyRegistrationOptions(userId, sessionId, PW);
   await addPasskey(userId, sessionId, "Phone", key.register(opts.challenge) as never);
 });
 

@@ -45,7 +45,7 @@ export function backoffMs(attempt: number, random = Math.random): number {
   return Math.round(base * (0.8 + random() * 0.4));
 }
 
-export type ClaimedJob = { id: string; queue: string; payload: Record<string, unknown>; attempts: number; max_attempts: number; dedupe_key?: string | null };
+export type ClaimedJob = { id: string; queue: string; payload: Record<string, unknown>; attempts: number; max_attempts: number; dedupe_key?: string | null; locked_by?: string | null };
 
 export async function claimJobs(queues: string[], workerId: string, limit = 10): Promise<ClaimedJob[]> {
   const res = await getDb().execute<ClaimedJob>(sql`
@@ -58,17 +58,21 @@ export async function claimJobs(queues: string[], workerId: string, limit = 10):
       for update skip locked
       limit ${limit}
     )
-    returning id, queue, payload, attempts, max_attempts, dedupe_key`);
+    returning id, queue, payload, attempts, max_attempts, dedupe_key, locked_by`);
   return res.rows;
 }
 
 export async function runJob(job: ClaimedJob, handler: JobHandler): Promise<"done" | "retry" | "failed"> {
   const db = getDb();
+  // Only this run's claim may record the outcome: if the job was taken as stale and claimed again
+  // meanwhile, the slower run must not overwrite the other's result.
+  const mine = and(eq(schema.jobs.id, job.id), eq(schema.jobs.status, "running"), ...(job.locked_by ? [eq(schema.jobs.lockedBy, job.locked_by)] : []));
   try {
     const result = await handler(job.payload, { attempt: job.attempts, jobId: job.id, maxAttempts: job.max_attempts, final: job.attempts >= job.max_attempts });
     // Done and the next run of a periodic job commit together, so a crash in between can't end the chain.
     await db.transaction(async (tx) => {
-      await tx.update(schema.jobs).set({ status: "done", finishedAt: new Date(), lockedAt: null }).where(eq(schema.jobs.id, job.id));
+      const done = await tx.update(schema.jobs).set({ status: "done", finishedAt: new Date(), lockedAt: null }).where(mine).returning({ id: schema.jobs.id });
+      if (!done.length) return; // another run owns it now: its outcome (and the next periodic run) is its own
       if (result?.requeueAt) await enqueue(job.queue, job.payload, { runAt: result.requeueAt, maxAttempts: job.max_attempts, dedupeKey: job.dedupe_key ?? undefined, tx });
     });
     return "done";
@@ -80,7 +84,7 @@ export async function runJob(job: ClaimedJob, handler: JobHandler): Promise<"don
         permanent
           ? { status: "failed", lastError: message, finishedAt: new Date(), lockedAt: null }
           : { status: "pending", lastError: message, runAt: new Date(Date.now() + backoffMs(job.attempts)), lockedAt: null },
-      ).where(eq(schema.jobs.id, job.id));
+      ).where(mine);
     } catch (dbErr) {
       // The database is unreachable: the row stays "running" and recoverStaleJobs returns it to the queue later.
       console.error(`[jobs] could not record the outcome of ${job.queue} ${job.id}:`, dbErr);
@@ -108,7 +112,13 @@ export async function releaseJobs(ids: string[], workerId: string): Promise<void
  * (touchJobs), so the threshold only has to cover a few missed heartbeats.
  */
 export async function recoverStaleJobs(olderThanMs = 10 * 60_000): Promise<void> {
+  const stale = and(eq(schema.jobs.status, "running"), lt(schema.jobs.lockedAt, new Date(Date.now() - olderThanMs)));
+  // A job that has used all its attempts (for example one that crashes the worker each time) fails for good
+  // instead of being retried forever.
+  await getDb().update(schema.jobs)
+    .set({ status: "failed", lockedAt: null, lockedBy: null, finishedAt: new Date(), lastError: sql`coalesce(${schema.jobs.lastError}, 'The worker stopped while running this job')` })
+    .where(and(stale, sql`${schema.jobs.attempts} >= ${schema.jobs.maxAttempts}`));
   await getDb().update(schema.jobs)
     .set({ status: "pending", lockedAt: null, lockedBy: null })
-    .where(and(eq(schema.jobs.status, "running"), lt(schema.jobs.lockedAt, new Date(Date.now() - olderThanMs))));
+    .where(stale);
 }

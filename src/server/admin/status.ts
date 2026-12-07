@@ -43,8 +43,10 @@ export async function systemStatus(ctx: AdminCtx, now = new Date()) {
       count(*) filter (where status = 'running')::int as running,
       count(*) filter (where status = 'failed' and finished_at > now() - interval '24 hours')::int as failed24
     from jobs`)).rows;
-  const failedByQueue = (await db.execute<{ queue: string; n: number; last_error: string | null }>(sql`
-    select queue, count(*)::int as n, (array_agg(last_error order by finished_at desc))[1] as last_error
+  // The queue is shared by every organization on the server: counts only, never the error text (it can name
+  // other organizations' addresses).
+  const failedByQueue = (await db.execute<{ queue: string; n: number; last_error: null }>(sql`
+    select queue, count(*)::int as n, null as last_error
     from jobs where status = 'failed' and finished_at > now() - interval '24 hours' group by queue order by n desc limit 6`)).rows;
   const backlogMinutes = q?.oldest ? Math.round((now.getTime() - new Date(q.oldest).getTime()) / 60_000) : 0;
   if (worker.running && backlogMinutes >= 10) problems.push({ level: backlogMinutes >= 60 ? "critical" : "warning", text: `The job queue is ${backlogMinutes} minutes behind (${q!.due} jobs waiting). Add workers or check the worker log.` });

@@ -46,8 +46,15 @@ export async function assertWarmup(orgId: string, from: string, recipients: stri
     select count(*)::int as n from deliveries x join messages m on m.id = x.message_id join mailboxes b on b.id = m.mailbox_id
     where b.org_id = ${orgId} and m.from_address like ${`%@${domain.replace(/[\\%_]/g, "\\$&")}`} and m.sent_at > now() - interval '24 hours'
       and lower(split_part(x.recipient, '@', 2)) not in (${sql.join([...internal].map((x) => sql`${x}`), sql`, `)})`)).rows as [{ n: number }];
-  if (n + outside > cap) {
-    throw new AppError("rate_limited", `${domain} is warming up its sending reputation: it can send to ${cap} outside recipients today and has used ${n}. Try again tomorrow, when the limit doubles.`);
+  // Sends scheduled for the next 24 hours count too (a merge schedules its batch ahead), so the cap isn't
+  // overshot by mail that has no delivery yet.
+  const [{ n: queued }] = (await db.execute<{ n: number }>(sql`
+    select count(*)::int as n from messages m join mailboxes b on b.id = m.mailbox_id, jsonb_array_elements(m.to_list || m.cc_list || m.bcc_list) a
+    where b.org_id = ${orgId} and m.from_address like ${`%@${domain.replace(/[\\%_]/g, "\\$&")}`} and m.sent_at is null
+      and m.scheduled_send_at is not null and m.scheduled_send_at < now() + interval '24 hours'
+      and lower(split_part(a->>'address', '@', 2)) not in (${sql.join([...internal].map((x) => sql`${x}`), sql`, `)})`)).rows as [{ n: number }];
+  if (n + queued + outside > cap) {
+    throw new AppError("rate_limited", `${domain} is warming up its sending reputation: it can send to ${cap} outside recipients today and has used ${n + queued}. Try again tomorrow, when the limit doubles.`);
   }
 }
 

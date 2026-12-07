@@ -12,7 +12,6 @@ import MailComposer from "nodemailer/lib/mail-composer";
 import { getDb, schema } from "../db";
 import { env } from "../env";
 import { dnsResolver } from "../platform/dns";
-import { isInternalAddress } from "../migration/source";
 
 export type TlsPolicy = { type: "sts" | "tlsa"; strings: string[] };
 const day = (d = new Date()) => d.toISOString().slice(0, 10);
@@ -108,9 +107,6 @@ export async function sendTlsReports(transport: ReportTransport) {
             }).compile().build();
             await transport.mail(to, raw, from);
           } else {
-            const u = new URL(dest);
-            const { lookup } = await import("node:dns/promises");
-            if ((await lookup(u.hostname, { all: true })).some((a) => isInternalAddress(a.address))) continue;
             await transport.post(dest, gz);
           }
           sent++;
@@ -126,6 +122,7 @@ export async function sendTlsReports(transport: ReportTransport) {
 
 export const systemReportTransport = (send: (raw: Buffer, env: { from: string; to: string[] }) => Promise<void>): ReportTransport => ({
   mail: (to, raw, from) => send(raw, { from, to: [to] }),
-  post: async (url, body) => (await fetch(url, { method: "POST", headers: { "Content-Type": "application/tlsrpt+gzip" }, body: new Uint8Array(body), redirect: "error", signal: AbortSignal.timeout(20_000) })).status,
+  // The address is checked when connecting (internal ones refused), no redirects, the answer read only briefly.
+  post: async (url, body) => (await (await import("../platform/safe-http")).safeRequest(url, { method: "POST", headers: { "Content-Type": "application/tlsrpt+gzip" }, body, timeoutMs: 20_000, maxBytes: 64 * 1024 })).status,
   txt: (name) => dnsResolver().resolveTxt(name),
 });

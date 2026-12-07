@@ -70,7 +70,8 @@ export async function readFormLimited(req: Request, maxBytes: number, message?: 
  */
 export function assertSameOrigin(req: NextRequest) {
   if (["GET", "HEAD", "OPTIONS"].includes(req.method)) return;
-  const origin = req.headers.get("origin") ?? (req.headers.get("referer") ? new URL(req.headers.get("referer")!).origin : null);
+  let origin = req.headers.get("origin");
+  if (!origin && req.headers.get("referer")) { try { origin = new URL(req.headers.get("referer")!).origin; } catch { origin = "null"; } }
   const allowed = new Set([env().APP_ORIGIN, req.nextUrl.origin]);
   if (!origin || !allowed.has(origin)) throw new AppError("forbidden", "Cross-site request blocked");
 }

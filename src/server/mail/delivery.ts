@@ -18,6 +18,16 @@ import { ingestRaw, resolveRecipient } from "./ingest";
 import { recordStat } from "../reports/stats";
 import { applyStsPolicy, stsPolicyFor } from "./mta-sts";
 import { daneFor, daneTlsOptions } from "./dane";
+import { lookup } from "node:dns/promises";
+import { isInternalAddress } from "../migration/source";
+
+async function isPublicHost(host: string): Promise<boolean> {
+  if (process.env.ALLOW_PRIVATE_MX === "1") return true;
+  try {
+    const addrs = await lookup(host.replace(/\.$/, ""), { all: true });
+    return addrs.some((a) => !isInternalAddress(a.address));
+  } catch { return true; } // unresolvable: the connection attempt reports it
+}
 import { recordTlsSession, resultType, systemReportTransport, sendTlsReports, type TlsPolicy } from "./tls-report";
 
 export interface SmtpSendResult {
@@ -109,7 +119,14 @@ export class NodemailerTransport implements Transport {
       let done = false;
       for (const host of hosts) {
         // DANE (RFC 7672) takes precedence over MTA-STS for a host with DNSSEC-signed TLSA records.
-        const dane = await daneFor(domain, host.exchange).catch(() => null);
+        // Never to an internal address (an MX record can point anywhere); ALLOW_PRIVATE_MX=1 for lab setups.
+        if (!(await isPublicHost(host.exchange))) { last = { response: `451 4.4.4 ${host.exchange} has no public address`, permanent: false }; continue; }
+        let dane: Awaited<ReturnType<typeof daneFor>>;
+        try { dane = await daneFor(domain, host.exchange); } catch (err) {
+          last = { response: `451 4.7.5 ${(err as Error).message}`, permanent: false };
+          if (stsReport) await recordTlsSession(domain, stsReport, host.exchange, false, "tlsa-invalid");
+          continue;
+        }
         const report: TlsPolicy | null = dane ? { type: "tlsa", strings: dane.records.map((r) => `${r.usage} ${r.selector} ${r.matching} ${r.data.toString("hex")}`) } : stsReport;
         try {
           const tls = dane

@@ -29,7 +29,7 @@ async function signedIn(email: string) {
 }
 async function enrollPasskey(userId: string, sessionId: string, name = "Laptop") {
   const key = new SoftKey();
-  const opts = await passkeyRegistrationOptions(userId, sessionId);
+  const opts = await passkeyRegistrationOptions(userId, sessionId, PW);
   const r = await addPasskey(userId, sessionId, name, key.register(opts.challenge) as never);
   return { key, ...r };
 }
@@ -183,7 +183,7 @@ describe("passkeys", () => {
   it("refuses a registration made for another site or replayed", async () => {
     const s = await signedIn("ben@vault.test");
     const key = new SoftKey();
-    const opts = await passkeyRegistrationOptions(benId, s.sessionId);
+    const opts = await passkeyRegistrationOptions(benId, s.sessionId, PW);
     await expect(addPasskey(benId, s.sessionId, "Phish", key.register(opts.challenge, "https://evil.example") as never)).rejects.toThrow(/couldn't be verified/);
     await expect(addPasskey(benId, s.sessionId, "Replay", key.register(opts.challenge) as never)).rejects.toThrow(/too long/);
     expect((await mfaStatus(benId)).passkeys).toEqual([]);

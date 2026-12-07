@@ -101,12 +101,11 @@ export type StsDeps = {
 
 /** HTTPS GET of the policy: valid certificate, no redirects (RFC 8461 §3.3), 200 text/plain, size-capped. */
 export async function fetchPolicyHttps(domain: string): Promise<string> {
-  const res = await fetch(`https://mta-sts.${domain}/.well-known/mta-sts.txt`, { redirect: "manual", signal: AbortSignal.timeout(15_000), headers: { "User-Agent": "Relaymail MTA-STS" } });
+  const { safeRequest } = await import("../platform/safe-http");
+  const res = await safeRequest(`https://mta-sts.${domain}/.well-known/mta-sts.txt`, { timeoutMs: 15_000, maxBytes: MAX_POLICY_BYTES, headers: { "User-Agent": "Relaymail MTA-STS" } });
   if (res.status !== 200) throw new Error(`policy server answered ${res.status}`);
-  if (!/^text\/plain\b/i.test(res.headers.get("content-type") ?? "")) throw new Error("policy is not text/plain");
-  const buf = Buffer.from(await res.arrayBuffer());
-  if (buf.length > MAX_POLICY_BYTES) throw new Error("policy too large");
-  return buf.toString("utf8");
+  if (!/^text\/plain\b/i.test(String(res.headers["content-type"] ?? ""))) throw new Error("policy is not text/plain");
+  return res.body.toString("utf8");
 }
 
 const systemDeps: StsDeps = { txt: (name) => dnsResolver().resolveTxt(name), fetchPolicy: fetchPolicyHttps };

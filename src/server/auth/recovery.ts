@@ -225,12 +225,16 @@ export async function resetPassword(token: string, password: string, client: Cli
     if (!claimed) throw new AppError("invalid_input", "This link is no longer valid. Ask for a new one.");
     await tx.update(U).set({ passwordHash, passwordChangedAt: new Date(), mustChangePassword: false, passwordHistory: [user.passwordHash, ...user.passwordHistory].slice(0, 10), updatedAt: new Date() }).where(eq(U.id, user.id));
     await tx.update(schema.sessions).set({ revokedAt: new Date() }).where(and(eq(schema.sessions.userId, user.id), isNull(schema.sessions.revokedAt)));
+    // A reset usually follows a lost or taken-over account: what else could get in (mail-app passwords,
+    // API tokens) stops working too.
+    await tx.delete(schema.appPasswords).where(eq(schema.appPasswords.userId, user.id));
+    await tx.delete(schema.apiTokens).where(eq(schema.apiTokens.userId, user.id));
     await tx.update(T).set({ usedAt: new Date() }).where(and(eq(T.kind, "password_reset"), eq(T.userId, user.id), isNull(T.usedAt)));
     // A completed reset clears the failed sign-in counter (see login throttling).
     await tx.insert(schema.loginEvents).values({ userId: user.id, email: user.email, success: true, reason: "password_reset", ip: client.ip, userAgent: client.userAgent?.slice(0, 500) ?? null });
     await audit({ orgId: look.row!.orgId, actorUserId: user.id, action: "user.password_reset", targetType: "user", targetId: user.id, ip: client.ip, meta: { via: (look.row!.meta as { via?: string } | null)?.via ?? "email" } }, tx);
   });
-  const notice = [`Hello ${user.displayName},`, "", `The password for ${user.email} was reset on ${await formatForUser(user.id, new Date(), "full")}${client.ip ? ` from ${client.ip}` : ""}. All devices were signed out.`, "", "If this wasn't you, contact your administrator right away."];
+  const notice = [`Hello ${user.displayName},`, "", `The password for ${user.email} was reset on ${await formatForUser(user.id, new Date(), "full")}${client.ip ? ` from ${client.ip}` : ""}. All devices were signed out, and app passwords and API tokens were revoked.`, "", "If this wasn't you, contact your administrator right away."];
   await queueAccountEmail(look.row.orgId, user.email, "Your password was reset", notice);
   if (user.recoveryEmail && user.recoveryEmailVerifiedAt) await queueAccountEmail(look.row.orgId, user.recoveryEmail, "Your password was reset", notice);
   return { email: user.email };

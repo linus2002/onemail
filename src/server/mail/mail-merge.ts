@@ -21,13 +21,17 @@ import { sendMessage } from "./compose-service";
 
 export const MERGE_QUEUE = "merge.send";
 export const MAX_MERGE_ROWS = 2000;
+export const MAX_MERGE_COLUMNS = 200;
+const MAX_MERGE_CSV_CHARS = 5 * 1024 * 1024;
 const GAP_MS = Number(process.env.MERGE_SEND_GAP_MS ?? 2000);
 const BATCH = 25;
 
 /** Reads a CSV: the header row names the fields; one column must hold the email address. */
 export function parseMergeCsv(csv: string): { columns: string[]; emailColumn: string; rows: { email: string; fields: Record<string, string> }[]; skipped: number } {
+  if (csv.length > MAX_MERGE_CSV_CHARS) throw new AppError("invalid_input", "The file is too large for a mail merge (5 MB at most)");
   const all = parseCsvRows(csv.replace(/^﻿/, ""));
   if (all.length < 2) throw new AppError("invalid_input", "The file needs a header row and at least one recipient");
+  if (all[0]!.length > MAX_MERGE_COLUMNS) throw new AppError("invalid_input", `A mail merge file can have at most ${MAX_MERGE_COLUMNS} columns`);
   const columns = all[0]!.map((c) => c.trim());
   const norm = (c: string) => c.toLowerCase().replace(/[^a-z0-9]/g, "");
   const emailIdx = columns.findIndex((c) => ["email", "emailaddress", "mail", "email1", "emailaddress1"].includes(norm(c)));
@@ -39,6 +43,8 @@ export function parseMergeCsv(csv: string): { columns: string[]; emailColumn: st
     const email = (r[emailIdx] ?? "").trim().toLowerCase();
     if (!isValidEmail(email) || seen.has(email)) { skipped++; continue; }
     seen.add(email);
+    // Stop as soon as the limit is passed, without building the rest.
+    if (rows.length >= MAX_MERGE_ROWS) throw new AppError("invalid_input", `A mail merge can have at most ${MAX_MERGE_ROWS} recipients`);
     rows.push({ email, fields: Object.fromEntries(columns.map((c, i) => [c, (r[i] ?? "").trim().slice(0, 2000)])) });
   }
   if (!rows.length) throw new AppError("invalid_input", "No valid email addresses in the file");
@@ -116,6 +122,8 @@ export async function mergeJob(p: Record<string, unknown>) {
     await db.update(schema.mailMerges).set({ status, note, finishedAt: new Date() }).where(eq(schema.mailMerges.id, merge.id));
   };
   if (!merge.userId) return finish("cancelled", "The person who started it no longer exists");
+  const owner = await db.query.users.findFirst({ where: eq(schema.users.id, merge.userId), columns: { status: true } });
+  if (owner?.status !== "active") return finish("cancelled", "The person who started it is no longer active");
   let ctx: MailboxContext;
   try { ctx = await requireMailbox(merge.userId, merge.mailboxId, "send"); } catch { return finish("cancelled", "The sender no longer has access to the mailbox"); }
   await db.update(schema.mailMerges).set({ status: "sending", note: null }).where(eq(schema.mailMerges.id, merge.id));
@@ -135,6 +143,13 @@ export async function mergeJob(p: Record<string, unknown>) {
       if (e instanceof AppError && e.code === "rate_limited") {
         await db.update(schema.mailMerges).set({ status: "paused", note: e.message }).where(eq(schema.mailMerges.id, merge.id));
         return { requeueAt: new Date(Date.now() + 15 * 60_000) };
+      }
+      // Only a definite problem with this recipient or message fails it for good; anything unexpected (the
+      // database, the virus scanner) is temporary: the merge waits and tries this recipient again.
+      if (!(e instanceof AppError)) {
+        console.warn(`[merge] ${merge.id}: temporary failure, retrying later:`, e);
+        await db.update(schema.mailMerges).set({ status: "paused", note: "A temporary problem; trying again shortly" }).where(eq(schema.mailMerges.id, merge.id));
+        return { requeueAt: new Date(Date.now() + 5 * 60_000) };
       }
       await db.update(schema.mailMergeRecipients).set({ error: (e as Error).message.slice(0, 500) }).where(eq(schema.mailMergeRecipients.id, r.id));
     }

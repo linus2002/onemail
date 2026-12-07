@@ -26,6 +26,7 @@ import { allowedFromAddresses, bumpRecipientStats, domainDisclaimer, onBehalfSen
 import { addDisclaimerToMime } from "../mail/disclaimer-mime";
 import { ingestRaw, resolveRecipient } from "../mail/ingest";
 import { checkOutbound } from "../mail/policy";
+import { assertWarmup } from "../mail/reputation";
 import { attachmentText } from "../mail/attachment-text";
 import { deliverLocal, LOCAL_DELIVERY_QUEUE } from "../mail/delivery";
 import { sendAsFor } from "../mail/send-as";
@@ -73,8 +74,18 @@ export async function submitRaw(user: ClientUser, mailFrom: string, rcptTo: stri
   const fromAddrs = (addressparser(fromHeader, { flatten: true }) as { address?: string }[]).map((x) => (x.address ?? "").toLowerCase()).filter(Boolean);
   const allowed = await allowedFromAddresses(getDb(), mb.id, mb.address);
   if (!fromAddrs.length || fromAddrs.some((f) => !allowed.includes(f))) throw new AppError("forbidden", "The From address must be one you're allowed to send as from this mailbox");
+  // One From header only: a second one (checked by nobody, shown by some mail programs) would go out under our DKIM signature.
+  if ((head.match(/^from:/gim) ?? []).length > 1) throw new AppError("invalid_input", "A message can have only one From header");
+  // A Sender header the app wrote must be an address this person may send as, too.
+  const senderHeader = /^sender:\s*((?:.*)(?:\r?\n[ \t].*)*)/im.exec(head)?.[1]?.replace(/\r?\n[ \t]+/g, " ");
+  if (senderHeader !== undefined) {
+    const senders = (addressparser(senderHeader, { flatten: true }) as { address?: string }[]).map((x) => (x.address ?? "").toLowerCase()).filter(Boolean);
+    if ((head.match(/^sender:/gim) ?? []).length > 1 || senders.length !== 1 || !allowed.includes(senders[0]!)) throw new AppError("forbidden", "The Sender address must be one you're allowed to send as from this mailbox");
+  }
   const to = [...new Set(rcptTo.map((r) => r.toLowerCase()))];
   if (!to.length) throw new AppError("invalid_input", "Add at least one recipient");
+  // A domain that is warming up is limited for mail apps as on the web.
+  await assertWarmup(mb.orgId, fromAddrs[0]!, to);
 
   const sendAs = await sendAsFor(mb.id, fromAddrs[0]!);
   const viaUs = sendAs && !sendAs.smtpHost; // Send mail as without its own SMTP: name the mailbox in Sender:

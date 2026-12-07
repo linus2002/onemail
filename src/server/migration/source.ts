@@ -37,10 +37,34 @@ const internal = new BlockList();
 for (const [net, bits] of [["0.0.0.0", 8], ["10.0.0.0", 8], ["100.64.0.0", 10], ["127.0.0.0", 8], ["169.254.0.0", 16], ["172.16.0.0", 12], ["192.0.0.0", 24], ["192.168.0.0", 16], ["198.18.0.0", 15], ["224.0.0.0", 4], ["240.0.0.0", 4]] as const) internal.addSubnet(net, bits, "ipv4");
 for (const [net, bits] of [["::", 128], ["::1", 128], ["fc00::", 7], ["fe80::", 10], ["ff00::", 8]] as const) internal.addSubnet(net, bits, "ipv6");
 
+/** The 8 groups of an IPv6 address (with an embedded dotted IPv4 tail expanded), or null. */
+function ipv6Groups(ip: string): number[] | null {
+  let s = ip.toLowerCase();
+  const dotted = /(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(s);
+  if (dotted) {
+    const [a, b, c, d] = dotted.slice(1).map(Number) as [number, number, number, number];
+    s = s.slice(0, dotted.index) + ((a << 8) | b).toString(16) + ":" + ((c << 8) | d).toString(16);
+  }
+  const [head, tail] = s.split("::") as [string, string | undefined];
+  const h = head ? head.split(":") : [], t = tail ? tail.split(":") : [];
+  const groups = tail === undefined ? h : [...h, ...new Array(8 - h.length - t.length).fill("0"), ...t];
+  return groups.length === 8 ? groups.map((g) => parseInt(g || "0", 16)) : null;
+}
+
 export function isInternalAddress(ip: string): boolean {
-  const v4mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(ip);
-  if (v4mapped) return internal.check(v4mapped[1]!, "ipv4");
-  return internal.check(ip, isIP(ip) === 6 ? "ipv6" : "ipv4");
+  if (isIP(ip) === 6) {
+    const g = ipv6Groups(ip);
+    // IPv4 inside IPv6: mapped (::ffff:a.b.c.d), compatible (::a.b.c.d) and NAT64 (64:ff9b::a.b.c.d) are checked as IPv4.
+    if (g) {
+      const v4 = `${g[6]! >> 8}.${g[6]! & 255}.${g[7]! >> 8}.${g[7]! & 255}`;
+      const zero5 = g.slice(0, 5).every((x) => x === 0);
+      if (zero5 && g[5] === 0xffff) return internal.check(v4, "ipv4");
+      if (zero5 && g[5] === 0 && (g[6]! | g[7]!) > 1) return internal.check(v4, "ipv4");
+      if (g[0] === 0x64 && g[1] === 0xff9b && g.slice(2, 6).every((x) => x === 0)) return internal.check(v4, "ipv4");
+    }
+    return internal.check(ip, "ipv6");
+  }
+  return internal.check(ip, "ipv4");
 }
 
 export const HOST_RE = /^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$|^\d{1,3}(\.\d{1,3}){3}$/i;

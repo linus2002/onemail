@@ -23,7 +23,14 @@ export type StampedEvent = RealtimeEvent & { eventId: string; at: number };
 export async function publish(event: RealtimeEvent, tx?: DBOrTx): Promise<void> {
   // Only ids/metadata travel over NOTIFY (8000 byte limit); clients refetch content via the API,
   // which re-applies authorization.
-  const stamped = { ...event, eventId: crypto.randomUUID(), at: Date.now() };
+  // Text is shortened and long id lists dropped (clients then refresh everything), so an odd message, such
+  // as one with a very long sender name, can't push the payload over the limit and fail its delivery.
+  const clip = (s: string) => (s.length > 200 ? `${s.slice(0, 199)}…` : s);
+  const small: RealtimeEvent = event.type === "mail.new" ? { ...event, subject: clip(event.subject), from: clip(event.from) }
+    : event.type === "notification" ? { ...event, title: clip(event.title) }
+      : event.type === "mail.changed" && (event.messageIds?.length ?? 0) > 100 ? { type: "mail.changed", mailboxId: event.mailboxId }
+        : event;
+  const stamped = { ...small, eventId: crypto.randomUUID(), at: Date.now() };
   const payload = JSON.stringify(stamped);
   // Inside a transaction NOTIFY is delivered on commit, so listeners never see uncommitted state.
   if (tx) await tx.execute(sql`select pg_notify(${CHANNEL}, ${payload})`);
