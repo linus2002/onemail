@@ -37,6 +37,7 @@ import { exportUsers } from "./user-export";
 import { cancelDkimRotation, dkimState, generateDkim, recordsFor, setMtaSts, verifyDomain } from "./domain-dns";
 import { reportSummary } from "./mail-reports";
 import * as backups from "./backups";
+import { systemStatus } from "./status";
 import { registerDirectoryRoutes } from "../directory/routes";
 import { bimiLogoUrl } from "../mail/bimi";
 import { registerSsoRoutes } from "../sso/routes";
@@ -374,6 +375,7 @@ export function registerAdminRoutes(baseRoute: RouteRegistrar) {
   route("POST", "admin/domains/:id/verify", async ({ user, params }) => verifyDomain(await adminContext(user.userId), uuid.parse(params.id)));
   route("POST", "admin/domains/:id/dkim", async ({ user, params }) => generateDkim(await adminContext(user.userId), uuid.parse(params.id)));
   route("DELETE", "admin/domains/:id/dkim/next", async ({ user, params }) => { await cancelDkimRotation(await adminContext(user.userId), uuid.parse(params.id)); return { ok: true }; });
+  route("GET", "admin/status", async ({ user }) => systemStatus(await adminContext(user.userId)));
   // ---------------- backups and restore (./backups.ts)
   route("GET", "admin/backups", async ({ user }) => backups.backupOverview(await adminContext(user.userId)));
   route("GET", "admin/backups/:mailboxId/snapshots", async ({ user, params }) => backups.listSnapshots(await adminContext(user.userId), uuid.parse(params.mailboxId)));

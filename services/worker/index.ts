@@ -10,6 +10,7 @@
  * for running jobs, and hands any still running back to the queue.
  */
 import "../load-env";
+import { startHeartbeat } from "../../src/server/platform/heartbeat";
 import { hostname } from "node:os";
 import pg from "pg";
 import { claimJobs, recoverStaleJobs, releaseJobs, runJob, touchJobs, type ClaimedJob } from "../../src/server/platform/jobs";
@@ -135,3 +136,6 @@ main().catch((e: unknown) => {
   console.error(e);
   process.exit(1);
 });
+
+// Admin console → Status sees this process (src/server/platform/heartbeat.ts).
+startHeartbeat("worker");

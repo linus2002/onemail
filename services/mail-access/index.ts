@@ -10,6 +10,7 @@
  * the same LISTEN/NOTIFY channel as the web app.
  */
 import "../load-env";
+import { startHeartbeat } from "../../src/server/platform/heartbeat";
 import { readFileSync } from "node:fs";
 import type net from "node:net";
 import { assertProductionMailSafety, env } from "../../src/server/env";
@@ -66,3 +67,6 @@ const shutdown = async () => {
 };
 process.on("SIGINT", shutdown);
 process.on("SIGTERM", shutdown);
+
+// Admin console → Status sees this process (src/server/platform/heartbeat.ts).
+startHeartbeat("mail-access");

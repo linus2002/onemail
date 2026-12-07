@@ -5,6 +5,7 @@
  * the email processing engine.
  */
 import "../load-env";
+import { startHeartbeat } from "../../src/server/platform/heartbeat";
 import { readFileSync } from "node:fs";
 import { SMTPServer, type SMTPServerDataStream, type SMTPServerSession } from "smtp-server";
 import { env } from "../../src/server/env";
@@ -127,3 +128,6 @@ server.listen(e.SMTP_INBOUND_PORT, e.SMTP_INBOUND_HOST, () => {
 const stop = () => server.close(() => process.exit(0));
 process.on("SIGINT", stop);
 process.on("SIGTERM", stop);
+
+// Admin console → Status sees this process (src/server/platform/heartbeat.ts).
+startHeartbeat("smtp");

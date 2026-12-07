@@ -1232,6 +1232,15 @@ export const webhookDeliveries = pgTable("webhook_deliveries", {
   deliveredAt: ts("delivered_at"),
 }, (t) => [index("webhook_deliveries_hook_idx").on(t.webhookId, t.createdAt)]);
 
+/** Each running service process says it's alive every minute (platform/heartbeat.ts), for Admin console → Status. */
+export const serviceHeartbeats = pgTable("service_heartbeats", {
+  instance: text("instance").primaryKey(),
+  kind: text("kind").notNull(),
+  host: text("host").notNull(),
+  startedAt: ts("started_at").notNull(),
+  lastSeenAt: ts("last_seen_at").notNull(),
+});
+
 /**
  * Mailbox backups (admin/backups.ts): one row per snapshot file in BACKUP_DIR. mailboxId has no
  * foreign key on purpose: a snapshot outlives its mailbox.

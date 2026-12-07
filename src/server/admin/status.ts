@@ -1,0 +1,108 @@
+/**
+ * Admin console → Status: is mail flowing? Which services are running, how far behind the job queue
+ * is, the organization's deliveries in the last day (and what's stuck), storage, backups and DNS, with
+ * plain-language problems at the top. Platform-wide figures (services, queue, disk) are health only;
+ * everything about mail is limited to the admin's own organization.
+ */
+import { statfs } from "node:fs/promises";
+import path from "node:path";
+import { and, eq, sql } from "drizzle-orm";
+import { getDb, schema } from "../db";
+import { env } from "../env";
+import { relayConfigProblem } from "../mail/delivery";
+import { SERVICE_KINDS, STALE_MS } from "../platform/heartbeat";
+import { backupHealth } from "./backups";
+import type { AdminCtx } from "./admin";
+
+export type Problem = { level: "critical" | "warning"; text: string };
+
+const SERVICE_LABEL: Record<string, string> = { worker: "Worker (sending, reminders, backups)", smtp: "Incoming mail (SMTP)", "mail-access": "Mail apps (IMAP, POP, SMTP submission)", dav: "Calendar and contacts sync (CalDAV / CardDAV)" };
+
+export async function systemStatus(ctx: AdminCtx, now = new Date()) {
+  const db = getDb();
+  const problems: Problem[] = [];
+
+  // ---------------- services
+  const beats = await db.select().from(schema.serviceHeartbeats);
+  const services = SERVICE_KINDS.map((kind) => {
+    const mine = beats.filter((b) => b.kind === kind);
+    const live = mine.filter((b) => now.getTime() - b.lastSeenAt.getTime() < STALE_MS);
+    const lastSeenAt = mine.reduce<Date | null>((a, b) => (!a || b.lastSeenAt > a ? b.lastSeenAt : a), null);
+    return { kind, label: SERVICE_LABEL[kind]!, running: live.length, lastSeenAt, hosts: [...new Set(live.map((b) => b.host))] };
+  });
+  const worker = services.find((s) => s.kind === "worker")!;
+  if (!worker.running) problems.push({ level: "critical", text: worker.lastSeenAt ? `The worker stopped (last seen ${worker.lastSeenAt.toISOString()}): outgoing mail, reminders and backups are waiting.` : "No worker is running: outgoing mail, reminders and backups wait until one is started (npm run worker)." });
+  const smtp = services.find((s) => s.kind === "smtp")!;
+  if (!smtp.running && smtp.lastSeenAt) problems.push({ level: "critical", text: "The incoming mail service stopped: senders' servers will retry for a while, then bounce." });
+
+  // ---------------- job queue (platform)
+  const [q] = (await db.execute<{ due: number; oldest: string | null; running: number; failed24: number }>(sql`
+    select count(*) filter (where status = 'pending' and run_at <= now())::int as due,
+      min(run_at) filter (where status = 'pending' and run_at <= now()) as oldest,
+      count(*) filter (where status = 'running')::int as running,
+      count(*) filter (where status = 'failed' and finished_at > now() - interval '24 hours')::int as failed24
+    from jobs`)).rows;
+  const failedByQueue = (await db.execute<{ queue: string; n: number; last_error: string | null }>(sql`
+    select queue, count(*)::int as n, (array_agg(last_error order by finished_at desc))[1] as last_error
+    from jobs where status = 'failed' and finished_at > now() - interval '24 hours' group by queue order by n desc limit 6`)).rows;
+  const backlogMinutes = q?.oldest ? Math.round((now.getTime() - new Date(q.oldest).getTime()) / 60_000) : 0;
+  if (worker.running && backlogMinutes >= 10) problems.push({ level: backlogMinutes >= 60 ? "critical" : "warning", text: `The job queue is ${backlogMinutes} minutes behind (${q!.due} jobs waiting). Add workers or check the worker log.` });
+
+  // ---------------- deliveries (this organization)
+  // Deliveries of this organization's mail; "waiting since" is when the message was sent.
+  const [dl] = (await db.execute<{ sent: number; bounced: number; failed: number; deferred: number; oldest_deferred: string | null }>(sql`
+    select count(*) filter (where d.state = 'sent' and d.updated_at > now() - interval '24 hours')::int as sent,
+      count(*) filter (where d.state = 'bounced' and d.updated_at > now() - interval '24 hours')::int as bounced,
+      count(*) filter (where d.state = 'failed' and d.updated_at > now() - interval '24 hours')::int as failed,
+      count(*) filter (where d.state in ('queued', 'deferred', 'sending'))::int as deferred,
+      min(coalesce(m.sent_at, m.received_at)) filter (where d.state in ('queued', 'deferred', 'sending')) as oldest_deferred
+    from deliveries d join messages m on m.id = d.message_id join mailboxes b on b.id = m.mailbox_id where b.org_id = ${ctx.orgId}`)).rows;
+  const stuckReasons = (await db.execute<{ reason: string; n: number }>(sql`
+    select coalesce(left(d.last_error, 160), 'waiting') as reason, count(*)::int as n
+    from deliveries d join messages m on m.id = d.message_id join mailboxes b on b.id = m.mailbox_id
+    where d.state = 'deferred' and b.org_id = ${ctx.orgId} group by 1 order by 2 desc limit 5`)).rows;
+  const relay = relayConfigProblem();
+  if (relay) problems.push({ level: "critical", text: relay });
+  const stuckHours = dl?.oldest_deferred ? (now.getTime() - new Date(dl.oldest_deferred).getTime()) / 3600_000 : 0;
+  if (stuckHours >= 1) problems.push({ level: stuckHours >= 6 ? "critical" : "warning", text: `${dl!.deferred} outgoing ${dl!.deferred === 1 ? "message is" : "messages are"} waiting to be delivered, the oldest for ${Math.round(stuckHours)} hours${stuckReasons[0] ? ` (${stuckReasons[0].reason})` : ""}.` });
+  const total = (dl?.sent ?? 0) + (dl?.bounced ?? 0) + (dl?.failed ?? 0);
+  if (total >= 20 && ((dl!.bounced + dl!.failed) / total) > 0.1) problems.push({ level: "warning", text: `${Math.round(((dl!.bounced + dl!.failed) / total) * 100)}% of outgoing deliveries in the last day bounced or failed. Check Domains (SPF, DKIM) and the bounce reasons.` });
+
+  // ---------------- storage
+  const [st] = (await db.execute<{ used: string; quota: string; full: number }>(sql`
+    select coalesce(sum(used_bytes), 0)::text as used, coalesce(sum(quota_bytes), 0)::text as quota,
+      count(*) filter (where used_bytes >= quota_bytes * 0.95)::int as full from mailboxes where org_id = ${ctx.orgId} and disabled_at is null`)).rows;
+  let diskFree: number | null = null, diskTotal: number | null = null;
+  try { const s = await statfs(path.resolve(env().STORAGE_LOCAL_DIR)); diskFree = s.bavail * s.bsize; diskTotal = s.blocks * s.bsize; } catch { /* unknown */ }
+  if (diskFree !== null && diskTotal && diskFree / diskTotal < 0.05) problems.push({ level: "critical", text: `The mail storage disk is almost full (${Math.round(diskFree / 1024 ** 3)} GB free).` });
+  else if (diskFree !== null && diskTotal && diskFree / diskTotal < 0.15) problems.push({ level: "warning", text: `The mail storage disk is getting full (${Math.round((diskFree / diskTotal) * 100)}% free).` });
+  if (st && st.full > 0) problems.push({ level: "warning", text: `${st.full} ${st.full === 1 ? "mailbox is" : "mailboxes are"} at least 95% full; new mail to ${st.full === 1 ? "it" : "them"} will soon be refused.` });
+
+  // ---------------- backups
+  const backups = await backupHealth();
+  const backupAgeH = backups.lastSnapshotAt ? (now.getTime() - new Date(backups.lastSnapshotAt).getTime()) / 3600_000 : null;
+  if (!backups.enabled) problems.push({ level: "warning", text: "Mailbox backups are turned off on this server (BACKUP=off)." });
+  else if (backupAgeH !== null && backupAgeH > 36) problems.push({ level: "warning", text: `The last mailbox backup was ${Math.round(backupAgeH)} hours ago.` });
+
+  // ---------------- domains
+  const domains = await db.select({ name: schema.domains.name, verifiedAt: schema.domains.verifiedAt, check: schema.domains.lastDnsCheck, dkim: schema.domains.dkimVerifiedAt })
+    .from(schema.domains).where(and(eq(schema.domains.orgId, ctx.orgId), sql`${schema.domains.aliasOfDomainId} is null`));
+  const domainIssues = domains.flatMap((d) => {
+    const details = ((d.check as { details?: Record<string, { status: string }> } | null)?.details) ?? {};
+    const bad = Object.entries(details).filter(([, v]) => v.status === "missing" || v.status === "wrong").map(([k]) => k);
+    return !d.verifiedAt ? [{ name: d.name, issue: "not verified" }] : bad.length ? [{ name: d.name, issue: `DNS records need attention: ${bad.join(", ")}` }] : !d.dkim ? [{ name: d.name, issue: "outgoing mail isn't DKIM-signed" }] : [];
+  });
+  for (const d of domainIssues.slice(0, 3)) problems.push({ level: "warning", text: `${d.name}: ${d.issue}.` });
+
+  const [dbSize] = (await db.execute<{ size: string }>(sql`select pg_database_size(current_database())::text as size`)).rows;
+  problems.sort((a, b) => (a.level === b.level ? 0 : a.level === "critical" ? -1 : 1));
+  return {
+    checkedAt: now.toISOString(), overall: problems.some((p) => p.level === "critical") ? "critical" : problems.length ? "warning" : "ok",
+    problems, services,
+    queue: { due: q?.due ?? 0, backlogMinutes, running: q?.running ?? 0, failed24h: q?.failed24 ?? 0, failedByQueue },
+    deliveries: { sent24h: dl?.sent ?? 0, bounced24h: dl?.bounced ?? 0, failed24h: dl?.failed ?? 0, waiting: dl?.deferred ?? 0, oldestWaitingAt: dl?.oldest_deferred ?? null, waitingReasons: stuckReasons, outboundMode: env().OUTBOUND_MODE },
+    storage: { usedBytes: Number(st?.used ?? 0), quotaBytes: Number(st?.quota ?? 0), nearlyFull: st?.full ?? 0, diskFreeBytes: diskFree, diskTotalBytes: diskTotal, databaseBytes: Number(dbSize?.size ?? 0) },
+    backups: { enabled: backups.enabled, lastSnapshotAt: backups.lastSnapshotAt, freeBytes: backups.freeBytes },
+    domains: domainIssues,
+  };
+}

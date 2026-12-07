@@ -526,6 +526,13 @@
       "when": 1796613063793,
       "tag": "0074_calendar_dav_slug",
       "breakpoints": true
+    },
+    {
+      "idx": 75,
+      "version": "7",
+      "when": 1796613428829,
+      "tag": "0075_service_heartbeats",
+      "breakpoints": true
     }
   ]
 }

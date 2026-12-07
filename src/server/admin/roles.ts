@@ -83,6 +83,7 @@ const RULES: { method?: string; re: RegExp; need: Need }[] = [
   { re: /^admin\/(spam|quarantine)(\/|$)/, need: ["spam"] },
   { re: /^admin\/security(\/|$)/, need: ["security"] },
   { re: /^admin\/reports(\/|$)/, need: ["reports"] },
+  { re: /^admin\/status$/, need: ["reports"] },
   { re: /^admin\/audit(\/|$)/, need: ["audit"] },
   { re: /^admin\/retention(\/|$)/, need: ["retention"] },
   { re: /^admin\/ediscovery(\/|$)/, need: ["ediscovery"] },

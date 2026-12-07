@@ -55,6 +55,7 @@ import { PUSH_QUEUE, pushJob } from "../platform/web-push";
 import { BACKUP_QUEUE, backupJob, RESTORE_QUEUE, restoreJob } from "../admin/backups";
 import { messageSummary, pruneDeliveries, queueWebhooks, WEBHOOK_QUEUE, webhookJob } from "../platform/webhooks";
 import { purgeExpiredTokens } from "../api/tokens";
+import { pruneHeartbeats } from "../platform/heartbeat";
 
 const m = schema.messages;
 const str = (v: unknown) => (typeof v === "string" ? v : "");
@@ -338,6 +339,7 @@ const maintenance: JobHandler = async () => {
   await step("CalDAV / CardDAV change log prune", () => pruneDavChanges());
   await step("webhook delivery history prune", () => pruneDeliveries());
   await step("expired API tokens purge", () => purgeExpiredTokens());
+  await step("service heartbeat prune", () => pruneHeartbeats());
   return { requeueAt: new Date(Date.now() + 3600_000) };
 };
 

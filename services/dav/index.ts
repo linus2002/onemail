@@ -7,6 +7,7 @@
  * Stateless: run as many instances as needed.
  */
 import "../load-env";
+import { startHeartbeat } from "../../src/server/platform/heartbeat";
 import http from "node:http";
 import https from "node:https";
 import { readFileSync } from "node:fs";
@@ -66,3 +67,6 @@ const shutdown = async () => {
 };
 process.on("SIGINT", shutdown);
 process.on("SIGTERM", shutdown);
+
+// Admin console → Status sees this process (src/server/platform/heartbeat.ts).
+startHeartbeat("dav");
