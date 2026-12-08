@@ -1800,3 +1800,27 @@ export const ediscoveryExports = pgTable("ediscovery_exports", {
   createdAt: createdAt(),
   finishedAt: ts("finished_at"),
 }, (t) => [index("ediscovery_exports_case_idx").on(t.caseId)]);
+
+/** The learned spam filter (mail/spam-learning.ts): token counts per organization, never message text. */
+export const spamTokens = pgTable("spam_tokens", {
+  orgId: uuid("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+  token: text("token").notNull(),
+  spam: integer("spam").notNull().default(0),
+  ham: integer("ham").notNull().default(0),
+}, (t) => [primaryKey({ columns: [t.orgId, t.token] })]);
+
+/** How many spam and wanted messages the organization's filter has learned from. */
+export const spamCorpus = pgTable("spam_corpus", {
+  orgId: uuid("org_id").primaryKey().references(() => organizations.id, { onDelete: "cascade" }),
+  spamMessages: integer("spam_messages").notNull().default(0),
+  hamMessages: integer("ham_messages").notNull().default(0),
+  updatedAt: ts("updated_at").notNull().defaultNow(),
+});
+
+/** Messages the filter learned from, and as what (so a change of mind unlearns first). */
+export const spamTrained = pgTable("spam_trained", {
+  messageId: uuid("message_id").primaryKey().references(() => messages.id, { onDelete: "cascade" }),
+  orgId: uuid("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+  label: text("label").notNull(),
+  trainedAt: ts("trained_at").notNull().defaultNow(),
+});

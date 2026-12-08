@@ -2,6 +2,7 @@
  * Job handlers executed by services/worker. Each handler is idempotent where
  * possible because the job engine guarantees at-least-once execution.
  */
+import { TRAIN_QUEUE, trainJob } from "../mail/spam-learning";
 import { pruneVanished } from "../access/imap-store";
 import { and, eq, inArray, isNotNull, sql } from "drizzle-orm";
 import MailComposer from "nodemailer/lib/mail-composer";
@@ -419,6 +420,7 @@ export const handlers: Record<string, JobHandler> = {
   "tlsrpt.send": tlsReportJob,
   "reputation.check": async () => { await runReputationChecks(); return { requeueAt: new Date(Date.now() + 24 * 3600_000) }; },
   [RESTORE_QUEUE]: restoreJob,
+  [TRAIN_QUEUE]: trainJob,
   [WEBHOOK_QUEUE]: webhookJob,
   [ACCOUNT_EMAIL_QUEUE]: (p, ctx) => deliverAccountEmail({ from: str(p.from), to: str(p.to), orgId: str(p.orgId) || null, rawEnc: str(p.rawEnc) }, ctx.attempt),
 };

@@ -4,6 +4,7 @@
  * undo data, folders and tags management, and search on persisted data.
  * Callers must have authorized the mailbox via requireMailbox() first.
  */
+import { queueTraining } from "./spam-learning";
 import { unsubscribeInfo } from "./unsubscribe";
 import { reminderFor } from "./reply-reminders";
 import { isMuted } from "./mute";
@@ -440,6 +441,7 @@ export async function applyAction(mailboxId: string, ids: string[], action: Mess
         // Marking spam blocklists the sender (reference behaviour), so future mail is filtered too.
         const senders = [...new Set(owned.map((o) => o.fromAddress).filter((a): a is string => Boolean(a)))];
         if (senders.length) await tx.insert(schema.senderLists).values(senders.map((value) => ({ mailboxId, listType: "block" as const, value }))).onConflictDoNothing();
+        await queueTraining(mailboxId, ownedIds, "spam", tx); // the organization's filter learns from it
         return { affected: n, undo: { op: "restore_folders", folders: previous, ids: ownedIds } };
       }
       case "not_spam": {
@@ -447,6 +449,7 @@ export async function applyAction(mailboxId: string, ids: string[], action: Mess
         await tx.update(m).set({ folderId: inbox.id }).where(where);
         const senders = [...new Set(owned.map((o) => o.fromAddress).filter((a): a is string => Boolean(a)))];
         if (senders.length) await tx.delete(schema.senderLists).where(and(eq(schema.senderLists.mailboxId, mailboxId), eq(schema.senderLists.listType, "block"), inArray(schema.senderLists.value, senders)));
+        await queueTraining(mailboxId, ownedIds, "ham", tx);
         return { affected: n, undo: { op: "restore_folders", folders: previous, ids: ownedIds } };
       }
       case "archive": await tx.update(m).set({ isArchived: true }).where(where); return { affected: n, undo: { op: "unarchive", ids: ownedIds } };

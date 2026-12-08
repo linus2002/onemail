@@ -3,6 +3,7 @@
  * per organization) and spam control (organization settings, allow / block
  * lists, and the quarantine). Org admins only; every change is audit-logged.
  */
+import { learningStats, resetLearning } from "../mail/spam-learning";
 import { and, asc, desc, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { getDb, schema } from "../db";
@@ -139,7 +140,8 @@ export async function spamOverview(ctx: AdminCtx) {
   const s = await orgSpam(ctx.orgId);
   const lists = await db.select().from(schema.orgSenderLists).where(eq(schema.orgSenderLists.orgId, ctx.orgId)).orderBy(asc(schema.orgSenderLists.value));
   const [{ n } = { n: 0 }] = await db.select({ n: sql<number>`count(*)::int` }).from(schema.quarantinedMessages).where(eq(schema.quarantinedMessages.orgId, ctx.orgId));
-  return { settings: s.settings, lists: lists.map((l) => ({ id: l.id, list: l.list, kind: l.kind, value: l.value, note: l.note, createdAt: l.createdAt })), quarantined: n };
+  return { settings: s.settings, lists: lists.map((l) => ({ id: l.id, list: l.list, kind: l.kind, value: l.value, note: l.note, createdAt: l.createdAt })), quarantined: n,
+    learning: await learningStats(ctx.orgId) };
 }
 
 export async function updateSpamSettings(ctx: AdminCtx, raw: unknown) {
@@ -235,6 +237,13 @@ export function registerPolicyRoutes(route: RouteRegistrar) {
     return addListEntry(await ctxOf(user.userId), v);
   });
   route("DELETE", "admin/spam/lists/:id", async ({ user, params }) => { await removeListEntry(await ctxOf(user.userId), uuid.parse(params.id)); return { ok: true }; });
+  // The learned filter starts over (spam-learning.ts).
+  route("POST", "admin/spam/learning/reset", async ({ user }) => {
+    const ctx = await ctxOf(user.userId);
+    await resetLearning(ctx.orgId);
+    await audit({ orgId: ctx.orgId, actorUserId: ctx.userId, action: "admin.spam.learning_reset", targetType: "org", targetId: ctx.orgId });
+    return { ok: true };
+  });
 
   route("GET", "admin/quarantine", async ({ user }) => listQuarantine(await ctxOf(user.userId)));
   route("POST", "admin/quarantine/:id/release", async ({ user, params, body }) => {

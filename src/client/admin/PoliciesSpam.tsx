@@ -297,7 +297,7 @@ const KIND: Record<ListEntry["kind"], string> = { email: "Address", domain: "Dom
 export function SpamControlSection() {
   const toast = useToast();
   const [tab, setTab] = useState<"settings" | "lists" | "quarantine">("settings");
-  const [data, setData] = useState<{ settings: SpamSettings; lists: ListEntry[]; quarantined: number } | null>(null);
+  const [data, setData] = useState<{ settings: SpamSettings; lists: ListEntry[]; quarantined: number; learning: { spam: number; ham: number; active: boolean; needed: number } } | null>(null);
   const [loadErr, setLoadErr] = useState<string | null>(null);
   const load = useCallback(() => { void api<NonNullable<typeof data>>("admin/spam").then(setData, (e) => setLoadErr(errText(e))); }, [toast]);
   useEffect(load, [load]);
@@ -313,6 +313,17 @@ export function SpamControlSection() {
         <button className={tab === "quarantine" ? "on" : ""} onClick={() => setTab("quarantine")}>{t("Quarantine")}{data.quarantined ? ` (${data.quarantined})` : ""}</button>
       </div>
       {tab === "settings" && <SpamSettingsForm settings={data.settings} onSaved={load} />}
+      {tab === "settings" && (
+        <div className="admin-card">
+          <strong>{t("Learned filter")}</strong>
+          <div className="muted" style={{ fontSize: 12.5 }}>{t("Learns from people marking mail as spam or not spam, and adds its estimate to each new message's score. It starts once it has learned from {n} of each.", { n: data.learning.needed })}</div>
+          <div>{t("Learned from {spam} spam and {ham} wanted messages.", { spam: data.learning.spam, ham: data.learning.ham })} <span className={data.learning.active ? "ok" : "muted"}>{data.learning.active ? t("Active") : t("Still learning")}</span></div>
+          <div className="row"><button className="btn" onClick={async () => {
+            if (!(await askConfirm(t("Forget everything the filter learned? It starts learning again from new choices."), { ok: t("Start over"), danger: true }))) return;
+            try { await api("admin/spam/learning/reset", { method: "POST" }); toast({ text: t("The filter starts over") }); load(); } catch (e) { toast({ text: errText(e), kind: "error" }); }
+          }}>{t("Start over")}</button></div>
+        </div>
+      )}
       {tab === "lists" && <SenderLists entries={data.lists} onChanged={load} />}
       {tab === "quarantine" && <QuarantineList onChanged={load} />}
     </div>

@@ -27,6 +27,8 @@ export interface SpamInput {
   policy?: Partial<SpamPolicy>;
   /** Sender is on the organization's allow list: skip spam filtering. */
   orgAllowed?: boolean;
+  /** What the organization's learned filter (spam-learning.ts) adds to the score, when it has learned enough. */
+  learned?: { points: number; reason?: string };
 }
 
 export type SpamAction = "deliver" | "spam" | "quarantine" | "reject";
@@ -143,6 +145,10 @@ export class HeuristicClassifier implements Classifier {
     if (input.recipientCount > 50) add(1, "many recipients");
     const linkCount = (input.html?.match(/<a\s/gi) ?? []).length;
     if (linkCount > 30) add(1, "many links");
+    if (input.learned?.points) {
+      score += input.learned.points;
+      reasons.push(`${input.learned.reason ?? "learned filter"} (${input.learned.points > 0 ? "+" : ""}${input.learned.points})`);
+    }
 
     // Allowlisted senders keep their score for diagnostics but are always delivered.
     if (listHit(input.lists.allow, input.from)) return withArc({ action: "deliver", score, reasons, skipped: "allowlisted" });

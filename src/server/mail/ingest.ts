@@ -6,6 +6,7 @@
  *   → per recipient mailbox: sender lists + spam verdict → quota → dedupe
  *   → thread → rules engine → persist message/attachments/tags → follow-up jobs → realtime event
  */
+import { scoreFor, spamProbability, tokenize } from "./spam-learning";
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { groupSpamThreshold } from "./group-policy";
 import { simpleParser, type AddressObject, type ParsedMail } from "mailparser";
@@ -494,10 +495,11 @@ export async function ingestRaw(raw: Buffer, envelope: Envelope, opts: IngestOpt
             return { status: "rejected" as const, reason: "550 5.7.1 Sender blocked by the recipient's organization" };
           }
           const lists = await loadSenderLists(tx, mailboxId);
+          const learned = scoreFor(await spamProbability(mailbox.orgId, tokenize({ subject, text, html: parsed.html || null, from: sender })).catch(() => null));
           const verdict = await classifier.classify({
             from: sender, subject, text, html: parsed.html || null, headers: headerMap, auth,
             recipientCount: to.length + cc.length, lists, policy: await spamPolicyFor(mailboxId, org.settings),
-            orgAllowed: Boolean(listMatch(org.allow, sender, envelope.remoteIp)),
+            orgAllowed: Boolean(listMatch(org.allow, sender, envelope.remoteIp)), learned,
           });
           if (importRules) {
             isSpam = Boolean(orgBlocked) || verdict.action !== "deliver";
