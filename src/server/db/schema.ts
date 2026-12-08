@@ -1824,3 +1824,23 @@ export const spamTrained = pgTable("spam_trained", {
   label: text("label").notNull(),
   trainedAt: ts("trained_at").notNull().defaultNow(),
 });
+
+/** Rooms and equipment people book with events (apps/resources.ts). */
+export const calendarResources = pgTable("calendar_resources", {
+  id: id(),
+  orgId: uuid("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+  name: text("name").notNull(),
+  kind: text("kind").$type<"room" | "equipment">().notNull().default("room"),
+  capacity: integer("capacity"),
+  location: text("location").notNull().default(""),
+  description: text("description").notNull().default(""),
+  archivedAt: ts("archived_at"),
+  createdAt: createdAt(),
+}, (t) => [index("calendar_resources_org_idx").on(t.orgId)]);
+
+/** A resource booked by an event (all its occurrences). */
+export const resourceBookings = pgTable("resource_bookings", {
+  resourceId: uuid("resource_id").notNull().references(() => calendarResources.id, { onDelete: "cascade" }),
+  eventId: uuid("event_id").notNull().references(() => events.id, { onDelete: "cascade" }),
+  createdAt: createdAt(),
+}, (t) => [primaryKey({ columns: [t.resourceId, t.eventId] }), index("resource_bookings_event_idx").on(t.eventId)]);

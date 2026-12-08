@@ -2,6 +2,7 @@
  * Productivity apps API: Calendar, ToDo, Notes, Contacts, Bookmarks.
  * Every row is owned by a user; every query is scoped by the session user's id.
  */
+import { bookingsFor, resourceAvailability } from "./resources";
 import { isValidTimeZone } from "../../lib/time";
 import { NextResponse } from "next/server";
 import { and, asc, desc, eq, gte, ilike, inArray, isNull, lt, or, sql, type SQL } from "drizzle-orm";
@@ -64,6 +65,7 @@ const eventSchema = z.object({
   reminderMinutes: z.number().int().min(0).max(40320).nullable().default(null),
   showAs: z.enum(["busy", "free", "out_of_office"]).default("busy"),
   attendees: z.array(z.object({ email: z.string().email(), name: z.string().max(200).optional(), status: z.enum(["needs_action", "accepted", "declined", "tentative"]).default("needs_action") })).max(200).default([]),
+  resourceIds: z.array(uuid).max(20).optional(),
 }).refine((e) => e.endsAt >= e.startsAt, { message: "End must be after start", path: ["endsAt"] });
 
 export async function listOccurrences(userId: string, from: Date, to: Date) {
@@ -77,15 +79,16 @@ export async function listOccurrences(userId: string, from: Date, to: Date) {
   if (!ids.length) return [];
   const rows = await db.select().from(schema.events).where(and(inArray(schema.events.calendarId, ids),
     or(sql`${schema.events.rrule} is not null`, and(lt(schema.events.startsAt, to), gte(schema.events.endsAt, from)))));
-  const out: Array<Omit<typeof rows[number], "startsAt" | "endsAt" | "organizer"> & { organizer: string | null; startsAt: string; endsAt: string; occurrence: string; color: string; seriesStartsAt: string; seriesEndsAt: string; access: string }> = [];
+  const out: Array<Omit<typeof rows[number], "startsAt" | "endsAt" | "organizer"> & { organizer: string | null; startsAt: string; endsAt: string; occurrence: string; color: string; seriesStartsAt: string; seriesEndsAt: string; access: string; resourceIds: string[] }> = [];
   const color = new Map(cals.map((c) => [c.id, c.color]));
+  const booked = await bookingsFor(rows.map((r) => r.id));
   for (const e of rows) {
     const dur = e.endsAt.getTime() - e.startsAt.getTime();
     const starts = e.rrule ? expand(e.startsAt, parseRRule(e.rrule), from, to, dur, e.exdates, 500, e.timezone) : [e.startsAt];
     for (const s of starts) {
       const lvl = level.get(e.calendarId) ?? "owner";
       const masked = lvl === "free_busy" ? { title: "Busy", description: "", location: "", attendees: [], organizer: null } : {};
-      out.push({ ...e, ...masked, startsAt: s.toISOString(), endsAt: new Date(s.getTime() + dur).toISOString(), occurrence: s.toISOString(), color: color.get(e.calendarId) ?? COLORS[0]!, seriesStartsAt: e.startsAt.toISOString(), seriesEndsAt: e.endsAt.toISOString(), access: lvl });
+      out.push({ ...e, ...masked, resourceIds: lvl === "free_busy" ? [] : booked.get(e.id) ?? [], startsAt: s.toISOString(), endsAt: new Date(s.getTime() + dur).toISOString(), occurrence: s.toISOString(), color: color.get(e.calendarId) ?? COLORS[0]!, seriesStartsAt: e.startsAt.toISOString(), seriesEndsAt: e.endsAt.toISOString(), access: lvl });
     }
   }
   return out.sort((a, b) => a.startsAt.localeCompare(b.startsAt));
@@ -181,6 +184,15 @@ export function registerAppRoutes(route: RouteRegistrar) {
     return listOccurrences(user.userId, from, to);
   });
   route("POST", "calendar/events", async ({ user, body }) => createEvent(user.userId, eventSchema.parse(body)));
+  // Rooms and equipment for the event editor, with their busy times (no titles) around the chosen day.
+  route("GET", "calendar/resources", async ({ user, query }) => {
+    const m = await getDb().query.orgMembers.findFirst({ where: eq(schema.orgMembers.userId, user.userId), columns: { orgId: true } });
+    if (!m) return [];
+    const from = new Date(query.get("from") ?? Date.now()), to = new Date(query.get("to") ?? Date.now() + 86400_000);
+    if (Number.isNaN(from.getTime()) || Number.isNaN(to.getTime()) || to.getTime() - from.getTime() > 32 * 86400_000) throw new AppError("invalid_input", "Choose a shorter period");
+    const except = query.get("except");
+    return resourceAvailability(m.orgId, from, to, except && uuid.safeParse(except).success ? except : undefined);
+  });
   route("PUT", "calendar/events/:id", async ({ user, params, body, query }) => {
     // ?occurrence=<start>: change only that date of a repeating event.
     const occurrence = query.get("occurrence");

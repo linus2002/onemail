@@ -1,0 +1,120 @@
+/**
+ * Rooms and equipment: things people book with an event (a meeting room, a projector, a car). Admins keep
+ * the list (Admin → Rooms and equipment); people pick them in the event editor. A resource can't be booked
+ * twice at the same time: saving an event that would clash is refused with who has it, and repeating
+ * events are checked over the next year. Bookings follow the event (moved with it, gone when it's deleted).
+ */
+import { and, asc, eq, inArray, isNull, ne, sql } from "drizzle-orm";
+import { z } from "zod";
+import { getDb, schema, type DBOrTx } from "../db";
+import { AppError, notFound } from "../platform/errors";
+import { audit } from "../platform/audit";
+import { expand, parseRRule } from "./recurrence";
+
+export const resourceInput = z.object({
+  name: z.string().trim().min(1, "Give it a name").max(100),
+  kind: z.enum(["room", "equipment"]).default("room"),
+  capacity: z.number().int().min(1).max(10_000).nullable().default(null),
+  location: z.string().trim().max(200).default(""),
+  description: z.string().trim().max(1000).default(""),
+});
+
+const R = schema.calendarResources, B = schema.resourceBookings;
+
+export async function listResources(orgId: string, includeArchived = false) {
+  return getDb().select().from(R).where(and(eq(R.orgId, orgId), includeArchived ? undefined : isNull(R.archivedAt))).orderBy(asc(R.kind), asc(R.name));
+}
+
+export async function createResource(ctx: { orgId: string; userId: string }, raw: unknown) {
+  const v = resourceInput.parse(raw);
+  const [row] = await getDb().insert(R).values({ ...v, orgId: ctx.orgId }).returning();
+  await audit({ orgId: ctx.orgId, actorUserId: ctx.userId, action: "admin.resource.create", targetType: "resource", targetId: row!.id, meta: { name: v.name } });
+  return row!;
+}
+
+export async function updateResource(ctx: { orgId: string; userId: string }, id: string, raw: unknown) {
+  const v = resourceInput.partial().parse(raw);
+  const [row] = await getDb().update(R).set(v).where(and(eq(R.id, id), eq(R.orgId, ctx.orgId))).returning();
+  if (!row) throw notFound("Resource");
+  return row;
+}
+
+/** Archived: no new bookings, existing ones stay on people's events. */
+export async function archiveResource(ctx: { orgId: string; userId: string }, id: string) {
+  const [row] = await getDb().update(R).set({ archivedAt: new Date() }).where(and(eq(R.id, id), eq(R.orgId, ctx.orgId))).returning();
+  if (!row) throw notFound("Resource");
+  await audit({ orgId: ctx.orgId, actorUserId: ctx.userId, action: "admin.resource.archive", targetType: "resource", targetId: id, meta: { name: row.name } });
+}
+
+type Timing = { startsAt: Date; endsAt: Date; rrule: string | null; exdates?: string[] | null; timezone?: string | null };
+const HORIZON_MS = 366 * 24 * 3600_000;
+
+/** The times an event occupies, from `from` up to a year ahead (one interval for a single event). */
+export function occupiedTimes(e: Timing, from = new Date()): [number, number][] {
+  const dur = e.endsAt.getTime() - e.startsAt.getTime();
+  if (!e.rrule) return [[e.startsAt.getTime(), e.endsAt.getTime()]];
+  let rule: ReturnType<typeof parseRRule>;
+  try { rule = parseRRule(e.rrule); } catch { return [[e.startsAt.getTime(), e.endsAt.getTime()]]; }
+  const starts = expand(e.startsAt, rule, new Date(from.getTime() - dur), new Date(from.getTime() + HORIZON_MS), dur, e.exdates ?? [], 1000, e.timezone ?? "UTC");
+  return starts.map((s) => [s.getTime(), s.getTime() + dur]);
+}
+
+const overlaps = (a: [number, number][], b: [number, number][]) => a.find(([s, e]) => b.some(([s2, e2]) => s < e2 && s2 < e));
+
+/**
+ * Books resources for an event (replacing its previous bookings). Refuses, before anything is saved, when a
+ * resource is taken at one of the event's times. Only the organization's own, unarchived resources.
+ */
+export async function bookResources(tx: DBOrTx, orgId: string, event: Timing & { id: string }, resourceIds: string[]) {
+  const ids = [...new Set(resourceIds)];
+  await tx.delete(B).where(eq(B.eventId, event.id));
+  if (!ids.length) return [];
+  const resources = await tx.select().from(R).where(and(eq(R.orgId, orgId), inArray(R.id, ids)));
+  const usable = new Set(resources.filter((r) => !r.archivedAt).map((r) => r.id));
+  const missing = ids.filter((id) => !usable.has(id));
+  if (missing.length) throw new AppError("invalid_input", "One of the rooms or equipment isn't available for booking any more");
+  // Serialize bookings of these resources, so two people can't book the same slot at the same moment.
+  for (const id of ids.sort()) await tx.execute(sqlLock(id));
+  // Compared over the year from the event's first date (or today, if that has passed).
+  const from = new Date(Math.max(Date.now(), event.startsAt.getTime()));
+  const mine = occupiedTimes(event, from);
+  const others = await tx.select({ resourceId: B.resourceId, e: schema.events, owner: schema.users.displayName }).from(B)
+    .innerJoin(schema.events, eq(schema.events.id, B.eventId))
+    .innerJoin(schema.calendars, eq(schema.calendars.id, schema.events.calendarId))
+    .leftJoin(schema.users, eq(schema.users.id, schema.calendars.userId))
+    .where(and(inArray(B.resourceId, ids), ne(B.eventId, event.id)));
+  for (const o of others) {
+    const clash = overlaps(mine, occupiedTimes(o.e, from));
+    if (clash) {
+      const name = resources.find((r) => r.id === o.resourceId)!.name;
+      throw new AppError("conflict", `${name} is already booked at ${new Date(clash[0]).toISOString().slice(0, 16).replace("T", " ")} UTC${o.owner ? ` by ${o.owner}` : ""} ("${o.e.title || "Busy"}"). Choose another time or another room.`);
+    }
+  }
+  await tx.insert(B).values(ids.map((resourceId) => ({ resourceId, eventId: event.id })));
+  return ids;
+}
+
+const sqlLock = (id: string) => sql`select pg_advisory_xact_lock(hashtext(${`resource:${id}`}))`;
+
+/** Which resources each event has booked. */
+export async function bookingsFor(eventIds: string[]): Promise<Map<string, string[]>> {
+  const out = new Map<string, string[]>();
+  if (!eventIds.length) return out;
+  const rows = await getDb().select({ eventId: B.eventId, resourceId: B.resourceId }).from(B).where(inArray(B.eventId, eventIds));
+  for (const r of rows) out.set(r.eventId, [...(out.get(r.eventId) ?? []), r.resourceId]);
+  return out;
+}
+
+/** Busy times of the organization's resources between two dates (for the picker): no titles, only times. */
+export async function resourceAvailability(orgId: string, from: Date, to: Date, exceptEventId?: string) {
+  const resources = await listResources(orgId);
+  if (!resources.length) return [];
+  const rows = await getDb().select({ resourceId: B.resourceId, e: schema.events }).from(B)
+    .innerJoin(schema.events, eq(schema.events.id, B.eventId))
+    .where(and(inArray(B.resourceId, resources.map((r) => r.id)), exceptEventId ? ne(B.eventId, exceptEventId) : undefined));
+  return resources.map((r) => ({
+    ...r,
+    busy: rows.filter((x) => x.resourceId === r.id).flatMap((x) => occupiedTimes(x.e, from))
+      .filter(([s, e]) => s < to.getTime() && e > from.getTime()).map(([s, e]) => ({ startsAt: new Date(s).toISOString(), endsAt: new Date(e).toISOString() })),
+  }));
+}

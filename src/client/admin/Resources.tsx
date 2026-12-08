@@ -1,0 +1,83 @@
+"use client";
+import { useCallback, useEffect, useState } from "react";
+import { DoorOpen, Pencil, Plus, Projector } from "lucide-react";
+import { api } from "../api";
+import { Modal, useToast } from "../mail/ui";
+import { askConfirm, errText } from "../apps/dialogs";
+import { LoadError } from "./LoadError";
+import { t } from "../i18n";
+
+type Resource = { id: string; name: string; kind: "room" | "equipment"; capacity: number | null; location: string; description: string; archivedAt: string | null };
+type Draft = { id?: string; name: string; kind: "room" | "equipment"; capacity: string; location: string; description: string };
+const I = { size: 16, strokeWidth: 1.6 } as const;
+
+/** Admin console → Rooms and equipment: what people can book with their events. */
+export function ResourcesSection() {
+  const toast = useToast();
+  const [list, setList] = useState<Resource[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [edit, setEdit] = useState<Draft | null>(null);
+  const [busy, setBusy] = useState(false);
+  const load = useCallback(() => { setError(null); api<Resource[]>("admin/resources").then(setList, (e) => setError(errText(e))); }, []);
+  useEffect(load, [load]);
+  if (error && !list) return <LoadError error={error} onRetry={load} />;
+
+  const save = async () => {
+    if (!edit) return;
+    setBusy(true);
+    const body = { name: edit.name, kind: edit.kind, capacity: edit.capacity.trim() ? Number(edit.capacity) : null, location: edit.location, description: edit.description };
+    try {
+      await api(edit.id ? `admin/resources/${edit.id}` : "admin/resources", { method: edit.id ? "PATCH" : "POST", body });
+      toast({ text: t("Saved") });
+      setEdit(null);
+      load();
+    } catch (e) { toast({ text: errText(e), kind: "error" }); } finally { setBusy(false); }
+  };
+  const active = (list ?? []).filter((r) => !r.archivedAt);
+
+  return (
+    <div className="admin-page">
+      <h2>{t("Rooms and equipment")}</h2>
+      <div className="muted">{t("Meeting rooms and shared equipment people book with their events. A room can't be booked twice for the same time: the event editor shows when it's free.")}</div>
+      <div className="row"><button className="btn btn-primary" onClick={() => setEdit({ name: "", kind: "room", capacity: "", location: "", description: "" })}><Plus {...I} />{t("Add room or equipment")}</button></div>
+      {list && !active.length && <div className="muted">{t("Nothing yet. Add your meeting rooms, projectors, cars and other things people book.")}</div>}
+      {active.length > 0 && (
+        <table className="table">
+          <thead><tr><th>{t("Name")}</th><th>{t("Type")}</th><th>{t("Capacity")}</th><th>{t("Location")}</th><th /></tr></thead>
+          <tbody>{active.map((r) => (
+            <tr key={r.id}>
+              <td>{r.kind === "room" ? <DoorOpen {...I} /> : <Projector {...I} />} {r.name}{r.description && <div className="muted" style={{ fontSize: 11.5 }}>{r.description}</div>}</td>
+              <td>{t(r.kind === "room" ? "Room" : "Equipment")}</td>
+              <td>{r.capacity ?? "—"}</td>
+              <td>{r.location || "—"}</td>
+              <td style={{ whiteSpace: "nowrap" }}>
+                <button className="icon-btn sm" title={t("Edit")} onClick={() => setEdit({ id: r.id, name: r.name, kind: r.kind, capacity: r.capacity ? String(r.capacity) : "", location: r.location, description: r.description })}><Pencil size={15} /></button>
+                <button className="btn btn-ghost btn-danger" onClick={async () => {
+                  if (!(await askConfirm(t("Remove {name}? It can't be booked any more; events that already have it keep it.", { name: r.name }), { ok: t("Remove"), danger: true }))) return;
+                  try { await api(`admin/resources/${r.id}`, { method: "DELETE" }); load(); } catch (e) { toast({ text: errText(e), kind: "error" }); }
+                }}>{t("Remove")}</button>
+              </td>
+            </tr>
+          ))}</tbody>
+        </table>
+      )}
+      {edit && (
+        <Modal title={edit.id ? t("Edit {name}", { name: edit.name }) : t("Add room or equipment")} onClose={() => setEdit(null)}>
+          <label className="muted">{t("Name")}<input className="input" autoFocus maxLength={100} value={edit.name} onChange={(e) => setEdit({ ...edit, name: e.target.value })} placeholder={t("For example: Boardroom, Projector 2")} /></label>
+          <label className="muted">{t("Type")}
+            <select className="input" value={edit.kind} onChange={(e) => setEdit({ ...edit, kind: e.target.value as Draft["kind"] })}>
+              <option value="room">{t("Room")}</option><option value="equipment">{t("Equipment")}</option>
+            </select>
+          </label>
+          {edit.kind === "room" && <label className="muted">{t("Capacity (people)")}<input className="input" type="number" min={1} max={10000} value={edit.capacity} onChange={(e) => setEdit({ ...edit, capacity: e.target.value })} /></label>}
+          <label className="muted">{t("Location")}<input className="input" maxLength={200} value={edit.location} onChange={(e) => setEdit({ ...edit, location: e.target.value })} placeholder={t("For example: 3rd floor, east wing")} /></label>
+          <label className="muted">{t("Description")}<input className="input" maxLength={1000} value={edit.description} onChange={(e) => setEdit({ ...edit, description: e.target.value })} /></label>
+          <div className="row" style={{ justifyContent: "flex-end" }}>
+            <button className="btn" onClick={() => setEdit(null)}>{t("Cancel")}</button>
+            <button className="btn btn-primary" disabled={busy || !edit.name.trim()} onClick={() => void save()}>{t("Save")}</button>
+          </div>
+        </Modal>
+      )}
+    </div>
+  );
+}

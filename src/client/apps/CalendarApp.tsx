@@ -10,7 +10,7 @@ import { t as tr } from "../i18n";
 interface Calendar { id: string; name: string; color: string; isDefault: boolean; visible: boolean; access?: "owner" | "edit" | "view" | "free_busy"; owner?: { name: string; email: string }; group?: boolean; feed?: { detail: "full" | "busy" } | null }
 interface Occ {
   id: string; calendarId: string; title: string; description: string; location: string; startsAt: string; endsAt: string; allDay: boolean;
-  rrule: string | null; reminderMinutes: number | null; showAs?: "busy" | "free" | "out_of_office"; attendees: { email: string; name?: string; status: string }[]; organizer?: string | null; occurrence: string; color: string; seriesStartsAt?: string; seriesEndsAt?: string;
+  rrule: string | null; reminderMinutes: number | null; showAs?: "busy" | "free" | "out_of_office"; attendees: { email: string; name?: string; status: string }[]; organizer?: string | null; resourceIds?: string[]; occurrence: string; color: string; seriesStartsAt?: string; seriesEndsAt?: string;
   access?: "owner" | "edit" | "view" | "free_busy";
   proposals?: { email: string; name?: string; startsAt: string; endsAt: string; comment?: string }[];
 }
@@ -321,6 +321,7 @@ function EventEditor({ calendars, initial, onClose, onSaved }: { calendars: Cale
     reminder: initial.reminderMinutes === null || initial.reminderMinutes === undefined ? "" : String(initial.reminderMinutes),
     attendees: (initial.attendees ?? []).map((a) => a.email).join(", "),
     showAs: initial.showAs ?? "busy",
+    resourceIds: initial.resourceIds ?? [],
   });
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -338,6 +339,7 @@ function EventEditor({ calendars, initial, onClose, onSaved }: { calendars: Cale
       timezone: zone(), // repeats are expanded on this zone's clock
       rrule: f.rrule || null, reminderMinutes: f.reminder === "" ? null : Number(f.reminder), showAs: f.showAs,
       attendees: f.attendees.split(/[,;\s]+/).filter(Boolean).map((email) => ({ email, status: "needs_action" })),
+      ...(ro ? {} : { resourceIds: f.resourceIds }),
     };
     // A repeating event: change only this date, or the whole series?
     let onlyThis = false;
@@ -412,6 +414,7 @@ function EventEditor({ calendars, initial, onClose, onSaved }: { calendars: Cale
           ? <div className="muted" style={{ fontSize: 11.5 }}>{tr("Guests can only be invited by the calendar's owner.")}</div>
           : <input className="input" disabled={ro} placeholder={tr("Invite guests (email addresses) — they receive an email invitation")} value={f.attendees} onChange={(e) => setF({ ...f, attendees: e.target.value })} />}
         {!ro && f.attendees.trim() && <Availability emails={f.attendees.split(/[,;\s]+/).filter(Boolean)} start={f.start} end={f.end} />}
+        <ResourcePicker selected={f.resourceIds} start={f.start} end={f.end} eventId={initial.id} disabled={ro} onChange={(resourceIds) => setF({ ...f, resourceIds })} />
         <textarea className="input" disabled={ro} rows={4} placeholder={tr("Description")} value={f.description} onChange={(e) => setF({ ...f, description: e.target.value })} />
         {!isNew && (initial.attendees ?? []).length > 0 && (
           <div style={{ display: "grid", gap: 4 }}>
@@ -531,6 +534,37 @@ function ShareCalendar({ calendar, onClose }: { calendar: Calendar; onClose: () 
       </div>
       <p className="muted" style={{ fontSize: 11.5 }}>{tr("Only people in your organization. \"Make changes\" lets them add, edit and delete events, but only you can invite guests.")}</p>
     </Modal>
+  );
+}
+
+type BookableResource = { id: string; name: string; kind: "room" | "equipment"; capacity: number | null; location: string; busy: { startsAt: string; endsAt: string }[] };
+
+/** Rooms and equipment for the event, each marked free or taken at the chosen time (the server refuses a clash too). */
+function ResourcePicker({ selected, start, end, eventId, disabled, onChange }: { selected: string[]; start: Date; end: Date; eventId?: string; disabled: boolean; onChange: (ids: string[]) => void }) {
+  const [list, setList] = useState<BookableResource[] | null>(null);
+  const s = start.getTime(), e = end.getTime();
+  useEffect(() => {
+    let cancelled = false;
+    const q = new URLSearchParams({ from: new Date(s - 86400_000).toISOString(), to: new Date(Math.max(e, s) + 86400_000).toISOString(), ...(eventId ? { except: eventId } : {}) });
+    api<BookableResource[]>(`calendar/resources?${q}`).then((r) => { if (!cancelled) setList(r); }, () => { if (!cancelled) setList([]); });
+    return () => { cancelled = true; };
+  }, [s, e, eventId]);
+  if (!list?.length) return null;
+  const taken = (r: BookableResource) => r.busy.some((b) => Date.parse(b.startsAt) < e && Date.parse(b.endsAt) > s);
+  return (
+    <fieldset style={{ border: 0, padding: 0, margin: 0, display: "grid", gap: 4 }}>
+      <legend className="muted" style={{ fontSize: 11 }}>{tr("Rooms and equipment")}</legend>
+      {list.map((r) => {
+        const on = selected.includes(r.id), busy = taken(r);
+        return (
+          <label key={r.id} className="row" style={{ fontSize: 12.5, gap: 6 }}>
+            <input type="checkbox" disabled={disabled || (busy && !on)} checked={on} onChange={(ev) => onChange(ev.target.checked ? [...selected, r.id] : selected.filter((x) => x !== r.id))} />
+            <span>{r.name}{r.capacity ? ` · ${tr("{n} people", { n: r.capacity })}` : ""}{r.location ? ` · ${r.location}` : ""}</span>
+            <span className={busy ? "error" : "muted"} style={{ fontSize: 11 }}>{busy ? tr("Booked at this time") : tr("Free")}</span>
+          </label>
+        );
+      })}
+    </fieldset>
   );
 }
 

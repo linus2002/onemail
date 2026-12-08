@@ -90,6 +90,7 @@ const RULES: { method?: string; re: RegExp; need: Need }[] = [
   { re: /^admin\/migrations(\/|$)/, need: ["migration"] },
   { re: /^admin\/backups(\/|$)/, need: ["backups"] },
   { re: /^admin\/org(\/|$)/, need: ["org"] },
+  { re: /^admin\/resources(\/|$)/, need: ["org"] },
   { re: /^admin\/directory(\/|$)/, need: ["directory"] },
   // Whoever controls the identity provider can sign in as anyone, so only the super admin changes SSO.
   { method: "GET", re: /^admin\/sso$/, need: "full" },

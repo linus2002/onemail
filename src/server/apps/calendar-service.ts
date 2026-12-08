@@ -26,6 +26,7 @@ import { expand, parseRRule } from "./recurrence";
 import { buildItip, parseItip, type ItipEvent, type ItipMethod, type PartStat } from "./formats";
 import { formatForUser } from "../settings/preferences";
 import { writableCalendar } from "./calendar-sharing";
+import { bookResources } from "./resources";
 
 type EventRow = typeof schema.events.$inferSelect;
 export interface EventInput {
@@ -33,6 +34,8 @@ export interface EventInput {
   timezone: string; rrule: string | null; reminderMinutes: number | null; attendees: Attendee[];
   /** busy (default) | free | out_of_office */
   showAs?: "busy" | "free" | "out_of_office";
+  /** Rooms and equipment booked with it (apps/resources.ts); undefined leaves bookings as they are. */
+  resourceIds?: string[];
 }
 
 const STATUS_TO_PARTSTAT: Record<Attendee["status"], PartStat> = { needs_action: "NEEDS-ACTION", accepted: "ACCEPTED", declined: "DECLINED", tentative: "TENTATIVE" };
@@ -50,6 +53,11 @@ async function ownEvent(userId: string, id: string) {
   if (!e) throw notFound("Event");
   const { calendar, level } = await writableCalendar(userId, e.calendarId);
   return { event: e, calendar, level };
+}
+async function orgOf(userId: string): Promise<string> {
+  const m = await getDb().query.orgMembers.findFirst({ where: eq(schema.orgMembers.userId, userId), columns: { orgId: true } });
+  if (!m) throw new AppError("forbidden", "Not a member of an organization");
+  return m.orgId;
 }
 const guestsNeedOwner = () => new AppError("forbidden", "Only the calendar's owner can invite guests to its events");
 
@@ -77,7 +85,13 @@ export async function createEvent(userId: string, input: EventInput) {
   if (level !== "owner" && input.attendees.length) throw guestsNeedOwner();
   const me = await primaryMailbox(userId);
   const attendees = dedupeAttendees(input.attendees.map((a) => ({ ...a, status: "needs_action" as const })), me?.address);
-  const [row] = await getDb().insert(schema.events).values({ ...input, attendees, uid: `${crypto.randomUUID()}@relaymail` }).returning();
+  const { resourceIds, ...fields } = input;
+  // The event and its room bookings are saved together: a clash refuses both.
+  const row = await getDb().transaction(async (tx) => {
+    const [r] = await tx.insert(schema.events).values({ ...fields, attendees, uid: `${crypto.randomUUID()}@relaymail` }).returning();
+    if (resourceIds?.length) await bookResources(tx, await orgOf(userId), r!, resourceIds);
+    return r!;
+  });
   await scheduleReminder(row!);
   if (attendees.length) await enqueue("calendar.invite", { eventId: row!.id, method: "REQUEST", to: attendees.map((a) => a.email) });
   return row!;
@@ -111,7 +125,14 @@ export async function updateEvent(userId: string, id: string, input: EventInput)
   const prev = new Map(event.attendees.map((a) => [a.email.toLowerCase(), a]));
   const attendees = dedupeAttendees(input.attendees, me?.address).map((a) => ({ ...a, status: prev.get(a.email)?.status ?? "needs_action" }));
   const removed = event.attendees.filter((a) => !attendees.some((x) => x.email === a.email.toLowerCase())).map((a) => a.email);
-  const [row] = await db.update(schema.events).set({ ...input, attendees, sequence: event.sequence + 1, updatedAt: new Date() }).where(eq(schema.events.id, id)).returning();
+  const { resourceIds, ...fields } = input;
+  const row = await db.transaction(async (tx) => {
+    const [r] = await tx.update(schema.events).set({ ...fields, attendees, sequence: event.sequence + 1, updatedAt: new Date() }).where(eq(schema.events.id, id)).returning();
+    // Bookings move with the event; a new time that clashes refuses the change.
+    const keep = resourceIds ?? (await tx.select({ id: schema.resourceBookings.resourceId }).from(schema.resourceBookings).where(eq(schema.resourceBookings.eventId, id))).map((b) => b.id);
+    if (keep.length || resourceIds) await bookResources(tx, await orgOf(userId), r!, keep);
+    return r!;
+  });
   await scheduleReminder(row!);
   if (attendees.length) await enqueue("calendar.invite", { eventId: id, method: "REQUEST", to: attendees.map((a) => a.email) });
   if (removed.length) await enqueue("calendar.invite", { method: "CANCEL", to: removed, snapshot: snapshot(row!), ownerId: userId });

@@ -4,6 +4,7 @@
  * (built-in super_admin / admin, or a custom admin role);
  * every mutation is written to the audit log.
  */
+import * as resources from "../apps/resources";
 import { NextResponse } from "next/server";
 import { and, desc, eq, gt, inArray, isNull, lt, ne, sql } from "drizzle-orm";
 import { z } from "zod";
@@ -242,6 +243,12 @@ export function registerAdminRoutes(baseRoute: RouteRegistrar) {
       access: { full: ctx.full, permissions: [...ctx.permissions], roleName: ctx.full ? null : ctx.customRoleName },
     };
   });
+
+  // Rooms and equipment (apps/resources.ts).
+  route("GET", "admin/resources", async ({ user }) => resources.listResources((await adminContext(user.userId)).orgId, true));
+  route("POST", "admin/resources", async ({ user, body }) => resources.createResource(await adminContext(user.userId), body));
+  route("PATCH", "admin/resources/:id", async ({ user, params, body }) => resources.updateResource(await adminContext(user.userId), z.string().uuid().parse(params.id), body));
+  route("DELETE", "admin/resources/:id", async ({ user, params }) => { await resources.archiveResource(await adminContext(user.userId), z.string().uuid().parse(params.id)); return { ok: true }; });
 
   route("PATCH", "admin/org", async ({ user, body }) => {
     const ctx = await adminContext(user.userId);

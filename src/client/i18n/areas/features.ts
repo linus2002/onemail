@@ -34,8 +34,29 @@ const ROWS: [string, string, string, string, string, string][] = [
     "Suriin ang mga link sa natanggap na mail kapag kini-click, at magbabala tungkol sa mga spam at phishing site (safe links)"],
   ["Let people open a link anyway after the warning", "Permitir abrir el enlace de todos modos tras el aviso", "Autoriser l'ouverture du lien malgré l'avertissement", "Öffnen des Links nach der Warnung trotzdem erlauben", "Permitir abrir o link mesmo após o aviso", "Payagang buksan pa rin ang link pagkatapos ng babala"],
   ["The filter starts over","El filtro empieza de nuevo", "Le filtre recommence", "Der Filter beginnt neu", "O filtro recomeçou", "Nagsimulang muli ang filter"],
+  // Rooms and equipment
+  ["Rooms and equipment", "Salas y equipos", "Salles et équipements", "Räume und Ausstattung", "Salas e equipamentos", "Mga kuwarto at kagamitan"],
+  ["Meeting rooms and shared equipment people book with their events. A room can't be booked twice for the same time: the event editor shows when it's free.",
+    "Salas de reuniones y equipos compartidos que las personas reservan con sus eventos. Una sala no se puede reservar dos veces a la misma hora: el editor de eventos muestra cuándo está libre.",
+    "Salles de réunion et équipements partagés que chacun réserve avec ses événements. Une salle ne peut pas être réservée deux fois au même moment : l'éditeur d'événement indique quand elle est libre.",
+    "Besprechungsräume und gemeinsame Ausstattung, die mit Terminen gebucht werden. Ein Raum kann nicht zweimal zur selben Zeit gebucht werden: Der Termineditor zeigt, wann er frei ist.",
+    "Salas de reunião e equipamentos compartilhados que as pessoas reservam com seus eventos. Uma sala não pode ser reservada duas vezes no mesmo horário: o editor de eventos mostra quando está livre.",
+    "Mga meeting room at pinagsasaluhang kagamitan na bina-book kasama ng mga event. Hindi mabu-book nang dalawang beses ang isang kuwarto sa parehong oras: ipinapakita ng event editor kung kailan ito bakante."],
+  ["Add room or equipment", "Añadir sala o equipo", "Ajouter une salle ou un équipement", "Raum oder Ausstattung hinzufügen", "Adicionar sala ou equipamento", "Magdagdag ng kuwarto o kagamitan"],
+  ["Nothing yet. Add your meeting rooms, projectors, cars and other things people book.", "Aún no hay nada. Añade tus salas de reuniones, proyectores, coches y otras cosas que se reservan.", "Rien pour l'instant. Ajoutez vos salles de réunion, projecteurs, véhicules et autres ressources à réserver.", "Noch nichts. Fügen Sie Besprechungsräume, Projektoren, Fahrzeuge und andere buchbare Dinge hinzu.", "Nada ainda. Adicione suas salas de reunião, projetores, carros e outras coisas que as pessoas reservam.", "Wala pa. Idagdag ang inyong mga meeting room, projector, sasakyan at iba pang bina-book."],
+  ["Capacity", "Capacidad", "Capacité", "Kapazität", "Capacidade", "Kapasidad"],
+  ["Room", "Sala", "Salle", "Raum", "Sala", "Kuwarto"],
+  ["Equipment", "Equipo", "Équipement", "Ausstattung", "Equipamento", "Kagamitan"],
+  ["Remove {name}? It can't be booked any more; events that already have it keep it.", "¿Quitar {name}? Ya no se podrá reservar; los eventos que ya la tienen la conservan.", "Retirer {name} ? Elle ne pourra plus être réservée ; les événements qui l'ont déjà la conservent.", "{name} entfernen? Es kann nicht mehr gebucht werden; Termine, die es schon haben, behalten es.", "Remover {name}? Não poderá mais ser reservado; eventos que já o têm continuam com ele.", "Alisin ang {name}? Hindi na ito mabu-book; mananatili ito sa mga event na mayroon na nito."],
+  ["Edit {name}", "Editar {name}", "Modifier {name}", "{name} bearbeiten", "Editar {name}", "I-edit ang {name}"],
+  ["For example: Boardroom, Projector 2", "Por ejemplo: Sala de juntas, Proyector 2", "Par exemple : Salle du conseil, Projecteur 2", "Zum Beispiel: Konferenzraum, Projektor 2", "Por exemplo: Sala de diretoria, Projetor 2", "Halimbawa: Boardroom, Projector 2"],
+  ["Capacity (people)", "Capacidad (personas)", "Capacité (personnes)", "Kapazität (Personen)", "Capacidade (pessoas)", "Kapasidad (tao)"],
+  ["For example: 3rd floor, east wing", "Por ejemplo: 3.ª planta, ala este", "Par exemple : 3e étage, aile est", "Zum Beispiel: 3. Stock, Ostflügel", "Por exemplo: 3º andar, ala leste", "Halimbawa: ika-3 palapag, east wing"],
+  ["{n} people", "{n} personas", "{n} personnes", "{n} Personen", "{n} pessoas", "{n} tao"],
+  ["Booked at this time", "Reservado a esta hora", "Réservé à cette heure", "Zu dieser Zeit gebucht", "Reservado neste horário", "Naka-book sa oras na ito"],
+  ["Free", "Libre", "Libre", "Frei", "Livre", "Bakante"],
 ];
 
-const pick = (i: number) => Object.fromEntries(ROWS.map((r) => [r[0], r[i]!]));
+const pick =(i: number) => Object.fromEntries(ROWS.map((r) => [r[0], r[i]!]));
 const area: AreaCatalog = { es: pick(1), fr: pick(2), de: pick(3), pt: pick(4), fil: pick(5) };
 export default area;
