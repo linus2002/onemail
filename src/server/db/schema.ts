@@ -708,6 +708,39 @@ export const folders = pgTable("folders", {
  * of that change, so a mail app can be told which messages vanished since it last synced.
  * Filled by triggers (migration 0059); maintenance prunes entries after 90 days and raises folders.vanished_floor.
  */
+/** Exchange ActiveSync (access/eas): each phone or app that syncs, per person. */
+export const easDevices = pgTable("eas_devices", {
+  userId: uuid("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+  deviceId: text("device_id").notNull(),
+  deviceType: text("device_type").notNull().default(""),
+  userAgent: text("user_agent"),
+  /** Settings → DeviceInformation (model, OS, friendly name), as the device reported it. */
+  info: jsonb("info").$type<Record<string, string>>().notNull().default({}),
+  policyKey: text("policy_key"),
+  /** The last Ping's folders and heartbeat (a Ping without a body repeats it). */
+  lastPing: jsonb("last_ping").$type<{ heartbeat: number; folders: string[] } | null>(),
+  lastSeenAt: ts("last_seen_at").notNull().defaultNow(),
+  createdAt: createdAt(),
+}, (t) => [primaryKey({ columns: [t.userId, t.deviceId] })]);
+
+/**
+ * ActiveSync sync state: for each device and collection ("folders" for the folder list), what the device has
+ * at its current sync key, and at the one before (a device that didn't get the last answer repeats it).
+ * Snapshots map item ids to versions.
+ */
+export const easSyncStates = pgTable("eas_sync_states", {
+  userId: uuid("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+  deviceId: text("device_id").notNull(),
+  collectionId: text("collection_id").notNull(),
+  syncKey: integer("sync_key").notNull(),
+  snapshot: jsonb("snapshot").$type<Record<string, string>>().notNull().default({}),
+  prevSyncKey: integer("prev_sync_key"),
+  prevSnapshot: jsonb("prev_snapshot").$type<Record<string, string>>(),
+  /** Options the device last asked for (FilterType), so a Ping compares against the same window. */
+  filterType: integer("filter_type").notNull().default(0),
+  updatedAt: updatedAt(),
+}, (t) => [primaryKey({ columns: [t.userId, t.deviceId, t.collectionId] })]);
+
 /**
  * JMAP (access/jmap.ts): messages deleted for good, so Email/changes can report them. Filled by a trigger on
  * deleting messages (migration 0089); entries older than 30 days are pruned, and older states start over.

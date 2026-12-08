@@ -24,8 +24,8 @@ import { checkDirectoryPassword } from "../directory/sync";
 import { passwordSignInBlocked } from "../sso/saml";
 import { beginSignInAttempt, TOO_MANY_SIGNIN_ATTEMPTS } from "../auth/throttle";
 
-/** dav: CalDAV / CardDAV (src/server/dav). Not mail, so the IMAP / POP switches don't apply to it. jmap: access/jmap.ts, allowed with IMAP. */
-export type Protocol = "imap" | "pop" | "smtp" | "dav" | "jmap";
+/** dav: CalDAV / CardDAV (src/server/dav). Not mail, so the IMAP / POP switches don't apply to it. jmap: access/jmap.ts and eas: Exchange ActiveSync (access/eas), both allowed with IMAP. */
+export type Protocol = "imap" | "pop" | "smtp" | "dav" | "jmap" | "eas";
 export type ClientUser = { userId: string; email: string; displayName: string; mailboxId: string; orgId: string };
 
 const MAX_APP_PASSWORDS = 20;
@@ -70,12 +70,12 @@ export async function authenticateClient(login: string, password: string, protoc
   if (!mb) { await record(user.id, false, "no_mailbox"); throw new ClientAuthError("This account has no mailbox"); }
   const { rules } = await policyForMailbox(mb.id);
   const allowed = protocol === "dav" ? true
-    : protocol === "imap" || protocol === "jmap" ? user.imapEnabled && rules.imapAccess
+    : protocol === "imap" || protocol === "jmap" || protocol === "eas" ? user.imapEnabled && rules.imapAccess
       : protocol === "pop" ? user.popEnabled && rules.popAccess
         : (user.imapEnabled && rules.imapAccess) || (user.popEnabled && rules.popAccess);
   if (!allowed) {
     await record(user.id, false, "disabled");
-    const orgOff = protocol === "imap" || protocol === "jmap" ? !rules.imapAccess : protocol === "pop" ? !rules.popAccess : !rules.imapAccess && !rules.popAccess;
+    const orgOff = protocol === "imap" || protocol === "jmap" || protocol === "eas" ? !rules.imapAccess : protocol === "pop" ? !rules.popAccess : !rules.imapAccess && !rules.popAccess;
     throw new ClientAuthError(orgOff ? `Your organization doesn't allow ${protocol.toUpperCase()} access.` : `${protocol === "smtp" ? "Mail app" : protocol.toUpperCase()} access is turned off. Turn it on in Settings → Mail apps.`);
   }
 
@@ -110,6 +110,8 @@ export async function clientSettings(userId: string) {
       dav: { url: davUrl(), allowed: (await securityForOrg((await membershipOf(userId))?.orgId)).integrations.dav },
       /** JMAP (access/jmap.ts): the session address; allowed with IMAP. */
       jmap: { url: `${(process.env.APP_ORIGIN ?? "http://localhost:3000").replace(/\/+$/, "")}/.well-known/jmap` },
+      /** Exchange ActiveSync (access/eas): the "Exchange" account type of phones; allowed with IMAP. */
+      eas: { url: cs.eas },
     },
     appPasswords: passwords,
   };

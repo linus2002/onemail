@@ -25,6 +25,8 @@ export function clientServers() {
     pop: { host, port: port(process.env.POP3S_PORT, 995), security: "SSL/TLS" } as Server,
     smtp: { host, port: port(process.env.SUBMISSION_PORT, 587), security: "STARTTLS" } as Server,
     sieve: { host, port: port(process.env.MANAGESIEVE_PORT, 4190), security: "STARTTLS" } as Server,
+    /** Exchange ActiveSync (access/eas); EAS_PUBLIC_URL when it's served somewhere else. */
+    eas: process.env.EAS_PUBLIC_URL || `${(process.env.APP_ORIGIN ?? "http://localhost:3000").replace(/\/+$/, "")}/Microsoft-Server-ActiveSync`,
   };
 }
 
@@ -82,8 +84,7 @@ export function autodiscoverSchema(body: string): "outlook" | "mobilesync" {
 export function autodiscoverResponse(email: string, kind: "outlook" | "mobilesync"): string | null {
   const s = clientServers();
   if (kind === "mobilesync") {
-    const eas = process.env.EAS_PUBLIC_URL;
-    if (!eas) return null;
+    const eas = s.eas;
     return `<?xml version="1.0" encoding="utf-8"?>
 <Autodiscover xmlns="http://schemas.microsoft.com/exchange/autodiscover/responseschema/2006">
   <Response xmlns="http://schemas.microsoft.com/exchange/autodiscover/mobilesync/responseschema/2006">

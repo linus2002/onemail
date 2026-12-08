@@ -12,7 +12,7 @@ const errText = (e: unknown) => (e instanceof ApiError ? e.message : String(e));
 type Server = { host: string; port: number; security: string };
 interface Data {
   imapEnabled: boolean; popEnabled: boolean; popDeleteAction: "keep" | "read" | "trash"; orgAllows: { imap: boolean; pop: boolean }; twoFactor: boolean; username: string;
-  servers: { imap: Server; pop: Server; smtp: Server; sieve: Server; dav: { url: string; allowed: boolean }; jmap: { url: string } };
+  servers: { imap: Server; pop: Server; smtp: Server; sieve: Server; dav: { url: string; allowed: boolean }; jmap: { url: string }; eas: { url: string } };
   appPasswords: { id: string; name: string; createdAt: string; lastUsedAt: string | null; lastUsedIp: string | null }[];
 }
 
@@ -73,6 +73,10 @@ export function MailApps() {
       <h3>JMAP</h3>
       <div className="muted" style={{ fontSize: 12.5 }}>Apps that use JMAP, the newer mail protocol, need only this address and the same user name and password as above:</div>
       <div className="row" style={{ maxWidth: 620 }}><code style={{ fontSize: 12.5, wordBreak: "break-all" }}>{d.servers.jmap.url}</code><CopyText value={d.servers.jmap.url} /></div>
+
+      <h3>Exchange ActiveSync</h3>
+      <div className="muted" style={{ fontSize: 12.5 }}>On a phone you can also add an Exchange account: it syncs mail, contacts and your calendar, and new mail arrives at once. Most phones need only your email address and password; if yours asks for a server, use {(() => { try { return new URL(d.servers.eas.url).host; } catch { return d.servers.eas.url; } })()}. The full address:</div>
+      <div className="row" style={{ maxWidth: 620 }}><code style={{ fontSize: 12.5, wordBreak: "break-all" }}>{d.servers.eas.url}</code><CopyText value={d.servers.eas.url} /></div>
       </>}
 
       {d.servers.dav.allowed && <>

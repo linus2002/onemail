@@ -37,7 +37,7 @@ describe("automatic setup for mail apps", () => {
     const phone = req.replace("outlook/responseschema/2006a", "mobilesync/responseschema/2006");
     expect(autodiscoverSchema(phone)).toBe("mobilesync");
     delete process.env.EAS_PUBLIC_URL;
-    expect(autodiscoverResponse("ann@auto.test", "mobilesync")).toBeNull();
+    expect(autodiscoverResponse("ann@auto.test", "mobilesync")).toMatch(/<Url>http[^<]+\/Microsoft-Server-ActiveSync<\/Url>/);
     process.env.EAS_PUBLIC_URL = "https://mail.auto.test/Microsoft-Server-ActiveSync";
     expect(autodiscoverResponse("ann@auto.test", "mobilesync")).toContain("<Type>MobileSync</Type><Url>https://mail.auto.test/Microsoft-Server-ActiveSync</Url>");
     delete process.env.EAS_PUBLIC_URL;
