@@ -4,6 +4,7 @@
  * (built-in super_admin / admin, or a custom admin role);
  * every mutation is written to the audit log.
  */
+import { journalSettings, setJournalSettings } from "../mail/journal";
 import * as resources from "../apps/resources";
 import { NextResponse } from "next/server";
 import { and, desc, eq, gt, inArray, isNull, lt, ne, sql } from "drizzle-orm";
@@ -244,6 +245,14 @@ export function registerAdminRoutes(baseRoute: RouteRegistrar) {
     };
   });
 
+  // Compliance journaling (mail/journal.ts).
+  route("GET", "admin/retention/journal", async ({ user }) => journalSettings((await adminContext(user.userId)).orgId));
+  route("PUT", "admin/retention/journal", async ({ user, body }) => {
+    const ctx = await adminContext(user.userId);
+    const v = await setJournalSettings(ctx, body);
+    await audit({ orgId: ctx.orgId, actorUserId: ctx.userId, action: "admin.journal.update", targetType: "org", targetId: ctx.orgId, meta: v });
+    return v;
+  });
   // Rooms and equipment (apps/resources.ts).
   route("GET", "admin/resources", async ({ user }) => resources.listResources((await adminContext(user.userId)).orgId, true));
   route("POST", "admin/resources", async ({ user, body }) => resources.createResource(await adminContext(user.userId), body));

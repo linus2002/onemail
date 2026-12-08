@@ -458,7 +458,12 @@ export async function deliverRedirect(payload: { mailboxId: string; messageId: s
 
 /** `orgId`: the organization the email is about (null or missing in older jobs: delivered locally only to verified domains). */
 export async function deliverAccountEmail(payload: { from: string; to: string; orgId?: string | null; rawEnc: string }, attempt: number): Promise<void> {
-  const raw = Buffer.from(decryptSecret(payload.rawEnc), "base64");
+  await deliverSystemRaw({ ...payload, raw: Buffer.from(decryptSecret(payload.rawEnc), "base64") }, attempt);
+}
+
+/** Delivers a ready message from the system to one address: a mailbox here, or out through the transport. */
+export async function deliverSystemRaw(payload: { from: string; to: string; orgId?: string | null; raw: Buffer }, attempt: number): Promise<void> {
+  const raw = payload.raw;
   if (await resolveRecipient(payload.to, { senderOrgId: payload.orgId ?? null })) {
     await ingestRaw(raw, { mailFrom: payload.from, rcptTo: [payload.to] }, { trustedLocal: true });
     return;

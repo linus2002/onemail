@@ -2,6 +2,7 @@
  * Job handlers executed by services/worker. Each handler is idempotent where
  * possible because the job engine guarantees at-least-once execution.
  */
+import { journal, journalJob, JOURNAL_QUEUE } from "../mail/journal";
 import { sendNotices } from "../mail/confidential";
 import { TRAIN_QUEUE, trainJob } from "../mail/spam-learning";
 import { pruneVanished } from "../access/imap-store";
@@ -147,6 +148,8 @@ async function sendFromOutbox(p: Record<string, unknown>, mailboxId: string, mes
   });
   // From here on the message is sent: nothing below may fail the job (a retry would find it out of the Outbox anyway).
   await recordStat(sender?.orgId, mailboxId, "sent").catch(() => undefined);
+  if (sender?.orgId) await journal(sender.orgId, { blobKey: key }, { sender: envelope.from, recipients: envelope.to, subject: msg.subject, messageId: messageIdHeader, direction: "sent" })
+    .catch((e: unknown) => console.error("[journal] couldn't queue a report", e));
   await recordStat(sender?.orgId, mailboxId, "external_recipients", remote.length).catch(() => undefined);
   await messageSummary(messageId).then((m) => m && queueWebhooks("message.sent", mailboxId, { ...m, bcc: msg.bccList }))
     .catch((e: unknown) => console.error("[mail.send] queueing webhooks failed", e));
@@ -424,6 +427,7 @@ export const handlers: Record<string, JobHandler> = {
   "reputation.check": async () => { await runReputationChecks(); return { requeueAt: new Date(Date.now() + 24 * 3600_000) }; },
   [RESTORE_QUEUE]: restoreJob,
   [TRAIN_QUEUE]: trainJob,
+  [JOURNAL_QUEUE]: journalJob,
   [WEBHOOK_QUEUE]: webhookJob,
   [ACCOUNT_EMAIL_QUEUE]: (p, ctx) => deliverAccountEmail({ from: str(p.from), to: str(p.to), orgId: str(p.orgId) || null, rawEnc: str(p.rawEnc) }, ctx.attempt),
 };

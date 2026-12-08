@@ -6,6 +6,7 @@
  *   → per recipient mailbox: sender lists + spam verdict → quota → dedupe
  *   → thread → rules engine → persist message/attachments/tags → follow-up jobs → realtime event
  */
+import { journalReceived } from "./journal";
 import { scoreFor, spamProbability, tokenize } from "./spam-learning";
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { groupSpamThreshold } from "./group-policy";
@@ -435,6 +436,12 @@ export async function ingestRaw(raw: Buffer, envelope: Envelope, opts: IngestOpt
       const r = await deliverToMailbox(archiveId, rcpt).catch((e: unknown) => { console.error("[group archive] copy failed", e); return null; });
       if (r?.messageId) await getDb().update(schema.messages).set({ isRead: true }).where(eq(schema.messages.id, r.messageId));
     }
+  }
+  // Journaling (mail/journal.ts): mail from outside, once per organization. Local delivery of mail sent here
+  // (trustedLocal) was journaled when it was sent; imports aren't new mail.
+  if (!opts.trustedLocal && !opts.importToFolderId) {
+    await journalReceived(raw, results, { sender: envelope.mailFrom || (parsed.from?.value[0]?.address ?? ""), subject: parsed.subject ?? "", messageId: parsed.messageId ?? null })
+      .catch((e: unknown) => console.error("[journal] couldn't queue a report", e));
   }
   return results;
 

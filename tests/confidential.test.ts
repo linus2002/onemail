@@ -67,7 +67,8 @@ describe("confidential mail", () => {
     await expect(viewSecure("not-a-real-token-at-all-xxxx", null)).rejects.toThrow(/not found/i);
   });
 
-  it("can't be combined with S/MIME", async () => {
-    await expect(sendMessage(ctx, compose({ confidential: { expiresDays: 7, passcode: false }, smime: { sign: true, encrypt: false } }), { undoSeconds: 0 })).rejects.toThrow(/S\/MIME/);
+  it("can't be combined with S/MIME or OpenPGP", async () => {
+    await expect(sendMessage(ctx, compose({ confidential: { expiresDays: 7, passcode: false }, smime: { sign: true, encrypt: false } }), { undoSeconds: 0 })).rejects.toThrow(/can't also be signed or encrypted/);
+    await expect(sendMessage(ctx, compose({ confidential: { expiresDays: 7, passcode: false }, pgp: { sign: true, encrypt: false } }), { undoSeconds: 0 })).rejects.toThrow(/can't also be signed or encrypted/);
   });
 });

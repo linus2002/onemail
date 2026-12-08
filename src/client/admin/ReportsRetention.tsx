@@ -302,6 +302,33 @@ interface Rule { id: string; name: string; enabled: boolean; folderKinds: string
 interface Hold { mailboxId: string; address: string; displayName: string; legalHoldAt: string; note: string | null }
 const daysText = (d: number) => (d % 365 === 0 ? tr(d === 365 ? "{n} year" : "{n} years", { n: d / 365 }) : tr(d === 1 ? "{n} day" : "{n} days", { n: d }));
 
+/** Compliance journaling (mail/journal.ts): an archive address that gets a copy of the organization's mail. */
+function JournalCard() {
+  const toast = useToast();
+  const [s, setS] = useState<{ address: string | null; scope: "all" | "external" } | null>(null);
+  const [draft, setDraft] = useState("");
+  useEffect(() => { void api<NonNullable<typeof s>>("admin/retention/journal").then((r) => { setS(r); setDraft(r.address ?? ""); }, () => undefined); }, []);
+  if (!s) return null;
+  const save = async (next: { address: string | null; scope: "all" | "external" }) => {
+    try { setS(await api<NonNullable<typeof s>>("admin/retention/journal", { method: "PUT", body: next })); toast({ text: next.address ? tr("Journaling is on") : tr("Journaling is off") }); }
+    catch (e) { toast({ text: e instanceof ApiError ? e.message : String(e), kind: "error" }); }
+  };
+  return (
+    <div className="admin-card">
+      <h3 style={{ margin: 0 }}>{tr("Journaling")}</h3>
+      <div className="muted" style={{ fontSize: 11.5 }}>{tr("Send a copy of every message people send and receive to an archive address (an archiving service, or a mailbox here), with the real sender and all recipients, Bcc included. Some regulations require this.")}</div>
+      <div className="row" style={{ flexWrap: "wrap" }}>
+        <input className="input" style={{ maxWidth: 300 }} type="email" placeholder="archive@vault.example" value={draft} onChange={(e) => setDraft(e.target.value)} aria-label={tr("Archive address")} />
+        <select className="input" style={{ maxWidth: 260 }} value={s.scope} onChange={(e) => setS({ ...s, scope: e.target.value as "all" | "external" })} aria-label={tr("Which mail")}>
+          <option value="all">{tr("All mail")}</option><option value="external">{tr("Only mail to or from outside")}</option>
+        </select>
+        <button className="btn btn-primary" disabled={!draft.trim()} onClick={() => void save({ address: draft.trim(), scope: s.scope })}>{tr("Save")}</button>
+        {s.address && <button className="btn" onClick={() => { setDraft(""); void save({ address: null, scope: s.scope }); }}>{tr("Turn off")}</button>}
+      </div>
+    </div>
+  );
+}
+
 export function RetentionSection() {
   const toast = useToast();
   const menu = useMenu();
@@ -335,6 +362,7 @@ export function RetentionSection() {
           <button className="btn btn-primary" disabled={minDays === data.settings.minimumDays} onClick={() => void run(() => api("admin/retention/settings", { method: "PUT", body: { minimumDays: minDays } }), tr("Minimum retention saved"))}>{tr("Save")}</button>
         </div>
       </div>
+      <JournalCard />
       <div className="admin-card">
         <h3 style={{ margin: 0 }}>{tr("Keep copies of deleted mail")}</h3>
         <div className="muted" style={{ fontSize: 11.5 }}>{tr("When mail is permanently deleted (Trash emptied, deleted for good, retention rules, recalls), a hidden copy is kept for this long. Super admins find it in eDiscovery → Preserved mail. People don't see these copies, and they don't count toward anyone's storage.")}</div>
