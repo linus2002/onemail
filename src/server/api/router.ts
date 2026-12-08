@@ -26,6 +26,7 @@ import { getPreferences, regionFor, updatePreferences } from "../settings/prefer
 import * as autoconfig from "../access/autoconfig";
 import * as safeLinks from "../mail/safe-links";
 import * as confidential from "../mail/confidential";
+import * as pgp from "../mail/pgp";
 import * as bookingPagesApi from "../apps/booking-pages";
 import { membershipOf, securityForOrg } from "../auth/security-policy";
 import { assertSameOrigin, clearSessionCookie, clientInfo, readBodyLimited, readFormLimited, sessionUser, setSessionCookie, SESSION_COOKIE } from "./http";
@@ -263,6 +264,40 @@ route("POST", "mailboxes/:mb/smime/readiness", async (c) => {
   const owners = await getDb().select({ userId: schema.mailboxAccess.userId }).from(schema.mailboxAccess).where(and(eq(schema.mailboxAccess.mailboxId, x.mailboxId), eq(schema.mailboxAccess.permission, "owner")));
   return smime.sendReadiness([c.user.userId, ...owners.map((o) => o.userId)], x.orgId, v.from, v.recipients.filter((r) => r.includes("@")));
 });
+// ---------------------------------------------------------------- OpenPGP (mail/pgp.ts)
+route("GET", "me/pgp", async ({ user }) => ({ keys: await pgp.listKeys(user.userId), people: user.orgId ? await pgp.listPublicKeys(user.orgId) : [] }));
+route("POST", "me/pgp/generate", async ({ user, body }) => {
+  const v = z.object({ emails: z.array(z.string().email()).min(1).max(20) }).parse(body);
+  const u = (await getDb().query.users.findFirst({ where: eq(schema.users.id, user.userId), columns: { displayName: true } }))!;
+  return pgp.generateKeyFor(user.userId, u.displayName, v.emails);
+});
+route("POST", "me/pgp/import", async ({ user, body }) => {
+  const v = z.object({ armored: z.string().min(1).max(200_000), passphrase: z.string().max(1000).default("") }).parse(body);
+  return pgp.importKey(user.userId, v.armored, v.passphrase);
+});
+route("GET", "me/pgp/:id/public", async ({ user, params }) => new NextResponse(await pgp.publicKeyArmored(user.userId, uuid.parse(params.id)),
+  { headers: { "Content-Type": "application/pgp-keys", "Content-Disposition": `attachment; filename="public-key.asc"` } }), { raw: true });
+route("DELETE", "me/pgp/:id", async ({ user, params }) => { await pgp.deleteKey(user.userId, uuid.parse(params.id)); return { ok: true }; });
+route("POST", "me/pgp/people", async ({ user, body }) => {
+  if (!user.orgId) throw new AppError("forbidden", "Not a member of an organization");
+  return pgp.importPublicKey(user.orgId, z.object({ armored: z.string().min(1).max(200_000) }).parse(body).armored);
+});
+route("POST", "mailboxes/:mb/pgp/readiness", async (c) => {
+  const x = await mb(c, "send");
+  const v = z.object({ from: z.string().email(), recipients: z.array(z.string().max(320)).max(500) }).parse(c.body);
+  const owners = await getDb().select({ userId: schema.mailboxAccess.userId }).from(schema.mailboxAccess).where(and(eq(schema.mailboxAccess.mailboxId, x.mailboxId), eq(schema.mailboxAccess.permission, "owner")));
+  return pgp.pgpReadiness([c.user.userId, ...owners.map((o) => o.userId)], x.orgId, v.from, v.recipients.filter((r) => r.includes("@")));
+});
+/** Web Key Directory: our users' public keys, at /.well-known/openpgpkey/hu/<hash> (next.config.ts rewrites it here). */
+route("GET", "wkd/:hash", async ({ req, params }) => {
+  const host = (trustProxyHops() > 0 ? req.headers.get("x-forwarded-host")?.split(",")[0]?.trim() : null) || req.headers.get("host") || "";
+  const domain = req.nextUrl.searchParams.get("d") || host.split(":")[0]!;
+  const key = await pgp.wkdServe(domain, params.hash!);
+  if (!key) return new NextResponse("", { status: 404 });
+  return new NextResponse(new Uint8Array(key), { headers: { "Content-Type": "application/octet-stream", "Access-Control-Allow-Origin": "*", "Cache-Control": "public, max-age=3600" } });
+}, { public: true, raw: true });
+route("GET", "wkd-policy", async () => new NextResponse("", { headers: { "Content-Type": "text/plain", "Access-Control-Allow-Origin": "*" } }), { public: true, raw: true });
+
 // ---------------------------------------------------------------- API tokens and webhooks (api/tokens.ts, platform/webhooks.ts)
 route("GET", "me/api-tokens", async ({ user }) => listApiTokens(user.userId));
 route("POST", "me/api-tokens", async ({ user, body }) => createApiToken(user.userId, z.object({

@@ -369,7 +369,7 @@ export function Reader(p: Props) {
                 {m.folderId === p.folders.find((f) => f.kind === "spam")?.id && m.spamScore !== null && <div className="banner"><AlertTriangle {...I} />This message was classified as spam (score {m.spamScore.toFixed(1)}). Links and images may be unsafe.</div>}
                 {m.authResults?.dmarc === "fail" && m.authResults.dmarcOverride?.startsWith("arc:") && <div className="banner"><ShieldCheck {...I} />Changed in transit by {m.authResults.dmarcOverride.slice(4)}, a forwarder your organization trusts. It confirmed the original sender was authentic.</div>}
                 {m.authResults?.dmarc === "fail" && !m.authResults.dmarcOverride && <div className="banner error"><AlertTriangle {...I} />This sender failed DMARC authentication — it may be impersonating the domain shown.</div>}
-                <SmimeBanner m={m} />{m.confidential && m.direction !== "inbound" && <ConfidentialBanner m={m} mailboxId={p.mailboxId} />}
+                <SmimeBanner m={m} /><PgpBanner m={m} />{m.confidential && m.direction !== "inbound" && <ConfidentialBanner m={m} mailboxId={p.mailboxId} />}
                 {m.deliveries.some((d) => d.state === "bounced" || d.state === "failed") && <div className="banner error">Delivery failed for: {m.deliveries.filter((d) => d.state === "bounced" || d.state === "failed").map((d) => `${d.recipient} (${d.lastError ?? d.state})`).join("; ")}</div>}
                 {m.deliveries.some((d) => d.state === "deferred") && (
                   <div className="banner" style={{ display: "block" }} role="status">
@@ -415,6 +415,24 @@ async function printPage(url: string) {
   frame.srcdoc = await res.text();
   frame.onload = () => { frame.contentWindow?.print(); setTimeout(() => frame.remove(), 60_000); };
   document.body.appendChild(frame);
+}
+
+/** OpenPGP: whether it was decrypted and whose signature it carries (or why not). */
+function PgpBanner({ m }: { m: MessageDetail }) {
+  const s = m.pgp?.status;
+  const req = m.direction !== "inbound" ? m.pgp?.request : undefined;
+  if (!s && !req?.sign && !req?.encrypt) return null;
+  if (req && !s) return <div className="banner"><ShieldCheck {...I} />{tr(req.encrypt ? "Sent encrypted with OpenPGP." : "Sent signed with OpenPGP.")}</div>;
+  const enc = s!.encrypted, sig = s!.signed;
+  const good = sig?.valid && sig.fromMatches;
+  return (
+    <div className={`banner${(enc && !enc.decrypted) || (sig && !sig.valid && sig.known) ? " error" : ""}`}><ShieldCheck {...I} />
+      <span>
+        {enc && (enc.decrypted ? tr("Encrypted with OpenPGP: only you and the other recipients could read it.") : `${tr("Encrypted with OpenPGP, and couldn't be opened:")} ${enc.reason ?? ""}`)}
+        {sig && ` ${good ? tr("Signed by the sender (OpenPGP), and unchanged since.") : sig.valid ? tr("Signed (OpenPGP), but the key isn't for the sender's address.") : `${tr("OpenPGP signature not confirmed:")} ${sig.reason ?? ""}`}`}
+      </span>
+    </div>
+  );
 }
 
 /** The sender's view of a confidential message: until when, who opened it, and taking access back. */

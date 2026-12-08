@@ -36,6 +36,7 @@ import { activeArchiveOf } from "./group-archive";
 import { ingestReportMail, reportKindOf, type ReportKind } from "../admin/mail-reports";
 import { queueWebhooks } from "../platform/webhooks";
 import { looksLikeSmime, unwrapIncoming, type SmimeStatus } from "./smime";
+import { collectAutocrypt, looksLikePgp, unwrapIncomingPgp, type PgpStatus } from "./pgp";
 
 export interface Envelope {
   mailFrom: string;
@@ -308,7 +309,7 @@ export async function ingestRaw(raw: Buffer, envelope: Envelope, opts: IngestOpt
   let parseRaw = raw;
   // Each recipient's copy is decrypted with that recipient's keys alone: adding yourself to the envelope of
   // mail encrypted for someone else must not hand you the plaintext.
-  if (looksLikeSmime(raw) && !opts.importMailboxId && envelope.rcptTo.length > 1) {
+  if ((looksLikeSmime(raw) || looksLikePgp(raw)) && !opts.importMailboxId && envelope.rcptTo.length > 1) {
     const out: RecipientResult[] = [];
     for (const rcpt of envelope.rcptTo) out.push(...await ingestRaw(raw, { ...envelope, rcptTo: [rcpt] }, opts));
     return out;
@@ -317,12 +318,23 @@ export async function ingestRaw(raw: Buffer, envelope: Envelope, opts: IngestOpt
     const r = await unwrapIncoming(raw, await smimeRecipients(envelope, opts)).catch((e: unknown) => { console.error("[smime] unwrapping failed", e); return null; });
     if (r) { parseRaw = r.parseRaw; smimeStatus = r.status; }
   }
-  const parsed = await simpleParser(parseRaw, { skipImageLinks: true, skipTextToHtml: true });
-  // The signature / encrypted-message parts aren't attachments for the reader.
-  if (smimeStatus) parsed.attachments = parsed.attachments.filter((a) => !/^application\/(x-)?pkcs7-(signature|mime)$/i.test(a.contentType ?? ""));
+  // Sender authentication first: an Autocrypt key is collected (and so known to check this message's signature)
+  // only when the From passed DMARC.
   const auth: AuthResults = opts.trustedLocal || opts.importToFolderId
     ? {}
     : await (opts.authenticator ?? mailauthAuthenticator)(raw, envelope).catch(() => ({}));
+  // Autocrypt (mail/pgp.ts): the sender's OpenPGP key, kept when the From passed DMARC.
+  if (!opts.importToFolderId) await collectAutocrypt(raw, (await smimeRecipients(envelope, opts)).orgIds, auth.dmarc === "pass").catch(() => undefined);
+  // OpenPGP (mail/pgp.ts): the same, for PGP/MIME and inline PGP.
+  let pgpStatus: PgpStatus | null = null;
+  if (!smimeStatus && looksLikePgp(raw)) {
+    const r = await unwrapIncomingPgp(raw, await smimeRecipients(envelope, opts)).catch((e: unknown) => { console.error("[pgp] unwrapping failed", e); return null; });
+    if (r) { parseRaw = r.parseRaw; pgpStatus = r.status; }
+  }
+  const parsed = await simpleParser(parseRaw, { skipImageLinks: true, skipTextToHtml: true });
+  // The signature / encrypted-message parts aren't attachments for the reader.
+  if (smimeStatus) parsed.attachments = parsed.attachments.filter((a) => !/^application\/(x-)?pkcs7-(signature|mime)$/i.test(a.contentType ?? ""));
+  if (pgpStatus) parsed.attachments = parsed.attachments.filter((a) => !/^application\/(pgp-(signature|encrypted|keys)|octet-stream)$/i.test(a.contentType ?? "") || !/\.(asc|sig|gpg)$|^(signature|encrypted)\.asc$/i.test(a.filename ?? ""));
   const rawBlob = await blobStore().put(raw);
 
   // Malware scan, once per message. Throws ScannerUnavailableError when the scanner is configured but down:
@@ -587,6 +599,7 @@ export async function ingestRaw(raw: Buffer, envelope: Envelope, opts: IngestOpt
         isArchived: muted || (plan.archive ?? false), spamScore, authResults, headers: headerPairs,
         readReceiptRequested: headerMap.has("disposition-notification-to"),
         smime: smimeStatus ? { status: smimeStatus } : null,
+        pgp: pgpStatus ? { status: pgpStatus } : null,
         snoozedUntil: isSnoozed ? new Date(Date.now() + plan.snoozeMinutes! * 60_000) : null,
         snoozeReturnFolderId: isSnoozed ? folderId : null,
         trashedAt: plan.delete || forwardTrashedFrom ? receivedAt : null, trashedFromFolderId: forwardTrashedFrom,

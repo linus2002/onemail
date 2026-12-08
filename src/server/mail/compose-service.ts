@@ -47,6 +47,8 @@ export const composeSchema = z.object({
   saveAsTemplate: z.boolean().default(false),
   /** S/MIME signing / encryption (mail/smime.ts). */
   smime: z.object({ sign: z.boolean(), encrypt: z.boolean() }).optional(),
+  /** OpenPGP signing / encryption (mail/pgp.ts). */
+  pgp: z.object({ sign: z.boolean(), encrypt: z.boolean() }).optional(),
   /** Confidential mail: recipients get a link instead of the message (mail/confidential.ts). */
   confidential: confidentialInput.nullable().optional(),
 });
@@ -88,6 +90,7 @@ export async function saveDraft(ctx: MailboxContext, raw: ComposeInput): Promise
       replyTo: sendAs?.replyTo ? [{ address: sendAs.replyTo }] : [],
       htmlBody: html, textBody: text, snippet: makeSnippet(text), priority: input.priority, readReceiptRequested: input.requestReadReceipt,
       smime: input.smime && (input.smime.sign || input.smime.encrypt) ? { request: input.smime } : null,
+      pgp: input.pgp && (input.pgp.sign || input.pgp.encrypt) ? { request: input.pgp } : null,
       confidential: input.confidential ? { expiresDays: input.confidential.expiresDays, passcode: input.confidential.passcode } : null,
       isRead: true, receivedAt: new Date(), sizeBytes: Buffer.byteLength(input.html),
       references: [] as string[],
@@ -161,7 +164,15 @@ export async function sendMessage(ctx: MailboxContext, raw: ComposeInput, opts: 
   if (bad.length) throw new AppError("invalid_input", `Invalid address: ${bad.map((b) => b.address).join(", ")}`);
   if (opts.scheduledAt && opts.scheduledAt.getTime() < Date.now() - 60_000) throw new AppError("invalid_input", "Scheduled time is in the past");
   if (opts.repeat && !opts.scheduledAt) throw new AppError("invalid_input", "Pick a date and time for a repeating message");
-  if (input.confidential && input.smime && (input.smime.sign || input.smime.encrypt)) throw new AppError("invalid_input", "A confidential message can't also be signed or encrypted with S/MIME");
+  const wantsPgp = Boolean(input.pgp && (input.pgp.sign || input.pgp.encrypt)), wantsSmime = Boolean(input.smime && (input.smime.sign || input.smime.encrypt));
+  if (input.confidential && (wantsSmime || wantsPgp)) throw new AppError("invalid_input", "A confidential message can't also be signed or encrypted");
+  if (wantsPgp && wantsSmime) throw new AppError("invalid_input", "Choose S/MIME or OpenPGP, not both");
+  if (wantsPgp) {
+    const { pgpReadiness } = await import("./pgp");
+    const ready = await pgpReadiness(await smimeUserIds(ctx.mailboxId, opts.actorUserId), ctx.orgId, input.from, all.map((a) => a.address));
+    if (!ready.canSign) throw new AppError("invalid_input", `You have no OpenPGP key for ${input.from}. Create or import one in Settings → Encryption.`);
+    if (input.pgp!.encrypt && ready.missing.length) throw new AppError("invalid_input", `Can't encrypt: no OpenPGP key for ${ready.missing.join(", ")}.`);
+  }
 
   const db = getDb();
   const allowed = await allowedFromAddresses(db, ctx.mailboxId, ctx.address);
@@ -369,8 +380,23 @@ export async function buildMime(messageId: string): Promise<{ raw: Buffer; messa
       ...(a.contentType.toLowerCase() === "message/rfc822" ? { contentDisposition: "attachment" as const } : {}),
     }))),
   });
-  const raw = await new Promise<Buffer>((resolve, reject) => composer.compile().build((err, buf) => (err ? reject(err) : resolve(buf))));
+  let raw = await new Promise<Buffer>((resolve, reject) => composer.compile().build((err, buf) => (err ? reject(err) : resolve(buf))));
   const envelopeTo = [...msg.toList, ...msg.ccList, ...msg.bccList].map((a) => a.address);
+  // OpenPGP: an Autocrypt header whenever the sender has a key, then PGP/MIME when asked for.
+  const pgpMod = await import("./pgp");
+  const signers = await smimeUserIds(msg.mailboxId, msg.sentByUserId);
+  const autocrypt = await pgpMod.autocryptHeader(signers, from).catch(() => null);
+  if (autocrypt) raw = Buffer.concat([Buffer.from(`${autocrypt}\r\n`, "latin1"), raw]);
+  const pgpReq = msg.pgp?.request;
+  if (pgpReq && (pgpReq.sign || pgpReq.encrypt)) {
+    const mb = await db.query.mailboxes.findFirst({ where: eq(schema.mailboxes.id, msg.mailboxId), columns: { orgId: true } });
+    try {
+      const protectedRaw = await pgpMod.protectOutgoingPgp(raw, pgpReq, { userIds: signers, orgId: mb!.orgId, from, recipients: envelopeTo });
+      return { raw: protectedRaw, messageIdHeader, envelope: { from: viaUs ?? from, to: [...new Set(envelopeTo)] } };
+    } catch (e) {
+      throw new PermanentJobError(e instanceof Error ? e.message : String(e));
+    }
+  }
   const req = msg.smime?.request;
   if (req && (req.sign || req.encrypt)) {
     const { protectOutgoing } = await import("./smime");

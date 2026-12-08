@@ -162,7 +162,7 @@ export async function revocationStatus(cert: X509Certificate, issuer: X509Certif
 
 // ---------------------------------------------------------------- the person's own certificates
 
-async function ownAddresses(userId: string): Promise<Set<string>> {
+export async function ownAddresses(userId: string): Promise<Set<string>> {
   const db = getDb();
   const own = await db.select({ mb: schema.mailboxes }).from(schema.mailboxAccess).innerJoin(schema.mailboxes, eq(schema.mailboxes.id, schema.mailboxAccess.mailboxId))
     .where(and(eq(schema.mailboxAccess.userId, userId), eq(schema.mailboxAccess.permission, "owner")));
@@ -267,14 +267,14 @@ export async function listPublicCertificates(orgId: string) {
 // ---------------------------------------------------------------- MIME helpers
 
 /** Splits RFC 5322 bytes into the header block and the body (latin1, so bytes survive). */
-function splitMessage(raw: Buffer): { head: string; body: string } {
+export function splitMessage(raw: Buffer): { head: string; body: string } {
   const s = raw.toString("latin1");
   const m = /\r?\n\r?\n/.exec(s);
   if (!m) return { head: s, body: "" };
   return { head: s.slice(0, m.index), body: s.slice(m.index + m[0].length) };
 }
-type Header = { name: string; text: string };
-function headers(head: string): Header[] {
+export type Header = { name: string; text: string };
+export function headers(head: string): Header[] {
   const out: Header[] = [];
   for (const line of head.split(/\r?\n/)) {
     if (/^[ \t]/.test(line) && out.length) out[out.length - 1]!.text += `\r\n${line}`;
@@ -282,23 +282,23 @@ function headers(head: string): Header[] {
   }
   return out;
 }
-const value = (hs: Header[], name: string) => {
+export const value = (hs: Header[], name: string) => {
   const h = hs.find((x) => x.name === name);
   return h ? h.text.slice(h.text.indexOf(":") + 1).replace(/\r\n[ \t]+/g, " ").trim() : "";
 };
-const param = (v: string, name: string) => new RegExp(`(?:^|;)\\s*${name}\\s*=\\s*(?:"([^"]*)"|([^;\\s]*))`, "i").exec(v)?.slice(1).find((x) => x !== undefined) ?? "";
+export const param = (v: string, name: string) => new RegExp(`(?:^|;)\\s*${name}\\s*=\\s*(?:"([^"]*)"|([^;\\s]*))`, "i").exec(v)?.slice(1).find((x) => x !== undefined) ?? "";
 const CONTENT_HEADERS = new Set(["content-type", "content-transfer-encoding", "content-disposition", "content-id", "content-description", "content-language"]);
-const crlf = (s: string) => s.replace(/\r?\n/g, "\r\n");
-const b64lines = (b: Buffer) => b.toString("base64").replace(/.{1,76}/g, "$&\r\n");
+export const crlf = (s: string) => s.replace(/\r?\n/g, "\r\n");
+export const b64lines = (b: Buffer) => b.toString("base64").replace(/.{1,76}/g, "$&\r\n");
 
 /** The message's content part (its Content-* headers and body) as a MIME entity, and the other headers. */
-function contentEntity(raw: Buffer): { outer: Header[]; entity: string } {
+export function contentEntity(raw: Buffer): { outer: Header[]; entity: string } {
   const { head, body } = splitMessage(raw);
   const hs = headers(head);
   const content = hs.filter((h) => CONTENT_HEADERS.has(h.name));
   return { outer: hs.filter((h) => !CONTENT_HEADERS.has(h.name)), entity: `${crlf(content.map((h) => h.text).join("\r\n"))}\r\n\r\n${crlf(body)}` };
 }
-const assemble = (outer: Header[], entity: string) => Buffer.from(`${outer.map((h) => h.text).join("\r\n")}\r\n${entity}`, "latin1");
+export const assemble = (outer: Header[], entity: string) => Buffer.from(`${outer.map((h) => h.text).join("\r\n")}\r\n${entity}`, "latin1");
 
 // ---------------------------------------------------------------- sending
 
@@ -357,7 +357,7 @@ export function looksLikeSmime(raw: Buffer): boolean {
   return /^(application\/(x-)?pkcs7-mime|multipart\/signed)/.test(ct) && (ct.startsWith("application") || /pkcs7-signature/.test(ct));
 }
 
-function decodeBody(body: string, cte: string): Buffer {
+export function decodeBody(body: string, cte: string): Buffer {
   return /base64/i.test(cte) ? Buffer.from(body.replace(/[^A-Za-z0-9+/=]/g, ""), "base64") : Buffer.from(body, "latin1");
 }
 

@@ -34,6 +34,11 @@ const config: NextConfig = {
       { source: "/.well-known/autoconfig/mail/config-v1.1.xml", destination: "/api/autoconfig" },
       { source: "/autodiscover/autodiscover.xml", destination: "/api/autodiscover" },
       { source: "/Autodiscover/Autodiscover.xml", destination: "/api/autodiscover" },
+      // OpenPGP Web Key Directory (src/server/mail/pgp.ts): direct and advanced (openpgpkey.<domain>) forms.
+      { source: "/.well-known/openpgpkey/hu/:hash", destination: "/api/wkd/:hash" },
+      { source: "/.well-known/openpgpkey/:domain/hu/:hash", destination: "/api/wkd/:hash?d=:domain" },
+      { source: "/.well-known/openpgpkey/policy", destination: "/api/wkd-policy" },
+      { source: "/.well-known/openpgpkey/:domain/policy", destination: "/api/wkd-policy" },
     ];
   },
 };

@@ -617,6 +617,13 @@
       "when": 1796699664982,
       "tag": "0087_confidential_mail",
       "breakpoints": true
+    },
+    {
+      "idx": 88,
+      "version": "7",
+      "when": 1796700184199,
+      "tag": "0088_openpgp",
+      "breakpoints": true
     }
   ]
 }

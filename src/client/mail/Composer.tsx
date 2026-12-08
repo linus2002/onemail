@@ -127,6 +127,20 @@ export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTit
     }, () => undefined);
   }, []);
   const canSmime = smimeAddresses.includes(from.toLowerCase());
+  // OpenPGP (mail/pgp.ts): offered when the person has a key for the From address.
+  const [pgpAddresses, setPgpAddresses] = useState<string[]>([]);
+  const [pgp, setPgp] = useState({ sign: false, encrypt: false });
+  const [pgpMissing, setPgpMissing] = useState<string[]>([]);
+  useEffect(() => { void api<{ keys: { emails: string[] }[] }>("me/pgp").then((r) => setPgpAddresses(r.keys.flatMap((k) => k.emails)), () => undefined); }, []);
+  const canPgp = pgpAddresses.includes(from.toLowerCase());
+  useEffect(() => {
+    if (!pgp.encrypt || !canPgp) { setPgpMissing([]); return; }
+    const tm = setTimeout(() => {
+      const recipients = `${to},${cc},${bcc}`.split(/[,;]/).map((s) => (/<([^>]+)>/.exec(s)?.[1] ?? s).trim().toLowerCase()).filter((s) => s.includes("@"));
+      void api<{ missing: string[] }>(`mailboxes/${mailboxId}/pgp/readiness`, { body: { from, recipients } }).then((r) => setPgpMissing(r.missing), () => undefined);
+    }, 400);
+    return () => clearTimeout(tm);
+  }, [pgp.encrypt, canPgp, to, cc, bcc, from, mailboxId]);
   // While "Encrypt" is on, say who can't receive encrypted mail (no certificate known for them).
   useEffect(() => {
     if (!smime.encrypt || !canSmime) { setSmimeMissing([]); return; }
@@ -238,8 +252,9 @@ export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTit
     attachmentIds: uploads.filter((u) => u.id && !u.linkId).map((u) => u.id!),
     inReplyToMessageId: init.inReplyToMessageId, forwardOfMessageId: init.forwardOfMessageId, replyMode: init.replyMode,
     smime: canSmime && !secret.on ? smime : { sign: false, encrypt: false },
+    pgp: canPgp && !secret.on && !(smime.sign || smime.encrypt) ? pgp : { sign: false, encrypt: false },
     confidential: secret.on ? { expiresDays: secret.expiresDays, passcode: secret.passcode } : null, ...extra,
-  }), [from, to, cc, bcc, subject, body, plain, priority, receipt, uploads, init, canSmime, smime, secret]);
+  }), [from, to, cc, bcc, subject, body, plain, priority, receipt, uploads, init, canSmime, smime, secret, canPgp, pgp]);
 
   const saveDraft = useCallback(async (manual = false) => {
     if (saving.current) await saving.current;
@@ -734,7 +749,12 @@ Download link, available until ${until}.
           </select>
           <label className="row muted" title={tr("Recipients confirm a one-time code sent to their email before reading")}><input type="checkbox" checked={secret.passcode} onChange={(e) => setSecret({ ...secret, passcode: e.target.checked })} /> {tr("Passcode")}</label>
         </>}
-        {canSmime && !secret.on && <>
+        {canPgp && !secret.on && !(smime.sign || smime.encrypt) && <>
+          <label className="row muted" title={tr("Sign with your OpenPGP key")}><input type="checkbox" checked={pgp.sign} onChange={(e) => setPgp({ ...pgp, sign: e.target.checked })} /> {tr("PGP sign")}</label>
+          <label className="row muted" title={tr("Only the recipients can read it (OpenPGP)")}><input type="checkbox" checked={pgp.encrypt} onChange={(e) => setPgp({ sign: e.target.checked || pgp.sign, encrypt: e.target.checked })} /> {tr("PGP encrypt")}</label>
+          {pgp.encrypt && pgpMissing.length > 0 && <span className="error" style={{ fontSize: 11.5 }} role="status">{tr("No OpenPGP key for {who}", { who: pgpMissing.join(", ") })}</span>}
+        </>}
+        {canSmime && !secret.on && !(pgp.sign || pgp.encrypt) && <>
           <label className="row muted" title={tr("Add your digital signature (S/MIME)")}><input type="checkbox" checked={smime.sign} onChange={(e) => setSmime({ ...smime, sign: e.target.checked })} /> {tr("Sign")}</label>
           <label className="row muted" title={tr("Only the recipients can read it (S/MIME)")}><input type="checkbox" checked={smime.encrypt} onChange={(e) => setSmime({ sign: e.target.checked || smime.sign, encrypt: e.target.checked })} /> {tr("Encrypt")}</label>
           {smime.encrypt && smimeMissing.length > 0 && <span className="error" style={{ fontSize: 11.5 }} role="status">No certificate for {smimeMissing.join(", ")}: they need to send you a signed message first.</span>}

@@ -858,6 +858,8 @@ export const messages = pgTable("messages", {
   readReceiptRequested: boolean("read_receipt_requested").notNull().default(false),
   /** S/MIME (mail/smime.ts): what the sender asked for (sign / encrypt), or what was found on incoming mail. */
   smime: jsonb("smime").$type<{ request?: { sign: boolean; encrypt: boolean }; status?: import("../mail/smime").SmimeStatus }>(),
+  /** OpenPGP (mail/pgp.ts): what was asked for when sending, and what was found when receiving. */
+  pgp: jsonb("pgp").$type<{ request?: { sign: boolean; encrypt: boolean }; status?: import("../mail/pgp").PgpStatus }>(),
   /** Confidential mail (mail/confidential.ts): recipients read it on this server, until it expires or is revoked. */
   confidential: jsonb("confidential").$type<{ expiresDays: number; passcode: boolean; expiresAt?: string; revokedAt?: string }>(),
   snoozedUntil: ts("snoozed_until"),
@@ -1878,3 +1880,26 @@ export const secureLinks = pgTable("secure_links", {
   viewedAt: ts("viewed_at"),
   createdAt: createdAt(),
 }, (t) => [index("secure_links_message_idx").on(t.messageId)]);
+
+/** People's own OpenPGP keys (mail/pgp.ts); the private key encrypted with the server's key. */
+export const pgpKeys = pgTable("pgp_keys", {
+  id: id(),
+  userId: uuid("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+  fingerprint: text("fingerprint").notNull(),
+  emails: jsonb("emails").$type<string[]>().notNull(),
+  publicArmored: text("public_armored").notNull(),
+  privateEnc: text("private_enc").notNull(),
+  expiresAt: ts("expires_at"),
+  createdAt: createdAt(),
+}, (t) => [uniqueIndex("pgp_keys_user_fp_idx").on(t.userId, t.fingerprint)]);
+
+/** Others' OpenPGP public keys an organization knows (Autocrypt, import, Web Key Directory). */
+export const pgpPublicKeys = pgTable("pgp_public_keys", {
+  id: id(),
+  orgId: uuid("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+  email: citext("email").notNull(),
+  fingerprint: text("fingerprint").notNull(),
+  armored: text("armored").notNull(),
+  source: text("source").$type<"autocrypt" | "import" | "wkd">().notNull(),
+  lastSeenAt: ts("last_seen_at").notNull().defaultNow(),
+}, (t) => [uniqueIndex("pgp_public_keys_idx").on(t.orgId, t.email, t.fingerprint)]);
