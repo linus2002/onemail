@@ -708,6 +708,18 @@ export const folders = pgTable("folders", {
  * of that change, so a mail app can be told which messages vanished since it last synced.
  * Filled by triggers (migration 0059); maintenance prunes entries after 90 days and raises folders.vanished_floor.
  */
+/**
+ * JMAP (access/jmap.ts): messages deleted for good, so Email/changes can report them. Filled by a trigger on
+ * deleting messages (migration 0089); entries older than 30 days are pruned, and older states start over.
+ */
+export const jmapDestroyed = pgTable("jmap_destroyed", {
+  mailboxId: uuid("mailbox_id").notNull(),
+  messageId: uuid("message_id").notNull(),
+  conversationId: uuid("conversation_id"),
+  modseq: bigint("modseq", { mode: "number" }).notNull().default(sql`nextval('imap_modseq_seq')`),
+  createdAt: createdAt(),
+}, (t) => [index("jmap_destroyed_mailbox_modseq_idx").on(t.mailboxId, t.modseq)]);
+
 export const imapVanished = pgTable("imap_vanished", {
   folderId: uuid("folder_id").notNull().references(() => folders.id, { onDelete: "cascade" }),
   uid: integer("uid").notNull(),

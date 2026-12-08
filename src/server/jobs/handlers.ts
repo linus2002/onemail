@@ -6,6 +6,7 @@ import { journal, journalJob, JOURNAL_QUEUE } from "../mail/journal";
 import { sendNotices } from "../mail/confidential";
 import { TRAIN_QUEUE, trainJob } from "../mail/spam-learning";
 import { pruneVanished } from "../access/imap-store";
+import { pruneJmapDestroyed } from "../access/jmap";
 import { and, eq, inArray, isNotNull, sql } from "drizzle-orm";
 import MailComposer from "nodemailer/lib/mail-composer";
 import { getDb, schema } from "../db";
@@ -364,6 +365,7 @@ const maintenance: JobHandler = async () => {
   await step("large file cleanup", () => cleanupLargeFiles());
   await step("BIMI logo cache prune", () => pruneBimiLogos());
   await step("IMAP vanished log prune", () => pruneVanished());
+  await step("JMAP deletion log prune", () => pruneJmapDestroyed());
   await step("DMARC / TLS report purge", () => purgeOldReports());
   await step("MTA-STS policy cache prune", () => pruneStsCache());
   await step("CalDAV / CardDAV change log prune", () => pruneDavChanges());

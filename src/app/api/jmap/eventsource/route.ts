@@ -1,0 +1,87 @@
+/**
+ * JMAP push (RFC 8620 §7.3): an event stream of StateChange objects for the person's accounts, so a mail app
+ * knows to call Email/changes and Mailbox/changes. Signed in like the JMAP API (Basic or an API token).
+ *   ?types=*|Email,Mailbox,Thread  &closeafter=state|no  &ping=<seconds>
+ */
+import type { NextRequest } from "next/server";
+import { clientInfo, errorResponse } from "@/server/api/http";
+import { listAccessibleMailboxes } from "@/server/auth/authz";
+import { subscribe, type StampedEvent } from "@/server/platform/realtime";
+import { jmapAuth, states } from "@/server/access/jmap";
+
+export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
+
+export async function GET(req: NextRequest) {
+  let user;
+  try {
+    user = await jmapAuth(req.headers.get("authorization"), clientInfo(req).ip, "GET");
+  } catch (e) {
+    const res = errorResponse(e);
+    res.headers.set("WWW-Authenticate", 'Basic realm="Relaymail", charset="UTF-8"');
+    return res;
+  }
+  const q = req.nextUrl.searchParams;
+  const types = (q.get("types") ?? "*").split(",").map((t) => t.trim()).filter(Boolean);
+  const wants = (t: string) => types.includes("*") || types.includes(t);
+  const closeAfterState = q.get("closeafter") === "state";
+  const pingSeconds = Math.min(Math.max(Number(q.get("ping") ?? 0) || 0, 0), 300);
+  let accounts = new Set((await listAccessibleMailboxes(user.userId)).map((m) => m.id));
+  const last = new Map<string, string>();
+  const enc = new TextEncoder();
+  let cleanup = () => {};
+
+  const stream = new ReadableStream<Uint8Array>({
+    async start(controller) {
+      let closed = false;
+      const send = (s: string) => { if (!closed) try { controller.enqueue(enc.encode(s)); } catch { cleanup(); } };
+      const pending = new Set<string>();
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      // Changes come in bursts (a move touches many messages): one StateChange per burst.
+      const flush = async () => {
+        timer = null;
+        const changed: Record<string, Record<string, string>> = {};
+        for (const id of pending) {
+          const s = await states(id).catch(() => null);
+          if (!s) continue;
+          const picked = Object.fromEntries(Object.entries(s).filter(([t]) => wants(t)));
+          const key = JSON.stringify(picked);
+          if (last.get(id) === key || !Object.keys(picked).length) continue;
+          last.set(id, key);
+          changed[id] = picked;
+        }
+        pending.clear();
+        if (!Object.keys(changed).length) return;
+        send(`event: state\ndata: ${JSON.stringify({ "@type": "StateChange", changed })}\n\n`);
+        if (closeAfterState) cleanup();
+      };
+      const unsub = await subscribe((ev: StampedEvent) => {
+        if (ev.type === "access.changed" && ev.userId === user.userId) {
+          void listAccessibleMailboxes(user.userId).then((rows) => { accounts = new Set(rows.map((m) => m.id)); });
+          return;
+        }
+        if (!("mailboxId" in ev) || !accounts.has(ev.mailboxId)) return;
+        pending.add(ev.mailboxId);
+        timer ??= setTimeout(() => void flush(), 300);
+      });
+      // The first states, so a client can tell whether it missed anything while disconnected.
+      for (const id of accounts) {
+        const s = await states(id).catch(() => null);
+        if (s) last.set(id, JSON.stringify(Object.fromEntries(Object.entries(s).filter(([t]) => wants(t)))));
+      }
+      if (!closeAfterState) send(`event: state\ndata: ${JSON.stringify({ "@type": "StateChange", changed: Object.fromEntries([...last].map(([id, s]) => [id, JSON.parse(s)])) })}\n\n`);
+      const ping = pingSeconds ? setInterval(() => send(`event: ping\ndata: ${JSON.stringify({ interval: pingSeconds })}\n\n`), pingSeconds * 1000) : setInterval(() => send(": keep-alive\n\n"), 25_000);
+      cleanup = () => {
+        if (closed) return;
+        closed = true;
+        clearInterval(ping);
+        if (timer) clearTimeout(timer);
+        unsub();
+        try { controller.close(); } catch { /* already closed */ }
+      };
+      req.signal.addEventListener("abort", () => cleanup());
+    },
+    cancel() { cleanup(); },
+  });
+  return new Response(stream, { headers: { "Content-Type": "text/event-stream", "Cache-Control": "no-cache, no-transform", Connection: "keep-alive", "X-Accel-Buffering": "no" } });
+}

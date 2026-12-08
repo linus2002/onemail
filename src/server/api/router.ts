@@ -28,6 +28,7 @@ import * as safeLinks from "../mail/safe-links";
 import * as confidential from "../mail/confidential";
 import * as pgp from "../mail/pgp";
 import * as ai from "../mail/ai";
+import * as jmap from "../access/jmap";
 import * as bookingPagesApi from "../apps/booking-pages";
 import { membershipOf, securityForOrg } from "../auth/security-policy";
 import { assertSameOrigin, clearSessionCookie, clientInfo, readBodyLimited, readFormLimited, sessionUser, setSessionCookie, SESSION_COOKIE } from "./http";
@@ -621,6 +622,47 @@ route("GET", "mailboxes/:mb/messages/:id/confidential", async (c) => {
   return confidential.linkStatus(msg.id);
 });
 route("POST", "mailboxes/:mb/messages/:id/confidential/revoke", async (c) => confidential.revoke((await mb(c, "write")).mailboxId, uuid.parse(c.params.id)));
+
+/**
+ * JMAP (access/jmap.ts). Mail apps sign in with HTTP Basic (an app password) or an API token; the session
+ * cookie is never used, so these skip the same-origin check.
+ */
+const jmapUser = (req: NextRequest) => jmap.jmapAuth(req.headers.get("authorization"), clientInfo(req).ip, req.method);
+const jmapUnauthorized = (e: unknown) => {
+  if (e instanceof AppError && e.code === "unauthenticated") {
+    return NextResponse.json({ type: "about:blank", status: 401, detail: e.message }, { status: 401, headers: { "WWW-Authenticate": 'Basic realm="Relaymail", charset="UTF-8"' } });
+  }
+  throw e;
+};
+route("GET", "jmap/session", async ({ req }) => {
+  try { return NextResponse.json(await jmap.session(await jmapUser(req)), { headers: { "Cache-Control": "no-cache, no-store" } }); } catch (e) { return jmapUnauthorized(e); }
+}, { public: true, crossSite: true });
+route("POST", "jmap", async ({ req, body }) => {
+  let user;
+  try { user = await jmapUser(req); } catch (e) { return jmapUnauthorized(e); }
+  try { return NextResponse.json(await jmap.handleRequest(user, body), { headers: { "Cache-Control": "no-store" } }); }
+  catch (e) {
+    if (e instanceof jmap.RequestError) return NextResponse.json(e.problem, { status: e.status, headers: { "Content-Type": "application/problem+json" } });
+    throw e;
+  }
+}, { public: true, crossSite: true });
+route("GET", "jmap/download/:account/:blob/:name", async ({ req, params, query }) => {
+  let user;
+  try { user = await jmapUser(req); } catch (e) { return jmapUnauthorized(e); }
+  const acc = await jmap.accountFor(user, params.account!);
+  const blob = await jmap.blobBytes(acc, params.blob!);
+  if (!blob) throw notFound("Blob");
+  const type = (query.get("type") || blob.type).replace(/[\r\n]/g, "");
+  const name = (params.name || blob.name).replace(/[\r\n"\\]/g, "_");
+  return new NextResponse(new Uint8Array(blob.body), { headers: { "Content-Type": type, "Content-Disposition": `attachment; filename*=UTF-8''${encodeURIComponent(name)}`, "Cache-Control": "private, immutable, max-age=31536000", "X-Content-Type-Options": "nosniff" } });
+}, { public: true, crossSite: true });
+route("POST", "jmap/upload/:account", async ({ req, params, body }) => {
+  let user;
+  try { user = await jmapUser(req); } catch (e) { return jmapUnauthorized(e); }
+  // A JSON upload was already read by the router; anything else is read here.
+  const bytes = body !== undefined ? Buffer.from(JSON.stringify(body)) : await readBodyLimited(req, jmap.MAX_UPLOAD, "Uploads are limited to 25 MB");
+  return NextResponse.json(await jmap.upload(user, params.account!, bytes, req.headers.get("content-type") ?? "application/octet-stream"), { status: 201 });
+}, { public: true, crossSite: true });
 
 /** AI help (mail/ai.ts): only when someone asks, for mail they can read. */
 route("POST", "mailboxes/:mb/messages/:id/ai/summary", async (c) => ai.summarize(c.user.userId, (await mb(c, "read")).mailboxId, uuid.parse(c.params.id)));

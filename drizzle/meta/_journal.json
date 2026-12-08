@@ -624,6 +624,13 @@
       "when": 1796700184199,
       "tag": "0088_openpgp",
       "breakpoints": true
+    },
+    {
+      "idx": 89,
+      "version": "7",
+      "when": 1796702222687,
+      "tag": "0089_jmap",
+      "breakpoints": true
     }
   ]
 }

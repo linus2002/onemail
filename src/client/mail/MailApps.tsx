@@ -12,7 +12,7 @@ const errText = (e: unknown) => (e instanceof ApiError ? e.message : String(e));
 type Server = { host: string; port: number; security: string };
 interface Data {
   imapEnabled: boolean; popEnabled: boolean; popDeleteAction: "keep" | "read" | "trash"; orgAllows: { imap: boolean; pop: boolean }; twoFactor: boolean; username: string;
-  servers: { imap: Server; pop: Server; smtp: Server; sieve: Server; dav: { url: string; allowed: boolean } };
+  servers: { imap: Server; pop: Server; smtp: Server; sieve: Server; dav: { url: string; allowed: boolean }; jmap: { url: string } };
   appPasswords: { id: string; name: string; createdAt: string; lastUsedAt: string | null; lastUsedIp: string | null }[];
 }
 
@@ -68,6 +68,12 @@ export function MailApps() {
         <tbody>{row("IMAP (incoming)", d.servers.imap)}{row("POP (incoming)", d.servers.pop)}{row("SMTP (outgoing)", d.servers.smtp)}{row("ManageSieve (filters)", d.servers.sieve)}</tbody>
       </table>
       <div className="muted" style={{ fontSize: 11.5 }}>User name: <strong>{d.username}</strong> <CopyText value={d.username} /> · Password: {d.twoFactor ? "an app password (below), because two-factor authentication is on" : "your Relaymail password, or an app password"}. Outgoing mail needs sign-in with the same details.</div>
+
+      {d.orgAllows.imap && d.imapEnabled && <>
+      <h3>JMAP</h3>
+      <div className="muted" style={{ fontSize: 12.5 }}>Apps that use JMAP, the newer mail protocol, need only this address and the same user name and password as above:</div>
+      <div className="row" style={{ maxWidth: 620 }}><code style={{ fontSize: 12.5, wordBreak: "break-all" }}>{d.servers.jmap.url}</code><CopyText value={d.servers.jmap.url} /></div>
+      </>}
 
       {d.servers.dav.allowed && <>
       <h3>Calendars and contacts (CalDAV, CardDAV)</h3>
