@@ -117,6 +117,8 @@ export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTit
   const [mergeOpen, setMergeOpen] = useState(false);
   /** S/MIME (Settings → S/MIME): offered when the From address has a certificate. */
   const [smime, setSmime] = useState({ sign: false, encrypt: false });
+  // Confidential mail: recipients read it on Relaymail through a link, until it expires (mail/confidential.ts).
+  const [secret, setSecret] = useState<{ on: boolean; expiresDays: number; passcode: boolean }>({ on: false, expiresDays: 7, passcode: false });
   const [smimeAddresses, setSmimeAddresses] = useState<string[]>([]);
   const [smimeMissing, setSmimeMissing] = useState<string[]>([]);
   useEffect(() => {
@@ -235,8 +237,9 @@ export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTit
     draftId: draftIdRef.current, from, to, cc, bcc, subject, html: body(), plainText: plain, priority, requestReadReceipt: receipt,
     attachmentIds: uploads.filter((u) => u.id && !u.linkId).map((u) => u.id!),
     inReplyToMessageId: init.inReplyToMessageId, forwardOfMessageId: init.forwardOfMessageId, replyMode: init.replyMode,
-    smime: canSmime ? smime : { sign: false, encrypt: false }, ...extra,
-  }), [from, to, cc, bcc, subject, body, plain, priority, receipt, uploads, init, canSmime, smime]);
+    smime: canSmime && !secret.on ? smime : { sign: false, encrypt: false },
+    confidential: secret.on ? { expiresDays: secret.expiresDays, passcode: secret.passcode } : null, ...extra,
+  }), [from, to, cc, bcc, subject, body, plain, priority, receipt, uploads, init, canSmime, smime, secret]);
 
   const saveDraft = useCallback(async (manual = false) => {
     if (saving.current) await saving.current;
@@ -722,7 +725,16 @@ Download link, available until ${until}.
           <option value={0}>{tr("No reply reminder")}</option><option value={1}>{tr("Remind if no reply in 1 day")}</option><option value={3}>{tr("Remind if no reply in 3 days")}</option><option value={7}>{tr("Remind if no reply in a week")}</option><option value={14}>{tr("Remind if no reply in 2 weeks")}</option>
         </select>
         <label className="row muted"><input type="checkbox" checked={receipt} onChange={(e) => setReceipt(e.target.checked)} /> {tr("Ask receipt")}</label>
-        {canSmime && <>
+        <label className="row muted" title={tr("Recipients get a link and read it on Relaymail; it expires and can't be forwarded, downloaded or printed")}>
+          <input type="checkbox" checked={secret.on} onChange={(e) => { setSecret({ ...secret, on: e.target.checked }); if (e.target.checked) setSmime({ sign: false, encrypt: false }); }} /> {tr("Confidential")}
+        </label>
+        {secret.on && <>
+          <select className="btn" aria-label={tr("Expires")} value={secret.expiresDays} onChange={(e) => setSecret({ ...secret, expiresDays: Number(e.target.value) })}>
+            <option value={1}>{tr("Expires in 1 day")}</option><option value={7}>{tr("Expires in 1 week")}</option><option value={30}>{tr("Expires in 1 month")}</option><option value={90}>{tr("Expires in 3 months")}</option>
+          </select>
+          <label className="row muted" title={tr("Recipients confirm a one-time code sent to their email before reading")}><input type="checkbox" checked={secret.passcode} onChange={(e) => setSecret({ ...secret, passcode: e.target.checked })} /> {tr("Passcode")}</label>
+        </>}
+        {canSmime && !secret.on && <>
           <label className="row muted" title={tr("Add your digital signature (S/MIME)")}><input type="checkbox" checked={smime.sign} onChange={(e) => setSmime({ ...smime, sign: e.target.checked })} /> {tr("Sign")}</label>
           <label className="row muted" title={tr("Only the recipients can read it (S/MIME)")}><input type="checkbox" checked={smime.encrypt} onChange={(e) => setSmime({ sign: e.target.checked || smime.sign, encrypt: e.target.checked })} /> {tr("Encrypt")}</label>
           {smime.encrypt && smimeMissing.length > 0 && <span className="error" style={{ fontSize: 11.5 }} role="status">No certificate for {smimeMissing.join(", ")}: they need to send you a signed message first.</span>}

@@ -27,6 +27,8 @@ export interface MessageDetail extends Omit<ListItem, "threadCount" | "tagIds"> 
     encrypted?: { decrypted: boolean; reason?: string };
     signed?: { valid: boolean; trusted: boolean; reason?: string; revocation?: "good" | "revoked" | "unknown"; fromMatches: boolean; signer: { name: string; emails: string[]; issuer: string; notAfter: string } | null };
   } } | null;
+  /** Confidential mail: readable through links until expiresAt, unless revokedAt. */
+  confidential?: { expiresDays: number; passcode: boolean; expiresAt?: string; revokedAt?: string } | null;
   attachments: Attachment[]; tagIds: string[]; deliveries: { recipient: string; state: string; lastError: string | null }[]; scheduledSendAt: string | null;
   sendRepeat?: { freq: "daily" | "weekdays" | "weekly" | "monthly"; endsOn?: string; remaining?: number } | null;
   recalledAt?: string | null; recallResult?: RecallResult | null;

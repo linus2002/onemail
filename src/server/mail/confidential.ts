@@ -1,0 +1,132 @@
+/**
+ * Confidential mail. The message itself never leaves Relaymail: every recipient (colleague or outsider)
+ * gets a short notice with a personal link, and reads the message on this server. It expires after the
+ * time the sender chose, the sender can take access away at any time, and with a passcode the recipient
+ * first gets a one-time code by email (proving they control that inbox). The viewer has no forward,
+ * download or print, and discourages copying (it can't stop a screenshot, and says so).
+ */
+import { createHash, randomInt, timingSafeEqual } from "node:crypto";
+import { and, eq } from "drizzle-orm";
+import { z } from "zod";
+import { getDb, schema, type Tx } from "../db";
+import { AppError, notFound } from "../platform/errors";
+import { enqueue } from "../platform/jobs";
+import { encryptSecret, keyedHash, randomToken } from "../security/crypto";
+import { env } from "../env";
+import { composeMime } from "./system-send";
+import { ACCOUNT_EMAIL_QUEUE } from "./delivery";
+
+export const confidentialInput = z.object({
+  /** Days until it can't be opened any more. */
+  expiresDays: z.number().int().min(1).max(365),
+  /** Recipients confirm a one-time code sent to their email before reading. */
+  passcode: z.boolean().default(false),
+});
+export type ConfidentialSetting = { expiresDays: number; passcode: boolean; expiresAt?: string; revokedAt?: string };
+
+const S = schema.secureLinks;
+const hash = (s: string) => createHash("sha256").update(s).digest("hex");
+const CODE_TTL_MS = 10 * 60_000, MAX_CODE_TRIES = 5, ACCESS_TTL_MS = 60 * 60_000;
+
+/** At sending: one link per recipient, and a notice email to each (instead of the message). */
+export async function sendNotices(tx: Tx, msg: { id: string; subject: string; fromAddress: string | null; fromName: string | null; confidential: ConfidentialSetting | null }, recipients: string[], orgId: string | null) {
+  const c = msg.confidential!;
+  const expiresAt = new Date(Date.now() + c.expiresDays * 86400_000);
+  await tx.update(schema.messages).set({ confidential: { ...c, expiresAt: expiresAt.toISOString() } }).where(eq(schema.messages.id, msg.id));
+  const from = msg.fromAddress ?? "";
+  const who = msg.fromName ? `${msg.fromName} <${from}>` : from;
+  const base = env().APP_ORIGIN.replace(/\/$/, "");
+  for (const to of [...new Set(recipients.map((r) => r.toLowerCase()))]) {
+    const token = randomToken(32);
+    await tx.insert(S).values({ messageId: msg.id, recipient: to, tokenHash: hash(token) });
+    const lines = [
+      `${who} sent you a confidential message: "${msg.subject || "(no subject)"}".`, "",
+      `Read it here: ${base}/secure/${token}`, "",
+      c.passcode ? "You'll be asked for a one-time code, which we'll send to this address." : "Don't forward this email: the link opens the message.",
+      `The message can be read until ${expiresAt.toUTCString()}. It can't be forwarded, downloaded or printed.`,
+    ];
+    const raw = await composeMime({ from: { name: msg.fromName ?? from, address: from }, to, subject: `Confidential: ${msg.subject || "(no subject)"}`, text: lines.join("\n"), headers: { "X-Relaymail-Confidential": "notice" } });
+    await enqueue(ACCOUNT_EMAIL_QUEUE, { from, to, orgId, rawEnc: encryptSecret(raw.toString("base64")) }, { tx, maxAttempts: 6 });
+  }
+}
+
+type Link = typeof S.$inferSelect;
+async function linkFor(token: string): Promise<{ link: Link; msg: typeof schema.messages.$inferSelect }> {
+  if (!/^[A-Za-z0-9_-]{20,100}$/.test(token)) throw notFound("Message");
+  const link = await getDb().query.secureLinks.findFirst({ where: eq(S.tokenHash, hash(token)) });
+  if (!link) throw notFound("Message");
+  const msg = await getDb().query.messages.findFirst({ where: eq(schema.messages.id, link.messageId) });
+  if (!msg) throw notFound("Message");
+  return { link, msg };
+}
+
+function stateOf(msg: { confidential: ConfidentialSetting | null }): "ok" | "expired" | "revoked" {
+  const c = msg.confidential;
+  if (!c) return "revoked";
+  if (c.revokedAt) return "revoked";
+  if (c.expiresAt && Date.parse(c.expiresAt) <= Date.now()) return "expired";
+  return "ok";
+}
+
+/** A short-lived proof that the recipient confirmed their code (kept by the viewer page, sent with each request). */
+const accessProof = (linkId: string, until: number) => `${until}.${keyedHash("secure-access", `${linkId}:${until}`).slice(0, 40)}`;
+function validProof(linkId: string, proof: string | null): boolean {
+  const [u, sig] = (proof ?? "").split(".");
+  const until = Number(u);
+  if (!until || until < Date.now() || !sig) return false;
+  const want = Buffer.from(accessProof(linkId, until).split(".")[1]!);
+  return sig.length === want.length && timingSafeEqual(Buffer.from(sig), want);
+}
+
+/** What the viewer page shows. Without a confirmed code (when one is needed) only who sent it and that a code is needed. */
+export async function viewSecure(token: string, proof: string | null) {
+  const { link, msg } = await linkFor(token);
+  const state = stateOf(msg);
+  const head = { from: msg.fromName ? `${msg.fromName} <${msg.fromAddress}>` : msg.fromAddress, subject: msg.subject, sentAt: msg.sentAt, expiresAt: msg.confidential?.expiresAt ?? null, recipient: link.recipient };
+  if (state !== "ok") return { state, ...head, subject: "" };
+  if (msg.confidential?.passcode && !validProof(link.id, proof)) return { state: "passcode" as const, ...head, subject: "" };
+  if (!link.viewedAt) await getDb().update(S).set({ viewedAt: new Date() }).where(eq(S.id, link.id));
+  const atts = await getDb().select({ filename: schema.attachments.filename, sizeBytes: schema.attachments.sizeBytes }).from(schema.attachments).where(eq(schema.attachments.messageId, msg.id));
+  return { state: "ok" as const, ...head, html: msg.htmlBody, text: msg.htmlBody ? null : msg.textBody, attachments: atts };
+}
+
+/** Emails a one-time code to the recipient's address (at most one a minute). */
+export async function sendCode(token: string) {
+  const { link, msg } = await linkFor(token);
+  if (stateOf(msg) !== "ok" || !msg.confidential?.passcode) throw new AppError("invalid_input", "No code is needed for this message");
+  if (link.codeExpiresAt && link.codeExpiresAt.getTime() - CODE_TTL_MS > Date.now() - 60_000) throw new AppError("rate_limited", "A code was just sent. Check your email, or wait a minute.");
+  const code = String(randomInt(0, 1_000_000)).padStart(6, "0");
+  await getDb().update(S).set({ codeHash: hash(`${link.id}:${code}`), codeExpiresAt: new Date(Date.now() + CODE_TTL_MS), codeTries: 0 }).where(eq(S.id, link.id));
+  const from = (await getDb().query.mailboxes.findFirst({ where: eq(schema.mailboxes.id, msg.mailboxId), columns: { address: true, orgId: true } }))!;
+  const raw = await composeMime({ from: { name: "Relaymail", address: from.address }, to: link.recipient, subject: `Your code: ${code}`,
+    text: `Your one-time code to read "${msg.subject || "(no subject)"}" is ${code}. It works for 10 minutes.\n\nIf you didn't ask for it, ignore this email.`, headers: { "Auto-Submitted": "auto-generated" } });
+  await enqueue(ACCOUNT_EMAIL_QUEUE, { from: from.address, to: link.recipient, orgId: from.orgId, rawEnc: encryptSecret(raw.toString("base64")) }, { maxAttempts: 6 });
+  return { sentTo: link.recipient.replace(/^(.).*(@.*)$/, "$1…$2") };
+}
+
+/** Checks a code; the answer is the proof the viewer sends with its next requests (an hour). */
+export async function verifyCode(token: string, code: string) {
+  const { link } = await linkFor(token);
+  if (!link.codeHash || !link.codeExpiresAt || link.codeExpiresAt.getTime() < Date.now()) throw new AppError("invalid_input", "The code expired. Ask for a new one.");
+  if (link.codeTries >= MAX_CODE_TRIES) throw new AppError("rate_limited", "Too many wrong codes. Ask for a new one.");
+  const ok = hash(`${link.id}:${code.trim()}`) === link.codeHash;
+  if (!ok) {
+    await getDb().update(S).set({ codeTries: link.codeTries + 1 }).where(eq(S.id, link.id));
+    throw new AppError("invalid_input", "That code isn't right");
+  }
+  await getDb().update(S).set({ codeHash: null, codeExpiresAt: null }).where(eq(S.id, link.id));
+  return { access: accessProof(link.id, Date.now() + ACCESS_TTL_MS) };
+}
+
+/** The sender takes access away (every recipient's link stops working). */
+export async function revoke(mailboxId: string, messageId: string) {
+  const msg = await getDb().query.messages.findFirst({ where: and(eq(schema.messages.id, messageId), eq(schema.messages.mailboxId, mailboxId)) });
+  if (!msg?.confidential) throw notFound("Confidential message");
+  await getDb().update(schema.messages).set({ confidential: { ...msg.confidential, revokedAt: new Date().toISOString() } }).where(eq(schema.messages.id, messageId));
+  return { ok: true };
+}
+
+/** For the sender's Sent copy: who has opened it. */
+export async function linkStatus(messageId: string) {
+  return getDb().select({ recipient: S.recipient, viewedAt: S.viewedAt }).from(S).where(eq(S.messageId, messageId));
+}

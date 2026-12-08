@@ -3,6 +3,7 @@
  * outgoing rules, undo-send window and scheduled send (both via Outbox + a
  * delayed job), MIME generation, and dispatch to local or remote delivery.
  */
+import { confidentialInput } from "./confidential";
 import { sendAsFor, verifiedSendAs } from "./send-as";
 import { and, eq, inArray, ne, notInArray, sql } from "drizzle-orm";
 import MailComposer from "nodemailer/lib/mail-composer";
@@ -46,6 +47,8 @@ export const composeSchema = z.object({
   saveAsTemplate: z.boolean().default(false),
   /** S/MIME signing / encryption (mail/smime.ts). */
   smime: z.object({ sign: z.boolean(), encrypt: z.boolean() }).optional(),
+  /** Confidential mail: recipients get a link instead of the message (mail/confidential.ts). */
+  confidential: confidentialInput.nullable().optional(),
 });
 export type ComposeInput = z.infer<typeof composeSchema>;
 
@@ -85,6 +88,7 @@ export async function saveDraft(ctx: MailboxContext, raw: ComposeInput): Promise
       replyTo: sendAs?.replyTo ? [{ address: sendAs.replyTo }] : [],
       htmlBody: html, textBody: text, snippet: makeSnippet(text), priority: input.priority, readReceiptRequested: input.requestReadReceipt,
       smime: input.smime && (input.smime.sign || input.smime.encrypt) ? { request: input.smime } : null,
+      confidential: input.confidential ? { expiresDays: input.confidential.expiresDays, passcode: input.confidential.passcode } : null,
       isRead: true, receivedAt: new Date(), sizeBytes: Buffer.byteLength(input.html),
       references: [] as string[],
     };
@@ -157,6 +161,7 @@ export async function sendMessage(ctx: MailboxContext, raw: ComposeInput, opts: 
   if (bad.length) throw new AppError("invalid_input", `Invalid address: ${bad.map((b) => b.address).join(", ")}`);
   if (opts.scheduledAt && opts.scheduledAt.getTime() < Date.now() - 60_000) throw new AppError("invalid_input", "Scheduled time is in the past");
   if (opts.repeat && !opts.scheduledAt) throw new AppError("invalid_input", "Pick a date and time for a repeating message");
+  if (input.confidential && input.smime && (input.smime.sign || input.smime.encrypt)) throw new AppError("invalid_input", "A confidential message can't also be signed or encrypted with S/MIME");
 
   const db = getDb();
   const allowed = await allowedFromAddresses(db, ctx.mailboxId, ctx.address);

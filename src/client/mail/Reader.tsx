@@ -369,7 +369,7 @@ export function Reader(p: Props) {
                 {m.folderId === p.folders.find((f) => f.kind === "spam")?.id && m.spamScore !== null && <div className="banner"><AlertTriangle {...I} />This message was classified as spam (score {m.spamScore.toFixed(1)}). Links and images may be unsafe.</div>}
                 {m.authResults?.dmarc === "fail" && m.authResults.dmarcOverride?.startsWith("arc:") && <div className="banner"><ShieldCheck {...I} />Changed in transit by {m.authResults.dmarcOverride.slice(4)}, a forwarder your organization trusts. It confirmed the original sender was authentic.</div>}
                 {m.authResults?.dmarc === "fail" && !m.authResults.dmarcOverride && <div className="banner error"><AlertTriangle {...I} />This sender failed DMARC authentication — it may be impersonating the domain shown.</div>}
-                <SmimeBanner m={m} />
+                <SmimeBanner m={m} />{m.confidential && m.direction !== "inbound" && <ConfidentialBanner m={m} mailboxId={p.mailboxId} />}
                 {m.deliveries.some((d) => d.state === "bounced" || d.state === "failed") && <div className="banner error">Delivery failed for: {m.deliveries.filter((d) => d.state === "bounced" || d.state === "failed").map((d) => `${d.recipient} (${d.lastError ?? d.state})`).join("; ")}</div>}
                 {m.deliveries.some((d) => d.state === "deferred") && (
                   <div className="banner" style={{ display: "block" }} role="status">
@@ -415,6 +415,29 @@ async function printPage(url: string) {
   frame.srcdoc = await res.text();
   frame.onload = () => { frame.contentWindow?.print(); setTimeout(() => frame.remove(), 60_000); };
   document.body.appendChild(frame);
+}
+
+/** The sender's view of a confidential message: until when, who opened it, and taking access back. */
+function ConfidentialBanner({ m, mailboxId }: { m: MessageDetail; mailboxId: string }) {
+  const toast = useToast();
+  const [opened, setOpened] = useState<{ recipient: string; viewedAt: string | null }[] | null>(null);
+  const [revokedAt, setRevokedAt] = useState(m.confidential?.revokedAt ?? null);
+  useEffect(() => { void api<typeof opened>(`mailboxes/${mailboxId}/messages/${m.id}/confidential`).then(setOpened, () => setOpened([])); }, [mailboxId, m.id]);
+  const c = m.confidential!;
+  const expired = c.expiresAt ? Date.parse(c.expiresAt) <= Date.now() : false;
+  const seen = (opened ?? []).filter((o) => o.viewedAt).map((o) => o.recipient);
+  return (
+    <div className="banner"><ShieldCheck {...I} />
+      <span style={{ flex: 1 }}>
+        {revokedAt ? tr("Confidential: you removed access.") : expired ? tr("Confidential: expired.") : c.expiresAt ? tr("Confidential until {time}.", { time: fmtDate(c.expiresAt) }) : tr("Confidential (not sent yet).")}
+        {opened && opened.length > 0 && ` ${tr("Opened by {who}.", { who: seen.length ? seen.join(", ") : tr("nobody yet") })}`}
+      </span>
+      {!revokedAt && !expired && c.expiresAt && <button className="btn" onClick={async () => {
+        if (!(await askConfirm(tr("Remove access? Nobody can open this message any more."), { ok: tr("Remove access"), danger: true }))) return;
+        try { await api(`mailboxes/${mailboxId}/messages/${m.id}/confidential/revoke`, { method: "POST" }); setRevokedAt(new Date().toISOString()); } catch (e) { toast({ text: (e as Error).message, kind: "error" }); }
+      }}>{tr("Remove access")}</button>}
+    </div>
+  );
 }
 
 /** The sender's initial, or their brand logo (BIMI) when the server vouches for it. */

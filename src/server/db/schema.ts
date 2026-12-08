@@ -858,6 +858,8 @@ export const messages = pgTable("messages", {
   readReceiptRequested: boolean("read_receipt_requested").notNull().default(false),
   /** S/MIME (mail/smime.ts): what the sender asked for (sign / encrypt), or what was found on incoming mail. */
   smime: jsonb("smime").$type<{ request?: { sign: boolean; encrypt: boolean }; status?: import("../mail/smime").SmimeStatus }>(),
+  /** Confidential mail (mail/confidential.ts): recipients read it on this server, until it expires or is revoked. */
+  confidential: jsonb("confidential").$type<{ expiresDays: number; passcode: boolean; expiresAt?: string; revokedAt?: string }>(),
   snoozedUntil: ts("snoozed_until"),
   snoozeReturnFolderId: uuid("snooze_return_folder_id"),
   trashedFromFolderId: uuid("trashed_from_folder_id"),
@@ -1863,3 +1865,16 @@ export const bookingPages = pgTable("booking_pages", {
   active: boolean("active").notNull().default(true),
   createdAt: createdAt(),
 }, (t) => [index("booking_pages_user_idx").on(t.userId)]);
+
+/** Confidential mail (mail/confidential.ts): one personal link per recipient of a confidential message. */
+export const secureLinks = pgTable("secure_links", {
+  id: id(),
+  messageId: uuid("message_id").notNull().references(() => messages.id, { onDelete: "cascade" }),
+  recipient: citext("recipient").notNull(),
+  tokenHash: text("token_hash").notNull().unique(),
+  codeHash: text("code_hash"),
+  codeExpiresAt: ts("code_expires_at"),
+  codeTries: integer("code_tries").notNull().default(0),
+  viewedAt: ts("viewed_at"),
+  createdAt: createdAt(),
+}, (t) => [index("secure_links_message_idx").on(t.messageId)]);

@@ -25,6 +25,7 @@ import { filterInputSchema } from "../mail/rules";
 import { getPreferences, regionFor, updatePreferences } from "../settings/preferences";
 import * as autoconfig from "../access/autoconfig";
 import * as safeLinks from "../mail/safe-links";
+import * as confidential from "../mail/confidential";
 import * as bookingPagesApi from "../apps/booking-pages";
 import { membershipOf, securityForOrg } from "../auth/security-policy";
 import { assertSameOrigin, clearSessionCookie, clientInfo, readBodyLimited, readFormLimited, sessionUser, setSessionCookie, SESSION_COOKIE } from "./http";
@@ -553,6 +554,35 @@ route("POST", "book/:slug", async ({ req, params, body }) => {
   bookingRateLimit(clientInfo(req).ip);
   return bookingPagesApi.book(params.slug!, body);
 }, { public: true });
+
+/** Confidential mail (mail/confidential.ts): the recipient's viewer. The link is the key; codes when asked for. */
+const secureHits = new Map<string, number[]>();
+function secureRateLimit(ip: string | null, limit: number) {
+  const key = ip ?? "?", now = Date.now();
+  const recent = (secureHits.get(key) ?? []).filter((t) => now - t < 600_000);
+  if (recent.length >= limit) throw new AppError("rate_limited", "Too many attempts. Wait a few minutes.");
+  recent.push(now);
+  secureHits.set(key, recent);
+  if (secureHits.size > 10_000) secureHits.delete(secureHits.keys().next().value!);
+}
+route("GET", "secure/:token", async ({ req, params }) => {
+  secureRateLimit(clientInfo(req).ip, 120);
+  const r = await confidential.viewSecure(params.token!, req.headers.get("x-secure-access"));
+  return NextResponse.json(r, { headers: { "Cache-Control": "no-store", "X-Robots-Tag": "noindex" } });
+}, { public: true, raw: true });
+route("POST", "secure/:token/code", async ({ req, params }) => { secureRateLimit(clientInfo(req).ip, 20); return confidential.sendCode(params.token!); }, { public: true });
+route("POST", "secure/:token/verify", async ({ req, params, body }) => {
+  secureRateLimit(clientInfo(req).ip, 30);
+  return confidential.verifyCode(params.token!, z.object({ code: z.string().max(20) }).parse(body).code);
+}, { public: true });
+/** The sender's view: which recipients have opened a confidential message. */
+route("GET", "mailboxes/:mb/messages/:id/confidential", async (c) => {
+  const x = await mb(c, "read");
+  const msg = await getDb().query.messages.findFirst({ where: and(eq(schema.messages.id, uuid.parse(c.params.id)), eq(schema.messages.mailboxId, x.mailboxId)), columns: { id: true } });
+  if (!msg) throw notFound("Message");
+  return confidential.linkStatus(msg.id);
+});
+route("POST", "mailboxes/:mb/messages/:id/confidential/revoke", async (c) => confidential.revoke((await mb(c, "write")).mailboxId, uuid.parse(c.params.id)));
 
 /** Safe links (mail/safe-links.ts): a link from received mail, checked as it's clicked. Signed, so it can't send anyone elsewhere. */
 route("GET", "link", async ({ query }) => {

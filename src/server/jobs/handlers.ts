@@ -2,6 +2,7 @@
  * Job handlers executed by services/worker. Each handler is idempotent where
  * possible because the job engine guarantees at-least-once execution.
  */
+import { sendNotices } from "../mail/confidential";
 import { TRAIN_QUEUE, trainJob } from "../mail/spam-learning";
 import { pruneVanished } from "../access/imap-store";
 import { and, eq, inArray, isNotNull, sql } from "drizzle-orm";
@@ -93,9 +94,11 @@ async function sendFromOutbox(p: Record<string, unknown>, mailboxId: string, mes
   const sender = await db.query.mailboxes.findFirst({ where: eq(schema.mailboxes.id, mailboxId), columns: { orgId: true } });
   const local: string[] = [];
   const remote: string[] = [];
-  for (const rcpt of envelope.to) ((await resolveRecipient(rcpt, { senderOrgId: sender?.orgId ?? null })) ? local : remote).push(rcpt);
+  // Confidential: the message stays here; each recipient gets a notice with a personal link instead (below).
+  if (!msg.confidential) for (const rcpt of envelope.to) ((await resolveRecipient(rcpt, { senderOrgId: sender?.orgId ?? null })) ? local : remote).push(rcpt);
 
   const localJob = await db.transaction(async (tx) => {
+    if (msg.confidential) await sendNotices(tx, msg, envelope.to, sender?.orgId ?? null);
     let target = (await folderByKind(tx, mailboxId, "sent")).id;
     const filterFolder = str(p.sentFolderId);
     if (filterFolder) {
