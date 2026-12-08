@@ -58,6 +58,10 @@ export function MailApps() {
         )}
       </div>
 
+      <h3>{t("Set up automatically")}</h3>
+      <div className="muted" style={{ fontSize: 12.5 }}>{t("Outlook, Thunderbird and most mail apps find these settings by themselves: add an account with your email address and password. On iPhone, iPad and Mac, install this profile to add mail, calendars and contacts at once.")}</div>
+      <div className="row"><a className="btn" href="/api/me/mail-apps/apple-profile" download>{t("Download profile for iPhone, iPad and Mac")}</a></div>
+
       <h3>Server settings</h3>
       <table className="table" style={{ maxWidth: 620 }}>
         <thead><tr><th /><th>Server</th><th>Port</th><th>Security</th></tr></thead>

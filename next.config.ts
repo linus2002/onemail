@@ -27,7 +27,14 @@ const config: NextConfig = {
   },
   async rewrites() {
     // MTA-STS: https://mta-sts.<domain>/.well-known/mta-sts.txt (src/server/mail/mta-sts.ts).
-    return [{ source: "/.well-known/mta-sts.txt", destination: "/api/mta-sts/policy" }];
+    return [
+      { source: "/.well-known/mta-sts.txt", destination: "/api/mta-sts/policy" },
+      // Automatic setup for mail apps (src/server/access/autoconfig.ts).
+      { source: "/mail/config-v1.1.xml", destination: "/api/autoconfig" },
+      { source: "/.well-known/autoconfig/mail/config-v1.1.xml", destination: "/api/autoconfig" },
+      { source: "/autodiscover/autodiscover.xml", destination: "/api/autodiscover" },
+      { source: "/Autodiscover/Autodiscover.xml", destination: "/api/autodiscover" },
+    ];
   },
 };
 

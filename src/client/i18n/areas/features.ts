@@ -1,0 +1,19 @@
+import type { AreaCatalog } from ".";
+
+/** Texts of the newer features. Each row: English (the key), then es, fr, de, pt, fil. */
+const ROWS: [string, string, string, string, string, string][] = [
+  // Automatic setup for mail apps
+  ["Set up automatically", "Configuración automática", "Configuration automatique", "Automatisch einrichten", "Configuração automática", "Awtomatikong pag-set up"],
+  ["Outlook, Thunderbird and most mail apps find these settings by themselves: add an account with your email address and password. On iPhone, iPad and Mac, install this profile to add mail, calendars and contacts at once.",
+    "Outlook, Thunderbird y la mayoría de las apps de correo encuentran estos ajustes solas: añade una cuenta con tu correo y contraseña. En iPhone, iPad y Mac, instala este perfil para añadir correo, calendarios y contactos de una vez.",
+    "Outlook, Thunderbird et la plupart des applications de messagerie trouvent ces paramètres seules : ajoutez un compte avec votre adresse e-mail et votre mot de passe. Sur iPhone, iPad et Mac, installez ce profil pour ajouter en une fois le courrier, les agendas et les contacts.",
+    "Outlook, Thunderbird und die meisten Mail-Apps finden diese Einstellungen selbst: Fügen Sie ein Konto mit Ihrer E-Mail-Adresse und Ihrem Passwort hinzu. Auf iPhone, iPad und Mac installieren Sie dieses Profil, um E-Mail, Kalender und Kontakte auf einmal hinzuzufügen.",
+    "Outlook, Thunderbird e a maioria dos apps de e-mail encontram estas configurações sozinhos: adicione uma conta com seu e-mail e senha. No iPhone, iPad e Mac, instale este perfil para adicionar e-mail, agendas e contatos de uma vez.",
+    "Kusang nahahanap ng Outlook, Thunderbird at karamihan ng mail app ang mga setting na ito: magdagdag ng account gamit ang iyong email address at password. Sa iPhone, iPad at Mac, i-install ang profile na ito para maidagdag nang sabay ang mail, kalendaryo at mga contact."],
+  ["Download profile for iPhone, iPad and Mac", "Descargar perfil para iPhone, iPad y Mac", "Télécharger le profil pour iPhone, iPad et Mac", "Profil für iPhone, iPad und Mac herunterladen", "Baixar perfil para iPhone, iPad e Mac", "I-download ang profile para sa iPhone, iPad at Mac"],
+  ["Optional", "Opcional", "Facultatif", "Optional", "Opcional", "Opsyonal"],
+];
+
+const pick = (i: number) => Object.fromEntries(ROWS.map((r) => [r[0], r[i]!]));
+const area: AreaCatalog = { es: pick(1), fr: pick(2), de: pick(3), pt: pick(4), fil: pick(5) };
+export default area;

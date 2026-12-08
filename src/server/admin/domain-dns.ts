@@ -12,6 +12,7 @@
  * Checks run when an admin presses "Check DNS" and from the hourly maintenance job
  * (daily per domain, hourly while something is waiting on DNS).
  */
+import { autoconfigRecords } from "../access/autoconfig";
 import { generateKeyPairSync } from "node:crypto";
 import { dnsResolver } from "../platform/dns";
 import { and, eq, isNotNull, isNull, or, sql } from "drizzle-orm";
@@ -36,7 +37,7 @@ const systemResolvers: Resolvers = {
   policy: fetchPolicyHttps,
 };
 
-export type RecordKey = "ownership" | "mx" | "spf" | "dkim" | "dkimNext" | "dmarc" | "tlsrpt" | "mtaSts" | "mtaStsHost" | "bimi";
+export type RecordKey = "ownership" | "mx" | "spf" | "dkim" | "dkimNext" | "dmarc" | "tlsrpt" | "mtaSts" | "mtaStsHost" | "bimi" | "autoconfig" | "autodiscover" | "srvImaps" | "srvSubmission";
 /** ok: as recommended · warning: works, worth improving · missing · wrong: present but broken · error: lookup failed */
 export type RecordStatus = "ok" | "warning" | "missing" | "wrong" | "error";
 export type RecordCheck = { status: RecordStatus; note?: string };
@@ -64,6 +65,8 @@ export function recordsFor(d: Domain) {
       { key: "mtaStsHost" as const, purpose: "MTA-STS policy address", type: "CNAME", name: `mta-sts.${d.name}`, value: policyHost() },
     ] : []),
     ...(bimiRecordFor(d) ? [{ key: "bimi" as const, purpose: "Brand logo (BIMI)", ...bimiRecordFor(d)! }] : []),
+    // Optional: let mail apps set themselves up from an address (access/autoconfig.ts).
+    ...autoconfigRecords(d.name),
   ];
 }
 

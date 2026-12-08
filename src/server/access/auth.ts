@@ -98,17 +98,14 @@ export async function clientSettings(userId: string) {
   const { rules } = mb ? await policyForMailbox(mb.id) : { rules: { imapAccess: false, popAccess: false } };
   const passwords = await db.select({ id: schema.appPasswords.id, name: schema.appPasswords.name, createdAt: schema.appPasswords.createdAt, lastUsedAt: schema.appPasswords.lastUsedAt, lastUsedIp: schema.appPasswords.lastUsedIp })
     .from(schema.appPasswords).where(eq(schema.appPasswords.userId, userId)).orderBy(desc(schema.appPasswords.createdAt));
-  const host = process.env.MAIL_CLIENT_HOST ?? process.env.SMTP_HOSTNAME ?? "localhost";
-  const port = (v: string | undefined, d: number) => Number(v ?? d);
+  const { clientServers } = await import("./autoconfig");
+  const cs = clientServers();
   const { davUrl } = await import("../dav/server");
   return {
     imapEnabled: u.imapEnabled, popEnabled: u.popEnabled, popDeleteAction: u.popDeleteAction,
     orgAllows: { imap: rules.imapAccess, pop: rules.popAccess }, twoFactor: await hasSecondFactor(u), username: u.email,
     servers: {
-      imap: { host, port: port(process.env.IMAPS_PORT, 993), security: "SSL/TLS" },
-      pop: { host, port: port(process.env.POP3S_PORT, 995), security: "SSL/TLS" },
-      smtp: { host, port: port(process.env.SUBMISSION_PORT, 587), security: "STARTTLS" },
-      sieve: { host, port: port(process.env.MANAGESIEVE_PORT, 4190), security: "STARTTLS" },
+      imap: cs.imap, pop: cs.pop, smtp: cs.smtp, sieve: cs.sieve,
       /** CalDAV / CardDAV: one address for both (apps find calendars and contacts under it). */
       dav: { url: davUrl(), allowed: (await securityForOrg((await membershipOf(userId))?.orgId)).integrations.dav },
     },

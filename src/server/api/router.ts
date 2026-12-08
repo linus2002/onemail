@@ -23,6 +23,8 @@ import * as mail from "../mail/mailbox-service";
 import * as compose from "../mail/compose-service";
 import { filterInputSchema } from "../mail/rules";
 import { getPreferences, regionFor, updatePreferences } from "../settings/preferences";
+import * as autoconfig from "../access/autoconfig";
+import { membershipOf, securityForOrg } from "../auth/security-policy";
 import { assertSameOrigin, clearSessionCookie, clientInfo, readBodyLimited, readFormLimited, sessionUser, setSessionCookie, SESSION_COOKIE } from "./http";
 import type { SessionUser } from "../auth/service";
 import { registerAppRoutes } from "../apps/routes";
@@ -530,6 +532,34 @@ route("GET", "mta-sts/policy", async ({ req }) => {
   if (!text) return new NextResponse("No MTA-STS policy is published for this host.\n", { status: 404, headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" } });
   return new NextResponse(text, { headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "public, max-age=300", "X-Content-Type-Options": "nosniff" } });
 }, { public: true, raw: true });
+
+/** Mail-app setup (access/autoconfig.ts): Thunderbird's autoconfig, by address or by the autoconfig.<domain> host. */
+route("GET", "autoconfig", async ({ req, query }) => {
+  const host = (trustProxyHops() > 0 ? req.headers.get("x-forwarded-host")?.split(",")[0]?.trim() : null) || req.headers.get("host");
+  const domain = await autoconfig.hostedDomain(query.get("emailaddress")) ?? await autoconfig.hostedDomain(host);
+  if (!domain) return new NextResponse("This server doesn't host that domain.", { status: 404, headers: { "Content-Type": "text/plain; charset=utf-8" } });
+  return new NextResponse(autoconfig.thunderbirdConfig(domain), { headers: { "Content-Type": "application/xml; charset=utf-8", "Cache-Control": "public, max-age=3600" } });
+}, { public: true, raw: true });
+
+/** Outlook (and phones') Autodiscover: the address in the request says which account. */
+const autodiscoverHandler = async ({ req }: { req: NextRequest }) => {
+  const body = req.method === "POST" ? (await readBodyLimited(req, 64 * 1024, "Request too large")).toString("utf8") : "";
+  const email = autoconfig.autodiscoverAddress(body);
+  const answer = email && await autoconfig.hostedDomain(email) ? autoconfig.autodiscoverResponse(email, autoconfig.autodiscoverSchema(body)) : null;
+  if (!answer) return new NextResponse("", { status: 404 });
+  return new NextResponse(answer, { headers: { "Content-Type": "application/xml; charset=utf-8", "Cache-Control": "no-store" } });
+};
+route("POST", "autodiscover", autodiscoverHandler, { public: true, raw: true, crossSite: true });
+route("GET", "autodiscover", autodiscoverHandler, { public: true, raw: true, crossSite: true });
+
+/** Settings → Mail apps: an iPhone / iPad / Mac profile with mail, calendars and contacts for the signed-in person. */
+route("GET", "me/mail-apps/apple-profile", async ({ user }) => {
+  const u = (await getDb().query.users.findFirst({ where: eq(schema.users.id, user.userId) }))!;
+  const { davUrl } = await import("../dav/server");
+  const allowed = (await securityForOrg((await membershipOf(user.userId))?.orgId)).integrations.dav;
+  const profile = autoconfig.appleProfile({ email: u.email, displayName: u.displayName, davUrl: allowed ? davUrl() : null });
+  return new NextResponse(profile, { headers: { "Content-Type": "application/x-apple-aspen-config", "Content-Disposition": `attachment; filename="relaymail.mobileconfig"`, "Cache-Control": "no-store" } });
+}, { raw: true });
 
 /** An outside sender's cached BIMI logo, for the reader. */
 route("GET", "bimi-logos/:domain", async ({ params }) => {

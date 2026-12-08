@@ -28,12 +28,12 @@ import { t as tr } from "../i18n";
 type Section = "status" | "backups" | "directory" | "sso" | "roles" | "dashboard" | "users" | "groups" | "shared" | "aliases" | "policies" | "spam" | "security" | "reports" | "retention" | "ediscovery" | "migration" | "domains" | "audit" | "org";
 interface UserRow { id: string; email: string; displayName: string; role: "super_admin" | "admin" | "user"; customRoleId: string | null; customRoleName: string | null; status: "active" | "suspended" | "deleted"; mfa: boolean; lastLogin: string | null; usedBytes: number; quotaBytes: number; isSelf: boolean; mailboxId: string | null; aliases: string[]; recovery: boolean; forwarding: boolean; directory: boolean }
 interface Invite { id: string; address: string; displayName: string; role: string; notifyEmail: string | null; createdAt: string; expiresAt: string; expired: boolean }
-type RecordKey = "ownership" | "mx" | "spf" | "dkim" | "dkimNext" | "dmarc" | "tlsrpt" | "mtaSts" | "mtaStsHost" | "bimi";
+type RecordKey = "ownership" | "mx" | "spf" | "dkim" | "dkimNext" | "dmarc" | "tlsrpt" | "mtaSts" | "mtaStsHost" | "bimi" | "autoconfig" | "autodiscover" | "srvImaps" | "srvSubmission";
 interface DnsCheck { checkedAt?: string; details?: Partial<Record<RecordKey, { status: RecordStatus; note?: string }>>; [k: string]: unknown }
 interface Domain {
   id: string; name: string; isPrimary: boolean; verifiedAt: string | null; mailboxes: number; lastDnsCheck: DnsCheck | null;
   dkim: { selector: string; status: "none" | "waiting" | "signing"; nextSelector: string | null; retired: { selector: string; name: string; removableAfter: string } | null };
-  records: { key: RecordKey; purpose: string; type: string; name: string; value: string }[];
+  records: { key: RecordKey; purpose: string; type: string; name: string; value: string; optional?: boolean }[];
   aliasOf: { id: string; name: string } | null; aliases: string[];
   catchAll: { mailboxId: string; address: string; disabled: boolean } | null;
   disclaimer: { text: string; externalOnly: boolean } | null;
@@ -671,7 +671,7 @@ function DomainsSection() {
                   // Checks stored before the detailed format only have booleans.
                   const old = chk[r.key];
                   const s = chk.details?.[r.key] ?? (typeof old === "boolean" ? { status: old ? "ok" as const : "missing" as const } : undefined);
-                  const [label, cls] = s ? RECORD_STATUS[s.status] : ["Not checked", ""];
+                  const [label, cls] = s ? RECORD_STATUS[s.status] : [r.optional ? "Optional" : "Not checked", ""];
                   return (
                     <tr key={r.key}>
                       <td>{r.purpose}</td><td>{r.type}</td><td style={{ wordBreak: "break-all" }}>{r.name}</td>
