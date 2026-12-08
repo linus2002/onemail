@@ -8,7 +8,7 @@
  * (never the text), per organization. Admins see the numbers and can start over (Spam control).
  */
 import { and, eq, inArray, sql } from "drizzle-orm";
-import { getDb, schema } from "../db";
+import { getDb, schema, type DBOrTx } from "../db";
 import { enqueue } from "../platform/jobs";
 
 export const MIN_EACH = 20;
@@ -49,7 +49,7 @@ async function adjust(orgId: string, tokens: string[], label: "spam" | "ham", si
 }
 
 /** Teaches the model with messages someone marked (a job, so marking stays quick). */
-export async function queueTraining(mailboxId: string, messageIds: string[], label: "spam" | "ham", tx?: Parameters<typeof enqueue>[2]["tx"]) {
+export async function queueTraining(mailboxId: string, messageIds: string[], label: "spam" | "ham", tx?: DBOrTx) {
   if (messageIds.length) await enqueue(TRAIN_QUEUE, { mailboxId, messageIds: messageIds.slice(0, 500), label }, { tx });
 }
 

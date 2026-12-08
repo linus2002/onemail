@@ -4,6 +4,8 @@
  * undo data, folders and tags management, and search on persisted data.
  * Callers must have authorized the mailbox via requireMailbox() first.
  */
+import { orgSpam } from "./policy";
+import { rewriteLinks } from "./safe-links";
 import { queueTraining } from "./spam-learning";
 import { unsubscribeInfo } from "./unsubscribe";
 import { reminderFor } from "./reply-reminders";
@@ -319,6 +321,11 @@ export async function getMessage(mailboxId: string, messageId: string) {
     db.select({ recipient: schema.deliveries.recipient, state: schema.deliveries.state, lastError: schema.deliveries.lastError }).from(schema.deliveries).where(eq(schema.deliveries.messageId, messageId)),
   ]);
   const { searchVector: _sv, rawBlobKey: _rb, ...rest } = msg;
+  // Safe links: received mail's links go through the click-time check (mail/safe-links.ts) when the organization has it on.
+  if (rest.direction === "inbound" && rest.htmlBody) {
+    const box = await db.query.mailboxes.findFirst({ where: eq(schema.mailboxes.id, mailboxId), columns: { orgId: true } });
+    if (box && (await orgSpam(box.orgId)).settings.safeLinks) rest.htmlBody = rewriteLinks(rest.htmlBody, msg.id);
+  }
   const [brandLogo, unsubscribe, replyReminder, muted] = await Promise.all([
     brandLogoFor(mailboxId, msg), unsubscribeInfo(mailboxId, msg), msg.direction === "outbound" ? reminderFor(msg.id) : null, isMuted(msg.conversationId),
   ]);

@@ -26,7 +26,7 @@ interface PolicyFull extends Omit<Policy, "users"> { users: { mailboxId: string;
 
 type AuthAction = "score" | "spam" | "quarantine" | "reject";
 type DmarcAction = AuthAction | "policy";
-interface SpamSettings { threshold: number; highScore: number; highScoreAction: "spam" | "quarantine" | "reject"; spfFail: AuthAction; dkimFail: AuthAction; dmarcFail: DmarcAction; trustedArcSealers: string[]; quarantineDigest: boolean; senderLogos: boolean }
+interface SpamSettings { threshold: number; highScore: number; highScoreAction: "spam" | "quarantine" | "reject"; spfFail: AuthAction; dkimFail: AuthAction; dmarcFail: DmarcAction; trustedArcSealers: string[]; quarantineDigest: boolean; senderLogos: boolean; safeLinks: boolean; safeLinksAllowContinue: boolean }
 interface ListEntry { id: string; list: "allow" | "block"; kind: "email" | "domain" | "ip"; value: string; note: string; createdAt: string }
 interface Quarantined { id: string; fromAddress: string | null; fromName: string | null; subject: string; snippet: string; reason: string; score: number | null; remoteIp: string | null; sizeBytes: number; createdAt: string; recipient: string; recipientName: string }
 
@@ -398,6 +398,10 @@ function SpamSettingsForm({ settings, onSaved }: { settings: SpamSettings; onSav
           {t("Send people a daily digest of mail held in quarantine for them (sender, subject and time, at most once a day)")}</label>
         <label className="row" style={{ fontSize: 12.5 }}><input type="checkbox" checked={s.senderLogos !== false} onChange={(e) => setS({ ...s, senderLogos: e.target.checked })} />
           {t("Show senders' brand logos (BIMI) on mail that passed DMARC for a domain that enforces it (never in Spam; mark certificates aren't checked)")}</label>
+        <label className="row" style={{ fontSize: 12.5 }}><input type="checkbox" checked={s.safeLinks !== false} onChange={(e) => setS({ ...s, safeLinks: e.target.checked })} />
+          {t("Check links in received mail when they're clicked, and warn about spam and phishing sites (safe links)")}</label>
+        {s.safeLinks !== false && <label className="row" style={{ fontSize: 12.5, paddingLeft: 24 }}><input type="checkbox" checked={s.safeLinksAllowContinue !== false} onChange={(e) => setS({ ...s, safeLinksAllowContinue: e.target.checked })} />
+          {t("Let people open a link anyway after the warning")}</label>}
       </div>
 
       <div className="admin-card">

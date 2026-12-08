@@ -186,6 +186,10 @@ export const spamSettingsSchema = z.object({
   quarantineDigest: z.boolean().default(false),
   /** Show senders' BIMI brand logos on mail that passed DMARC under an enforced policy (mail/bimi.ts). */
   senderLogos: z.boolean().default(true),
+  /** Check links in received mail when they're clicked (mail/safe-links.ts). */
+  safeLinks: z.boolean().default(true),
+  /** From the warning page, people may still open a link found dangerous. */
+  safeLinksAllowContinue: z.boolean().default(true),
 });
 export type SpamSettings = z.output<typeof spamSettingsSchema>;
 export const DEFAULT_SPAM: SpamSettings = spamSettingsSchema.parse({});

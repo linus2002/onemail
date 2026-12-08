@@ -24,6 +24,7 @@ import * as compose from "../mail/compose-service";
 import { filterInputSchema } from "../mail/rules";
 import { getPreferences, regionFor, updatePreferences } from "../settings/preferences";
 import * as autoconfig from "../access/autoconfig";
+import * as safeLinks from "../mail/safe-links";
 import { membershipOf, securityForOrg } from "../auth/security-policy";
 import { assertSameOrigin, clearSessionCookie, clientInfo, readBodyLimited, readFormLimited, sessionUser, setSessionCookie, SESSION_COOKIE } from "./http";
 import type { SessionUser } from "../auth/service";
@@ -531,6 +532,19 @@ route("GET", "mta-sts/policy", async ({ req }) => {
   const text = await policyForHost(host);
   if (!text) return new NextResponse("No MTA-STS policy is published for this host.\n", { status: 404, headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" } });
   return new NextResponse(text, { headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "public, max-age=300", "X-Content-Type-Options": "nosniff" } });
+}, { public: true, raw: true });
+
+/** Safe links (mail/safe-links.ts): a link from received mail, checked as it's clicked. Signed, so it can't send anyone elsewhere. */
+route("GET", "link", async ({ query }) => {
+  const url = query.get("u") ?? "", messageId = query.get("m") ?? "", sig = query.get("s") ?? "";
+  if (!/^https?:\/\//i.test(url) || !uuid.safeParse(messageId).success || !safeLinks.validSignature(messageId, url, sig)) {
+    return new NextResponse("This link isn't valid.", { status: 400, headers: { "Content-Type": "text/plain; charset=utf-8" } });
+  }
+  const ctx = await safeLinks.linkContext(messageId);
+  const verdict = ctx?.enabled ? await safeLinks.checkLink(url, ctx.orgId) : { safe: true };
+  const headers = { "Cache-Control": "no-store", "Referrer-Policy": "no-referrer" };
+  if (verdict.safe) return new NextResponse(null, { status: 302, headers: { ...headers, Location: url } });
+  return new NextResponse(safeLinks.warningPage(url, verdict.reason ?? "This link looks dangerous.", ctx?.allowContinue ?? true), { status: 200, headers: { ...headers, "Content-Type": "text/html; charset=utf-8", "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'" } });
 }, { public: true, raw: true });
 
 /** Mail-app setup (access/autoconfig.ts): Thunderbird's autoconfig, by address or by the autoconfig.<domain> host. */

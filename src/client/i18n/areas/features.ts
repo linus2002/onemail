@@ -25,7 +25,15 @@ const ROWS: [string, string, string, string, string, string][] = [
   ["Still learning", "Aún aprendiendo", "En apprentissage", "Lernt noch", "Ainda aprendendo", "Natututo pa"],
   ["Forget everything the filter learned? It starts learning again from new choices.", "¿Olvidar todo lo que aprendió el filtro? Volverá a aprender de nuevas decisiones.", "Oublier tout ce que le filtre a appris ? Il recommencera à apprendre à partir des nouveaux choix.", "Alles vergessen, was der Filter gelernt hat? Er lernt dann aus neuen Entscheidungen von vorn.", "Esquecer tudo o que o filtro aprendeu? Ele volta a aprender com novas escolhas.", "Kalimutan ang lahat ng natutunan ng filter? Muli itong matututo mula sa mga bagong pagpili."],
   ["Start over", "Empezar de nuevo", "Recommencer", "Neu beginnen", "Recomeçar", "Magsimulang muli"],
-  ["The filter starts over", "El filtro empieza de nuevo", "Le filtre recommence", "Der Filter beginnt neu", "O filtro recomeçou", "Nagsimulang muli ang filter"],
+  // Safe links
+  ["Check links in received mail when they're clicked, and warn about spam and phishing sites (safe links)",
+    "Comprobar los enlaces del correo recibido al hacer clic y avisar de sitios de spam y phishing (enlaces seguros)",
+    "Vérifier les liens des messages reçus au moment du clic et avertir des sites de spam et d'hameçonnage (liens sécurisés)",
+    "Links in empfangenen E-Mails beim Anklicken prüfen und vor Spam- und Phishing-Seiten warnen (sichere Links)",
+    "Verificar os links dos e-mails recebidos ao clicar e avisar sobre sites de spam e phishing (links seguros)",
+    "Suriin ang mga link sa natanggap na mail kapag kini-click, at magbabala tungkol sa mga spam at phishing site (safe links)"],
+  ["Let people open a link anyway after the warning", "Permitir abrir el enlace de todos modos tras el aviso", "Autoriser l'ouverture du lien malgré l'avertissement", "Öffnen des Links nach der Warnung trotzdem erlauben", "Permitir abrir o link mesmo após o aviso", "Payagang buksan pa rin ang link pagkatapos ng babala"],
+  ["The filter starts over","El filtro empieza de nuevo", "Le filtre recommence", "Der Filter beginnt neu", "O filtro recomeçou", "Nagsimulang muli ang filter"],
 ];
 
 const pick = (i: number) => Object.fromEntries(ROWS.map((r) => [r[0], r[i]!]));
