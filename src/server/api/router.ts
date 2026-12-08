@@ -25,6 +25,7 @@ import { filterInputSchema } from "../mail/rules";
 import { getPreferences, regionFor, updatePreferences } from "../settings/preferences";
 import * as autoconfig from "../access/autoconfig";
 import * as safeLinks from "../mail/safe-links";
+import * as bookingPagesApi from "../apps/booking-pages";
 import { membershipOf, securityForOrg } from "../auth/security-policy";
 import { assertSameOrigin, clearSessionCookie, clientInfo, readBodyLimited, readFormLimited, sessionUser, setSessionCookie, SESSION_COOKIE } from "./http";
 import type { SessionUser } from "../auth/service";
@@ -533,6 +534,25 @@ route("GET", "mta-sts/policy", async ({ req }) => {
   if (!text) return new NextResponse("No MTA-STS policy is published for this host.\n", { status: 404, headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" } });
   return new NextResponse(text, { headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "public, max-age=300", "X-Content-Type-Options": "nosniff" } });
 }, { public: true, raw: true });
+
+/** Booking pages (apps/booking-pages.ts): anyone with the link sees free times and books one. */
+const bookingHits = new Map<string, number[]>();
+function bookingRateLimit(ip: string | null) {
+  const key = ip ?? "?", now = Date.now();
+  const recent = (bookingHits.get(key) ?? []).filter((t) => now - t < 3600_000);
+  if (recent.length >= 10) throw new AppError("rate_limited", "Too many bookings from this address. Try again later.");
+  recent.push(now);
+  bookingHits.set(key, recent);
+  if (bookingHits.size > 10_000) bookingHits.delete(bookingHits.keys().next().value!);
+}
+route("GET", "book/:slug", async ({ params, query }) => {
+  const from = new Date(query.get("from") ?? Date.now());
+  return bookingPagesApi.publicPage(params.slug!, Number.isNaN(from.getTime()) ? new Date() : from, Math.min(31, Number(query.get("days") ?? 14) || 14));
+}, { public: true });
+route("POST", "book/:slug", async ({ req, params, body }) => {
+  bookingRateLimit(clientInfo(req).ip);
+  return bookingPagesApi.book(params.slug!, body);
+}, { public: true });
 
 /** Safe links (mail/safe-links.ts): a link from received mail, checked as it's clicked. Signed, so it can't send anyone elsewhere. */
 route("GET", "link", async ({ query }) => {

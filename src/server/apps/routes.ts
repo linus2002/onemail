@@ -2,6 +2,7 @@
  * Productivity apps API: Calendar, ToDo, Notes, Contacts, Bookmarks.
  * Every row is owned by a user; every query is scoped by the session user's id.
  */
+import * as bookingPages from "./booking-pages";
 import { bookingsFor, resourceAvailability } from "./resources";
 import { isValidTimeZone } from "../../lib/time";
 import { NextResponse } from "next/server";
@@ -184,6 +185,11 @@ export function registerAppRoutes(route: RouteRegistrar) {
     return listOccurrences(user.userId, from, to);
   });
   route("POST", "calendar/events", async ({ user, body }) => createEvent(user.userId, eventSchema.parse(body)));
+  // Booking pages (apps/booking-pages.ts): the person's public scheduling links.
+  route("GET", "calendar/booking-pages", async ({ user }) => bookingPages.listPages(user.userId));
+  route("POST", "calendar/booking-pages", async ({ user, body }) => bookingPages.savePage(user.userId, body));
+  route("PATCH", "calendar/booking-pages/:id", async ({ user, params, body }) => bookingPages.savePage(user.userId, body, uuid.parse(params.id)));
+  route("DELETE", "calendar/booking-pages/:id", async ({ user, params }) => { await bookingPages.deletePage(user.userId, uuid.parse(params.id)); return { ok: true }; });
   // Rooms and equipment for the event editor, with their busy times (no titles) around the chosen day.
   route("GET", "calendar/resources", async ({ user, query }) => {
     const m = await getDb().query.orgMembers.findFirst({ where: eq(schema.orgMembers.userId, user.userId), columns: { orgId: true } });

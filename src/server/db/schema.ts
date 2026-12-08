@@ -1844,3 +1844,22 @@ export const resourceBookings = pgTable("resource_bookings", {
   eventId: uuid("event_id").notNull().references(() => events.id, { onDelete: "cascade" }),
   createdAt: createdAt(),
 }, (t) => [primaryKey({ columns: [t.resourceId, t.eventId] }), index("resource_bookings_event_idx").on(t.eventId)]);
+
+/** Public scheduling links (apps/booking-pages.ts): /book/<slug>. */
+export const bookingPages = pgTable("booking_pages", {
+  id: id(),
+  userId: uuid("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+  calendarId: uuid("calendar_id").references(() => calendars.id, { onDelete: "set null" }),
+  slug: text("slug").notNull().unique(),
+  title: text("title").notNull(),
+  description: text("description").notNull().default(""),
+  durationMinutes: integer("duration_minutes").notNull().default(30),
+  bufferMinutes: integer("buffer_minutes").notNull().default(0),
+  hours: jsonb("hours").$type<Record<string, { start: string; end: string }[]>>().notNull(),
+  timezone: text("timezone").notNull().default("UTC"),
+  minNoticeHours: integer("min_notice_hours").notNull().default(4),
+  maxDaysAhead: integer("max_days_ahead").notNull().default(30),
+  location: text("location").notNull().default(""),
+  active: boolean("active").notNull().default(true),
+  createdAt: createdAt(),
+}, (t) => [index("booking_pages_user_idx").on(t.userId)]);
