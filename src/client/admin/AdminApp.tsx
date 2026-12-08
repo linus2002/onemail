@@ -1,4 +1,5 @@
 "use client";
+import { clearOfflineMail } from "../pwa";
 import { Suspense, useCallback, useEffect, useState } from "react";
 import { useSearchParams } from "next/navigation";
 import { SideToggle } from "../SideDrawer";
@@ -123,7 +124,7 @@ function Console() {
     if (signingOut) return;
     setSigningOut(true);
     try {
-      clearAllHistory();
+      clearAllHistory(); void clearOfflineMail();
       const r = await api<{ next: { email: string } | null; redirect?: string | null }>("auth/logout", { method: "POST" });
       window.location.href = r.redirect ?? (r.next ? "/mail" : "/login");
     } catch (e) { setSigningOut(false); toast({ text: tr("Couldn't sign out: {error}", { error: errText(e) }), kind: "error" }); }

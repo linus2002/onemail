@@ -51,3 +51,45 @@ export async function disablePush(): Promise<void> {
   await api("me/push/remove", { body: { endpoint: sub.endpoint } }).catch(() => undefined);
   await sub.unsubscribe().catch(() => undefined);
 }
+
+// ---------------------------------------------------------------- offline (public/sw.js)
+
+/** Signing out or switching accounts: mail saved for offline reading is removed from this device. */
+export async function clearOfflineMail() {
+  if (typeof navigator === "undefined" || !("serviceWorker" in navigator)) return;
+  const regs = await navigator.serviceWorker.getRegistrations().catch(() => []);
+  for (const r of regs) r.active?.postMessage("clear-mail");
+  await caches?.delete("relaymail-mail-v1").catch(() => undefined);
+}
+
+/** Mail sent while offline waits here (this device only) and goes out once there's a connection. */
+const OUTBOX = "rm.offline-outbox";
+type Queued = { id: string; mailboxId: string; body: unknown; subject: string; queuedAt: string };
+const readOutbox = (): Queued[] => { try { return JSON.parse(localStorage.getItem(OUTBOX) || "[]") as Queued[]; } catch { return []; } };
+const writeOutbox = (q: Queued[]) => { try { localStorage.setItem(OUTBOX, JSON.stringify(q)); } catch { /* storage full or off */ } };
+export function queueOfflineSend(mailboxId: string, body: unknown, subject: string) {
+  writeOutbox([...readOutbox(), { id: crypto.randomUUID(), mailboxId, body, subject, queuedAt: new Date().toISOString() }]);
+}
+export const offlineOutboxCount = () => readOutbox().length;
+/** Sends what's waiting; returns how many went and the problems (each stays queued only on a connection error). */
+export async function flushOfflineOutbox(): Promise<{ sent: number; failed: { subject: string; error: string }[] }> {
+  const q = readOutbox();
+  if (!q.length) return { sent: 0, failed: [] };
+  let sent = 0;
+  const keep: Queued[] = [], failed: { subject: string; error: string }[] = [];
+  for (const item of q) {
+    try { await api(`mailboxes/${item.mailboxId}/send`, { body: item.body }); sent++; }
+    catch (e) {
+      const err = e as { code?: string; message?: string };
+      if (err.code === "offline") keep.push(item);
+      else {
+        // Refused (e.g. a wrong address): kept as a draft, so nothing written is lost.
+        const message = (item.body as { message?: unknown }).message;
+        if (message) await api(`mailboxes/${item.mailboxId}/drafts`, { body: { ...(message as object), draftId: undefined } }).catch(() => undefined);
+        failed.push({ subject: item.subject, error: err.message ?? String(e) });
+      }
+    }
+  }
+  writeOutbox(keep);
+  return { sent, failed };
+}

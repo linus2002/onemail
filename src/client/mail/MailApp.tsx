@@ -1,6 +1,6 @@
 "use client";
 import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
-import { api, ApiError } from "../api";
+import { api, ApiError, isOffline, onOfflineChange } from "../api";
 import { askConfirm } from "../apps/dialogs";
 import { toggleSideDrawer } from "../SideDrawer";
 import { Composer, type ComposeInit } from "./Composer";
@@ -29,7 +29,7 @@ import { mailMoveTargets, templateFolderIds } from "./folders";
 import { NotificationPanel, type Note } from "./Notifications";
 import { AppLauncher } from "./AppLauncher";
 import { Logo } from "../Logo";
-import { registerServiceWorker } from "../pwa";
+import { clearOfflineMail, flushOfflineOutbox, registerServiceWorker } from "../pwa";
 import { TeamStats } from "./TeamNotes";
 import { ShareFolderDialog, SharedFolderView, type SharedFolder } from "./SharedFolders";
 
@@ -226,6 +226,24 @@ function Workspace() {
   const [teamStatsOpen, setTeamStatsOpen] = useState(false);
   // Installable app and push notifications (Settings → Notifications).
   useEffect(() => { void registerServiceWorker(); }, []);
+  // Offline (public/sw.js): a banner while mail comes from this device, and mail queued offline goes out on reconnect.
+  const [offline, setOfflineState] = useState(false);
+  useEffect(() => {
+    const update = () => setOfflineState(isOffline());
+    const flush = () => {
+      update();
+      if (!navigator.onLine) return;
+      void flushOfflineOutbox().then((r) => {
+        if (r.sent) toast({ text: tr(r.sent === 1 ? "Sent {n} message written offline" : "Sent {n} messages written offline", { n: r.sent }) });
+        for (const f of r.failed) toast({ text: tr("Couldn't send \"{subject}\" (saved to Drafts): {error}", { subject: f.subject || tr("(no subject)"), error: f.error }), kind: "error" });
+      });
+    };
+    const off = onOfflineChange(update);
+    window.addEventListener("online", flush);
+    window.addEventListener("offline", update);
+    flush();
+    return () => { off(); window.removeEventListener("online", flush); window.removeEventListener("offline", update); };
+  }, [toast]);
   const loadSharedWithMe = useCallback(() => api<SharedFolder[]>("shared-folders").then(setSharedWithMe, () => undefined), []);
   // A search runs over my own mailbox, so it closes a shared folder.
   useEffect(() => { if (activeQuery) setActiveShare(null); }, [activeQuery]);
@@ -949,6 +967,11 @@ function Workspace() {
         {(paneOpen || app !== "mail") && <span>{tr(APPS.find((a) => a.key === app)!.label)}</span>}
         {paneOpen && me?.branding?.logoVersion && <img src={`/api/org/logo?v=${me.branding.logoVersion}`} alt="Organization logo" style={{ height: 24, maxWidth: 110, objectFit: "contain", marginLeft: "auto" }} />}
       </div>
+      {offline && (
+        <div className="org-notice warning" role="status">
+          <span style={{ flex: 1 }}>{tr("You're offline. You're seeing mail saved on this device; mail you send goes out when you're back online.")}</span>
+        </div>
+      )}
       {me?.branding?.announcement && dismissedNotice !== me.branding.announcement.id && (
         <div className={`org-notice ${me.branding.announcement.level}`} role="status">
           <span style={{ flex: 1 }}>{me.branding.announcement.text}</span>
@@ -1037,10 +1060,10 @@ function Workspace() {
             ...(me.adminAccess || me.orgRole !== "user" ? [{ label: tr("Admin console"), onClick: () => { window.location.href = "/admin"; } }] : []),
             { label: tr("Keyboard shortcuts"), onClick: () => setShortcutsHelp(true) },
             { divider: true, label: "" },
-            ...accountList.filter((a) => !a.active).map((a) => ({ label: tr("Switch to {name}", { name: `${a.displayName} · ${a.email}` }), onClick: () => void api("auth/accounts/switch", { body: { userId: a.userId } }).then(() => { window.location.href = "/mail"; }, (e: Error) => { toast({ text: e.message, kind: "error" }); void api<typeof accountList>("auth/accounts").then(setAccountList, () => undefined); }) })),
+            ...accountList.filter((a) => !a.active).map((a) => ({ label: tr("Switch to {name}", { name: `${a.displayName} · ${a.email}` }), onClick: () => void clearOfflineMail().then(() => api("auth/accounts/switch", { body: { userId: a.userId } })).then(() => { window.location.href = "/mail"; }, (e: Error) => { toast({ text: e.message, kind: "error" }); void api<typeof accountList>("auth/accounts").then(setAccountList, () => undefined); }) })),
             { label: tr("Add another account"), onClick: () => void api("auth/accounts/add", { method: "POST" }).then(() => { window.location.href = "/login?add=1"; }, (e: Error) => toast({ text: e.message, kind: "error" })) },
-            { label: accountList.length > 1 ? tr("Sign out of {email}", { email: me.user.email }) : tr("Sign out"), onClick: () => { clearAllHistory(me.user.id); void api<{ next: { email: string } | null; redirect?: string | null }>("auth/logout", { method: "POST" }).then((r) => { window.location.href = r.redirect ?? (r.next ? "/mail" : "/login"); }, (e: Error) => toast({ text: `Couldn't sign out: ${e.message}`, kind: "error" })); } },
-            ...(accountList.length > 1 ? [{ label: tr("Sign out of all accounts"), onClick: () => { clearAllHistory(); void api("auth/logout-all", { method: "POST" }).then(() => { window.location.href = "/login"; }, (e: Error) => toast({ text: `Couldn't sign out: ${e.message}`, kind: "error" })); } }] : []),
+            { label: accountList.length > 1 ? tr("Sign out of {email}", { email: me.user.email }) : tr("Sign out"), onClick: () => { clearAllHistory(me.user.id); void clearOfflineMail(); void api<{ next: { email: string } | null; redirect?: string | null }>("auth/logout", { method: "POST" }).then((r) => { window.location.href = r.redirect ?? (r.next ? "/mail" : "/login"); }, (e: Error) => toast({ text: `Couldn't sign out: ${e.message}`, kind: "error" })); } },
+            ...(accountList.length > 1 ? [{ label: tr("Sign out of all accounts"), onClick: () => { clearAllHistory(); void clearOfflineMail(); void api("auth/logout-all", { method: "POST" }).then(() => { window.location.href = "/login"; }, (e: Error) => toast({ text: `Couldn't sign out: ${e.message}`, kind: "error" })); } }] : []),
           ])}>{initials}</button>
         </div>
       </header>

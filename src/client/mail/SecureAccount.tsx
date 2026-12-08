@@ -1,4 +1,5 @@
 "use client";
+import { clearOfflineMail } from "../pwa";
 import { useState } from "react";
 import { clearAllHistory } from "./search-history";
 import { CheckCircle2, Fingerprint, KeyRound, LogOut, Mail, ShieldCheck, Smartphone } from "lucide-react";
@@ -20,7 +21,7 @@ const errText = (e: unknown) => (e instanceof ApiError ? e.message : String(e));
 export default function SecureAccount({ actions, passwordRules }: { actions: Action[]; passwordRules: string[] }) {
   const [left, setLeft] = useState<Action[]>(actions);
   const done = (a: Action) => setLeft((l) => l.filter((x) => x !== a));
-  const signOut = async () => { clearAllHistory(); await api("auth/logout", { method: "POST" }).catch(() => undefined); window.location.href = "/login"; };
+  const signOut = async () => { clearAllHistory(); void clearOfflineMail(); await api("auth/logout", { method: "POST" }).catch(() => undefined); window.location.href = "/login"; };
 
   return (
     <main className="auth-wrap">

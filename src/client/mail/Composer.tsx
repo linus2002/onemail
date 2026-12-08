@@ -1,6 +1,7 @@
 "use client";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { t as tr } from "../i18n";
+import { queueOfflineSend } from "../pwa";
 import {
   AlignCenter, AlignLeft, AlignRight, Baseline, Bold, CalendarClock, FileText, Highlighter, Paintbrush, PilcrowLeft, PilcrowRight, Subscript, Superscript, Image as ImageIcon, IndentDecrease, IndentIncrease, Italic, Link2,
   List, ListOrdered, Minus, Paperclip, Quote, Redo2, RemoveFormatting, Strikethrough, Table, Underline, Undo2, X,
@@ -303,15 +304,15 @@ export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTit
     }
     sending.current = true;
     setBusy(true);
+    let sendBody: Record<string, unknown> | null = null;
     try {
       if (saving.current) await saving.current.catch(() => undefined); // its draft id is the one to send
-      const r = await api<{ messageId: string; sendAt: string }>(`mailboxes/${mailboxId}/send`, {
-        body: {
-          message: payload(), scheduledAt: scheduledAt ? fromInput(scheduledAt)?.toISOString() : undefined,
-          remindIfNoReplyAt: remindDays ? new Date((scheduledAt ? fromInput(scheduledAt)?.getTime() ?? Date.now() : Date.now()) + remindDays * 86400_000).toISOString() : undefined,
-          repeat: scheduledAt && repeat.freq ? { freq: repeat.freq, ...(repeat.end === "on" && repeat.endsOn ? { endsOn: repeat.endsOn } : {}), ...(repeat.end === "after" ? { count: repeat.count } : {}) } : undefined,
-        },
-      });
+      sendBody = {
+        message: payload(), scheduledAt: scheduledAt ? fromInput(scheduledAt)?.toISOString() : undefined,
+        remindIfNoReplyAt: remindDays ? new Date((scheduledAt ? fromInput(scheduledAt)?.getTime() ?? Date.now() : Date.now()) + remindDays * 86400_000).toISOString() : undefined,
+        repeat: scheduledAt && repeat.freq ? { freq: repeat.freq, ...(repeat.end === "on" && repeat.endsOn ? { endsOn: repeat.endsOn } : {}), ...(repeat.end === "after" ? { count: repeat.count } : {}) } : undefined,
+      };
+      const r = await api<{ messageId: string; sendAt: string }>(`mailboxes/${mailboxId}/send`, { body: sendBody });
       dirty.current = false;
       onClose();
       const seconds = Math.round((new Date(r.sendAt).getTime() - Date.now()) / 1000);
@@ -320,6 +321,14 @@ export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTit
         toast({ text: `Sending… (${seconds}s)`, ttl: seconds * 1000, action: { label: "Undo", run: () => void api(`mailboxes/${mailboxId}/send/${r.messageId}/cancel`, { method: "POST" }).then(() => toast({ text: "Sending cancelled — message moved to Drafts" }), (e: Error) => toast({ text: e.message, kind: "error" })) } });
       } else toast({ text: "Message sent" });
     } catch (e) {
+      // No connection: it waits on this device and goes out when the connection is back (MailApp sends it).
+      if (e instanceof ApiError && e.code === "offline" && sendBody) {
+        queueOfflineSend(mailboxId, sendBody, subject);
+        dirty.current = false;
+        onClose();
+        toast({ text: tr("You're offline. It will be sent when you're back online.") });
+        return;
+      }
       toast({ text: e instanceof ApiError ? e.message : "Could not send", kind: "error" });
     } finally {
       sending.current = false;

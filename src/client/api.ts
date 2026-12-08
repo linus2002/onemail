@@ -34,13 +34,35 @@ export function loginUrl(): string {
   return here && here !== "/" && !here.startsWith("/login") ? `/login?returnTo=${encodeURIComponent(here)}` : "/login";
 }
 
+/** Offline (public/sw.js): set when an answer came from this device instead of the server, or the network failed. */
+let offline = false;
+const offlineListeners = new Set<(v: boolean) => void>();
+function setOffline(v: boolean) {
+  if (offline === v) return;
+  offline = v;
+  offlineListeners.forEach((l) => l(v));
+}
+export const isOffline = () => offline || (typeof navigator !== "undefined" && navigator.onLine === false);
+export function onOfflineChange(fn: (offline: boolean) => void): () => void {
+  offlineListeners.add(fn);
+  return () => { offlineListeners.delete(fn); };
+}
+
 export async function api<T = unknown>(path: string, init: { method?: string; body?: unknown; form?: FormData } = {}): Promise<T> {
-  const res = await fetch(`/api/${path}`, {
-    method: init.method ?? (init.body !== undefined || init.form ? "POST" : "GET"),
-    headers: init.form ? undefined : init.body !== undefined ? { "Content-Type": "application/json" } : undefined,
-    body: init.form ?? (init.body !== undefined ? JSON.stringify(init.body) : undefined),
-    credentials: "same-origin",
-  });
+  let res: Response;
+  try {
+    res = await fetch(`/api/${path}`, {
+      method: init.method ?? (init.body !== undefined || init.form ? "POST" : "GET"),
+      headers: init.form ? undefined : init.body !== undefined ? { "Content-Type": "application/json" } : undefined,
+      body: init.form ?? (init.body !== undefined ? JSON.stringify(init.body) : undefined),
+      credentials: "same-origin",
+    });
+  } catch {
+    // No connection at all (fetch failed before any answer).
+    setOffline(true);
+    throw new ApiError(0, "offline", "You're offline. Check your connection.");
+  }
+  setOffline(res.headers.get("X-Relaymail-Offline") === "1");
   if (res.status === 401 && !path.startsWith("auth/")) {
     if (hasUnsavedWork() && expiredListeners.size > 0) {
       for (const fn of expiredListeners) fn();
