@@ -420,7 +420,8 @@ export async function ingestRaw(raw: Buffer, envelope: Envelope, opts: IngestOpt
     }
     // Outside members get it relayed (never back to the sender).
     if (target.group && target.external?.length && !opts.importToFolderId) {
-      await queueRelay(target.group.address, rawBlob.key, target.external.filter((e) => e !== from.address.toLowerCase()));
+      await queueRelay(target.group.address, rawBlob.key, target.external.filter((e) => e !== from.address.toLowerCase()),
+        { auth: Object.fromEntries(Object.entries({ spf: auth.spf, dkim: auth.dkim, dmarc: auth.dmarc, arc: auth.arc?.result }).filter(([, v]) => v)) as Record<string, string>, mailFrom: envelope.mailFrom || null, headerFrom: from.address });
     }
     for (const mailboxId of target.mailboxIds) {
       if (seen.has(mailboxId)) continue; // alias + primary address, or a group plus a member, in one envelope → one copy

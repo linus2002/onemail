@@ -4,6 +4,7 @@
  * domain. SMTP 5xx → permanent failure + bounce (DSN) into the sender's inbox;
  * 4xx / network errors → retried with backoff by the job engine.
  */
+import { sealForwarded, type Verdict } from "./arc-seal";
 import { dnsResolver } from "../platform/dns";
 import nodemailer, { type Transporter } from "nodemailer";
 import { and, eq, inArray } from "drizzle-orm";
@@ -198,10 +199,12 @@ async function dkimFor(fromAddress: string) {
  * envelope sender = the group (like a mailing list), signed with the group domain's DKIM key.
  * Temporary failures retry; permanent ones are logged (the sender isn't bounced for them).
  */
-export async function deliverGroupRelay(payload: { from: string; rawKey: string; to: string[]; tries?: number }): Promise<void> {
+export async function deliverGroupRelay(payload: { from: string; rawKey: string; to: string[]; tries?: number; auth?: Verdict; mailFrom?: string | null; headerFrom?: string | null }): Promise<void> {
   if (!payload.to.length) return;
-  const raw = await blobStore().get(payload.rawKey);
-  const result = await transport.send(raw, { from: payload.from, to: payload.to }, await dkimFor(payload.from));
+  const signer = await dkimFor(payload.from);
+  // ARC: what we saw when it reached the group, so outside members' servers can trust the original sender.
+  const raw = payload.auth ? await sealForwarded(await blobStore().get(payload.rawKey), signer, payload.auth, payload.mailFrom ?? null, payload.headerFrom ?? null) : await blobStore().get(payload.rawKey);
+  const result = await transport.send(raw, { from: payload.from, to: payload.to }, signer);
   const retry = result.rejected.filter((r) => !r.permanent).map((r) => r.address);
   for (const r of result.rejected.filter((x) => x.permanent)) console.warn("[group.relay]", payload.from, "->", r.address, r.response);
   const tries = Number(payload.tries ?? 0) + 1;
@@ -433,9 +436,12 @@ export async function deliverRedirect(payload: { mailboxId: string; messageId: s
     await ingestRaw(raw, { mailFrom: mailbox.address, rcptTo: local }, { authenticator: async () => verdict });
   }
   if (!remote.length) return;
+  // ARC (mail/arc-seal.ts): records the original's authentication, so the receiver can still trust its From.
+  const signer = await dkimFor(mailbox.address);
+  const sealed = await sealForwarded(raw, signer, msg.authResults ?? {}, null, msg.fromAddress);
   let result: SmtpSendResult;
   try {
-    result = await transport.send(raw, { from: mailbox.address, to: remote }, await dkimFor(mailbox.address));
+    result = await transport.send(sealed, { from: mailbox.address, to: remote }, signer);
   } catch (err) {
     const info = errInfo(err);
     if (info.permanent || attempt >= 10) {

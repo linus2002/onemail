@@ -85,8 +85,8 @@ export async function decideHeld(userId: string, heldId: string, decision: "appr
 }
 
 /** Relay to outside members (job group.relay). */
-export async function queueRelay(groupAddress: string, rawBlobKey: string, to: string[]) {
-  if (to.length) await enqueue("group.relay", { from: groupAddress, rawKey: rawBlobKey, to }, { maxAttempts: 10 });
+export async function queueRelay(groupAddress: string, rawBlobKey: string, to: string[], seal?: { auth: Record<string, string>; mailFrom: string | null; headerFrom: string | null }) {
+  if (to.length) await enqueue("group.relay", { from: groupAddress, rawKey: rawBlobKey, to, ...(seal ?? {}) }, { maxAttempts: 10 });
 }
 
 // ---------------------------------------------------------------- admin: settings, outside members, nested groups
