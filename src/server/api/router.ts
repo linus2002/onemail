@@ -27,6 +27,7 @@ import * as autoconfig from "../access/autoconfig";
 import * as safeLinks from "../mail/safe-links";
 import * as confidential from "../mail/confidential";
 import * as pgp from "../mail/pgp";
+import * as ai from "../mail/ai";
 import * as bookingPagesApi from "../apps/booking-pages";
 import { membershipOf, securityForOrg } from "../auth/security-policy";
 import { assertSameOrigin, clearSessionCookie, clientInfo, readBodyLimited, readFormLimited, sessionUser, setSessionCookie, SESSION_COOKIE } from "./http";
@@ -211,6 +212,8 @@ route("GET", "me", async ({ user }) => ({
     return { ...m, domainAliasAddresses, sendAs: (await sendAs.verifiedSendAs(m.id)).map((s) => s.address) };
   })),
   preferences: await getPreferences(user.userId),
+  /** AI help (mail/ai.ts): set up on the server and allowed by the organization. */
+  ai: await ai.aiAvailable(user.userId),
 }), { restricted: true });
 route("PATCH", "me/preferences", async ({ user, body }) => updatePreferences(user.userId, body));
 route("GET", "me/sessions", async ({ user }) => ({ current: user.sessionId, sessions: await auth.listSessions(user.userId) }));
@@ -618,6 +621,12 @@ route("GET", "mailboxes/:mb/messages/:id/confidential", async (c) => {
   return confidential.linkStatus(msg.id);
 });
 route("POST", "mailboxes/:mb/messages/:id/confidential/revoke", async (c) => confidential.revoke((await mb(c, "write")).mailboxId, uuid.parse(c.params.id)));
+
+/** AI help (mail/ai.ts): only when someone asks, for mail they can read. */
+route("POST", "mailboxes/:mb/messages/:id/ai/summary", async (c) => ai.summarize(c.user.userId, (await mb(c, "read")).mailboxId, uuid.parse(c.params.id)));
+route("POST", "mailboxes/:mb/messages/:id/ai/replies", async (c) => ai.suggestReplies(c.user.userId, (await mb(c, "read")).mailboxId, uuid.parse(c.params.id)));
+route("POST", "ai/write", async ({ user, body }) => ai.assistWriting(user.userId, body));
+route("POST", "ai/search", async ({ user, body }) => ai.smartSearch(user.userId, z.object({ question: z.string().max(500) }).parse(body).question));
 
 /** Safe links (mail/safe-links.ts): a link from received mail, checked as it's clicked. Signed, so it can't send anyone elsewhere. */
 route("GET", "link", async ({ query }) => {

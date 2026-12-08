@@ -86,6 +86,26 @@ function TrustedCas() {
   );
 }
 
+/** AI help (server: mail/ai.ts): the server's provider, and whether people here may use it. */
+function AiCard() {
+  const toast = useToast();
+  const [s, setS] = useState<{ configured: boolean; provider: string | null; model: string | null; enabled: boolean } | null>(null);
+  useEffect(() => { void api<NonNullable<typeof s>>("admin/security/ai").then(setS, () => undefined); }, []);
+  if (!s) return null;
+  const toggle = (enabled: boolean) => void api<NonNullable<typeof s>>("admin/security/ai", { method: "PUT", body: { enabled } })
+    .then((r) => { setS(r); toast({ text: enabled ? tr("AI help is on") : tr("AI help is off") }); }, (e) => toast({ text: errText(e), kind: "error" }));
+  return (
+    <div className="admin-card">
+      <h3 style={{ margin: 0 }}>{tr("AI help")}</h3>
+      <div className="muted" style={{ fontSize: 12 }}>{tr("Summaries, suggested replies, writing help and search in plain language. A message is sent to the AI service only when someone asks for one of these; nothing is sent in the background.")}</div>
+      {s.configured ? <>
+        <div style={{ fontSize: 12.5 }}>{tr("AI service: {provider} (model {model})", { provider: s.provider ?? "", model: s.model ?? "" })}</div>
+        <label className="row"><input type="checkbox" checked={s.enabled} onChange={(e) => toggle(e.target.checked)} /> {tr("Let people in this organization use AI help")}</label>
+      </> : <div style={{ fontSize: 12.5 }}>{tr("Not set up on this server. The server administrator sets AI_BASE_URL and AI_MODEL (and AI_API_KEY if the service needs one) to any OpenAI-compatible service.")}</div>}
+    </div>
+  );
+}
+
 export function SecuritySection() {
   const toast = useToast();
   const [data, setData] = useState<{ settings: Settings; currentIp: string | null; people: Person[] } | null>(null);
@@ -184,6 +204,7 @@ export function SecuritySection() {
       </form>
 
       <TrustedCas />
+      <AiCard />
       <h3>{tr("People")}</h3>
       <table className="table">
         <thead><tr><th>{tr("Name")}</th><th>{tr("Role")}</th><th>{tr("Two-factor")}</th><th>{tr("Password last changed")}</th></tr></thead>

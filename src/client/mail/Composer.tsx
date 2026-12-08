@@ -15,6 +15,7 @@ import { formatSize, type Folder, type Preferences } from "./types";
 import { useToast } from "./ui";
 import { fmt as fmtDate, fromInput, toInput, zone } from "../time";
 import { templateFolderIds } from "./folders";
+import { AiWriteButton } from "./AiHelp";
 
 export interface ComposeInit {
   key: string;
@@ -37,6 +38,8 @@ interface Props {
   canPopOut?: boolean;
   /** Bumped by the parent to close the composer the same way as its Close button (saving the draft first). */
   closeSignal?: number;
+  /** AI writing help is available (server set up, organization allows it). */
+  ai?: boolean;
 }
 
 type Upload = { id?: string; filename: string; sizeBytes: number; progress: number; error?: string; /** Sent as a download link (large file id), not attached. */ linkId?: string };
@@ -103,7 +106,7 @@ function RecipientField({ label, value, onChange, autoFocus }: { label: string; 
   );
 }
 
-export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTitle, canPopOut = true, closeSignal = 0 }: Props) {
+export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTitle, canPopOut = true, closeSignal = 0, ai = false }: Props) {
   const toast = useToast();
   const [from, setFrom] = useState(init.from);
   const [to, setTo] = useState(init.to ?? "");
@@ -236,6 +239,43 @@ export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTit
     if (init.replyMode && quote && prefs.compose.signaturePlacement !== "below_quote") root.insertBefore(el, quote.closest("div,blockquote") ?? quote); else root.appendChild(el);
     dirty.current = true;
   }
+
+  /** Writing help (AI) works on what's written above the signature and the quoted message, and replaces only that. */
+  const ownNodes = () => {
+    const root = editor.current;
+    if (!root) return [];
+    const nodes: ChildNode[] = [];
+    for (const n of Array.from(root.childNodes)) {
+      if (n instanceof Element && (n.matches("blockquote,[data-signature]") || n.querySelector("blockquote,[data-signature]"))) break;
+      nodes.push(n);
+    }
+    // The "On …, … wrote:" line and blank lines before the quote stay where they are.
+    while (nodes.length && /^\s*$|wrote:\s*$|-{5,} Forwarded message/.test(nodes[nodes.length - 1]!.textContent ?? "")) nodes.pop();
+    return nodes;
+  };
+  const splitPlain = () => {
+    const at = plainBody.search(/\n(?:-- \n|On .{4,200} wrote:\n|>)/);
+    return at < 0 ? [plainBody, ""] : [plainBody.slice(0, at), plainBody.slice(at)];
+  };
+  const aiText = () => {
+    if (plain) return splitPlain()[0]!;
+    const tmp = document.createElement("div");
+    ownNodes().forEach((n) => tmp.appendChild(n.cloneNode(true)));
+    return htmlToPlain(tmp.innerHTML).trim();
+  };
+  const aiApply = (text: string) => {
+    dirty.current = true;
+    if (plain) { setPlainBody(text + splitPlain()[1]); return; }
+    const root = editor.current;
+    if (!root) return;
+    const old = ownNodes();
+    const html = text.split("\n").map((l) => `<div>${escapeHtml(l) || "<br>"}</div>`).join("");
+    const holder = document.createElement("div");
+    holder.innerHTML = html;
+    const before = old.length ? old[0]! : root.firstChild;
+    for (const n of Array.from(holder.childNodes)) root.insertBefore(n, before);
+    old.forEach((n) => n.remove());
+  };
 
   const body = useCallback(() => {
     if (plain) return plainBody;
@@ -742,6 +782,7 @@ Download link, available until ${until}.
             </div>
           )}
         </span>
+        {ai && <AiWriteButton getText={aiText} apply={aiApply} mailboxId={mailboxId} replyToMessageId={init.inReplyToMessageId} onError={(m) => toast({ text: m, kind: "error" })} />}
         <select className="btn" value={priority} onChange={(e) => setPriority(e.target.value as typeof priority)} title={tr("Priority")}>
           <option value="high">{tr("High priority")}</option><option value="normal">{tr("Normal priority")}</option><option value="low">{tr("Low priority")}</option>
         </select>

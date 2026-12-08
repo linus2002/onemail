@@ -10,7 +10,7 @@ import { Composer, type ComposeInit } from "./Composer";
 import { ToastProvider } from "./ui";
 import type { Mailbox, MessageDetail, Preferences } from "./types";
 
-type Me = { mailboxes: Mailbox[]; preferences: Preferences };
+type Me = { mailboxes: Mailbox[]; preferences: Preferences; ai?: boolean };
 
 export default function ComposeWindow() {
   return <ToastProvider><Window /></ToastProvider>;
@@ -58,7 +58,7 @@ function Window() {
   const { box, init } = state;
   return (
     <div style={{ display: "flex", flexDirection: "column", height: "100vh" }}>
-      <Composer init={init} mailboxId={box.id} fromAddresses={[box.address, ...(box.aliases ?? []), ...(box.domainAliasAddresses ?? []), ...(box.sendAs ?? [])]}
+      <Composer init={init} mailboxId={box.id} ai={Boolean(state.me.ai)} fromAddresses={[box.address, ...(box.aliases ?? []), ...(box.domainAliasAddresses ?? []), ...(box.sendAs ?? [])]}
         prefs={state.me.preferences} onClose={done} onTitle={setTitle} canPopOut={false} />
     </div>
   );

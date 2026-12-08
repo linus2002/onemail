@@ -20,6 +20,7 @@ import { Assignment } from "./Assignment";
 import { BellRing, BellOff, MailMinus } from "lucide-react";
 import { muteConversation, ReplyReminderDialog, UnsubscribeDialog } from "./MailExtras";
 import { TeamNotes } from "./TeamNotes";
+import { AiReaderPanel } from "./AiHelp";
 
 interface Props {
   mailboxId: string;
@@ -35,7 +36,9 @@ interface Props {
   prefs: Preferences;
   reloadKey: number;
   onAction: (ids: string[], action: Action, label: string) => void;
-  onReply: (messageId: string, mode: "reply" | "reply_all" | "forward") => void;
+  onReply: (messageId: string, mode: "reply" | "reply_all" | "forward", text?: string) => void;
+  /** AI help is available (server set up, organization allows it). */
+  ai?: boolean;
   onForwardAsAttachment: (messageIds: string[]) => void;
   onEditDraft: (m: MessageDetail) => void;
   openMenu: (el: HTMLElement, items: MenuItem[]) => void;
@@ -341,6 +344,7 @@ export function Reader(p: Props) {
       <div className="msg" style={{ borderBottom: 0, paddingBottom: 0 }}>
         <h2>{primary.subject ? highlight(primary.subject, p.highlight?.subject) : tr("(no subject)")} {primary.tagIds.map((t) => tagById.get(t)).filter(Boolean).map((t) => <span key={t!.id} className="chip" style={{ background: t!.color }}>{t!.name}</span>)}</h2>
       </div>
+      {p.ai && !isDraft && <AiReaderPanel key={primary.id} mailboxId={p.mailboxId} messageId={primary.id} onReply={(text) => p.onReply(primary.id, "reply", text)} />}
       {messages.map((m) => {
         const open = expanded.has(m.id) || messages.length === 1;
         const toggle = (id: string) => { if (messages.length > 1) setExpanded((s) => { const n = new Set(s); if (n.has(id)) n.delete(id); else n.add(id); return n; }); };

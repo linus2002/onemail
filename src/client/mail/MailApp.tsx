@@ -11,7 +11,8 @@ import {
   Archive, Bell, ChevronDown, Clock, Filter, FolderInput, Inbox, Keyboard, LayoutList, Mail, MailOpen, MessagesSquare, Moon, MoreVertical, ArrowDownUp,
   BookmarkPlus, PanelBottom, PanelRight, Paperclip, PenLine, RefreshCw, Rows3, Search, SearchCheck, Settings as SettingsIcon, SquarePlus, Sun, Tag as TagIcon, Trash2, X,
 } from "lucide-react";
-import { Bookmark, CalendarDays, FileText, ListTodo, Menu as MenuIcon, MessageSquareText, NotebookPen, ShieldCheck, Users } from "lucide-react";
+import { Bookmark, CalendarDays, FileText, ListTodo, Menu as MenuIcon, MessageSquareText, NotebookPen, ShieldCheck, Sparkles, Users } from "lucide-react";
+import { aiSearchQuery } from "./AiHelp";
 import { BookmarksApp } from "../apps/BookmarksApp";
 import { StreamsApp } from "../apps/StreamsApp";
 import { CalendarApp } from "../apps/CalendarApp";
@@ -123,7 +124,7 @@ function Workspace() {
   const toast = useToast();
   const toastError = useCallback((e: unknown) => toast({ text: e instanceof Error ? e.message : String(e), kind: "error" }), [toast]);
   const menu = useMenu();
-  const [me, setMe] = useState<{ user: { id: string; email: string; displayName: string }; orgRole: "super_admin" | "admin" | "user"; adminAccess?: boolean; mailboxes: Mailbox[]; preferences: Preferences;
+  const [me, setMe] = useState<{ user: { id: string; email: string; displayName: string }; orgRole: "super_admin" | "admin" | "user"; adminAccess?: boolean; mailboxes: Mailbox[]; preferences: Preferences; ai?: boolean;
     branding?: { logoVersion: string | null; announcement: { id: string; text: string; level: "info" | "warning"; until: string | null } | null } | null } | null>(null);
   const [dismissedNotice, setDismissedNotice] = useState<string | null>(null);
   useEffect(() => { try { setDismissedNotice(localStorage.getItem("rm.announcement.dismissed")); } catch { /* storage unavailable */ } }, []);
@@ -159,6 +160,7 @@ function Workspace() {
   const hl = useMemo(() => matchers(searchHighlight), [searchHighlight]);
   const [history, setHistory] = useState<string[]>([]);
   const [histOpen, setHistOpen] = useState(false);
+  const [aiSearching, setAiSearching] = useState(false);
   const [histIdx, setHistIdx] = useState(-1);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [open, setOpen] = useState<ListItem | null>(null);
@@ -603,11 +605,13 @@ function Workspace() {
     setActiveTab(key);
   }, [mailboxId]);
   const newMessage = useCallback(() => mailbox && openCompose({ from: mailbox.address }), [mailbox, openCompose]);
-  const reply = useCallback(async (messageId: string, mode: "reply" | "reply_all" | "forward") => {
+  const reply = useCallback(async (messageId: string, mode: "reply" | "reply_all" | "forward", text?: string) => {
     if (!mailboxId) return;
     try {
       const r = await api<Prefill & { inReplyToMessageId?: string }>(`mailboxes/${mailboxId}/prepare/${messageId}?mode=${mode}`);
-      openCompose({ ...r, replyMode: mode, attachments: r.forwardAttachments });
+      // A suggested reply (AI) goes in above the quoted message.
+      const start = text ? `<div>${text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/\n/g, "<br>")}</div>` : "";
+      openCompose({ ...r, html: start + (r.html ?? ""), replyMode: mode, attachments: r.forwardAttachments });
     } catch (e) { toast({ text: (e as Error).message, kind: "error" }); }
   }, [mailboxId, openCompose, toast]);
   /** Each message goes along as an .eml attachment, headers and attachments intact. */
@@ -928,7 +932,7 @@ function Workspace() {
     <Reader key={messageId}
       mailboxId={mailbox.id} shared={mailbox.kind === "shared"} userId={userId ?? null} messageId={messageId} conversationId={conversationId} conversationMode={prefs.conversation.enabled}
       folders={folders} tags={tags} prefs={prefs} reloadKey={reloadKey} onAction={(ids, a, l) => void act(ids, a, l)}
-      highlight={highlight} onReply={(id, mode) => void reply(id, mode)} onForwardAsAttachment={(ids) => void forwardAsAttachment(ids)} onEditDraft={openDraft} openMenu={menu.openAt} onClose={onClose} snoozeItems={snoozeItems} readOnly={!canOrganize}
+      highlight={highlight} onReply={(id, mode, text) => void reply(id, mode, text)} ai={Boolean(me?.ai)} onForwardAsAttachment={(ids) => void forwardAsAttachment(ids)} onEditDraft={openDraft} openMenu={menu.openAt} onClose={onClose} snoozeItems={snoozeItems} readOnly={!canOrganize}
     />
   );
   // A draft closes like its Close button: saved first, and kept open if that fails.
@@ -1030,6 +1034,13 @@ function Workspace() {
                 ))}
                 <button type="button" className="sh-clear" onClick={() => { setHistory(clearHistory(me.user.id, mailbox.id)); setHistOpen(false); }}>{tr("Clear search history")}</button>
               </div>
+            )}
+            {me.ai && query.trim().includes(" ") && query.trim() !== activeQuery && (
+              <button type="button" className="icon-btn sm" disabled={aiSearching} title={tr("Search with AI: describe what you're looking for in your own words")} aria-label={tr("Search with AI")}
+                onClick={() => {
+                  setAiSearching(true);
+                  void aiSearchQuery(query.trim()).then((q) => { setHistOpen(false); runSearch(q); }, (e: Error) => toast({ text: e.message, kind: "error" })).finally(() => setAiSearching(false));
+                }}><Sparkles size={16} strokeWidth={1.6} /></button>
             )}
             {activeQuery && canOrganize && !savedHere && <button type="button" className="icon-btn sm" title={tr("Save this search")} aria-label={tr("Save this search")} onClick={() => saveSearch(activeQuery)}><BookmarkPlus size={16} strokeWidth={1.6} /></button>}
             {activeQuery && <button type="button" className="icon-btn sm" title={tr("Clear search")} onClick={closeSearch}><X size={16} /></button>}
@@ -1175,7 +1186,7 @@ function Workspace() {
       {app === "mail" && <main className="main">
         {tabs.map((t) => { if (t.kind !== "compose") return null; const box = me.mailboxes.find((m) => m.id === t.mailboxId) ?? mailbox; return (
           <div key={t.id} style={{ display: activeTab === t.id ? "flex" : "none", flex: 1, minHeight: 0, flexDirection: "column" }}>
-            <Composer init={t.init} mailboxId={box.id} fromAddresses={[box.address, ...(box.aliases ?? []), ...(box.domainAliasAddresses ?? []), ...(box.sendAs ?? [])]} prefs={prefs} closeSignal={closeSignals[t.id] ?? 0} onClose={() => { closeTab(t.id); refresh(); }}
+            <Composer init={t.init} mailboxId={box.id} ai={Boolean(me?.ai)} fromAddresses={[box.address, ...(box.aliases ?? []), ...(box.domainAliasAddresses ?? []), ...(box.sendAs ?? [])]} prefs={prefs} closeSignal={closeSignals[t.id] ?? 0} onClose={() => { closeTab(t.id); refresh(); }}
               onTitle={(title) => setTabs((list) => list.map((x) => (x.id === t.id && x.kind === "compose" && x.title !== title ? { ...x, title } : x)))} />
           </div>
         ); })}

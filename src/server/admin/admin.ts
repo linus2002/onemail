@@ -5,6 +5,7 @@
  * every mutation is written to the audit log.
  */
 import { journalSettings, setJournalSettings } from "../mail/journal";
+import { aiAdminStatus, setAiSettings } from "../mail/ai";
 import * as resources from "../apps/resources";
 import { NextResponse } from "next/server";
 import { and, desc, eq, gt, inArray, isNull, lt, ne, sql } from "drizzle-orm";
@@ -252,6 +253,14 @@ export function registerAdminRoutes(baseRoute: RouteRegistrar) {
     const v = await setJournalSettings(ctx, body);
     await audit({ orgId: ctx.orgId, actorUserId: ctx.userId, action: "admin.journal.update", targetType: "org", targetId: ctx.orgId, meta: v });
     return v;
+  });
+  // AI help (mail/ai.ts): the server's provider, and the organization's switch.
+  route("GET", "admin/security/ai", async ({ user }) => aiAdminStatus((await adminContext(user.userId)).orgId));
+  route("PUT", "admin/security/ai", async ({ user, body }) => {
+    const ctx = await adminContext(user.userId);
+    const v = await setAiSettings(ctx, body);
+    await audit({ orgId: ctx.orgId, actorUserId: ctx.userId, action: "admin.ai.update", targetType: "org", targetId: ctx.orgId, meta: v });
+    return aiAdminStatus(ctx.orgId);
   });
   // Rooms and equipment (apps/resources.ts).
   route("GET", "admin/resources", async ({ user }) => resources.listResources((await adminContext(user.userId)).orgId, true));
