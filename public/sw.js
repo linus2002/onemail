@@ -90,7 +90,8 @@ self.addEventListener("fetch", (event) => {
         return res;
       } catch {
         const cached = await cache.match(req);
-        return cached ? fromDevice(cached) : new Response(JSON.stringify({ error: { code: "offline", message: "You're offline, and this isn't saved on this device." } }), { status: 503, headers: { "Content-Type": "application/json", "X-Relaymail-Offline": "1" } });
+        // Machine-readable only: the page shows the text in the person's language (src/client/api.ts).
+        return cached ? fromDevice(cached) : new Response(JSON.stringify({ error: { code: "offline", message: "offline" } }), { status: 503, headers: { "Content-Type": "application/json", "X-Relaymail-Offline": "1" } });
       }
     })());
   }

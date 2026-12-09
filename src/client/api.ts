@@ -1,4 +1,5 @@
 "use client";
+import { t } from "./i18n";
 
 export class ApiError extends Error {
   constructor(public status: number, public code: string, message: string, public details?: unknown) {
@@ -47,6 +48,12 @@ export function onOfflineChange(fn: (offline: boolean) => void): () => void {
   offlineListeners.add(fn);
   return () => { offlineListeners.delete(fn); };
 }
+// The connection is back: stop saying offline now, not only after the next answer (pages refresh on "online").
+if (typeof window !== "undefined") window.addEventListener("online", () => setOffline(false));
+
+/** The offline texts, in the person's language (public/sw.js answers with the code "offline" and no wording of its own). */
+const offlineText = () => t("You're offline. Check your connection.");
+const notSavedOfflineText = () => t("You're offline, and this isn't saved on this device.");
 
 export async function api<T = unknown>(path: string, init: { method?: string; body?: unknown; form?: FormData } = {}): Promise<T> {
   let res: Response;
@@ -60,7 +67,7 @@ export async function api<T = unknown>(path: string, init: { method?: string; bo
   } catch {
     // No connection at all (fetch failed before any answer).
     setOffline(true);
-    throw new ApiError(0, "offline", "You're offline. Check your connection.");
+    throw new ApiError(0, "offline", offlineText());
   }
   setOffline(res.headers.get("X-Relaymail-Offline") === "1");
   if (res.status === 401 && !path.startsWith("auth/")) {
@@ -74,6 +81,7 @@ export async function api<T = unknown>(path: string, init: { method?: string; bo
   const data = res.headers.get("content-type")?.includes("json") ? await res.json() : null;
   // Security policy requires account steps first; the Mail page shows them.
   if (res.status === 403 && data?.error?.code === "action_required" && window.location.pathname !== "/mail") window.location.href = "/mail";
+  if (!res.ok && data?.error?.code === "offline" && res.headers.get("X-Relaymail-Offline") === "1") throw new ApiError(res.status, "offline", notSavedOfflineText());
   if (!res.ok) throw new ApiError(res.status, data?.error?.code ?? "error", data?.error?.message ?? `Request failed (${res.status})`, data?.error?.details);
   return data as T;
 }

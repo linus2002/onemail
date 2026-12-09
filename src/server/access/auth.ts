@@ -88,6 +88,36 @@ export async function authenticateClient(login: string, password: string, protoc
   return { userId: user.id, email: user.email, displayName: user.displayName, mailboxId: mb.id, orgId: member.orgId };
 }
 
+/**
+ * A fingerprint of what decides whether a cached mail-app sign-in still holds: the account's status, password
+ * change, settings (updated_at), membership status, and whether this password is (still) one of its app
+ * passwords. One cheap query, so JMAP and ActiveSync can cache a sign-in (no password hashing per request) and
+ * still notice at once a revoked app password, a new password or a suspension. null: the account is gone.
+ */
+export async function clientCredentialStamp(userId: string, password: string): Promise<string | null> {
+  const { rows } = await getDb().execute(sql`select u.status, u.password_changed_at, u.must_change_password, u.imap_enabled, u.updated_at,
+      (select string_agg(m.status::text, ',') from org_members m where m.user_id = u.id) as member,
+      exists(select 1 from app_passwords a where a.user_id = u.id and a.password_hash = ${hashAppPassword(password)}) as app
+    from users u where u.id = ${userId}`);
+  const r = rows[0] as Record<string, unknown> | undefined;
+  return r ? JSON.stringify([r.status, String(r.password_changed_at), r.must_change_password, r.imap_enabled, String(r.updated_at), r.member, r.app]) : null;
+}
+
+const requestWindows = new Map<string, { start: number; n: number }>();
+export const CLIENT_REQUESTS_PER_MINUTE = Number(process.env.API_TOKEN_RATE_PER_MINUTE ?? 600);
+/** A per-minute request budget for a signed-in mail app (JMAP, ActiveSync), checked on every request. */
+export function clientRequestAllowed(key: string, perMinute = CLIENT_REQUESTS_PER_MINUTE): boolean {
+  const now = Date.now();
+  let w = requestWindows.get(key);
+  if (!w || now - w.start >= 60_000) {
+    w = { start: now, n: 0 };
+    requestWindows.set(key, w);
+    if (requestWindows.size > 20_000) for (const [k, v] of requestWindows) if (now - v.start >= 60_000) requestWindows.delete(k);
+  }
+  w.n++;
+  return w.n <= perMinute;
+}
+
 // ================================================================ settings + app passwords
 export async function clientSettings(userId: string) {
   const db = getDb();

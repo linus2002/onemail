@@ -16,7 +16,7 @@ import { getDb, schema } from "@/server/db";
 const fixture = (name: string) => readFileSync(path.join(import.meta.dirname, "fixtures", "smime", name));
 let ctx: Awaited<ReturnType<typeof adminContext>>, mailboxId: string;
 const crlRequests: string[] = [];
-let crl = "empty.crl";
+const crl = "empty.crl";
 
 beforeAll(async () => {
   await resetDb();

@@ -462,16 +462,49 @@ export async function deliverRedirect(payload: { mailboxId: string; messageId: s
   }
 }
 
-/** `orgId`: the organization the email is about (null or missing in older jobs: delivered locally only to verified domains). */
-export async function deliverAccountEmail(payload: { from: string; to: string; orgId?: string | null; rawEnc: string }, attempt: number): Promise<void> {
-  await deliverSystemRaw({ ...payload, raw: Buffer.from(decryptSecret(payload.rawEnc), "base64") }, attempt);
+/**
+ * `orgId`: the organization the email is about (null or missing in older jobs: delivered locally only to verified domains).
+ * `notice`: a confidential-mail notice (mail/confidential.ts) for that sent message; if it can't be delivered in the
+ * end, the sender gets a bounce saying that recipient never got the link.
+ */
+export async function deliverAccountEmail(payload: { from: string; to: string; orgId?: string | null; rawEnc: string; notice?: { messageId: string } | null }, attempt: number, maxAttempts?: number): Promise<void> {
+  const noticeId = payload.notice?.messageId;
+  await deliverSystemRaw({ ...payload, raw: Buffer.from(decryptSecret(payload.rawEnc), "base64") }, attempt, {
+    maxAttempts,
+    onFinalFailure: noticeId ? async (reason) => {
+      const msg = await getDb().query.messages.findFirst({ where: eq(schema.messages.id, noticeId), columns: { mailboxId: true, subject: true, fromAddress: true, messageIdHeader: true } });
+      if (msg) await queueBounce(undefined, msg.mailboxId, msg, [{ address: payload.to, response: `The confidential message's notice (with its link) couldn't be delivered: ${reason}` }]);
+    } : undefined,
+  });
 }
 
-/** Delivers a ready message from the system to one address: a mailbox here, or out through the transport. */
-export async function deliverSystemRaw(payload: { from: string; to: string; orgId?: string | null; raw: Buffer }, attempt: number): Promise<void> {
+/** Retry limit for system mail when the caller doesn't give the queue's own (about 15 minutes of retries). */
+const SYSTEM_MAIL_DEFAULT_ATTEMPTS = 6;
+
+/**
+ * Delivers a ready message from the system to one address: a mailbox here, or out through the transport.
+ * `maxAttempts`: the job's own limit (journal reports retry for many hours); `onFinalFailure` runs once when
+ * delivery is given up for good (bounce the sender, alert an admin), before the job fails.
+ */
+export async function deliverSystemRaw(payload: { from: string; to: string; orgId?: string | null; raw: Buffer }, attempt: number,
+  opts: { maxAttempts?: number; onFinalFailure?: (reason: string) => Promise<void> } = {}): Promise<void> {
   const raw = payload.raw;
+  const last = attempt >= (opts.maxAttempts ?? SYSTEM_MAIL_DEFAULT_ATTEMPTS);
+  const giveUp = async (reason: string): Promise<never> => {
+    if (opts.onFinalFailure) await opts.onFinalFailure(reason).catch((e: unknown) => console.error("[system mail] reporting a failed delivery failed", e));
+    throw new PermanentJobError(reason);
+  };
   if (await resolveRecipient(payload.to, { senderOrgId: payload.orgId ?? null })) {
-    await ingestRaw(raw, { mailFrom: payload.from, rcptTo: [payload.to] }, { trustedLocal: true });
+    let results: Awaited<ReturnType<typeof ingestRaw>>;
+    try {
+      results = await ingestRaw(raw, { mailFrom: payload.from, rcptTo: [payload.to] }, { trustedLocal: true });
+    } catch (err) {
+      if (last) await giveUp(err instanceof Error ? err.message : String(err));
+      throw err;
+    }
+    const r = results[0];
+    if (r?.status === "over_quota") { if (last) await giveUp("The mailbox is full"); throw new Error("The mailbox is full"); }
+    if (r && (r.status === "rejected" || r.status === "unknown")) await giveUp(r.reason ?? "The address wasn't accepted");
     return;
   }
   let result: SmtpSendResult;
@@ -479,11 +512,11 @@ export async function deliverSystemRaw(payload: { from: string; to: string; orgI
     result = await transport.send(raw, { from: payload.from, to: [payload.to] }, await dkimFor(payload.from));
   } catch (err) {
     const info = errInfo(err);
-    if (info.permanent || attempt >= 6) throw new PermanentJobError(info.response);
+    if (info.permanent || last) await giveUp(info.response);
     throw err;
   }
   const rej = result.rejected.find((r) => r.address.toLowerCase() === payload.to.toLowerCase());
-  if (rej?.permanent) throw new PermanentJobError(rej.response);
+  if (rej?.permanent || (rej && last)) await giveUp(rej.response);
   if (rej) throw new Error(rej.response); // temporary: retry
 }
 

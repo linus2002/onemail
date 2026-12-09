@@ -32,6 +32,8 @@ import { readCalendarObject, writeCalendarObject, type DeviceEvent } from "./ica
 import { readCard, writeCard } from "./vcard";
 import { answer, child, davError, descendants, elements, multistatus, nameOf, NS, parseXml, pn, propRequest, xmlEscape, type MultiResponse, type PropName, type PropRequest, type PropValue } from "./xml";
 import { mailboxAddressSet } from "../mail/domain-alias";
+import { bookResources as bookRooms } from "../apps/resources";
+import { AppError } from "../platform/errors";
 
 export const BASE = "/dav";
 const MAX_BODY = 4 * 1024 * 1024;
@@ -581,8 +583,21 @@ async function putEvent(user: ClientUser, t: Extract<Target, { kind: "event" }>,
     const removed = existing.attendees.filter((a) => !list.some((x) => x.email === a.email.toLowerCase())).map((a) => a.email);
     const changed = STATUS_CHANGES.some((k) => String(existing[k] instanceof Date ? (existing[k] as Date).getTime() : existing[k]) !== String(base[k] instanceof Date ? (base[k] as Date).getTime() : base[k]))
       || list.some((a) => !prev.has(a.email));
-    [row] = await db.update(schema.events).set({ ...base, uid: ev.uid, attendees: list, sequence: changed ? existing.sequence + 1 : existing.sequence, ...dav, updatedAt: new Date() })
-      .where(eq(schema.events.id, existing.id)).returning() as [EventRow];
+    // Rooms and equipment move with the event, as on the web: a new time that clashes refuses the change (409).
+    const booked = await db.select({ id: schema.resourceBookings.resourceId, orgId: schema.calendarResources.orgId }).from(schema.resourceBookings)
+      .innerJoin(schema.calendarResources, eq(schema.calendarResources.id, schema.resourceBookings.resourceId))
+      .where(eq(schema.resourceBookings.eventId, existing.id));
+    try {
+      row = await db.transaction(async (tx) => {
+        const [r] = await tx.update(schema.events).set({ ...base, uid: ev.uid, attendees: list, sequence: changed ? existing.sequence + 1 : existing.sequence, ...dav, updatedAt: new Date() })
+          .where(eq(schema.events.id, existing.id)).returning() as [EventRow];
+        if (booked.length) await bookRooms(tx, booked[0]!.orgId, r, booked.map((b) => b.id));
+        return r;
+      });
+    } catch (e) {
+      if (e instanceof AppError && (e.code === "conflict" || e.code === "invalid_input")) throw new DavError(409, e.message);
+      throw e;
+    }
     if (list.length && changed) await enqueue("calendar.invite", { eventId: row.id, method: "REQUEST", to: list.map((a) => a.email) });
     if (removed.length) {
       const snapshot = { ...row, startsAt: row.startsAt.toISOString(), endsAt: row.endsAt.toISOString(), createdAt: row.createdAt.toISOString(), updatedAt: row.updatedAt.toISOString() };

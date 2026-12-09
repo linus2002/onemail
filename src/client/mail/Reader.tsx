@@ -197,8 +197,8 @@ function RecallBanner({ at, r }: { at: string; r: RecallResult }) {
     <div className="banner" style={{ display: "block" }}>
       <div><strong>Recalled {fmtDate(at)}.</strong> {r.recalled.length ? `Removed for ${list(r.recalled)}.` : "No copies could be removed."}</div>
       {r.alreadyRead.length > 0 && <div>Already read, so not recalled: {list(r.alreadyRead)}</div>}
-      {r.kept.length > 0 && <div>Kept by your organization's retention rules or a legal hold: {list(r.kept)}</div>}
-      {r.outside.length > 0 && <div>Outside your organization, can't be recalled: {list(r.outside)}</div>}
+      {r.kept.length > 0 && <div>Kept by your organization’s retention rules or a legal hold: {list(r.kept)}</div>}
+      {r.outside.length > 0 && <div>Outside your organization, can’t be recalled: {list(r.outside)}</div>}
     </div>
   );
 }
@@ -370,22 +370,22 @@ export function Reader(p: Props) {
             </div>
             {open && (
               <>
-                {m.folderId === p.folders.find((f) => f.kind === "spam")?.id && m.spamScore !== null && <div className="banner"><AlertTriangle {...I} />This message was classified as spam (score {m.spamScore.toFixed(1)}). Links and images may be unsafe.</div>}
-                {m.authResults?.dmarc === "fail" && m.authResults.dmarcOverride?.startsWith("arc:") && <div className="banner"><ShieldCheck {...I} />Changed in transit by {m.authResults.dmarcOverride.slice(4)}, a forwarder your organization trusts. It confirmed the original sender was authentic.</div>}
-                {m.authResults?.dmarc === "fail" && !m.authResults.dmarcOverride && <div className="banner error"><AlertTriangle {...I} />This sender failed DMARC authentication — it may be impersonating the domain shown.</div>}
+                {m.folderId === p.folders.find((f) => f.kind === "spam")?.id && m.spamScore !== null && <div className="banner"><AlertTriangle {...I} />{tr("This message was classified as spam (score {score}). Links and images may be unsafe.", { score: m.spamScore.toFixed(1) })}</div>}
+                {m.authResults?.dmarc === "fail" && m.authResults.dmarcOverride?.startsWith("arc:") && <div className="banner"><ShieldCheck {...I} />{tr("Changed in transit by {forwarder}, a forwarder your organization trusts. It confirmed the original sender was authentic.", { forwarder: m.authResults.dmarcOverride.slice(4) })}</div>}
+                {m.authResults?.dmarc === "fail" && !m.authResults.dmarcOverride && <div className="banner error"><AlertTriangle {...I} />{tr("This sender failed DMARC authentication — it may be impersonating the domain shown.")}</div>}
                 <SmimeBanner m={m} /><PgpBanner m={m} />{m.confidential && m.direction !== "inbound" && <ConfidentialBanner m={m} mailboxId={p.mailboxId} />}
-                {m.deliveries.some((d) => d.state === "bounced" || d.state === "failed") && <div className="banner error">Delivery failed for: {m.deliveries.filter((d) => d.state === "bounced" || d.state === "failed").map((d) => `${d.recipient} (${d.lastError ?? d.state})`).join("; ")}</div>}
+                {m.deliveries.some((d) => d.state === "bounced" || d.state === "failed") && <div className="banner error">{tr("Delivery failed for: {recipients}", { recipients: m.deliveries.filter((d) => d.state === "bounced" || d.state === "failed").map((d) => `${d.recipient} (${d.lastError ?? d.state})`).join("; ") })}</div>}
                 {m.deliveries.some((d) => d.state === "deferred") && (
                   <div className="banner" style={{ display: "block" }} role="status">
                     {m.deliveries.filter((d) => d.state === "deferred").map((d) => (
-                      <div key={d.recipient}><AlertTriangle size={14} strokeWidth={1.6} style={{ verticalAlign: "-2px", marginRight: 6 }} />Delivery delayed for {d.recipient}{d.lastError ? `: ${d.lastError}` : ""} — still retrying.</div>
+                      <div key={d.recipient}><AlertTriangle size={14} strokeWidth={1.6} style={{ verticalAlign: "-2px", marginRight: 6 }} />{d.lastError ? tr("Delivery delayed for {recipient}: {error} — still retrying.", { recipient: d.recipient, error: d.lastError }) : tr("Delivery delayed for {recipient} — still retrying.", { recipient: d.recipient })}</div>
                     ))}
                   </div>
                 )}
                 {m.deliveries.some((d) => d.state === "queued" || d.state === "sending") && <div className="banner">Sending to {m.deliveries.filter((d) => d.state === "queued" || d.state === "sending").map((d) => d.recipient).join(", ")}…</div>}
                 {m.scheduledSendAt && <div className="banner">Scheduled to send {fmtDate(m.scheduledSendAt)}{m.sendRepeat && <> · repeats {REPEAT_LABEL[m.sendRepeat.freq]}{m.sendRepeat.endsOn ? ` until ${m.sendRepeat.endsOn}` : m.sendRepeat.remaining !== undefined ? ` (${m.sendRepeat.remaining} more after this)` : ""}. Cancel sending to stop the series.</>}</div>}
                 {m.recalledAt && m.recallResult && <RecallBanner at={m.recalledAt} r={m.recallResult} />}
-                {m.replyReminder?.status === "pending" && <div className="banner"><BellRing {...I} />If nobody replies by {fmtDate(m.replyReminder.remindAt)}, you'll be reminded. <button className="btn" onClick={() => setReminding(m)}>Change</button></div>}
+                {m.replyReminder?.status === "pending" && <div className="banner"><BellRing {...I} />If nobody replies by {fmtDate(m.replyReminder.remindAt)}, you’ll be reminded. <button className="btn" onClick={() => setReminding(m)}>Change</button></div>}
                 {m.replyReminder?.status === "reminded" && <div className="banner"><BellRing {...I} />Nobody had replied by {fmtDate(m.replyReminder.remindAt)}, so you were reminded.</div>}
                 {showHeaders === m.id && (
                   <pre className="banner" style={{ whiteSpace: "pre-wrap", display: "block", maxHeight: 300, overflow: "auto", fontSize: 9 }}>
@@ -434,6 +434,7 @@ function PgpBanner({ m }: { m: MessageDetail }) {
       <span>
         {enc && (enc.decrypted ? tr("Encrypted with OpenPGP: only you and the other recipients could read it.") : `${tr("Encrypted with OpenPGP, and couldn't be opened:")} ${enc.reason ?? ""}`)}
         {sig && ` ${good ? tr("Signed by the sender (OpenPGP), and unchanged since.") : sig.valid ? tr("Signed (OpenPGP), but the key isn't for the sender's address.") : `${tr("OpenPGP signature not confirmed:")} ${sig.reason ?? ""}`}`}
+        {sig?.valid && sig.partial && ` ${tr("Only part of this message was signed. Only the signed part is shown.")}`}
       </span>
     </div>
   );

@@ -505,7 +505,7 @@ class Session {
 
   // ---------------------------------------------------------------- FETCH
   private async fetch(tag: string, a: Tok[], byUid: boolean) {
-    let uids = this.uidsFor(tv(a[0]), byUid);
+    const uids = this.uidsFor(tv(a[0]), byUid);
     let items = a[1]?.t === "list" ? a[1].v.map(tv) : [tv(a[1])];
     // CONDSTORE: FETCH … (CHANGEDSINCE n) returns only messages changed after n, with their MODSEQ.
     let changedSince: number | null = null;

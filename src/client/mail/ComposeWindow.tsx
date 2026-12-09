@@ -6,11 +6,12 @@
 import { useEffect, useState } from "react";
 import { api, ApiError } from "../api";
 import { configureRegion } from "../time";
+import { setOfflineUser } from "../pwa";
 import { Composer, type ComposeInit } from "./Composer";
 import { ToastProvider } from "./ui";
 import type { Mailbox, MessageDetail, Preferences } from "./types";
 
-type Me = { mailboxes: Mailbox[]; preferences: Preferences; ai?: boolean };
+type Me = { user?: { id: string }; mailboxes: Mailbox[]; preferences: Preferences; ai?: boolean };
 
 export default function ComposeWindow() {
   return <ToastProvider><Window /></ToastProvider>;
@@ -25,6 +26,7 @@ function Window() {
     const mb = q.get("mb"), draft = q.get("draft");
     (async () => {
       const me = await api<Me>("me");
+      setOfflineUser(me.user?.id ?? null); // a message sent offline from here waits in this person's queue
       const box = me.mailboxes.find((m) => m.id === mb);
       if (!box) throw new Error("This mailbox isn't available to you");
       let init: ComposeInit = { key: "popout", from: box.address };

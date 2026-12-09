@@ -263,18 +263,48 @@ export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTit
     ownNodes().forEach((n) => tmp.appendChild(n.cloneNode(true)));
     return htmlToPlain(tmp.innerHTML).trim();
   };
+  /**
+   * Puts the AI's text in place of the person's own text. In the rich editor it goes through the browser's
+   * editing commands (the own-text range is selected and replaced with insertHTML), so Ctrl+Z and the Undo
+   * button bring the earlier text back; a toast offers the same.
+   */
   const aiApply = (text: string) => {
     dirty.current = true;
-    if (plain) { setPlainBody(text + splitPlain()[1]); return; }
+    if (plain) {
+      const prev = plainBody;
+      setPlainBody(text + splitPlain()[1]);
+      toast({ text: tr("Text replaced by AI"), action: { label: tr("Undo AI change"), run: () => { setPlainBody(prev); dirty.current = true; } } });
+      return;
+    }
     const root = editor.current;
     if (!root) return;
+    const before = root.innerHTML;
     const old = ownNodes();
     const html = text.split("\n").map((l) => `<div>${escapeHtml(l) || "<br>"}</div>`).join("");
-    const holder = document.createElement("div");
-    holder.innerHTML = html;
-    const before = old.length ? old[0]! : root.firstChild;
-    for (const n of Array.from(holder.childNodes)) root.insertBefore(n, before);
-    old.forEach((n) => n.remove());
+    root.focus();
+    const range = document.createRange();
+    if (old.length) { range.setStartBefore(old[0]!); range.setEndAfter(old[old.length - 1]!); }
+    else { range.setStart(root, 0); range.collapse(true); }
+    const sel = window.getSelection();
+    sel?.removeAllRanges();
+    sel?.addRange(range);
+    if (!document.execCommand("insertHTML", false, html)) {
+      // Editing commands unavailable: swap the nodes directly (the toast below still undoes it).
+      const holder = document.createElement("div");
+      holder.innerHTML = html;
+      const at = old.length ? old[0]! : root.firstChild;
+      for (const n of Array.from(holder.childNodes)) root.insertBefore(n, at);
+      old.forEach((n) => n.remove());
+    }
+    const after = root.innerHTML;
+    toast({ text: tr("Text replaced by AI"), action: { label: tr("Undo AI change"), run: () => {
+      const el = editor.current;
+      if (!el) return;
+      el.focus();
+      if (el.innerHTML === after) document.execCommand("undo");
+      if (el.innerHTML === after) el.innerHTML = before; // the browser had nothing to undo
+      dirty.current = true;
+    } } });
   };
 
   const body = useCallback(() => {
@@ -356,20 +386,19 @@ export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTit
       dirty.current = false;
       onClose();
       const seconds = Math.round((new Date(r.sendAt).getTime() - Date.now()) / 1000);
-      if (scheduledAt) toast({ text: `Scheduled for ${fmtDate(fromInput(scheduledAt))}`, action: { label: "Cancel", run: () => void api(`mailboxes/${mailboxId}/send/${r.messageId}/cancel`, { method: "POST" }).then(() => toast({ text: "Schedule cancelled — message moved to Drafts" }), (e: Error) => toast({ text: e.message, kind: "error" })) } });
+      if (scheduledAt) toast({ text: tr("Scheduled for {when}", { when: fmtDate(fromInput(scheduledAt)) }), action: { label: tr("Cancel"), run: () => void api(`mailboxes/${mailboxId}/send/${r.messageId}/cancel`, { method: "POST" }).then(() => toast({ text: tr("Schedule cancelled — message moved to Drafts") }), (e: Error) => toast({ text: e.message, kind: "error" })) } });
       else if (seconds > 0) {
-        toast({ text: `Sending… (${seconds}s)`, ttl: seconds * 1000, action: { label: "Undo", run: () => void api(`mailboxes/${mailboxId}/send/${r.messageId}/cancel`, { method: "POST" }).then(() => toast({ text: "Sending cancelled — message moved to Drafts" }), (e: Error) => toast({ text: e.message, kind: "error" })) } });
-      } else toast({ text: "Message sent" });
+        toast({ text: tr("Sending… ({n}s)", { n: seconds }), ttl: seconds * 1000, action: { label: tr("Undo"), run: () => void api(`mailboxes/${mailboxId}/send/${r.messageId}/cancel`, { method: "POST" }).then(() => toast({ text: tr("Sending cancelled — message moved to Drafts") }), (e: Error) => toast({ text: e.message, kind: "error" })) } });
+      } else toast({ text: tr("Message sent") });
     } catch (e) {
       // No connection: it waits on this device and goes out when the connection is back (MailApp sends it).
-      if (e instanceof ApiError && e.code === "offline" && sendBody) {
-        queueOfflineSend(mailboxId, sendBody, subject);
+      if (e instanceof ApiError && e.code === "offline" && sendBody && queueOfflineSend(mailboxId, sendBody, subject)) {
         dirty.current = false;
         onClose();
         toast({ text: tr("You're offline. It will be sent when you're back online.") });
         return;
       }
-      toast({ text: e instanceof ApiError ? e.message : "Could not send", kind: "error" });
+      toast({ text: e instanceof ApiError ? e.message : tr("Could not send"), kind: "error" });
     } finally {
       sending.current = false;
       setBusy(false);
@@ -807,7 +836,7 @@ Download link, available until ${until}.
         {canSmime && !secret.on && !(pgp.sign || pgp.encrypt) && <>
           <label className="row muted" title={tr("Add your digital signature (S/MIME)")}><input type="checkbox" checked={smime.sign} onChange={(e) => setSmime({ ...smime, sign: e.target.checked })} /> {tr("Sign")}</label>
           <label className="row muted" title={tr("Only the recipients can read it (S/MIME)")}><input type="checkbox" checked={smime.encrypt} onChange={(e) => setSmime({ sign: e.target.checked || smime.sign, encrypt: e.target.checked })} /> {tr("Encrypt")}</label>
-          {smime.encrypt && smimeMissing.length > 0 && <span className="error" style={{ fontSize: 11.5 }} role="status">No certificate for {smimeMissing.join(", ")}: they need to send you a signed message first.</span>}
+          {smime.encrypt && smimeMissing.length > 0 && <span className="error" style={{ fontSize: 11.5 }} role="status">{tr("No certificate for {who}: they need to send you a signed message first.", { who: smimeMissing.join(", ") })}</span>}
         </>}
         <button className="btn" onClick={() => void togglePlain()}>{tr(plain ? "Rich text" : "Plain text")}</button>
         <button className="btn" onClick={() => void saveDraft(true)} title={tr("Save draft (Ctrl+S)")}>{tr("Save")}</button>

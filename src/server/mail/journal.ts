@@ -7,7 +7,9 @@
  * when it arrives. Scope "external" leaves out mail that stays inside the organization. Reports themselves are
  * never journaled. Admin → Retention sets the address and scope.
  */
+import { timingSafeEqual } from "node:crypto";
 import { eq, inArray } from "drizzle-orm";
+import { keyedHash } from "../security/crypto";
 import { z } from "zod";
 import { getDb, schema } from "../db";
 import { blobStore } from "../platform/storage";
@@ -18,6 +20,8 @@ import { env } from "../env";
 
 export const JOURNAL_QUEUE = "mail.journal";
 export const JOURNAL_HEADER = "X-Relaymail-Journal";
+/** Delivery attempts for a report: with the job engine's backoff (capped at 6 hours) about a day and a half. */
+export const JOURNAL_ATTEMPTS = 16;
 
 export const journalSettingsSchema = z.object({
   address: z.string().trim().toLowerCase().email("Enter the archive's email address").nullable().default(null),
@@ -38,7 +42,23 @@ export async function setJournalSettings(ctx: { orgId: string }, raw: unknown) {
   return v;
 }
 
-const isReport = (raw: Buffer) => new RegExp(`^${JOURNAL_HEADER}:`, "im").test(raw.subarray(0, 64 * 1024).toString("latin1").split(/\r?\n\r?\n/)[0] ?? "");
+/** The marker a report carries: bound to its Message-ID with the server's key, so nobody outside can forge it. */
+const reportTag = (messageId: string) => keyedHash("journal-report", messageId.trim().toLowerCase()).slice(0, 32);
+
+/**
+ * Whether these bytes are a journal report made here. Only the keyed marker counts: anyone outside can add a bare
+ * X-Relaymail-Journal header to keep their mail out of the journal, so that header alone is ignored. (Reports are
+ * delivered as trusted local mail, which is never journaled on arrival; the marker catches one that comes back from
+ * outside, e.g. an archive that forwards.)
+ */
+export function isReport(raw: Buffer): boolean {
+  const head = (raw.subarray(0, 64 * 1024).toString("latin1").split(/\r?\n\r?\n/)[0] ?? "").replace(/\r?\n[ \t]+/g, " ");
+  const tag = new RegExp(`^${JOURNAL_HEADER}:\\s*report;\\s*t=([0-9a-f]{32})\\s*$`, "im").exec(head)?.[1];
+  const mid = /^message-id:\s*(<[^>\r\n]+>)/im.exec(head)?.[1];
+  if (!tag || !mid) return false;
+  const want = Buffer.from(reportTag(mid));
+  return timingSafeEqual(Buffer.from(tag), want);
+}
 
 /**
  * Queues a journal report for one organization, when it journals and the message is in scope.
@@ -56,7 +76,7 @@ export async function journal(orgId: string, raw: Buffer | { blobKey: string }, 
     if (!outside) return;
   }
   const blobKey = bytes ? (await blobStore().put(bytes)).key : (raw as { blobKey: string }).blobKey;
-  await enqueue(JOURNAL_QUEUE, { orgId, blobKey, ...m, to: s.address }, { maxAttempts: 12 });
+  await enqueue(JOURNAL_QUEUE, { orgId, blobKey, ...m, to: s.address }, { maxAttempts: JOURNAL_ATTEMPTS });
 }
 
 /** The journal report: an explanatory note plus the original as message/rfc822. */
@@ -67,9 +87,10 @@ export async function buildReport(original: Buffer, m: { sender: string; recipie
     `Sender: ${safe(m.sender || "<>")}`, `Subject: ${safe(m.subject)}`, `Message-Id: ${safe(m.messageId ?? "")}`,
     `Recipients: ${m.recipients.map(safe).join(", ")}`, `Direction: ${m.direction}`, `Journaled: ${new Date().toUTCString()}`,
   ].join("\r\n");
+  const messageId = `<${crypto.randomUUID()}@${env().SMTP_HOSTNAME}>`;
   const head = [
     `From: Relaymail journal <${m.from}>`, `To: <${m.to}>`, `Subject: Journal: ${safe(m.subject || "(no subject)")}`, `Date: ${new Date().toUTCString()}`,
-    `Message-ID: <${crypto.randomUUID()}@${env().SMTP_HOSTNAME}>`, `${JOURNAL_HEADER}: report`, "X-MS-Journal-Report:", "Auto-Submitted: auto-generated",
+    `Message-ID: ${messageId}`, `${JOURNAL_HEADER}: report; t=${reportTag(messageId)}`, "X-MS-Journal-Report:", "Auto-Submitted: auto-generated",
     "MIME-Version: 1.0", `Content-Type: multipart/mixed; boundary="${boundary}"`,
   ].join("\r\n");
   return Buffer.concat([
@@ -79,8 +100,12 @@ export async function buildReport(original: Buffer, m: { sender: string; recipie
   ]);
 }
 
-/** Job: builds and delivers one report (to a mailbox here, or outside). */
-export async function journalJob(p: Record<string, unknown>, ctx: { attempt: number }) {
+/**
+ * Job: builds and delivers one report (to a mailbox here, or outside). Retried for the queue's whole allowance
+ * (JOURNAL_ATTEMPTS, about a day and a half), so an archive that is down for a while still gets every report;
+ * a report given up on is recorded in the audit log (Admin → Audit) for the administrators.
+ */
+export async function journalJob(p: Record<string, unknown>, ctx: { attempt: number; maxAttempts?: number }) {
   const orgId = String(p.orgId ?? "");
   const original = await blobStore().get(String(p.blobKey ?? ""));
   const domains = await getDb().select({ name: schema.domains.name, isPrimary: schema.domains.isPrimary }).from(schema.domains).where(eq(schema.domains.orgId, orgId));
@@ -92,7 +117,15 @@ export async function journalJob(p: Record<string, unknown>, ctx: { attempt: num
     direction: String(p.direction ?? ""), from, to,
   });
   const { deliverSystemRaw } = await import("./delivery");
-  await deliverSystemRaw({ from, to, orgId, raw: report }, ctx.attempt);
+  await deliverSystemRaw({ from, to, orgId, raw: report }, ctx.attempt, {
+    maxAttempts: ctx.maxAttempts ?? JOURNAL_ATTEMPTS,
+    onFinalFailure: async (reason) => {
+      console.error(`[journal] gave up on a report to ${to}: ${reason}`);
+      const { audit } = await import("../platform/audit");
+      await audit({ orgId, action: "mail.journal_failed", targetType: "journal", targetId: String(p.messageId ?? "").slice(0, 200) || undefined,
+        meta: { to, subject: String(p.subject ?? "").slice(0, 300), messageId: p.messageId ?? null, direction: p.direction ?? null, reason: reason.slice(0, 500) } });
+    },
+  });
 }
 
 /** After delivery from outside: one report per organization, listing its recipients who got it. */

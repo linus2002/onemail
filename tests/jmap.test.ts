@@ -6,7 +6,14 @@ import { listAccessibleMailboxes } from "@/server/auth/authz";
 import { setTransport } from "@/server/mail/delivery";
 import { ingestRaw } from "@/server/mail/ingest";
 import { blobBytes, clearJmapAuthCache, handleRequest, jmapAuth, RequestError, session, upload, type JmapUser } from "@/server/access/jmap";
+import { NextRequest } from "next/server";
+import { dispatch } from "@/server/api/router";
+import { getPool } from "@/server/db";
+import { requireMailbox } from "@/server/auth/authz";
+import { composeSchema, saveDraft } from "@/server/mail/compose-service";
+import { createAppPassword, revokeAppPassword } from "@/server/access/auth";
 
+const BASIC = `Basic ${Buffer.from("ann@jmap.test:a-very-strong-password").toString("base64")}`;
 const USING = ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail", "urn:ietf:params:jmap:submission"];
 let user: JmapUser, acc: string;
 const wire: string[] = [];
@@ -128,6 +135,55 @@ describe("JMAP", () => {
     const inbox = (await one("Email/query", {}))[1].ids;
     const notDraft = await one("EmailSubmission/set", { create: { s2: { identityId: identity.id, emailId: inbox[0] ?? "x" } } });
     expect(notDraft[1].notCreated.s2.type).toBe("invalidProperties");
+  });
+
+  it("reports a change committed after a newer state was handed out", async () => {
+    const id = (await one("Email/query", {}))[1].ids[0];
+    const late = await getPool().connect();
+    try {
+      await late.query("begin");
+      // Takes its mod-sequence now, commits later.
+      await late.query("update messages set is_read = not is_read where id = $1", [id]);
+      await deliver("Overtakes");
+      const state = (await one("Email/get", { ids: [] }))[1].state;
+      await late.query("commit");
+      // Reported (as created: it was made recently, and a client that already has it just updates it).
+      const ch = (await one("Email/changes", { sinceState: state }))[1];
+      expect([...ch.created, ...ch.updated]).toContain(id);
+    } finally {
+      late.release();
+    }
+  });
+
+  it("gives a draft saved again a new blob id and reports it changed", async () => {
+    const drafts = (await one("Mailbox/query", { filter: { role: "drafts" } }))[1].ids[0];
+    const set = await one("Email/set", { create: { d: { mailboxIds: { [drafts]: true }, subject: "v1", bodyValues: { b: { value: "first words" } }, textBody: [{ partId: "b" }] } } });
+    const { id, blobId: first } = set[1].created.d;
+    const state = (await one("Email/get", { ids: [] }))[1].state;
+    await saveDraft(await requireMailbox(user.userId, acc, "write"), composeSchema.parse({ draftId: id, from: "ann@jmap.test", subject: "v2", html: "second words", plainText: true }));
+    const e = (await one("Email/get", { ids: [id], properties: ["blobId", "subject"] }))[1].list[0];
+    expect(e.subject).toBe("v2");
+    expect(e.blobId).not.toBe(first);
+    expect(await blobBytes({ id: acc }, first)).toBeNull();
+    expect((await blobBytes({ id: acc }, e.blobId))!.body.toString()).toMatch(/second words/);
+    expect((await one("Email/changes", { sinceState: state }))[1].updated).toContain(id);
+  });
+
+  it("stores a JSON upload byte for byte", async () => {
+    const raw = '{ "keep":   "the spacing" }\n';
+    const res = await dispatch(new NextRequest(`http://localhost:3000/api/jmap/upload/${acc}`, { method: "POST", headers: { authorization: BASIC, "content-type": "application/json" }, body: raw }), ["jmap", "upload", acc]);
+    expect(res.status).toBe(201);
+    const { blobId } = await res.json();
+    expect((await blobBytes({ id: acc }, blobId))!.body.toString()).toBe(raw);
+  });
+
+  it("notices a revoked app password at once despite the sign-in cache", async () => {
+    const app = await createAppPassword(user.userId, "Mail app");
+    const auth = `Basic ${Buffer.from(`ann@jmap.test:${app.password}`).toString("base64")}`;
+    expect((await jmapAuth(auth, "127.0.0.1", "GET")).userId).toBe(user.userId);
+    expect((await jmapAuth(auth, "127.0.0.1", "GET")).userId).toBe(user.userId);
+    await revokeAppPassword(user.userId, app.id);
+    await expect(jmapAuth(auth, "127.0.0.1", "GET")).rejects.toThrow(/Incorrect email address or password/);
   });
 
   it("imports a message from an upload", async () => {

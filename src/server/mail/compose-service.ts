@@ -391,7 +391,8 @@ export async function buildMime(messageId: string): Promise<{ raw: Buffer; messa
   if (pgpReq && (pgpReq.sign || pgpReq.encrypt)) {
     const mb = await db.query.mailboxes.findFirst({ where: eq(schema.mailboxes.id, msg.mailboxId), columns: { orgId: true } });
     try {
-      const protectedRaw = await pgpMod.protectOutgoingPgp(raw, pgpReq, { userIds: signers, orgId: mb!.orgId, from, recipients: envelopeTo });
+      // Bcc recipients are encrypted to anonymously, so the message doesn't reveal their keys to the others.
+      const protectedRaw = await pgpMod.protectOutgoingPgp(raw, pgpReq, { userIds: signers, orgId: mb!.orgId, from, recipients: envelopeTo, bcc: msg.bccList.map((a) => a.address) });
       return { raw: protectedRaw, messageIdHeader, envelope: { from: viaUs ?? from, to: [...new Set(envelopeTo)] } };
     } catch (e) {
       throw new PermanentJobError(e instanceof Error ? e.message : String(e));

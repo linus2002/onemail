@@ -4,8 +4,10 @@
  * Ping pushes changes; mail is sent through the same checks as mail apps (access/submission.ts).
  *
  * Sign-in is HTTP Basic with the mail-app rules (an app password when two-factor is on; allowed with IMAP).
- * Each device keeps its own sync state (eas_sync_states): snapshots of item versions at its current sync key and
- * the one before, so an answer the device never got can be asked for again.
+ * Each device keeps its own sync state: the folder list's as a small snapshot (eas_sync_states), each collection's
+ * as one row per item version tagged with the sync keys it is valid for (eas_items), so a Sync round writes only
+ * what changed and the state at the key before can still be read when the device repeats a request it never got
+ * the answer to (its Adds are then answered again from eas_client_ids, not added twice).
  */
 import { createHash, randomInt } from "node:crypto";
 import { and, eq, ilike, inArray, isNull, or, sql } from "drizzle-orm";
@@ -14,18 +16,23 @@ import { getDb, schema } from "../../db";
 import { AppError } from "../../platform/errors";
 import { blobStore } from "../../platform/storage";
 import { subscribe } from "../../platform/realtime";
-import { authenticateClient, ClientAuthError } from "../auth";
+import { authenticateClient, ClientAuthError, clientCredentialStamp, clientRequestAllowed } from "../auth";
 import { submitRaw } from "../submission";
 import { composeMime } from "../../mail/system-send";
 import { applyAction, createFolder, deleteFolder, emptyFolder, searchConditions, updateFolder } from "../../mail/mailbox-service";
 import { createEvent, deleteEvent, respondFromEvent, rsvp, updateEvent } from "../../apps/calendar-service";
 import { decode, encode, el, opt, child, kids, textOf, bytesOf, type WNode } from "./wbxml";
 import {
-  CONTACTS_ID, contactFromData, eventFromData, folderList, folderVersion, itemData, itemVersions, loadItems, mailChange, parseEasDate,
+  CONTACTS_ID, contactChangeFromData, contactFromData, currentItemsSql, eventFromData, folderList, folderVersion, itemData, loadItems, mailChange, parseEasDate,
   type BodyPref, type EasFolder, type EasUser, type ItemOptions,
 } from "./items";
 
-export type EasRequest = { method: string; query: string; headers: { get(name: string): string | null }; body: Buffer; ip: string | null };
+/**
+ * body: the bytes, or a reader called only once the request is signed in (the route reads the body then, with a
+ * size limit; a reader that throws AppError "quota_exceeded" gives 413). signal: aborts when the device hangs up,
+ * which ends a waiting Ping or Sync.
+ */
+export type EasRequest = { method: string; query: string; headers: { get(name: string): string | null }; body: Buffer | (() => Promise<Buffer>); ip: string | null; signal?: AbortSignal };
 export type EasResponse = { status: number; headers: Record<string, string>; body?: Buffer };
 
 const VERSIONS = "14.0,14.1";
@@ -33,8 +40,10 @@ const COMMANDS = "Sync,SendMail,SmartForward,SmartReply,GetAttachment,FolderSync
 const WBXML = "application/vnd.ms-sync.wbxml";
 const BASE_HEADERS = { "MS-Server-ActiveSync": "14.1", "Cache-Control": "private" };
 
-// Tests shorten Ping's waits.
-let pingTiming = { min: 60, max: 3540, pollMs: 30_000 };
+// Tests shorten Ping's waits. pollMs: how often a waiting Ping / Sync looks again by itself (contacts and calendars
+// don't announce changes); debounceMs: a burst of mail events gives one look; revalidateMs: how often a long wait
+// checks that the sign-in still holds.
+let pingTiming = { min: 60, max: 3540, pollMs: 30_000, debounceMs: 2_000, revalidateMs: 5 * 60_000 };
 export function setPingTiming(t: Partial<typeof pingTiming>) { pingTiming = { ...pingTiming, ...t }; }
 
 // ================================================================ request basics
@@ -68,23 +77,33 @@ export function parseQuery(q: string): { cmd: string; deviceId: string; deviceTy
   return { cmd, deviceId, deviceType, params, policyKey, version };
 }
 
-const authCache = new Map<string, { user: EasUser; until: number }>();
+const authCache = new Map<string, { user: EasUser; until: number; stamp: string }>();
 export function clearEasAuthCache() { authCache.clear(); }
+/**
+ * HTTP Basic sign-in. Cached for a minute so the password isn't hashed on every request, but every request still
+ * compares the account's credential stamp (access/auth.ts): a revoked app password, a new password or a
+ * suspension takes effect at once.
+ */
 async function signIn(authorization: string | null, ip: string | null): Promise<EasUser> {
   const m = /^Basic\s+([A-Za-z0-9+/=]+)\s*$/i.exec(authorization ?? "");
   if (!m) throw new AppError("unauthenticated", "Sign in");
-  const key = createHash("sha256").update(m[1]!).update("\0").update(ip ?? "").digest("hex");
-  const hit = authCache.get(key);
-  if (hit && hit.until > Date.now()) return hit.user;
   const decoded = Buffer.from(m[1]!, "base64").toString("utf8");
   const i = decoded.indexOf(":");
   if (i < 1) throw new AppError("unauthenticated", "Sign in");
+  const password = decoded.slice(i + 1);
+  const key = createHash("sha256").update(m[1]!).update("\0").update(ip ?? "").digest("hex");
+  const hit = authCache.get(key);
+  if (hit && hit.until > Date.now() && (await clientCredentialStamp(hit.user.userId, password)) === hit.stamp) return hit.user;
+  authCache.delete(key);
   // Some devices send DOMAIN\user.
   const login = decoded.slice(0, i).replace(/^[^\\]*\\/, "");
   try {
-    const user = await authenticateClient(login, decoded.slice(i + 1), "eas", ip);
-    authCache.set(key, { user, until: Date.now() + 60_000 });
-    if (authCache.size > 5000) authCache.delete(authCache.keys().next().value!);
+    const user = await authenticateClient(login, password, "eas", ip);
+    const stamp = await clientCredentialStamp(user.userId, password);
+    if (stamp) {
+      authCache.set(key, { user, until: Date.now() + 60_000, stamp });
+      if (authCache.size > 5000) authCache.delete(authCache.keys().next().value!);
+    }
     return user;
   } catch (e) {
     if (e instanceof ClientAuthError) throw new AppError("unauthenticated", e.message);
@@ -93,68 +112,181 @@ async function signIn(authorization: string | null, ip: string | null): Promise<
 }
 
 const wbxml = (root: WNode): EasResponse => ({ status: 200, headers: { ...BASE_HEADERS, "Content-Type": WBXML }, body: encode(root) });
+const UNAUTHORIZED: EasResponse = { status: 401, headers: { "WWW-Authenticate": 'Basic realm="Relaymail"' } };
+/** A long wait found the sign-in no longer valid. */
+class SignInRevoked extends Error {}
 
 export async function handleEas(req: EasRequest): Promise<EasResponse> {
   if (req.method === "OPTIONS") {
     return { status: 200, headers: { ...BASE_HEADERS, "MS-ASProtocolVersions": VERSIONS, "MS-ASProtocolCommands": COMMANDS, Allow: "OPTIONS,POST", Public: "OPTIONS,POST" } };
   }
   if (req.method !== "POST") return { status: 405, headers: { Allow: "OPTIONS,POST" } };
+  const authorization = req.headers.get("authorization");
   let user: EasUser;
-  try { user = await signIn(req.headers.get("authorization"), req.ip); }
+  try { user = await signIn(authorization, req.ip); }
   catch (e) {
-    if (e instanceof AppError && e.code === "unauthenticated") return { status: 401, headers: { "WWW-Authenticate": 'Basic realm="Relaymail"' } };
+    if (e instanceof AppError && e.code === "unauthenticated") return UNAUTHORIZED;
     throw e;
   }
+  // Exchange's own answer to a device sending too much: 503 with Retry-After.
+  if (!clientRequestAllowed(`eas:${user.userId}`)) return { status: 503, headers: { ...BASE_HEADERS, "Retry-After": "60" } };
   const q = parseQuery(req.query);
   if (!q.cmd || !q.deviceId) return { status: 400, headers: {} };
+  // The body is read only now, once the request is signed in.
+  let body: Buffer;
+  try { body = typeof req.body === "function" ? await req.body() : req.body; }
+  catch (e) {
+    if (e instanceof AppError && e.code === "quota_exceeded") return { status: 413, headers: BASE_HEADERS };
+    throw e;
+  }
   const deviceId = q.deviceId.slice(0, 64);
   await getDb().insert(schema.easDevices).values({ userId: user.userId, deviceId, deviceType: q.deviceType.slice(0, 64), userAgent: req.headers.get("user-agent")?.slice(0, 300) ?? null })
     .onConflictDoUpdate({ target: [schema.easDevices.userId, schema.easDevices.deviceId], set: { lastSeenAt: new Date(), deviceType: q.deviceType.slice(0, 64) } });
-  const ctx: Ctx = { user, deviceId, version: req.headers.get("ms-asprotocolversion") ?? q.version ?? "14.1", params: q.params };
+  const ctx: Ctx = {
+    user, deviceId, version: req.headers.get("ms-asprotocolversion") ?? q.version ?? "14.1", params: q.params, signal: req.signal,
+    revalidate: async () => {
+      try { return (await signIn(authorization, req.ip)).userId === user.userId; }
+      catch (e) { if (e instanceof AppError && e.code === "unauthenticated") return false; throw e; }
+    },
+  };
   let doc: WNode | null = null;
-  try { doc = req.body.length ? decode(req.body) : null; } catch { return { status: 400, headers: BASE_HEADERS }; }
-  switch (q.cmd) {
-    case "Provision": return wbxml(await provision(ctx, doc));
-    case "FolderSync": return wbxml(await folderSync(ctx, doc));
-    case "FolderCreate": case "FolderUpdate": case "FolderDelete": return wbxml(await folderChange(ctx, q.cmd, doc));
-    case "Sync": return wbxml(await sync(ctx, doc));
-    case "GetItemEstimate": return wbxml(await estimate(ctx, doc));
-    case "Ping": return wbxml(await ping(ctx, doc));
-    case "MoveItems": return wbxml(await moveItems(ctx, doc));
-    case "ItemOperations": return wbxml(await itemOperations(ctx, doc));
-    case "GetAttachment": return getAttachment(ctx, q.params.AttachmentName ?? "");
-    case "SendMail": case "SmartReply": case "SmartForward": return compose(ctx, q.cmd, doc, req);
-    case "Search": return wbxml(await search(ctx, doc));
-    case "Settings": return wbxml(await settings(ctx, doc));
-    case "MeetingResponse": return wbxml(await meetingResponse(ctx, doc));
-    default: return { status: 501, headers: BASE_HEADERS };
+  const rawMessage = /rfc822/i.test(req.headers.get("content-type") ?? "");
+  try { doc = body.length && !rawMessage ? decode(body) : null; } catch { return { status: 400, headers: BASE_HEADERS }; }
+  try {
+    switch (q.cmd) {
+      case "Provision": return wbxml(await provision(ctx, doc));
+      case "FolderSync": return wbxml(await folderSync(ctx, doc));
+      case "FolderCreate": case "FolderUpdate": case "FolderDelete": return wbxml(await folderChange(ctx, q.cmd, doc));
+      case "Sync": {
+        const r = await sync(ctx, doc);
+        // Nothing changed while the device waited: an empty answer (its keys stay as they are).
+        return r ? wbxml(r) : { status: 200, headers: BASE_HEADERS };
+      }
+      case "GetItemEstimate": return wbxml(await estimate(ctx, doc));
+      case "Ping": return wbxml(await ping(ctx, doc));
+      case "MoveItems": return wbxml(await moveItems(ctx, doc));
+      case "ItemOperations": return wbxml(await itemOperations(ctx, doc));
+      case "GetAttachment": return getAttachment(ctx, q.params.AttachmentName ?? "");
+      case "SendMail": case "SmartReply": case "SmartForward": return compose(ctx, q.cmd, doc, req, body);
+      case "Search": return wbxml(await search(ctx, doc));
+      case "Settings": return wbxml(await settings(ctx, doc));
+      case "MeetingResponse": return wbxml(await meetingResponse(ctx, doc));
+      default: return { status: 501, headers: BASE_HEADERS };
+    }
+  } catch (e) {
+    if (e instanceof SignInRevoked) return UNAUTHORIZED;
+    throw e;
   }
 }
 
-type Ctx = { user: EasUser; deviceId: string; version: string; params: Record<string, string> };
+type Ctx = {
+  user: EasUser; deviceId: string; version: string; params: Record<string, string>;
+  /** Aborts when the device hangs up. */
+  signal?: AbortSignal;
+  /** Whether the request's sign-in still holds (checked during long waits). */
+  revalidate: () => Promise<boolean>;
+};
 
 // ================================================================ sync state
 
 async function stateRow(ctx: Ctx, collectionId: string) {
   return getDb().query.easSyncStates.findFirst({ where: and(eq(schema.easSyncStates.userId, ctx.user.userId), eq(schema.easSyncStates.deviceId, ctx.deviceId), eq(schema.easSyncStates.collectionId, collectionId)) });
 }
-/** The snapshot at the key the device sent (its current one, or the one before when it repeats a request). */
-async function stateAt(ctx: Ctx, collectionId: string, key: number) {
-  if (key === 0) return { snapshot: {} as Record<string, string>, filterType: 0 };
-  const row = await stateRow(ctx, collectionId);
+const keyOf = (s: string | undefined) => (s && /^\d+$/.test(s) ? Number(s) : -1);
+
+// ---------------------------------------------------------------- the folder list: a small snapshot
+
+/** The folder list's snapshot at the key the device sent (its current one, or the one before when it repeats a request). */
+async function folderStateAt(ctx: Ctx, key: number) {
+  if (key === 0) return { snapshot: {} as Record<string, string> };
+  const row = await stateRow(ctx, "folders");
   if (!row) return null;
-  if (row.syncKey === key) return { snapshot: row.snapshot, filterType: row.filterType };
-  if (row.prevSyncKey === key && row.prevSnapshot) return { snapshot: row.prevSnapshot, filterType: row.filterType };
+  if (row.syncKey === key) return { snapshot: row.snapshot };
+  if (row.prevSyncKey === key && row.prevSnapshot) return { snapshot: row.prevSnapshot };
   return null;
 }
-async function saveState(ctx: Ctx, collectionId: string, baseKey: number, base: Record<string, string>, snapshot: Record<string, string>, filterType = 0) {
+async function saveFolderState(ctx: Ctx, baseKey: number, base: Record<string, string>, snapshot: Record<string, string>) {
   const syncKey = baseKey + 1;
-  const values = { syncKey, snapshot, prevSyncKey: baseKey || null, prevSnapshot: baseKey ? base : null, filterType, updatedAt: new Date() };
-  await getDb().insert(schema.easSyncStates).values({ userId: ctx.user.userId, deviceId: ctx.deviceId, collectionId, ...values })
+  const values = { syncKey, snapshot, prevSyncKey: baseKey || null, prevSnapshot: baseKey ? base : null, filterType: 0, updatedAt: new Date() };
+  await getDb().insert(schema.easSyncStates).values({ userId: ctx.user.userId, deviceId: ctx.deviceId, collectionId: "folders", ...values })
     .onConflictDoUpdate({ target: [schema.easSyncStates.userId, schema.easSyncStates.deviceId, schema.easSyncStates.collectionId], set: values });
   return syncKey;
 }
-const keyOf = (s: string | undefined) => (s && /^\d+$/.test(s) ? Number(s) : -1);
+
+// ---------------------------------------------------------------- collections: item rows by sync key (eas_items)
+
+const owner = (ctx: Ctx, collectionId: string) => sql`user_id = ${ctx.user.userId} and device_id = ${ctx.deviceId} and collection_id = ${collectionId}`;
+/** The device's items at a sync key: rows added at or before it and not yet replaced at it. */
+const itemsAt = (ctx: Ctx, collectionId: string, key: number) =>
+  sql`select item_id, version from eas_items where ${owner(ctx, collectionId)} and key_added <= ${key} and (key_removed is null or key_removed > ${key})`;
+/** Items whose version differs between the collection and the device's state: kind 0 delete, 1 change, 2 add. */
+const diffSql = (ctx: Ctx, f: EasFolder, filterType: number, key: number) => sql`with cur as (${currentItemsSql(ctx.user, f, filterType)}), st as (${itemsAt(ctx, f.serverId, key)})
+  select coalesce(cur.item_id, st.item_id) as id, cur.version as v, case when cur.item_id is null then 0 when st.item_id is null then 2 else 1 end as kind, cur.ord
+  from cur full join st on st.item_id = cur.item_id where cur.version is distinct from st.version`;
+
+/** Starts a collection over (sync key 0 → 1, nothing on the device). */
+async function resetCollection(ctx: Ctx, collectionId: string, filterType: number) {
+  const values = { syncKey: 1, snapshot: {}, prevSyncKey: null, prevSnapshot: null, filterType, updatedAt: new Date() };
+  await getDb().transaction(async (tx) => {
+    await tx.execute(sql`delete from eas_items where ${owner(ctx, collectionId)}`);
+    await tx.execute(sql`delete from eas_client_ids where ${owner(ctx, collectionId)}`);
+    await tx.insert(schema.easSyncStates).values({ userId: ctx.user.userId, deviceId: ctx.deviceId, collectionId, ...values })
+      .onConflictDoUpdate({ target: [schema.easSyncStates.userId, schema.easSyncStates.deviceId, schema.easSyncStates.collectionId], set: values });
+  });
+  return 1;
+}
+
+/**
+ * Puts the item rows back to the state at `key`: drops what a later round wrote (the round the device is
+ * repeating, or one cut short). When the device repeats a request, its previous key becomes the current one.
+ */
+async function restoreCollection(ctx: Ctx, collectionId: string, key: number, repeating: boolean) {
+  await getDb().transaction(async (tx) => {
+    await tx.execute(sql`delete from eas_items where ${owner(ctx, collectionId)} and key_added > ${key}`);
+    await tx.execute(sql`update eas_items set key_removed = null where ${owner(ctx, collectionId)} and key_removed > ${key}`);
+    if (repeating) {
+      await tx.update(schema.easSyncStates).set({ syncKey: key, prevSyncKey: null, updatedAt: new Date() })
+        .where(and(eq(schema.easSyncStates.userId, ctx.user.userId), eq(schema.easSyncStates.deviceId, ctx.deviceId), eq(schema.easSyncStates.collectionId, collectionId)));
+    }
+  });
+}
+
+/** Records item versions (null: gone from the device) as of sync key `key`. Writes only these rows. */
+async function writeItems(ctx: Ctx, collectionId: string, key: number, items: { id: string; v: string | null }[]) {
+  if (!items.length) return;
+  const json = JSON.stringify(items);
+  const ids = sql`(select x.id from jsonb_to_recordset(${json}::jsonb) as x(id text, v text))`;
+  await getDb().transaction(async (tx) => {
+    await tx.execute(sql`delete from eas_items where ${owner(ctx, collectionId)} and key_added = ${key} and item_id in ${ids}`);
+    await tx.execute(sql`update eas_items set key_removed = ${key} where ${owner(ctx, collectionId)} and key_removed is null and item_id in ${ids}`);
+    await tx.execute(sql`insert into eas_items (user_id, device_id, collection_id, item_id, version, key_added)
+      select ${ctx.user.userId}, ${ctx.deviceId}, ${collectionId}, x.id, x.v, ${key} from jsonb_to_recordset(${json}::jsonb) as x(id text, v text) where x.v is not null`);
+  });
+}
+
+/** The round is done: `newKey` is current, `baseKey` the one before; older rows and answers are dropped. */
+async function commitCollection(ctx: Ctx, collectionId: string, baseKey: number, newKey: number, filterType: number) {
+  await getDb().transaction(async (tx) => {
+    await tx.update(schema.easSyncStates).set({ syncKey: newKey, prevSyncKey: baseKey, filterType, updatedAt: new Date() })
+      .where(and(eq(schema.easSyncStates.userId, ctx.user.userId), eq(schema.easSyncStates.deviceId, ctx.deviceId), eq(schema.easSyncStates.collectionId, collectionId)));
+    await tx.execute(sql`delete from eas_items where ${owner(ctx, collectionId)} and key_removed <= ${baseKey}`);
+    await tx.execute(sql`delete from eas_client_ids where ${owner(ctx, collectionId)} and sync_key < ${newKey}`);
+  });
+}
+
+/** Whether the collection has changes the device hasn't got (null: no state for it). Counted in the database. */
+async function hasPending(ctx: Ctx, f: EasFolder): Promise<boolean | null> {
+  const row = await stateRow(ctx, f.serverId);
+  if (!row) return null;
+  const { rows } = await getDb().execute(sql`select exists (${diffSql(ctx, f, row.filterType, row.syncKey)}) as p`);
+  return Boolean((rows[0] as { p: boolean }).p);
+}
+async function pendingCount(ctx: Ctx, f: EasFolder): Promise<number | null> {
+  const row = await stateRow(ctx, f.serverId);
+  if (!row) return null;
+  const { rows } = await getDb().execute(sql`select count(*)::int as n from (${diffSql(ctx, f, row.filterType, row.syncKey)}) d`);
+  return Number((rows[0] as { n: number }).n);
+}
 
 // ================================================================ Provision
 
@@ -183,7 +315,7 @@ async function provision(ctx: Ctx, doc: WNode | null) {
 
 async function folderSync(ctx: Ctx, doc: WNode | null) {
   const key = keyOf(textOf(doc, "FolderHierarchy:SyncKey"));
-  const base = key < 0 ? null : await stateAt(ctx, "folders", key);
+  const base = key < 0 ? null : await folderStateAt(ctx, key);
   if (!base) return el("FolderHierarchy:FolderSync", [el("FolderHierarchy:Status", 9)]);
   const folders = await folderList(ctx.user);
   const now = Object.fromEntries(folders.map((f) => [f.serverId, folderVersion(f)]));
@@ -191,7 +323,7 @@ async function folderSync(ctx: Ctx, doc: WNode | null) {
   const updates = folders.filter((f) => f.serverId in base.snapshot && base.snapshot[f.serverId] !== now[f.serverId]);
   const deletes = Object.keys(base.snapshot).filter((id) => !(id in now));
   const changed = adds.length + updates.length + deletes.length;
-  const newKey = changed || key === 0 ? await saveState(ctx, "folders", key, base.snapshot, now) : key;
+  const newKey = changed || key === 0 ? await saveFolderState(ctx, key, base.snapshot, now) : key;
   const node = (tag: string, f: EasFolder) => el(tag, [el("FolderHierarchy:ServerId", f.serverId), el("FolderHierarchy:ParentId", f.parentId), el("FolderHierarchy:DisplayName", f.displayName), el("FolderHierarchy:Type", f.type)]);
   return el("FolderHierarchy:FolderSync", [
     el("FolderHierarchy:Status", 1), el("FolderHierarchy:SyncKey", newKey),
@@ -207,7 +339,7 @@ async function folderSync(ctx: Ctx, doc: WNode | null) {
 async function folderChange(ctx: Ctx, cmd: "FolderCreate" | "FolderUpdate" | "FolderDelete", doc: WNode | null) {
   const tag = `FolderHierarchy:${cmd}`;
   const key = keyOf(textOf(doc, "FolderHierarchy:SyncKey"));
-  const base = key < 0 ? null : await stateAt(ctx, "folders", key);
+  const base = key < 0 ? null : await folderStateAt(ctx, key);
   if (!base) return el(tag, [el("FolderHierarchy:Status", 9)]);
   const folders = await folderList(ctx.user);
   const parentOf = (p: string | undefined) => { const f = folders.find((x) => x.serverId === p && x.kind === "mail"); return f && f.type === 12 ? f.id : null; };
@@ -233,13 +365,27 @@ async function folderChange(ctx: Ctx, cmd: "FolderCreate" | "FolderUpdate" | "Fo
   const snap = { ...base.snapshot };
   for (const [id, v] of Object.entries(now)) if (id === serverId || id === textOf(doc, "FolderHierarchy:ServerId")) snap[id] = v;
   if (cmd === "FolderDelete") delete snap[textOf(doc, "FolderHierarchy:ServerId")!];
-  const newKey = await saveState(ctx, "folders", key, base.snapshot, snap);
+  const newKey = await saveFolderState(ctx, key, base.snapshot, snap);
   return el(tag, [el("FolderHierarchy:Status", 1), el("FolderHierarchy:SyncKey", newKey), serverId ? el("FolderHierarchy:ServerId", serverId) : null]);
 }
 
 // ================================================================ Sync
 
-const lastSync = new Map<string, WNode>();
+/**
+ * Each device's last Sync, for an empty Sync (which repeats it, MS-ASCMD 2.2.2.20): only the collections' ids,
+ * keys and options and the request's window and wait, never the items the device sent; kept for an hour.
+ */
+const SYNC_COLLECTION_TAGS = new Set(["AirSync:SyncKey", "AirSync:CollectionId", "AirSync:GetChanges", "AirSync:WindowSize", "AirSync:DeletesAsMoves", "AirSync:Options"]);
+const SYNC_TOP_TAGS = new Set(["AirSync:WindowSize", "AirSync:Wait", "AirSync:HeartbeatInterval"]);
+const LAST_SYNC_TTL_MS = 60 * 60_000;
+const lastSync = new Map<string, { at: number; doc: WNode }>();
+function rememberSync(cacheKey: string, doc: WNode) {
+  const cols = kids(child(doc, "AirSync:Collections"), "AirSync:Collection").map((c) => ({ tag: c.tag, children: (c.children ?? []).filter((x) => SYNC_COLLECTION_TAGS.has(x.tag)) }));
+  const slim: WNode = { tag: doc.tag, children: [...(doc.children ?? []).filter((x) => SYNC_TOP_TAGS.has(x.tag)), { tag: "AirSync:Collections", children: cols }] };
+  lastSync.delete(cacheKey);
+  lastSync.set(cacheKey, { at: Date.now(), doc: slim });
+  if (lastSync.size > 5000) lastSync.delete(lastSync.keys().next().value!);
+}
 
 function optionsOf(n: WNode | undefined): ItemOptions & { filterType: number } {
   const o = child(n, "AirSync:Options");
@@ -247,7 +393,16 @@ function optionsOf(n: WNode | undefined): ItemOptions & { filterType: number } {
   return { bodyPrefs: prefs, mimeSupport: Number(textOf(o, "AirSync:MIMESupport") ?? 0), filterType: Number(textOf(o, "AirSync:FilterType") ?? 0) };
 }
 
-async function applyClientCommand(ctx: Ctx, f: EasFolder, cmd: WNode, deletesAsMoves: boolean): Promise<{ id?: string; response?: WNode; removed?: boolean }> {
+/** A description a device sends back that is only the start of the saved one (the truncated copy it got) keeps the saved one. */
+function untruncated(saved: string, sent: string | undefined): string {
+  if (sent === undefined) return saved;
+  const a = saved.replace(/\r\n?/g, "\n"), b = sent.replace(/\r\n?/g, "\n");
+  return a.length > b.length && a.startsWith(b) ? saved : sent;
+}
+
+type Round = { collectionId: string; newKey: number };
+
+async function applyClientCommand(ctx: Ctx, f: EasFolder, cmd: WNode, deletesAsMoves: boolean, round: Round): Promise<{ id?: string; response?: WNode; removed?: boolean }> {
   const u = ctx.user;
   const serverId = textOf(cmd, "AirSync:ServerId");
   const data = child(cmd, "AirSync:ApplicationData");
@@ -261,15 +416,18 @@ async function applyClientCommand(ctx: Ctx, f: EasFolder, cmd: WNode, deletesAsM
         if (c.read !== undefined) await applyAction(u.mailboxId, [serverId], { op: c.read ? "mark_read" : "mark_unread" }, u);
         if (c.flagged !== undefined) await applyAction(u.mailboxId, [serverId], { op: "flag", flag: c.flagged ? "important" : "none" }, u);
       } else if (f.kind === "contacts") {
-        const v = contactFromData(data);
-        const r = await getDb().update(schema.contacts).set({ ...v, updatedAt: new Date() }).where(and(eq(schema.contacts.id, serverId), eq(schema.contacts.ownerUserId, u.userId))).returning({ id: schema.contacts.id });
-        if (!r.length) return { response: status("AirSync:Change", 8, [el("AirSync:ServerId", serverId)]) };
+        const C = schema.contacts;
+        const existing = /^[0-9a-f-]{36}$/i.test(serverId) ? await getDb().query.contacts.findFirst({ where: and(eq(C.id, serverId), eq(C.ownerUserId, u.userId)) }) : undefined;
+        if (!existing) return { response: status("AirSync:Change", 8, [el("AirSync:ServerId", serverId)]) };
+        // Merged: what the phone can't hold (more addresses and numbers, the full notes) is kept.
+        await getDb().update(C).set({ ...contactChangeFromData(data, existing), updatedAt: new Date() }).where(eq(C.id, existing.id));
       } else {
-        const existing = await getDb().query.events.findFirst({ where: and(eq(schema.events.id, serverId), eq(schema.events.calendarId, f.id!)) });
+        const existing = /^[0-9a-f-]{36}$/i.test(serverId) ? await getDb().query.events.findFirst({ where: and(eq(schema.events.id, serverId), eq(schema.events.calendarId, f.id!)) }) : undefined;
         if (!existing) return { response: status("AirSync:Change", 8, [el("AirSync:ServerId", serverId)]) };
         const v = eventFromData(data);
         await updateEvent(u.userId, serverId, {
-          calendarId: f.id!, title: v.title, description: v.description ?? existing.description, location: v.location, startsAt: v.startsAt ?? existing.startsAt, endsAt: v.endsAt ?? existing.endsAt,
+          calendarId: f.id!, title: v.title, description: untruncated(existing.description, v.description), location: child(data, "Calendar:Location") ? v.location : existing.location,
+          startsAt: v.startsAt ?? existing.startsAt, endsAt: v.endsAt ?? existing.endsAt,
           allDay: v.allDay, timezone: existing.timezone, rrule: v.rrule, reminderMinutes: v.reminderMinutes, attendees: existing.attendees, showAs: v.showAs,
         });
       }
@@ -286,8 +444,15 @@ async function applyClientCommand(ctx: Ctx, f: EasFolder, cmd: WNode, deletesAsM
       return { id: serverId, removed: true };
     }
     if (cmd.tag === "AirSync:Add") {
-      const clientId = textOf(cmd, "AirSync:ClientId") ?? "";
+      const clientId = (textOf(cmd, "AirSync:ClientId") ?? "").slice(0, 200);
       if (f.kind === "mail") return { response: status("AirSync:Add", 6, [el("AirSync:ClientId", clientId)]) };
+      const added = (id: string) => ({ id, response: status("AirSync:Add", 1, [el("AirSync:ClientId", clientId), el("AirSync:ServerId", id)]) });
+      const K = schema.easClientIds;
+      // The device repeats a round whose answer it never got: the same answer again, not a second copy.
+      if (clientId) {
+        const done = await getDb().query.easClientIds.findFirst({ where: and(eq(K.userId, u.userId), eq(K.deviceId, ctx.deviceId), eq(K.collectionId, round.collectionId), eq(K.clientId, clientId), eq(K.syncKey, round.newKey)) });
+        if (done && (await loadItems(u, f, [done.serverId])).has(done.serverId)) return added(done.serverId);
+      }
       let id: string;
       if (f.kind === "contacts") {
         const [row] = await getDb().insert(schema.contacts).values({ ...contactFromData(data), orgId: u.orgId, ownerUserId: u.userId }).returning({ id: schema.contacts.id });
@@ -301,7 +466,11 @@ async function applyClientCommand(ctx: Ctx, f: EasFolder, cmd: WNode, deletesAsM
         });
         id = e.id;
       }
-      return { id, response: status("AirSync:Add", 1, [el("AirSync:ClientId", clientId), el("AirSync:ServerId", id)]) };
+      if (clientId) {
+        await getDb().insert(K).values({ userId: u.userId, deviceId: ctx.deviceId, collectionId: round.collectionId, clientId, serverId: id, syncKey: round.newKey })
+          .onConflictDoUpdate({ target: [K.userId, K.deviceId, K.collectionId, K.clientId], set: { serverId: id, syncKey: round.newKey, createdAt: new Date() } });
+      }
+      return added(id);
     }
   } catch (e) {
     if (!(e instanceof AppError)) console.error("[eas] client change failed", e);
@@ -317,21 +486,22 @@ async function syncCollection(ctx: Ctx, col: WNode, folders: EasFolder[], defaul
   const head = (k: number | string, s: number) => [el("AirSync:SyncKey", k), el("AirSync:CollectionId", collectionId), el("AirSync:Status", s)];
   const f = folders.find((x) => x.serverId === collectionId);
   if (!f) return el("AirSync:Collection", head(key < 0 ? 0 : key, 8));
-  const base = key < 0 ? null : await stateAt(ctx, collectionId, key);
-  if (!base) return el("AirSync:Collection", head(0, 3));
   const o = optionsOf(col);
-  const filterType = child(col, "AirSync:Options") ? o.filterType : base.filterType;
   // First sync: a new key, nothing else (the device asks again for the items).
-  if (key === 0) {
-    const k = await saveState(ctx, collectionId, 0, {}, {}, filterType);
-    return el("AirSync:Collection", head(k, 1));
-  }
+  if (key === 0) return el("AirSync:Collection", head(await resetCollection(ctx, collectionId, child(col, "AirSync:Options") ? o.filterType : 0), 1));
+  const meta = key < 0 ? undefined : await stateRow(ctx, collectionId);
+  // The key before the current one: the device never got the last answer and asks again.
+  const repeating = Boolean(meta && meta.syncKey !== key && meta.prevSyncKey === key);
+  if (!meta || (meta.syncKey !== key && !repeating)) return el("AirSync:Collection", head(0, 3));
+  await restoreCollection(ctx, collectionId, key, repeating);
+  const filterType = child(col, "AirSync:Options") ? o.filterType : meta.filterType;
+  const newKey = key + 1;
   const deletesAsMoves = textOf(col, "AirSync:DeletesAsMoves") !== "0";
   const responses: WNode[] = [];
   const touched = new Set<string>(), removed = new Set<string>();
   const commands = child(col, "AirSync:Commands")?.children ?? [];
   for (const c of commands) {
-    const r = await applyClientCommand(ctx, f, c, deletesAsMoves);
+    const r = await applyClientCommand(ctx, f, c, deletesAsMoves, { collectionId, newKey });
     if (r.response) responses.push(r.response);
     if (r.id) (r.removed ? removed : touched).add(r.id);
   }
@@ -345,76 +515,104 @@ async function syncCollection(ctx: Ctx, col: WNode, folders: EasFolder[], defaul
     }
   }
 
-  const current = await itemVersions(ctx.user, f, filterType);
-  const snap = { ...base.snapshot };
-  for (const id of touched) { const v = current.get(id); if (v) snap[id] = v; }
-  for (const id of removed) delete snap[id];
+  // What the device changed itself is recorded as it now is, so it isn't sent back.
+  const own = [...touched].filter((id) => !removed.has(id));
+  const ownRows = own.length ? (await getDb().execute(sql`select item_id, version from (${currentItemsSql(ctx.user, f, filterType)}) c
+    where item_id in (select jsonb_array_elements_text(${JSON.stringify(own)}::jsonb))`)).rows as { item_id: string; version: string }[] : [];
+  await writeItems(ctx, collectionId, newKey, [...ownRows.map((r) => ({ id: r.item_id, v: r.version })), ...[...removed].map((id) => ({ id, v: null }))]);
+
   const getChanges = textOf(col, "AirSync:GetChanges") !== "0";
   const window = Math.min(512, Math.max(1, Number(textOf(col, "AirSync:WindowSize") ?? defaultWindow) || defaultWindow));
   const out: WNode[] = [];
   let more = false;
   if (getChanges) {
-    const adds: string[] = [], changes: string[] = [];
-    for (const [id, v] of current) { if (!(id in snap)) adds.push(id); else if (snap[id] !== v) changes.push(id); }
-    const deletes = Object.keys(snap).filter((id) => !current.has(id));
-    const queue: [string, "Add" | "Change" | "Delete"][] = [...deletes.map((id) => [id, "Delete"] as [string, "Delete"]), ...changes.map((id) => [id, "Change"] as [string, "Change"]), ...adds.map((id) => [id, "Add"] as [string, "Add"])];
+    // Only this window's changes leave the database: deletes, then changes, then adds (newest mail first).
+    const { rows } = await getDb().execute(sql`select id, v, kind from (${diffSql(ctx, f, filterType, newKey)}) d order by kind, ord nulls first, id limit ${window + 1}`);
+    const queue = rows as { id: string; v: string | null; kind: number }[];
     more = queue.length > window;
     const batch = queue.slice(0, window);
-    const rows = await loadItems(ctx.user, f, batch.filter(([, k]) => k !== "Delete").map(([id]) => id));
-    for (const [id, kind] of batch) {
-      if (kind === "Delete") { out.push(el(deletesAsMoves || f.kind !== "mail" ? "AirSync:Delete" : "AirSync:SoftDelete", [el("AirSync:ServerId", id)])); delete snap[id]; continue; }
-      const row = rows.get(id);
+    const loaded = await loadItems(ctx.user, f, batch.filter((r) => r.kind !== 0).map((r) => r.id));
+    const sent: { id: string; v: string | null }[] = [];
+    for (const r of batch) {
+      if (r.kind === 0) { out.push(el(deletesAsMoves || f.kind !== "mail" ? "AirSync:Delete" : "AirSync:SoftDelete", [el("AirSync:ServerId", r.id)])); sent.push({ id: r.id, v: null }); continue; }
+      const row = loaded.get(r.id);
       if (!row) continue;
-      if (kind === "Change" && f.kind === "mail") {
+      if (r.kind === 1 && f.kind === "mail") {
         // A message's read and flag state is all that changes.
         const m = row as typeof schema.messages.$inferSelect;
-        out.push(el("AirSync:Change", [el("AirSync:ServerId", id), el("AirSync:ApplicationData", [el("Email:Read", m.isRead ? 1 : 0), el("Email:Flag", m.flag !== "none" ? [el("Email:FlagStatus", 2), el("Email:FlagType", "Flag for follow up")] : [])])]));
-      } else out.push(el(`AirSync:${kind}`, [el("AirSync:ServerId", id), el("AirSync:ApplicationData", await itemData(ctx.user, f, row, o))]));
-      snap[id] = current.get(id)!;
+        out.push(el("AirSync:Change", [el("AirSync:ServerId", r.id), el("AirSync:ApplicationData", [el("Email:Read", m.isRead ? 1 : 0), el("Email:Flag", m.flag !== "none" ? [el("Email:FlagStatus", 2), el("Email:FlagType", "Flag for follow up")] : [])])]));
+      } else out.push(el(r.kind === 1 ? "AirSync:Change" : "AirSync:Add", [el("AirSync:ServerId", r.id), el("AirSync:ApplicationData", await itemData(ctx.user, f, row, o))]));
+      sent.push({ id: r.id, v: r.v });
     }
+    await writeItems(ctx, collectionId, newKey, sent);
   }
-  const changed = out.length || touched.size || removed.size || JSON.stringify(snap) !== JSON.stringify(base.snapshot) || filterType !== base.filterType;
-  const newKey = changed ? await saveState(ctx, collectionId, key, base.snapshot, snap, filterType) : key;
+  const changed = out.length > 0 || touched.size > 0 || removed.size > 0 || filterType !== meta.filterType;
+  if (changed) await commitCollection(ctx, collectionId, key, newKey, filterType);
   return el("AirSync:Collection", [
-    ...head(newKey, 1), more ? el("AirSync:MoreAvailable") : null,
+    ...head(changed ? newKey : key, 1), more ? el("AirSync:MoreAvailable") : null,
     out.length ? el("AirSync:Commands", out) : null, responses.length ? el("AirSync:Responses", responses) : null,
   ]);
 }
 
-async function sync(ctx: Ctx, doc: WNode | null) {
+/**
+ * Sync. With Wait (minutes) or HeartbeatInterval (seconds) and nothing to send, it waits like a Ping for a change
+ * in its collections, then answers with it, or with an empty answer when the time is up.
+ */
+async function sync(ctx: Ctx, doc: WNode | null): Promise<WNode | null> {
   const cacheKey = `${ctx.user.userId}:${ctx.deviceId}`;
   // An empty Sync repeats the last one (MS-ASCMD 2.2.2.20).
   if (!doc) {
     const prev = lastSync.get(cacheKey);
-    if (!prev) return el("AirSync:Sync", [el("AirSync:Status", 13)]);
-    doc = { ...prev, children: prev.children?.map((c) => c.tag !== "AirSync:Collections" ? c : { ...c, children: c.children?.map((col) => ({ ...col, children: col.children?.filter((x) => x.tag !== "AirSync:Commands") })) }) };
+    if (!prev || Date.now() - prev.at > LAST_SYNC_TTL_MS) return el("AirSync:Sync", [el("AirSync:Status", 13)]);
+    doc = prev.doc;
   }
+  let waitSeconds = 0;
+  const waitMin = textOf(doc, "AirSync:Wait"), heartbeat = textOf(doc, "AirSync:HeartbeatInterval");
+  if (waitMin !== undefined) {
+    const n = Number(waitMin);
+    if (!(n >= 1 && n <= 59)) return el("AirSync:Sync", [el("AirSync:Status", 14), el("AirSync:Limit", n < 1 ? 1 : 59)]);
+    waitSeconds = n * 60;
+  } else if (heartbeat !== undefined) {
+    const n = Number(heartbeat);
+    if (!(n >= pingTiming.min && n <= pingTiming.max)) return el("AirSync:Sync", [el("AirSync:Status", 14), el("AirSync:Limit", n < pingTiming.min ? pingTiming.min : pingTiming.max)]);
+    waitSeconds = n;
+  }
+  if (waitSeconds) endOlderWait(ctx);
   const cols = kids(child(doc, "AirSync:Collections"), "AirSync:Collection");
   const folders = await folderList(ctx.user);
   const defaultWindow = Number(textOf(doc, "AirSync:WindowSize") ?? 100) || 100;
-  const results: WNode[] = [];
-  for (const col of cols) {
-    results.push(await syncCollection(ctx, col, folders, defaultWindow));
-    // Later empty Syncs continue from the key just handed out.
-    const sent = textOf(results.at(-1), "AirSync:SyncKey");
-    if (sent) col.children = col.children?.map((c) => (c.tag === "AirSync:SyncKey" ? { ...c, text: sent } : c));
+  const round = async () => {
+    const results: WNode[] = [];
+    let quiet = true;
+    for (const col of cols) {
+      const asked = textOf(col, "AirSync:SyncKey");
+      const res = await syncCollection(ctx, col, folders, defaultWindow);
+      results.push(res);
+      // Later empty Syncs continue from the key just handed out.
+      const sent = textOf(res, "AirSync:SyncKey");
+      if (sent) col.children = col.children?.map((c) => (c.tag === "AirSync:SyncKey" ? { ...c, text: sent } : c));
+      if (sent !== asked || textOf(res, "AirSync:Status") !== "1" || child(res, "AirSync:Commands") || child(res, "AirSync:Responses") || child(res, "AirSync:MoreAvailable")) quiet = false;
+    }
+    return { results, quiet };
+  };
+  let r = await round();
+  if (waitSeconds && r.quiet) {
+    const watched = cols.map((c) => folders.find((f) => f.serverId === textOf(c, "AirSync:CollectionId"))).filter((f): f is EasFolder => Boolean(f));
+    const how = await waitForChange(ctx, waitSeconds, async () => {
+      for (const f of watched) if ((await hasPending(ctx, f)) !== false) return true;
+      return false;
+    });
+    if (how === "revoked") throw new SignInRevoked();
+    if (how !== "changed") { rememberSync(cacheKey, doc); return null; }
+    // The device's own commands were applied in the first round.
+    for (const col of cols) col.children = col.children?.filter((x) => x.tag !== "AirSync:Commands");
+    r = await round();
   }
-  lastSync.set(cacheKey, doc);
-  if (lastSync.size > 5000) lastSync.delete(lastSync.keys().next().value!);
-  return el("AirSync:Sync", [el("AirSync:Collections", results)]);
+  rememberSync(cacheKey, doc);
+  return el("AirSync:Sync", [el("AirSync:Collections", r.results)]);
 }
 
 // ================================================================ GetItemEstimate and Ping
-
-async function pending(ctx: Ctx, f: EasFolder) {
-  const row = await stateRow(ctx, f.serverId);
-  if (!row) return null;
-  const current = await itemVersions(ctx.user, f, row.filterType);
-  let n = 0;
-  for (const [id, v] of current) if (row.snapshot[id] !== v) n++;
-  for (const id of Object.keys(row.snapshot)) if (!current.has(id)) n++;
-  return n;
-}
 
 async function estimate(ctx: Ctx, doc: WNode | null) {
   const folders = await folderList(ctx.user);
@@ -422,7 +620,7 @@ async function estimate(ctx: Ctx, doc: WNode | null) {
   for (const c of kids(child(doc, "GetItemEstimate:Collections"), "GetItemEstimate:Collection")) {
     const id = textOf(c, "GetItemEstimate:CollectionId") ?? textOf(c, "AirSync:CollectionId") ?? "";
     const f = folders.find((x) => x.serverId === id);
-    const n = f ? await pending(ctx, f) : null;
+    const n = f ? await pendingCount(ctx, f) : null;
     out.push(el("GetItemEstimate:Response", n === null
       ? [el("GetItemEstimate:Status", f ? 4 : 2)]
       : [el("GetItemEstimate:Status", 1), el("GetItemEstimate:Collection", [el("GetItemEstimate:CollectionId", id), el("GetItemEstimate:Estimate", n)])]));
@@ -430,13 +628,74 @@ async function estimate(ctx: Ctx, doc: WNode | null) {
   return el("GetItemEstimate:GetItemEstimate", out);
 }
 
+/**
+ * Waiting Pings and Syncs, one per device: a newer one from the same device ends the older (it answers "nothing
+ * changed"), as does the device hanging up (the request's abort signal).
+ */
+const liveWaits = new Map<string, () => void>();
+const waitSlot = (ctx: Ctx) => `${ctx.user.userId}:${ctx.deviceId}`;
+function endOlderWait(ctx: Ctx) { liveWaits.get(waitSlot(ctx))?.(); }
+
+/**
+ * Waits up to `seconds` for `check` to find a change. It looks when the person's mailbox announces a change
+ * (several announcements within debounceMs give one look) and every pollMs (contacts and calendars don't
+ * announce), checks the sign-in every revalidateMs, and stops when the device hangs up or waits again.
+ */
+async function waitForChange(ctx: Ctx, seconds: number, check: () => Promise<boolean>): Promise<"changed" | "timeout" | "ended" | "revoked"> {
+  const slot = waitSlot(ctx);
+  liveWaits.get(slot)?.();
+  let ended = false, woken = false;
+  let wake: (() => void) | null = null;
+  const poke = () => { woken = true; const w = wake; wake = null; w?.(); };
+  const end = () => { ended = true; poke(); };
+  liveWaits.set(slot, end);
+  ctx.signal?.addEventListener("abort", end);
+  let debounce: ReturnType<typeof setTimeout> | null = null;
+  const unsub = await subscribe((ev) => {
+    if (!("mailboxId" in ev) || ev.mailboxId !== ctx.user.mailboxId || debounce) return;
+    debounce = setTimeout(() => { debounce = null; poke(); }, pingTiming.debounceMs);
+  });
+  const deadline = Date.now() + seconds * 1000;
+  let recheckAt = Date.now() + pingTiming.revalidateMs;
+  try {
+    if (ctx.signal?.aborted) return "ended";
+    for (;;) {
+      if (ended) return "ended";
+      const now = Date.now();
+      if (now >= deadline) return "timeout";
+      if (!woken) {
+        const ms = Math.max(0, Math.min(pingTiming.pollMs, deadline - now, recheckAt - now));
+        await new Promise<void>((resolve) => {
+          const t = setTimeout(() => { wake = null; resolve(); }, ms);
+          wake = () => { clearTimeout(t); resolve(); };
+        });
+      }
+      woken = false;
+      if (ended) return "ended";
+      if (Date.now() >= recheckAt) {
+        recheckAt = Date.now() + pingTiming.revalidateMs;
+        if (!(await ctx.revalidate())) return "revoked";
+      }
+      if (Date.now() >= deadline) return "timeout";
+      if (await check()) return "changed";
+    }
+  } finally {
+    unsub();
+    if (debounce) clearTimeout(debounce);
+    ctx.signal?.removeEventListener("abort", end);
+    if (liveWaits.get(slot) === end) liveWaits.delete(slot);
+  }
+}
+
 async function ping(ctx: Ctx, doc: WNode | null) {
   const device = await getDb().query.easDevices.findFirst({ where: and(eq(schema.easDevices.userId, ctx.user.userId), eq(schema.easDevices.deviceId, ctx.deviceId)) });
-  let heartbeat = Number(textOf(doc, "Ping:HeartbeatInterval") ?? device?.lastPing?.heartbeat ?? 0);
+  const heartbeat = Number(textOf(doc, "Ping:HeartbeatInterval") ?? device?.lastPing?.heartbeat ?? 0);
   const ids = doc && child(doc, "Ping:Folders") ? kids(child(doc, "Ping:Folders"), "Ping:Folder").map((f) => textOf(f, "Ping:Id") ?? "") : device?.lastPing?.folders ?? [];
   if (!ids.length || !heartbeat) return el("Ping:Ping", [el("Ping:Status", 3)]);
   if (heartbeat < pingTiming.min || heartbeat > pingTiming.max) return el("Ping:Ping", [el("Ping:Status", 5), el("Ping:HeartbeatInterval", heartbeat < pingTiming.min ? pingTiming.min : pingTiming.max)]);
   if (ids.length > 300) return el("Ping:Ping", [el("Ping:Status", 6), el("Ping:MaxFolders", 300)]);
+  // This Ping replaces any the device left waiting.
+  endOlderWait(ctx);
   await getDb().update(schema.easDevices).set({ lastPing: { heartbeat, folders: ids } }).where(and(eq(schema.easDevices.userId, ctx.user.userId), eq(schema.easDevices.deviceId, ctx.deviceId)));
 
   const check = async (): Promise<WNode | null> => {
@@ -447,25 +706,16 @@ async function ping(ctx: Ctx, doc: WNode | null) {
     for (const id of ids) {
       const f = folders.find((x) => x.serverId === id);
       if (!f) return el("Ping:Ping", [el("Ping:Status", 7)]);
-      const n = await pending(ctx, f);
-      if (n === null || n > 0) changed.push(id);
+      if ((await hasPending(ctx, f)) !== false) changed.push(id);
     }
     return changed.length ? el("Ping:Ping", [el("Ping:Status", 2), el("Ping:Folders", changed.map((id) => el("Ping:Folder", id)))]) : null;
   };
   const first = await check();
   if (first) return first;
-  // Wait for a change (mail arrives through realtime; contacts and calendars are checked every poll).
-  const deadline = Date.now() + heartbeat * 1000;
-  let wake: () => void = () => {};
-  const unsub = await subscribe((ev) => { if ("mailboxId" in ev && ev.mailboxId === ctx.user.mailboxId) wake(); });
-  try {
-    while (Date.now() < deadline) {
-      await new Promise<void>((r) => { const t = setTimeout(r, Math.min(pingTiming.pollMs, Math.max(0, deadline - Date.now()))); wake = () => { clearTimeout(t); r(); }; });
-      const r = await check();
-      if (r) return r;
-    }
-  } finally { unsub(); }
-  return el("Ping:Ping", [el("Ping:Status", 1)]);
+  const found: { answer: WNode | null } = { answer: null };
+  const how = await waitForChange(ctx, heartbeat, async () => (found.answer = await check()) !== null);
+  if (how === "revoked") throw new SignInRevoked();
+  return how === "changed" && found.answer ? found.answer : el("Ping:Ping", [el("Ping:Status", 1)]);
 }
 
 // ================================================================ MoveItems, ItemOperations, attachments
@@ -534,11 +784,11 @@ async function itemOperations(ctx: Ctx, doc: WNode | null) {
 const addrs = (o: AddressObject | AddressObject[] | undefined) => (o ? (Array.isArray(o) ? o : [o]).flatMap((x) => x.value) : []).filter((v) => v.address).map((v) => ({ name: v.name || "", address: v.address!.toLowerCase() }));
 const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 
-async function compose(ctx: Ctx, cmd: "SendMail" | "SmartReply" | "SmartForward", doc: WNode | null, req: EasRequest): Promise<EasResponse> {
+async function compose(ctx: Ctx, cmd: "SendMail" | "SmartReply" | "SmartForward", doc: WNode | null, req: EasRequest, body: Buffer): Promise<EasResponse> {
   const tag = `ComposeMail:${cmd}`;
   const fail = (s: number) => wbxml(el(tag, [el("ComposeMail:Status", s)]));
   // 14.x sends WBXML; a raw message (12.x style, message/rfc822) is accepted too.
-  const mime = doc ? bytesOf(doc, "ComposeMail:Mime") : /rfc822/i.test(req.headers.get("content-type") ?? "") ? req.body : undefined;
+  const mime = doc ? bytesOf(doc, "ComposeMail:Mime") : /rfc822/i.test(req.headers.get("content-type") ?? "") ? body : undefined;
   if (!mime?.length) return fail(102);
   try {
     let raw = mime;
@@ -586,11 +836,14 @@ async function withOriginal(cmd: "SmartReply" | "SmartForward", p: ParsedMail, o
 
 // ================================================================ Search, Settings, MeetingResponse
 
+const MAX_SEARCH_START = 10_000, MAX_SEARCH_TOTAL = 10_000;
+
 async function search(ctx: Ctx, doc: WNode | null) {
   const store = child(doc, "Search:Store");
   const name = (textOf(store, "Search:Name") ?? "").toLowerCase();
   const range = /^(\d+)-(\d+)$/.exec(textOf(child(store, "Search:Options"), "Search:Range") ?? "0-49");
-  const lo = Number(range?.[1] ?? 0), hi = Math.min(Number(range?.[2] ?? 49), lo + 99);
+  // At most 100 results a time, starting no further in than MAX_SEARCH_START.
+  const lo = Math.min(Number(range?.[1] ?? 0), MAX_SEARCH_START), hi = Math.max(lo, Math.min(Number(range?.[2] ?? 49), lo + 99));
   const wrap = (results: WNode[], total: number) => el("Search:Search", [el("Search:Status", 1), el("Search:Response", [el("Search:Store", [
     el("Search:Status", 1), ...results, el("Search:Range", results.length ? `${lo}-${lo + results.length - 1}` : "0-0"), el("Search:Total", total),
   ])])]);
@@ -618,14 +871,20 @@ async function search(ctx: Ctx, doc: WNode | null) {
     const M = schema.messages;
     const conds = await searchConditions(ctx.user.mailboxId, [{ kind: "text", value: text, negate: false }]);
     const mailIds = folders.filter((x) => x.kind === "mail").map((x) => x.id!);
-    const rows = await getDb().select().from(M).where(and(eq(M.mailboxId, ctx.user.mailboxId), f ? eq(M.folderId, f.id!) : inArray(M.folderId, mailIds), ...conds)).orderBy(sql`${M.receivedAt} desc`).limit(hi + 1);
+    const where = and(eq(M.mailboxId, ctx.user.mailboxId), f ? eq(M.folderId, f.id!) : inArray(M.folderId, mailIds), ...conds);
+    // The page's ids first (no bodies read for the rows skipped), then whole rows for just those (their bodies are sent).
+    const page = await getDb().select({ id: M.id }).from(M).where(where).orderBy(sql`${M.receivedAt} desc`, M.id).offset(lo).limit(hi - lo + 1);
+    const full = page.length ? new Map((await getDb().select().from(M).where(and(eq(M.mailboxId, ctx.user.mailboxId), inArray(M.id, page.map((p) => p.id))))).map((m) => [m.id, m])) : new Map();
+    const [{ n: total }] = await getDb().select({ n: sql<number>`count(*)::int` }).from(getDb().select({ one: sql`1` }).from(M).where(where).limit(MAX_SEARCH_TOTAL).as("hits")) as [{ n: number }];
     const o = optionsOf({ tag: "x", children: [{ tag: "AirSync:Options", children: child(store, "Search:Options")?.children ?? [] }] });
     const results: WNode[] = [];
-    for (const m of rows.slice(lo)) {
-      const folder = folders.find((x) => x.id === m.folderId)!;
+    for (const { id } of page) {
+      const m = full.get(id);
+      const folder = m && folders.find((x) => x.id === m.folderId);
+      if (!m || !folder) continue;
       results.push(el("Search:Result", [el("AirSync:Class", "Email"), el("Search:LongId", `${folder.serverId}:${m.id}`), el("AirSync:CollectionId", folder.serverId), el("Search:Properties", await itemData(ctx.user, folder, m, o))]));
     }
-    return wrap(results, rows.length);
+    return wrap(results, total);
   }
   return el("Search:Search", [el("Search:Status", 1), el("Search:Response", [el("Search:Store", [el("Search:Status", 3)])])]);
 }

@@ -432,6 +432,7 @@ export const handlers: Record<string, JobHandler> = {
   [TRAIN_QUEUE]: trainJob,
   [JOURNAL_QUEUE]: journalJob,
   [WEBHOOK_QUEUE]: webhookJob,
-  [ACCOUNT_EMAIL_QUEUE]: (p, ctx) => deliverAccountEmail({ from: str(p.from), to: str(p.to), orgId: str(p.orgId) || null, rawEnc: str(p.rawEnc) }, ctx.attempt),
+  [ACCOUNT_EMAIL_QUEUE]: (p, ctx) => deliverAccountEmail({ from: str(p.from), to: str(p.to), orgId: str(p.orgId) || null, rawEnc: str(p.rawEnc),
+    notice: p.notice && typeof p.notice === "object" ? { messageId: str((p.notice as { messageId?: unknown }).messageId) } : null }, ctx.attempt, ctx.maxAttempts),
 };
 

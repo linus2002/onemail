@@ -40,7 +40,7 @@ const KEYWORDS: Partial<Record<string, string>> = {
   sendas: "alias from address",
   forwarding: "forward redirect",
   external: "pop gmail fetch accounts",
-  mailapps: "imap pop smtp app password outlook thunderbird caldav carddav calendar contacts sync iphone android",
+  mailapps: "imap pop smtp app password outlook thunderbird caldav carddav calendar contacts sync iphone ipad mac android phone mobile exchange activesync eas jmap profile apple",
   api: "api token webhook integration zapier make n8n developer automation",
   merges: "mail merge bulk personalized csv spreadsheet campaign",
   smime: "s/mime smime certificate sign signature encrypt encryption p12 pfx",
@@ -54,7 +54,7 @@ const KEYWORDS: Partial<Record<string, string>> = {
 type Section = "appearance" | "notifications" | "region" | "reading" | "compose" | "signatures" | "filters" | "autoarchive" | "moderation" | "vacation" | "antispam" | "sendas" | "forwarding" | "external" | "mailapps" | "api" | "smime" | "pgp" | "merges" | "storage" | "import" | "largefiles" | "security";
 const SECTIONS: [Section, string][] = [
   ["appearance", "Appearance & layout"], ["notifications", "Notifications"], ["region", "Language & region"], ["reading", "Mail view options"], ["compose", "Compose"], ["signatures", "Signatures"],
-  ["filters", "Filters"], ["autoarchive", "Auto-archive"], ["moderation", "Group moderation"], ["vacation", "Vacation reply"], ["antispam", "Anti-spam lists"], ["sendas", "Send mail as"], ["forwarding", "Forwarding"], ["external", "External accounts"], ["mailapps", "Mail apps (IMAP, POP)"], ["api", "API & webhooks"], ["smime", "S/MIME"], ["pgp", "OpenPGP"], ["merges", "Mail merges"], ["storage", "Storage"], ["import", "Import mail"], ["largefiles", "Large files"], ["security", "Security & sessions"],
+  ["filters", "Filters"], ["autoarchive", "Auto-archive"], ["moderation", "Group moderation"], ["vacation", "Vacation reply"], ["antispam", "Anti-spam lists"], ["sendas", "Send mail as"], ["forwarding", "Forwarding"], ["external", "External accounts"], ["mailapps", "Mail apps and sync"], ["api", "API & webhooks"], ["smime", "S/MIME"], ["pgp", "OpenPGP"], ["merges", "Mail merges"], ["storage", "Storage"], ["import", "Import mail"], ["largefiles", "Large files"], ["security", "Security & sessions"],
 ];
 
 interface Props {
@@ -69,6 +69,9 @@ interface Props {
   onPrefs: (p: Preferences) => void;
   /** Open a folder in the mail view, largest messages first. */
   onShowFolder?: (folderId: string) => void;
+  /** The open section, when the parent keeps it (otherwise Settings keeps it itself). */
+  section?: string | null;
+  onSection?: (section: string) => void;
 }
 
 /** Runs an action and shows a toast if it fails (so a click never fails silently). */
@@ -83,21 +86,29 @@ function useAttempt() {
  */
 function Row({ label, htmlFor, children }: { label: string; htmlFor?: string; children: React.ReactNode }) {
   const id = useId();
-  if (htmlFor) return <div className="setting"><label htmlFor={htmlFor}>{label}</label><div>{children}</div></div>;
-  return <div className="setting" role="group" aria-labelledby={id}><div id={id}>{label}</div><div>{children}</div></div>;
+  // Labels are English; they're translated here (an already translated label passes through unchanged).
+  if (htmlFor) return <div className="setting"><label htmlFor={htmlFor}>{t(label)}</label><div>{children}</div></div>;
+  return <div className="setting" role="group" aria-labelledby={id}><div id={id}>{t(label)}</div><div>{children}</div></div>;
 }
 
+/** Options are [value, English label]; the labels are translated here. */
 function Radio<T extends string | number>({ value, options, onChange }: { value: T; options: [T, string][]; onChange: (v: T) => void }) {
   const name = useId();
   return (
     <div role="radiogroup" style={{ display: "flex", gap: 14, flexWrap: "wrap" }}>
-      {options.map(([v, l]) => <label key={String(v)} className="row"><input type="radio" name={name} checked={value === v} onChange={() => onChange(v)} />{l}</label>)}
+      {options.map(([v, l]) => <label key={String(v)} className="row"><input type="radio" name={name} checked={value === v} onChange={() => onChange(v)} />{t(l)}</label>)}
     </div>
   );
 }
 
+export const SETTINGS_SECTIONS = SECTIONS.map(([k]) => k) as readonly string[];
+export const isSettingsSection = (s: string | null | undefined): s is Section => !!s && SETTINGS_SECTIONS.includes(s);
+
 export function Settings(p: Props) {
-  const [section, setSection] = useState<Section>("appearance");
+  // The open section can live with the parent (MailApp keeps it in the address: ?settings=filters).
+  const [ownSection, setOwnSection] = useState<Section>("appearance");
+  const section: Section = isSettingsSection(p.section) ? p.section : ownSection;
+  const setSection = (s: Section) => { if (p.onSection) p.onSection(s); else setOwnSection(s); };
   const [find, setFind] = useState("");
   const [integrations, setIntegrations] = useState<{ apiTokens: boolean; webhooks: boolean; smime: boolean } | null>(null);
   useEffect(() => { void api<{ integrations: { apiTokens: boolean; webhooks: boolean; smime: boolean } }>("me").then((r) => setIntegrations(r.integrations), () => undefined); }, []);
@@ -114,20 +125,20 @@ export function Settings(p: Props) {
   const pr = p.prefs;
   return (
     <div className="settings">
-      <aside aria-label="Settings sections">
+      <aside aria-label={t("Settings sections")}>
         <div className="search" style={{ margin: "0 10px 8px" }}>
           <Search size={15} strokeWidth={1.6} aria-hidden />
-          <input type="search" placeholder="Find a setting" aria-label="Find a setting" value={find} onChange={(e) => setFind(e.target.value)}
+          <input type="search" placeholder={t("Find a setting")} aria-label={t("Find a setting")} value={find} onChange={(e) => setFind(e.target.value)}
             onKeyDown={(e) => { if (e.key === "Enter" && shown[0]) setSection(shown[0][0]); if (e.key === "Escape") setFind(""); }} />
         </div>
         {shown.map(([k, l]) => <button key={k} className={`navitem${section === k ? " active" : ""}`} aria-current={section === k ? "page" : undefined} onClick={() => setSection(k)}>{t(l)}</button>)}
-        {shown.length === 0 && <div className="muted" style={{ padding: "4px 16px", fontSize: 12 }}>No settings match “{find}”.</div>}
+        {shown.length === 0 && <div className="muted" style={{ padding: "4px 16px", fontSize: 12 }}>{t("No settings match “{query}”.", { query: find })}</div>}
       </aside>
       <section>
         {p.sharedMailbox && ["filters", "vacation", "antispam", "sendas", "forwarding", "external"].includes(section) && (
           <div className="banner" style={{ marginBottom: 12 }}>
-            {section === "external" ? `External accounts can only be connected to your own mailbox. Switch to My mailbox to manage them.`
-              : `These settings belong to the shared mailbox ${p.sharedMailbox.displayName} (${p.mailboxAddress}) and apply for everyone who uses it.${p.sharedMailbox.canChange ? "" : " You can view them, but only members who can send from it can change them."}`}
+            {section === "external" ? t("External accounts can only be connected to your own mailbox. Switch to My mailbox to manage them.")
+              : `${t("These settings belong to the shared mailbox {name} ({address}) and apply for everyone who uses it.", { name: p.sharedMailbox.displayName, address: p.mailboxAddress })}${p.sharedMailbox.canChange ? "" : ` ${t("You can view them, but only members who can send from it can change them.")}`}`}
           </div>
         )}
         {section === "appearance" && (
@@ -139,11 +150,11 @@ export function Settings(p: Props) {
             <Row label="Reading pane"><Radio value={pr.appearance.readingPane} options={[["vertical", "Vertical preview"], ["horizontal", "Horizontal preview"], ["off", "Open in new tab"]]} onChange={(readingPane) => update({ appearance: { readingPane } })} /></Row>
             <Row label="Show messages with"><Radio value={pr.appearance.showSnippet ? "s" : "o"} options={[["s", "Subject and summary"], ["o", "Subject only"]]} onChange={(v) => update({ appearance: { showSnippet: v === "s" } })} /></Row>
             <Row label="Font size"><Radio value={pr.appearance.fontSize} options={[["small", "Small"], ["medium", "Medium"], ["large", "Large"]]} onChange={(fontSize) => update({ appearance: { fontSize } })} /></Row>
-            <Row label="Keyboard shortcuts"><label className="row"><input type="checkbox" checked={pr.general.keyboardShortcuts} onChange={(e) => update({ general: { keyboardShortcuts: e.target.checked } })} /> Enabled (press ? in the mail view for the list)</label></Row>
+            <Row label="Keyboard shortcuts"><label className="row"><input type="checkbox" checked={pr.general.keyboardShortcuts} onChange={(e) => update({ general: { keyboardShortcuts: e.target.checked } })} /> {t("Enabled (press ? in the mail view for the list)")}</label></Row>
             <Row label="Desktop notifications"><label className="row"><input type="checkbox" checked={pr.general.desktopNotifications} onChange={async (e) => {
-              if (e.target.checked && "Notification" in window && (await Notification.requestPermission()) !== "granted") return toast({ text: "Notifications are blocked by the browser" });
+              if (e.target.checked && "Notification" in window && (await Notification.requestPermission()) !== "granted") return toast({ text: t("Notifications are blocked by the browser") });
               void update({ general: { desktopNotifications: e.target.checked } });
-            }} /> Notify me about new mail while this tab is open</label></Row>
+            }} /> {t("Notify me about new mail while this tab is open")}</label></Row>
           </>
         )}
         {section === "notifications" && <PushNotifications prefs={pr} update={update} Row={Row} />}
@@ -154,9 +165,9 @@ export function Settings(p: Props) {
             <Row label="Mark as read"><Radio value={pr.reading.markRead} options={[["on_open", "When I open the email"], ["after_delay", "After a delay"], ["on_change", "When I move to another email"], ["never", "Never automatically"]]} onChange={(markRead) => update({ reading: { markRead } })} /></Row>
             {pr.reading.markRead === "after_delay" && <Row label="Delay (seconds)" htmlFor="set-markread-delay"><input id="set-markread-delay" className="input" style={{ width: 80 }} type="number" min={1} max={10} value={pr.reading.markReadDelaySeconds} onChange={(e) => update({ reading: { markReadDelaySeconds: Number(e.target.value) } })} /></Row>}
             <Row label="Load external images"><Radio value={pr.reading.remoteImages} options={[["ask", "Ask me"], ["always", "Always"]]} onChange={(remoteImages) => update({ reading: { remoteImages } })} /></Row>
-            <Row label="Conversation view"><label className="row"><input type="checkbox" checked={pr.conversation.enabled} onChange={(e) => update({ conversation: { enabled: e.target.checked } })} /> Group emails into conversations</label></Row>
+            <Row label="Conversation view"><label className="row"><input type="checkbox" checked={pr.conversation.enabled} onChange={(e) => update({ conversation: { enabled: e.target.checked } })} /> {t("Group emails into conversations")}</label></Row>
             <Row label="Conversation order"><Radio value={pr.conversation.latestOnTop ? "l" : "o"} options={[["l", "Latest on top"], ["o", "Oldest on top"]]} onChange={(v) => update({ conversation: { latestOnTop: v === "l" } })} /></Row>
-            <Row label="Subject-based grouping"><label className="row"><input type="checkbox" checked={pr.conversation.subjectGrouping} onChange={(e) => update({ conversation: { subjectGrouping: e.target.checked } })} /> Also group emails with the same subject (within 30 days)</label></Row>
+            <Row label="Subject-based grouping"><label className="row"><input type="checkbox" checked={pr.conversation.subjectGrouping} onChange={(e) => update({ conversation: { subjectGrouping: e.target.checked } })} /> {t("Also group emails with the same subject (within 30 days)")}</label></Row>
             <Row label="Snooze presets"><SnoozePresets presets={pr.snoozePresets} onSave={(snoozePresets) => update({ snoozePresets })} /></Row>
           </>
         )}
@@ -168,7 +179,7 @@ export function Settings(p: Props) {
             <Row label="Undo send"><Radio value={pr.compose.undoSendSeconds} options={[[0, "Off"], [5, "5 s"], [10, "10 s"], [20, "20 s"], [30, "30 s"]]} onChange={(undoSendSeconds) => update({ compose: { undoSendSeconds } })} /></Row>
             <Row label="Default font" htmlFor="set-font"><select id="set-font" className="input" style={{ width: 200 }} value={pr.compose.fontFamily} onChange={(e) => update({ compose: { fontFamily: e.target.value } })}>{["Arial", "Verdana", "Georgia", "Times New Roman", "Courier New", "Tahoma"].map((f) => <option key={f}>{f}</option>)}</select></Row>
             <Row label="Default font size" htmlFor="set-font-size"><select id="set-font-size" className="input" style={{ width: 120 }} value={pr.compose.fontSize} onChange={(e) => update({ compose: { fontSize: e.target.value } })}>{["9pt", "10pt", "11pt", "12pt", "14pt"].map((f) => <option key={f}>{f}</option>)}</select></Row>
-            <Row label="Cc / Bcc fields"><label className="row"><input type="checkbox" checked={pr.compose.showCcBcc} onChange={(e) => update({ compose: { showCcBcc: e.target.checked } })} /> Always show</label></Row>
+            <Row label="Cc / Bcc fields"><label className="row"><input type="checkbox" checked={pr.compose.showCcBcc} onChange={(e) => update({ compose: { showCcBcc: e.target.checked } })} /> {t("Always show")}</label></Row>
           </>
         )}
         {section === "signatures" && <Signatures address={p.mailboxAddress} mailboxId={p.mailboxId} />}

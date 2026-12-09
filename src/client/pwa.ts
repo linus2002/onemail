@@ -2,7 +2,7 @@
  * Browser side of the installable app and push notifications (server: src/server/platform/web-push.ts,
  * worker: public/sw.js).
  */
-import { api } from "./api";
+import { api, isOffline } from "./api";
 
 export const pushSupported = () => typeof window !== "undefined" && "serviceWorker" in navigator && "PushManager" in window && "Notification" in window;
 /** iPhone / iPad only deliver push to Relaymail when it's added to the Home Screen. */
@@ -54,42 +54,123 @@ export async function disablePush(): Promise<void> {
 
 // ---------------------------------------------------------------- offline (public/sw.js)
 
-/** Signing out or switching accounts: mail saved for offline reading is removed from this device. */
-export async function clearOfflineMail() {
+/**
+ * Signing out or switching accounts: mail saved for offline reading is removed from this device.
+ * Mail waiting to be sent (the offline outbox below) belongs to one person: switching accounts keeps it for
+ * when they're back (it never goes out as someone else); signing out (`signedOut`: that person's id, or "all")
+ * removes it together with the saved mail.
+ */
+/** signedOut: whose queued mail to drop ("all" for everyone); null keeps every queue (switching accounts). */
+export async function clearOfflineMail(signedOut?: string | null) {
+  // Signing out from a page that doesn't know who is signed in (admin console, account security):
+  // ask, so that person's queued mail doesn't stay on the device.
+  const who = signedOut === null ? undefined : signedOut ?? offlineUser ?? await api<{ user?: { id?: string } }>("me").then((r) => r.user?.id, () => undefined);
+  if (who) clearOfflineOutbox(who);
   if (typeof navigator === "undefined" || !("serviceWorker" in navigator)) return;
   const regs = await navigator.serviceWorker.getRegistrations().catch(() => []);
   for (const r of regs) r.active?.postMessage("clear-mail");
   await caches?.delete("relaymail-mail-v1").catch(() => undefined);
 }
 
-/** Mail sent while offline waits here (this device only) and goes out once there's a connection. */
+/**
+ * Mail sent while offline waits here (this device only, one queue per person) and goes out once there's a
+ * connection. Only one tab sends at a time (a Web Lock, or a claim in localStorage where locks aren't
+ * available), and each message leaves the queue on its own once handled, so mail queued meanwhile stays.
+ */
 const OUTBOX = "rm.offline-outbox";
-type Queued = { id: string; mailboxId: string; body: unknown; subject: string; queuedAt: string };
-const readOutbox = (): Queued[] => { try { return JSON.parse(localStorage.getItem(OUTBOX) || "[]") as Queued[]; } catch { return []; } };
-const writeOutbox = (q: Queued[]) => { try { localStorage.setItem(OUTBOX, JSON.stringify(q)); } catch { /* storage full or off */ } };
-export function queueOfflineSend(mailboxId: string, body: unknown, subject: string) {
-  writeOutbox([...readOutbox(), { id: crypto.randomUUID(), mailboxId, body, subject, queuedAt: new Date().toISOString() }]);
+/** `refused`: the server refused to send it and saving it to Drafts failed too; next time only the draft is tried. */
+type Queued = { id: string; mailboxId: string; body: unknown; subject: string; queuedAt: string; refused?: string };
+const outboxKey = (userId: string) => `${OUTBOX}:${userId}`;
+/** Who is signed in on this page (set once the account has loaded); the queue used by queueOfflineSend. */
+let offlineUser: string | null = null;
+export function setOfflineUser(userId: string | null) { offlineUser = userId; }
+const readOutbox = (userId: string): Queued[] => { try { return JSON.parse(localStorage.getItem(outboxKey(userId)) || "[]") as Queued[]; } catch { return []; } };
+function editOutbox(userId: string, change: (q: Queued[]) => Queued[]) {
+  try {
+    const next = change(readOutbox(userId));
+    if (next.length) localStorage.setItem(outboxKey(userId), JSON.stringify(next)); else localStorage.removeItem(outboxKey(userId));
+  } catch { /* storage full or off */ }
 }
-export const offlineOutboxCount = () => readOutbox().length;
-/** Sends what's waiting; returns how many went and the problems (each stays queued only on a connection error). */
-export async function flushOfflineOutbox(): Promise<{ sent: number; failed: { subject: string; error: string }[] }> {
-  const q = readOutbox();
-  if (!q.length) return { sent: 0, failed: [] };
-  let sent = 0;
-  const keep: Queued[] = [], failed: { subject: string; error: string }[] = [];
-  for (const item of q) {
-    try { await api(`mailboxes/${item.mailboxId}/send`, { body: item.body }); sent++; }
-    catch (e) {
-      const err = e as { code?: string; message?: string };
-      if (err.code === "offline") keep.push(item);
-      else {
-        // Refused (e.g. a wrong address): kept as a draft, so nothing written is lost.
-        const message = (item.body as { message?: unknown }).message;
-        if (message) await api(`mailboxes/${item.mailboxId}/drafts`, { body: { ...(message as object), draftId: undefined } }).catch(() => undefined);
-        failed.push({ subject: item.subject, error: err.message ?? String(e) });
-      }
-    }
+function clearOfflineOutbox(userId: string) {
+  try {
+    if (userId !== "all") { localStorage.removeItem(outboxKey(userId)); return; }
+    for (let i = localStorage.length - 1; i >= 0; i--) { const k = localStorage.key(i); if (k?.startsWith(`${OUTBOX}:`)) localStorage.removeItem(k); }
+  } catch { /* storage unavailable */ }
+}
+/** Queues a message for the signed-in person; false when that isn't known yet (nothing was queued). */
+export function queueOfflineSend(mailboxId: string, body: unknown, subject: string): boolean {
+  const user = offlineUser;
+  if (!user) return false;
+  editOutbox(user, (q) => [...q, { id: crypto.randomUUID(), mailboxId, body, subject, queuedAt: new Date().toISOString() }]);
+  return true;
+}
+export const offlineOutboxCount = () => (offlineUser ? readOutbox(offlineUser).length : 0);
+
+const CLAIM_MS = 30_000;
+/** Runs fn in one tab at a time; null when another tab is already doing it. */
+async function exclusive<T>(name: string, fn: () => Promise<T>): Promise<T | null> {
+  if (typeof navigator !== "undefined" && "locks" in navigator && navigator.locks?.request) {
+    return navigator.locks.request(name, { ifAvailable: true }, async (lock) => (lock ? fn() : null));
   }
-  writeOutbox(keep);
-  return { sent, failed };
+  // No Web Locks: claim it in localStorage (renewed while working; a claim left by a closed tab runs out).
+  const me = crypto.randomUUID();
+  const holder = () => { try { return JSON.parse(localStorage.getItem(name) || "null") as { id: string; until: number } | null; } catch { return null; } };
+  const claim = () => { try { localStorage.setItem(name, JSON.stringify({ id: me, until: Date.now() + CLAIM_MS })); } catch { /* storage off */ } };
+  const cur = holder();
+  if (cur && cur.id !== me && cur.until > Date.now()) return null;
+  claim();
+  await new Promise((r) => setTimeout(r, 60)); // another tab claiming at the same moment: the last write wins
+  const won = holder();
+  if (won && won.id !== me) return null;
+  const renew = setInterval(claim, CLAIM_MS / 3);
+  try { return await fn(); }
+  finally {
+    clearInterval(renew);
+    try { if (holder()?.id === me) localStorage.removeItem(name); } catch { /* storage off */ }
+  }
+}
+
+export type OutboxResult = { sent: number; failed: { subject: string; error: string; savedToDrafts: boolean }[] };
+/**
+ * Sends what `userId` queued. Each message leaves the queue once it's sent or saved to Drafts; it stays on a
+ * connection error, and also when the server refused it and saving the draft failed (reported as not saved).
+ * Returns null when there was nothing to do here: another tab is sending, or the session now belongs to
+ * someone else (after an account switch the queue waits for its owner).
+ */
+export async function flushOfflineOutbox(userId: string): Promise<OutboxResult | null> {
+  if (!readOutbox(userId).length) return null;
+  return exclusive(`${OUTBOX}.lock:${userId}`, async () => {
+    // Who this browser's session belongs to now (another tab may have switched accounts).
+    const me = await api<{ user?: { id: string } }>("me").catch(() => null);
+    if (!me?.user || me.user.id !== userId || isOffline()) return null;
+    const result: OutboxResult = { sent: 0, failed: [] };
+    const tried = new Set<string>();
+    for (;;) {
+      // Read the queue afresh each time: other tabs may add to it meanwhile.
+      const item = readOutbox(userId).find((x) => !tried.has(x.id));
+      if (!item) break;
+      tried.add(item.id);
+      const done = () => editOutbox(userId, (q) => q.filter((x) => x.id !== item.id));
+      let refusal = item.refused;
+      if (!refusal) {
+        try { await api(`mailboxes/${item.mailboxId}/send`, { body: item.body }); done(); result.sent++; continue; }
+        catch (e) {
+          const err = e as { code?: string; status?: number; message?: string };
+          if (err.code === "offline" || err.status === 401) break; // try again with a connection / after signing in
+          refusal = err.message ?? String(e);
+        }
+      }
+      // Refused (e.g. a wrong address): saved as a draft, so nothing written is lost.
+      const message = (item.body as { message?: unknown }).message;
+      let saved = false;
+      if (message) {
+        try { await api(`mailboxes/${item.mailboxId}/drafts`, { body: { ...(message as object), draftId: undefined } }); saved = true; }
+        catch (e) { if ((e as { code?: string }).code === "offline") break; }
+      }
+      if (saved) done();
+      else editOutbox(userId, (q) => q.map((x) => (x.id === item.id ? { ...x, refused: refusal } : x)));
+      result.failed.push({ subject: item.subject, error: refusal ?? "", savedToDrafts: saved });
+    }
+    return result;
+  });
 }

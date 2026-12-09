@@ -56,7 +56,7 @@ const fil: Record<string, string> = {
   // Settings
   "Appearance & layout": "Itsura at layout", "Language & region": "Wika at rehiyon", "Mail view options": "Mga opsyon sa pagtingin ng mail", "Compose": "Pagsulat", "Signatures": "Mga Lagda",
   "Filters": "Mga Filter", "Auto-archive": "Awtomatikong pag-archive", "Group moderation": "Pag-moderate ng grupo", "Vacation reply": "Sagot habang wala", "Anti-spam lists": "Mga listahang anti-spam",
-  "Send mail as": "Magpadala ng mail bilang", "Forwarding": "Pag-forward", "External accounts": "Mga panlabas na account", "Mail apps (IMAP, POP)": "Mga mail app (IMAP, POP)", "API & webhooks": "API at webhook",
+  "Send mail as": "Magpadala ng mail bilang", "Forwarding": "Pag-forward", "External accounts": "Mga panlabas na account", "API & webhooks": "API at webhook",
   "S/MIME": "S/MIME", "Mail merges": "Mga mail merge", "Storage": "Storage", "Import mail": "Mag-import ng mail", "Large files": "Malalaking file", "Security & sessions": "Seguridad at mga session",
   "Display language": "Wika ng interface", "Same as my browser": "Kapareho ng aking browser",
   "Menus, buttons and messages in Relaymail. Parts not translated yet are shown in English.": "Mga menu, button at mensahe sa Relaymail. Ang mga bahaging hindi pa naisasalin ay ipinapakita sa English.",

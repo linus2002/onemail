@@ -19,7 +19,8 @@
     "worker": "tsx services/worker/index.ts",
     "smtp": "tsx services/smtp-inbound/index.ts",
     "mail-access": "tsx services/mail-access/index.ts",
-    "dav": "tsx services/dav/index.ts"
+    "dav": "tsx services/dav/index.ts",
+    "lint": "eslint ."
   },
   "dependencies": {
     "@node-saml/node-saml": "5.2.0",
@@ -58,12 +59,15 @@
     "@types/smtp-server": "3.5.13",
     "drizzle-kit": "0.31.11",
     "embedded-postgres": "18.7.0-beta.19",
+    "eslint": "^10.16.0",
+    "eslint-config-next": "^16.4.6",
     "tsx": "4.23.15",
     "typescript": "6.0.3",
     "vitest": "5.1.2",
     "xml-crypto": "6.4.0"
   },
   "overrides": {
-    "@peculiar/asn1-schema": "2.11.1"
+    "@peculiar/asn1-schema": "2.11.1",
+    "fast-xml-parser": "5.12.1"
   }
 }

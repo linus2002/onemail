@@ -6,7 +6,7 @@
  * download or print, and discourages copying (it can't stop a screenshot, and says so).
  */
 import { createHash, randomInt, timingSafeEqual } from "node:crypto";
-import { and, eq } from "drizzle-orm";
+import { and, eq, lt, sql } from "drizzle-orm";
 import { z } from "zod";
 import { getDb, schema, type Tx } from "../db";
 import { AppError, notFound } from "../platform/errors";
@@ -27,6 +27,8 @@ export type ConfidentialSetting = { expiresDays: number; passcode: boolean; expi
 const S = schema.secureLinks;
 const hash = (s: string) => createHash("sha256").update(s).digest("hex");
 const CODE_TTL_MS = 10 * 60_000, MAX_CODE_TRIES = 5, ACCESS_TTL_MS = 60 * 60_000;
+/** Notice delivery attempts: with the job engine's backoff (capped at 6 hours) about a day and a half. */
+export const NOTICE_ATTEMPTS = 16;
 
 /** At sending: one link per recipient, and a notice email to each (instead of the message). */
 export async function sendNotices(tx: Tx, msg: { id: string; subject: string; fromAddress: string | null; fromName: string | null; confidential: ConfidentialSetting | null }, recipients: string[], orgId: string | null) {
@@ -46,7 +48,8 @@ export async function sendNotices(tx: Tx, msg: { id: string; subject: string; fr
       `The message can be read until ${expiresAt.toUTCString()}. It can't be forwarded, downloaded or printed.`,
     ];
     const raw = await composeMime({ from: { name: msg.fromName ?? from, address: from }, to, subject: `Confidential: ${msg.subject || "(no subject)"}`, text: lines.join("\n"), headers: { "X-Relaymail-Confidential": "notice" } });
-    await enqueue(ACCOUNT_EMAIL_QUEUE, { from, to, orgId, rawEnc: encryptSecret(raw.toString("base64")) }, { tx, maxAttempts: 6 });
+    // Retried for many hours (a short outage mustn't lose it); if it never gets through, the sender gets a bounce.
+    await enqueue(ACCOUNT_EMAIL_QUEUE, { from, to, orgId, rawEnc: encryptSecret(raw.toString("base64")), notice: { messageId: msg.id } }, { tx, maxAttempts: NOTICE_ATTEMPTS });
   }
 }
 
@@ -108,13 +111,16 @@ export async function sendCode(token: string) {
 export async function verifyCode(token: string, code: string) {
   const { link } = await linkFor(token);
   if (!link.codeHash || !link.codeExpiresAt || link.codeExpiresAt.getTime() < Date.now()) throw new AppError("invalid_input", "The code expired. Ask for a new one.");
-  if (link.codeTries >= MAX_CODE_TRIES) throw new AppError("rate_limited", "Too many wrong codes. Ask for a new one.");
-  const ok = hash(`${link.id}:${code.trim()}`) === link.codeHash;
-  if (!ok) {
-    await getDb().update(S).set({ codeTries: link.codeTries + 1 }).where(eq(S.id, link.id));
-    throw new AppError("invalid_input", "That code isn't right");
-  }
-  await getDb().update(S).set({ codeHash: null, codeExpiresAt: null }).where(eq(S.id, link.id));
+  // Every guess takes one try atomically before it is compared, so parallel guesses can't get past the limit.
+  const [claimed] = await getDb().update(S).set({ codeTries: sql`${S.codeTries} + 1` })
+    .where(and(eq(S.id, link.id), lt(S.codeTries, MAX_CODE_TRIES), eq(S.codeHash, link.codeHash))).returning({ codeHash: S.codeHash });
+  if (!claimed) throw new AppError("rate_limited", "Too many wrong codes. Ask for a new one.");
+  const ok = hash(`${link.id}:${code.trim()}`) === claimed.codeHash;
+  if (!ok) throw new AppError("invalid_input", "That code isn't right");
+  // Single use: only the request that clears this code gets the proof.
+  const [used] = await getDb().update(S).set({ codeHash: null, codeExpiresAt: null, codeTries: 0 })
+    .where(and(eq(S.id, link.id), eq(S.codeHash, claimed.codeHash!))).returning({ id: S.id });
+  if (!used) throw new AppError("invalid_input", "The code expired. Ask for a new one.");
   return { access: accessProof(link.id, Date.now() + ACCESS_TTL_MS) };
 }
 

@@ -12,10 +12,13 @@ import { jmapAuth, states } from "@/server/access/jmap";
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
+const REVALIDATE_MS = 5 * 60_000;
+
 export async function GET(req: NextRequest) {
   let user;
+  const authorization = req.headers.get("authorization"), ip = clientInfo(req).ip;
   try {
-    user = await jmapAuth(req.headers.get("authorization"), clientInfo(req).ip, "GET");
+    user = await jmapAuth(authorization, ip, "GET");
   } catch (e) {
     const res = errorResponse(e);
     res.headers.set("WWW-Authenticate", 'Basic realm="Relaymail", charset="UTF-8"');
@@ -40,8 +43,11 @@ export async function GET(req: NextRequest) {
       // Changes come in bursts (a move touches many messages): one StateChange per burst.
       const flush = async () => {
         timer = null;
+        // Take this burst's accounts first: a change arriving while their states are read goes into the next one.
+        const batch = [...pending];
+        pending.clear();
         const changed: Record<string, Record<string, string>> = {};
-        for (const id of pending) {
+        for (const id of batch) {
           const s = await states(id).catch(() => null);
           if (!s) continue;
           const picked = Object.fromEntries(Object.entries(s).filter(([t]) => wants(t)));
@@ -50,7 +56,6 @@ export async function GET(req: NextRequest) {
           last.set(id, key);
           changed[id] = picked;
         }
-        pending.clear();
         if (!Object.keys(changed).length) return;
         send(`event: state\ndata: ${JSON.stringify({ "@type": "StateChange", changed })}\n\n`);
         if (closeAfterState) cleanup();
@@ -71,9 +76,15 @@ export async function GET(req: NextRequest) {
       }
       if (!closeAfterState) send(`event: state\ndata: ${JSON.stringify({ "@type": "StateChange", changed: Object.fromEntries([...last].map(([id, s]) => [id, JSON.parse(s)])) })}\n\n`);
       const ping = pingSeconds ? setInterval(() => send(`event: ping\ndata: ${JSON.stringify({ interval: pingSeconds })}\n\n`), pingSeconds * 1000) : setInterval(() => send(": keep-alive\n\n"), 25_000);
+      // A stream can stay open for hours: the sign-in is checked again every few minutes (a revoked app password or
+      // token, a new password or a suspended account closes it).
+      const recheck = setInterval(() => {
+        void jmapAuth(authorization, ip, "GET").then((u) => { if (u.userId !== user.userId) cleanup(); }, () => cleanup());
+      }, REVALIDATE_MS);
       cleanup = () => {
         if (closed) return;
         closed = true;
+        clearInterval(recheck);
         clearInterval(ping);
         if (timer) clearTimeout(timer);
         unsub();

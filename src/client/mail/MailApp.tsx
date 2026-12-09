@@ -6,12 +6,12 @@ import { toggleSideDrawer } from "../SideDrawer";
 import { Composer, type ComposeInit } from "./Composer";
 import { MessageList } from "./MessageList";
 import { Reader } from "./Reader";
-import { Settings } from "./Settings";
+import { isSettingsSection, Settings } from "./Settings";
 import {
   Archive, Bell, ChevronDown, Clock, Filter, FolderInput, Inbox, Keyboard, LayoutList, Mail, MailOpen, MessagesSquare, Moon, MoreVertical, ArrowDownUp,
   BookmarkPlus, PanelBottom, PanelRight, Paperclip, PenLine, RefreshCw, Rows3, Search, SearchCheck, Settings as SettingsIcon, SquarePlus, Sun, Tag as TagIcon, Trash2, X,
 } from "lucide-react";
-import { Bookmark, CalendarDays, FileText, ListTodo, Menu as MenuIcon, MessageSquareText, NotebookPen, ShieldCheck, Sparkles, Users } from "lucide-react";
+import { Bookmark, CalendarDays, FileText, ListTodo, Loader2, Menu as MenuIcon, MessageSquareText, NotebookPen, ShieldCheck, Sparkles, Users } from "lucide-react";
 import { aiSearchQuery } from "./AiHelp";
 import { BookmarksApp } from "../apps/BookmarksApp";
 import { StreamsApp } from "../apps/StreamsApp";
@@ -30,7 +30,7 @@ import { mailMoveTargets, templateFolderIds } from "./folders";
 import { NotificationPanel, type Note } from "./Notifications";
 import { AppLauncher } from "./AppLauncher";
 import { Logo } from "../Logo";
-import { clearOfflineMail, flushOfflineOutbox, registerServiceWorker } from "../pwa";
+import { clearOfflineMail, flushOfflineOutbox, registerServiceWorker, setOfflineUser } from "../pwa";
 import { TeamStats } from "./TeamNotes";
 import { ShareFolderDialog, SharedFolderView, type SharedFolder } from "./SharedFolders";
 
@@ -56,7 +56,8 @@ const APP_HINTS: Record<AppKey, string> = {
 const LAST_MAILBOX = "rm.mailbox";
 
 // ---------------------------------------------------------------- address bar state: /mail?app=…&mb=…&view=…&q=…&msg=…
-type UrlState = { app: AppKey; mb: string | null; view: View | null; q: string; msg: string | null };
+/** settings: the open Settings section (?settings=filters) while the Settings tab is showing. */
+type UrlState = { app: AppKey; mb: string | null; view: View | null; q: string; msg: string | null; settings: string | null };
 const APP_KEYS = new Set<string>(["mail", "calendar", "todo", "notes", "contacts", "bookmarks", "streams"]);
 function encodeView(v: View | null): string {
   if (!v) return "";
@@ -81,7 +82,8 @@ function decodeView(s: string | null): View | null {
 function readUrl(): UrlState {
   const p = new URLSearchParams(window.location.search);
   const app = p.get("app") ?? "mail";
-  return { app: (APP_KEYS.has(app) ? app : "mail") as AppKey, mb: p.get("mb"), view: decodeView(p.get("view")), q: p.get("q") ?? "", msg: p.get("msg") };
+  const settings = p.get("settings");
+  return { app: (APP_KEYS.has(app) ? app : "mail") as AppKey, mb: p.get("mb"), view: decodeView(p.get("view")), q: p.get("q") ?? "", msg: p.get("msg"), settings: isSettingsSection(settings) ? settings : null };
 }
 function buildUrl(u: UrlState): string {
   const p = new URLSearchParams();
@@ -90,6 +92,7 @@ function buildUrl(u: UrlState): string {
   if (u.view) p.set("view", encodeView(u.view));
   if (u.q) p.set("q", u.q);
   if (u.msg) p.set("msg", u.msg);
+  if (u.settings) p.set("settings", u.settings);
   const qs = p.toString();
   return `${window.location.pathname}${qs ? `?${qs}` : ""}`;
 }
@@ -167,6 +170,8 @@ function Workspace() {
   const [reloadKey, setReloadKey] = useState(0);
   const [tabs, setTabs] = useState<Tab[]>([{ id: "mail", kind: "mail" }]);
   const [activeTab, setActiveTab] = useState("mail");
+  // The Settings section shown (kept in the address while the Settings tab is open).
+  const [settingsSection, setSettingsSection] = useState("appearance");
   const [paneOpen, setPaneOpen] = useState(true);
   /** Narrow screen (same breakpoint as globals.css): the folder pane is an off-canvas drawer. */
   const [isMobile, setIsMobile] = useState(false);
@@ -230,22 +235,32 @@ function Workspace() {
   useEffect(() => { void registerServiceWorker(); }, []);
   // Offline (public/sw.js): a banner while mail comes from this device, and mail queued offline goes out on reconnect.
   const [offline, setOfflineState] = useState(false);
+  const outboxUser = me?.user.id ?? null;
   useEffect(() => {
+    const userId = outboxUser;
+    setOfflineUser(userId);
     const update = () => setOfflineState(isOffline());
     const flush = () => {
       update();
-      if (!navigator.onLine) return;
-      void flushOfflineOutbox().then((r) => {
+      if (!navigator.onLine || !userId) return;
+      void flushOfflineOutbox(userId).then((r) => {
+        if (!r) return; // nothing waiting, another tab is sending it, or the session is someone else's now
         if (r.sent) toast({ text: tr(r.sent === 1 ? "Sent {n} message written offline" : "Sent {n} messages written offline", { n: r.sent }) });
-        for (const f of r.failed) toast({ text: tr("Couldn't send \"{subject}\" (saved to Drafts): {error}", { subject: f.subject || tr("(no subject)"), error: f.error }), kind: "error" });
+        for (const f of r.failed) {
+          const subject = f.subject || tr("(no subject)");
+          toast({ text: f.savedToDrafts ? tr("Couldn't send \"{subject}\" (saved to Drafts): {error}", { subject, error: f.error })
+            : tr("Couldn't send \"{subject}\" and couldn't save it to Drafts: {error}. It stays on this device and is tried again later.", { subject, error: f.error }), kind: "error" });
+        }
       });
     };
+    // Back online: the offline banner goes at once (api.ts clears its flag), fresh mail replaces what was saved here, and queued mail goes out.
+    const online = () => { update(); refreshRef.current(); flush(); };
     const off = onOfflineChange(update);
-    window.addEventListener("online", flush);
+    window.addEventListener("online", online);
     window.addEventListener("offline", update);
     flush();
-    return () => { off(); window.removeEventListener("online", flush); window.removeEventListener("offline", update); };
-  }, [toast]);
+    return () => { off(); window.removeEventListener("online", online); window.removeEventListener("offline", update); };
+  }, [toast, outboxUser]);
   const loadSharedWithMe = useCallback(() => api<SharedFolder[]>("shared-folders").then(setSharedWithMe, () => undefined), []);
   // A search runs over my own mailbox, so it closes a shared folder.
   useEffect(() => { if (activeQuery) setActiveShare(null); }, [activeQuery]);
@@ -264,6 +279,11 @@ function Workspace() {
     if (u.app !== "mail") setApp(u.app);
     if (u.q) { setQuery(u.q); setActiveQuery(u.q); }
     if (u.msg) setPendingMsg(u.msg);
+    if (u.settings) {
+      setSettingsSection(u.settings);
+      setTabs((t) => (t.some((x) => x.kind === "settings") ? t : [...t, { id: "settings", kind: "settings" }]));
+      setActiveTab("settings");
+    }
   }, []);
   useEffect(() => {
     setBootError(null);
@@ -685,14 +705,16 @@ function Workspace() {
   const lastUrlState = useRef<UrlState | null>(null);
   useEffect(() => {
     if (!mailboxId || !view || pendingMsg) return;
-    const st: UrlState = { app, mb: mailboxId, view, q: activeQuery, msg: open?.id ?? null };
+    const settings = app === "mail" && activeTab === "settings" ? settingsSection : null;
+    const st: UrlState = { app, mb: mailboxId, view, q: activeQuery, msg: open?.id ?? null, settings };
     const url = buildUrl(st);
     const prev = lastUrlState.current;
     lastUrlState.current = st;
     if (url === window.location.pathname + window.location.search) return;
-    const push = prev !== null && (prev.app !== st.app || prev.mb !== st.mb || encodeView(prev.view) !== encodeView(st.view) || prev.q !== st.q || Boolean(prev.msg) !== Boolean(st.msg));
+    // Opening or closing Settings and moving between its sections are places too (Back returns to them).
+    const push = prev !== null && (prev.app !== st.app || prev.mb !== st.mb || encodeView(prev.view) !== encodeView(st.view) || prev.q !== st.q || Boolean(prev.msg) !== Boolean(st.msg) || prev.settings !== st.settings);
     if (push) window.history.pushState(null, "", url); else window.history.replaceState(null, "", url);
-  }, [app, mailboxId, view, activeQuery, open?.id, pendingMsg]);
+  }, [app, mailboxId, view, activeQuery, open?.id, pendingMsg, activeTab, settingsSection]);
   // Back / Forward: move within the app instead of leaving it.
   const live = useRef({ mailboxId, view, activeQuery, openId: open?.id ?? null, folders, mailboxes: me?.mailboxes ?? [], switchMailbox });
   live.current = { mailboxId, view, activeQuery, openId: open?.id ?? null, folders, mailboxes: me?.mailboxes ?? [], switchMailbox };
@@ -700,7 +722,7 @@ function Workspace() {
     const onPop = () => {
       const u = readUrl();
       const cur = live.current;
-      lastUrlState.current = { app: u.app, mb: u.mb ?? cur.mailboxId, view: u.view ?? cur.view, q: u.q, msg: u.msg };
+      lastUrlState.current = { app: u.app, mb: u.mb ?? cur.mailboxId, view: u.view ?? cur.view, q: u.q, msg: u.msg, settings: u.settings };
       setApp(u.app);
       if (u.mb && u.mb !== cur.mailboxId && cur.mailboxes.some((m) => m.id === u.mb)) {
         pendingView.current = u.view;
@@ -718,6 +740,12 @@ function Workspace() {
         if (u.msg) setPendingMsg(u.msg);
         else { setOpen(null); setActiveTab((t) => (t.startsWith("msg-") ? (u.q ? "search" : "mail") : t)); }
       }
+      // Settings and its section (last, so it wins over the tab choices above).
+      if (u.settings) {
+        setSettingsSection(u.settings);
+        setTabs((t) => (t.some((x) => x.kind === "settings") ? t : [...t, { id: "settings", kind: "settings" }]));
+        setActiveTab("settings");
+      } else setActiveTab((t) => (t === "settings" ? "mail" : t));
     };
     window.addEventListener("popstate", onPop);
     return () => window.removeEventListener("popstate", onPop);
@@ -1035,12 +1063,14 @@ function Workspace() {
                 <button type="button" className="sh-clear" onClick={() => { setHistory(clearHistory(me.user.id, mailbox.id)); setHistOpen(false); }}>{tr("Clear search history")}</button>
               </div>
             )}
-            {me.ai && query.trim().includes(" ") && query.trim() !== activeQuery && (
-              <button type="button" className="icon-btn sm" disabled={aiSearching} title={tr("Search with AI: describe what you're looking for in your own words")} aria-label={tr("Search with AI")}
+            {me.ai && (aiSearching || (query.trim() && query.trim() !== activeQuery)) && (
+              <button type="button" className="icon-btn sm" disabled={aiSearching} aria-busy={aiSearching}
+                title={aiSearching ? tr("Searching with AI…") : tr("Search with AI: describe what you're looking for in your own words")} aria-label={aiSearching ? tr("Searching with AI…") : tr("Search with AI")}
                 onClick={() => {
+                  if (aiSearching || !query.trim()) return;
                   setAiSearching(true);
                   void aiSearchQuery(query.trim()).then((q) => { setHistOpen(false); runSearch(q); }, (e: Error) => toast({ text: e.message, kind: "error" })).finally(() => setAiSearching(false));
-                }}><Sparkles size={16} strokeWidth={1.6} /></button>
+                }}>{aiSearching ? <Loader2 size={16} strokeWidth={1.6} className="spin" aria-hidden /> : <Sparkles size={16} strokeWidth={1.6} aria-hidden />}</button>
             )}
             {activeQuery && canOrganize && !savedHere && <button type="button" className="icon-btn sm" title={tr("Save this search")} aria-label={tr("Save this search")} onClick={() => saveSearch(activeQuery)}><BookmarkPlus size={16} strokeWidth={1.6} /></button>}
             {activeQuery && <button type="button" className="icon-btn sm" title={tr("Clear search")} onClick={closeSearch}><X size={16} /></button>}
@@ -1071,10 +1101,10 @@ function Workspace() {
             ...(me.adminAccess || me.orgRole !== "user" ? [{ label: tr("Admin console"), onClick: () => { window.location.href = "/admin"; } }] : []),
             { label: tr("Keyboard shortcuts"), onClick: () => setShortcutsHelp(true) },
             { divider: true, label: "" },
-            ...accountList.filter((a) => !a.active).map((a) => ({ label: tr("Switch to {name}", { name: `${a.displayName} · ${a.email}` }), onClick: () => void clearOfflineMail().then(() => api("auth/accounts/switch", { body: { userId: a.userId } })).then(() => { window.location.href = "/mail"; }, (e: Error) => { toast({ text: e.message, kind: "error" }); void api<typeof accountList>("auth/accounts").then(setAccountList, () => undefined); }) })),
+            ...accountList.filter((a) => !a.active).map((a) => ({ label: tr("Switch to {name}", { name: `${a.displayName} · ${a.email}` }), onClick: () => void clearOfflineMail(null).then(() => api("auth/accounts/switch", { body: { userId: a.userId } })).then(() => { window.location.href = "/mail"; }, (e: Error) => { toast({ text: e.message, kind: "error" }); void api<typeof accountList>("auth/accounts").then(setAccountList, () => undefined); }) })),
             { label: tr("Add another account"), onClick: () => void api("auth/accounts/add", { method: "POST" }).then(() => { window.location.href = "/login?add=1"; }, (e: Error) => toast({ text: e.message, kind: "error" })) },
-            { label: accountList.length > 1 ? tr("Sign out of {email}", { email: me.user.email }) : tr("Sign out"), onClick: () => { clearAllHistory(me.user.id); void clearOfflineMail(); void api<{ next: { email: string } | null; redirect?: string | null }>("auth/logout", { method: "POST" }).then((r) => { window.location.href = r.redirect ?? (r.next ? "/mail" : "/login"); }, (e: Error) => toast({ text: `Couldn't sign out: ${e.message}`, kind: "error" })); } },
-            ...(accountList.length > 1 ? [{ label: tr("Sign out of all accounts"), onClick: () => { clearAllHistory(); void clearOfflineMail(); void api("auth/logout-all", { method: "POST" }).then(() => { window.location.href = "/login"; }, (e: Error) => toast({ text: `Couldn't sign out: ${e.message}`, kind: "error" })); } }] : []),
+            { label: accountList.length > 1 ? tr("Sign out of {email}", { email: me.user.email }) : tr("Sign out"), onClick: () => { clearAllHistory(me.user.id); void clearOfflineMail(me.user.id); void api<{ next: { email: string } | null; redirect?: string | null }>("auth/logout", { method: "POST" }).then((r) => { window.location.href = r.redirect ?? (r.next ? "/mail" : "/login"); }, (e: Error) => toast({ text: `Couldn't sign out: ${e.message}`, kind: "error" })); } },
+            ...(accountList.length > 1 ? [{ label: tr("Sign out of all accounts"), onClick: () => { clearAllHistory(); void clearOfflineMail("all"); void api("auth/logout-all", { method: "POST" }).then(() => { window.location.href = "/login"; }, (e: Error) => toast({ text: `Couldn't sign out: ${e.message}`, kind: "error" })); } }] : []),
           ])}>{initials}</button>
         </div>
       </header>
@@ -1190,7 +1220,7 @@ function Workspace() {
               onTitle={(title) => setTabs((list) => list.map((x) => (x.id === t.id && x.kind === "compose" && x.title !== title ? { ...x, title } : x)))} />
           </div>
         ); })}
-        {activeTab === "settings" && <div style={{ flex: 1, minHeight: 0 }}><Settings onShowFolder={(folderId) => goView({ kind: "folder", folderId }, "size_desc")} mailboxId={mailbox.id} mailboxAddress={mailbox.address} mailboxName={mailbox.displayName} sharedMailbox={mailbox.permission === "owner" ? undefined : { displayName: mailbox.displayName, canChange: canSend }} prefs={prefs} folders={folders} tags={tags} onPrefs={setPrefs} /></div>}
+        {activeTab === "settings" && <div style={{ flex: 1, minHeight: 0 }}><Settings section={settingsSection} onSection={setSettingsSection} onShowFolder={(folderId) => goView({ kind: "folder", folderId }, "size_desc")} mailboxId={mailbox.id} mailboxAddress={mailbox.address} mailboxName={mailbox.displayName} sharedMailbox={mailbox.permission === "owner" ? undefined : { displayName: mailbox.displayName, canChange: canSend }} prefs={prefs} folders={folders} tags={tags} onPrefs={setPrefs} /></div>}
         {messageTab && readerFor(messageTab.messageId, messageTab.conversationId, () => closeTab(messageTab.id), matchers(messageTab.highlight))}
 
         {activeTab === "mail" && activeShare && (() => {

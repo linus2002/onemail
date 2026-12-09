@@ -78,7 +78,7 @@ export function DirectorySection() {
     setF({ ...f, bindPassword: "", enabled });
     load();
   }, tr("Directory settings saved"));
-  const usePreset = (p: "ad" | "openldap") => setF({ ...f, preset: p, userFilter: d.presets[p].userFilter, attributes: d.presets[p].attributes });
+  const applyPreset = (p: "ad" | "openldap") => setF({ ...f, preset: p, userFilter: d.presets[p].userFilter, attributes: d.presets[p].attributes });
   const set = <K extends keyof typeof f>(k: K, v: (typeof f)[K]) => setF({ ...f, [k]: v });
 
   return (
@@ -89,7 +89,7 @@ export function DirectorySection() {
 
       <div className="admin-card">
         <div className="row" style={{ flexWrap: "wrap" }}><span className="muted">{tr("Directory type:")}</span>
-          <div className="seg"><button className={f.preset === "ad" ? "on" : ""} onClick={() => usePreset("ad")}>Active Directory</button><button className={f.preset === "openldap" ? "on" : ""} onClick={() => usePreset("openldap")}>OpenLDAP</button><button className={f.preset === "custom" ? "on" : ""} onClick={() => set("preset", "custom")}>{tr("Custom")}</button></div></div>
+          <div className="seg"><button className={f.preset === "ad" ? "on" : ""} onClick={() => applyPreset("ad")}>Active Directory</button><button className={f.preset === "openldap" ? "on" : ""} onClick={() => applyPreset("openldap")}>OpenLDAP</button><button className={f.preset === "custom" ? "on" : ""} onClick={() => set("preset", "custom")}>{tr("Custom")}</button></div></div>
         <div className="row" style={{ alignItems: "end", flexWrap: "wrap" }}>
           <label className="muted" style={{ flex: 2, minWidth: 260 }}>{tr("Server")}<input className="input" value={f.url} onChange={(e) => set("url", e.target.value)} placeholder="ldaps://dc1.example.com:636" /></label>
           <label className="row" style={{ display: "flex" }}><input type="checkbox" className="check" checked={f.startTls} disabled={f.url.toLowerCase().startsWith("ldaps")} onChange={(e) => set("startTls", e.target.checked)} />{tr("Use StartTLS (for ldap://)")}</label>

@@ -4,7 +4,7 @@
  * ApplicationData, both ways.
  */
 import { createHash } from "node:crypto";
-import { and, asc, desc, eq, gte, inArray, isNull, notInArray, or, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, notInArray, sql, type SQL } from "drizzle-orm";
 import { getDb, schema } from "../../db";
 import { formatRRule, parseRRule, type RRule } from "../../apps/recurrence";
 import { el, opt, child, kids, textOf, type WNode } from "./wbxml";
@@ -43,23 +43,27 @@ export function filterSince(filterType: number, now = Date.now()): Date | null {
   return days ? new Date(now - days * 86_400_000) : null;
 }
 
-/** The collection's items and their versions, newest first for mail. */
-export async function itemVersions(u: EasUser, f: EasFolder, filterType: number): Promise<Map<string, string>> {
-  const since = filterSince(filterType);
+export const MAX_ITEMS = 20_000;
+
+/**
+ * The collection's items as SQL rows (item_id text, version text, ord bigint), newest first for mail (ord is the
+ * order to send Adds in). Sync state is compared against this in the database (server.ts), so a round never
+ * loads a whole collection into memory.
+ */
+export function currentItemsSql(u: EasUser, f: EasFolder, filterType: number): SQL {
+  const since = filterSince(filterType)?.toISOString() ?? null;
   if (f.kind === "mail") {
-    const rows = await getDb().select({ id: M.id, v: M.imapModseq }).from(M)
-      .where(and(eq(M.folderId, f.id!), eq(M.mailboxId, u.mailboxId), since ? gte(M.receivedAt, since) : undefined)).orderBy(desc(M.receivedAt)).limit(20_000);
-    return new Map(rows.map((r) => [r.id, String(r.v)]));
+    return sql`select id::text as item_id, imap_modseq::text as version, row_number() over (order by received_at desc, id) as ord
+      from messages where folder_id = ${f.id} and mailbox_id = ${u.mailboxId} ${since ? sql`and received_at >= ${since}::timestamptz` : sql``}
+      order by received_at desc, id limit ${MAX_ITEMS}`;
   }
   if (f.kind === "contacts") {
-    const rows = await getDb().select({ id: schema.contacts.id, v: schema.contacts.updatedAt }).from(schema.contacts)
-      .where(and(eq(schema.contacts.ownerUserId, u.userId), isNull(schema.contacts.deletedAt))).orderBy(asc(schema.contacts.displayName)).limit(20_000);
-    return new Map(rows.map((r) => [r.id, String(r.v.getTime())]));
+    return sql`select id::text as item_id, (extract(epoch from updated_at) * 1000000)::bigint::text as version, row_number() over (order by display_name, id) as ord
+      from contacts where owner_user_id = ${u.userId} and deleted_at is null order by display_name, id limit ${MAX_ITEMS}`;
   }
-  const E = schema.events;
-  const rows = await getDb().select({ id: E.id, v: E.updatedAt, seq: E.sequence }).from(E)
-    .where(and(eq(E.calendarId, f.id!), since ? or(gte(E.endsAt, since), sql`${E.rrule} is not null`) : undefined)).orderBy(desc(E.startsAt)).limit(20_000);
-  return new Map(rows.map((r) => [r.id, `${r.v.getTime()}.${r.seq}`]));
+  return sql`select id::text as item_id, (extract(epoch from updated_at) * 1000000)::bigint::text || '.' || sequence as version, row_number() over (order by starts_at desc, id) as ord
+    from events where calendar_id = ${f.id} ${since ? sql`and (ends_at >= ${since}::timestamptz or rrule is not null)` : sql``}
+    order by starts_at desc, id limit ${MAX_ITEMS}`;
 }
 
 // ================================================================ formats
@@ -186,6 +190,43 @@ export function contactFromData(d: WNode | undefined) {
     birthday, notes: body ? (textOf(body, "AirSyncBase:Data") ?? "").slice(0, 20_000) || null : null,
     groups: kids(child(d, "Contacts:Categories"), "Contacts:Category").map((c) => (c.text ?? "").slice(0, 50)).filter(Boolean).slice(0, 20),
   };
+}
+
+const EMAIL_TAGS = ["Contacts:Email1Address", "Contacts:Email2Address", "Contacts:Email3Address"];
+const nl = (s: string) => s.replace(/\r\n?/g, "\n");
+
+/**
+ * A device's Change to an existing contact, merged into it. A phone holds only part of a contact (three email
+ * addresses, six phone numbers, the notes cut to the truncation size it asked for), so:
+ *  - only fields the device sent are changed (one it left out keeps its value);
+ *  - extra addresses and numbers it can't hold are kept after the ones it sent;
+ *  - notes it sends back that are just the start of the saved notes (the truncated copy it got) keep the full notes.
+ */
+export function contactChangeFromData(d: WNode | undefined, existing: ContactRow) {
+  const v = contactFromData(d);
+  const has = (tag: string) => child(d, tag) !== undefined;
+  const out: Partial<ReturnType<typeof contactFromData>> = {};
+  if (has("Contacts:FirstName")) out.firstName = v.firstName;
+  if (has("Contacts:LastName")) out.lastName = v.lastName;
+  if (has("Contacts:FileAs") || has("Contacts:FirstName") || has("Contacts:LastName") || has("Contacts:CompanyName")) {
+    out.displayName = textOf(d, "Contacts:FileAs") || [out.firstName ?? existing.firstName, out.lastName ?? existing.lastName].filter(Boolean).join(" ") || (has("Contacts:CompanyName") ? v.company : existing.company) || existing.displayName;
+    out.displayName = out.displayName.slice(0, 200);
+  }
+  if (has("Contacts:CompanyName")) out.company = v.company;
+  if (has("Contacts:JobTitle")) out.jobTitle = v.jobTitle;
+  if (has("Contacts:BusinessAddressStreet") || has("Contacts:HomeAddressStreet")) out.address = v.address;
+  if (has("Contacts:Birthday")) out.birthday = v.birthday;
+  if (has("Contacts:Categories")) out.groups = v.groups;
+  if (EMAIL_TAGS.some(has)) out.emails = [...v.emails, ...existing.emails.slice(EMAIL_TAGS.length).filter((e) => !v.emails.includes(e))].slice(0, 20);
+  if (PHONE_TAGS.some(has)) out.phones = [...v.phones, ...existing.phones.slice(PHONE_TAGS.length)];
+  const body = child(d, "AirSyncBase:Body");
+  const sent = body ? textOf(body, "AirSyncBase:Data") : undefined;
+  if (sent !== undefined) {
+    const full = nl(existing.notes ?? ""), mine = nl(sent);
+    const truncatedCopy = full.length > mine.length && full.startsWith(mine);
+    if (!truncatedCopy) out.notes = v.notes;
+  }
+  return out;
 }
 
 // ---------------------------------------------------------------- calendar

@@ -7,6 +7,8 @@ import { ingestRaw } from "@/server/mail/ingest";
 import { getDb, schema } from "@/server/db";
 import { eq } from "drizzle-orm";
 import { clearEasAuthCache, handleEas, parseQuery, setPingTiming } from "@/server/access/eas/server";
+import { createAppPassword, revokeAppPassword } from "@/server/access/auth";
+import { AppError } from "@/server/platform/errors";
 import { child, decode, el, encode, kids, textOf, type WNode } from "@/server/access/eas/wbxml";
 
 const AUTH = `Basic ${Buffer.from("ann@eas.test:a-very-strong-password").toString("base64")}`;
@@ -210,6 +212,120 @@ describe("Exchange ActiveSync", () => {
     expect(out).toMatch(/In-Reply-To: <Pingme@far\.example>/);
     expect(out).toMatch(/> Hello there\./);
     expect((await getDb().query.messages.findFirst({ where: eq(schema.messages.id, orig!.id) }))!.isAnswered).toBe(true);
+  });
+
+  it("answers a repeated Add again instead of adding a second copy", async () => {
+    const contacts = folderId(9);
+    const before = keys[contacts]!;
+    const add = [el("AirSync:Add", [el("AirSync:ClientId", "dup-1"), el("AirSync:ApplicationData", [el("Contacts:FirstName", "Dup"), el("Contacts:LastName", "Once")])])];
+    const first = await sync(contacts, add);
+    const id1 = textOf(child(child(first, "AirSync:Responses"), "AirSync:Add"), "AirSync:ServerId");
+    // The phone never got that answer and sends the same request again.
+    keys[contacts] = before;
+    const again = await sync(contacts, add);
+    expect(textOf(child(child(again, "AirSync:Responses"), "AirSync:Add"), "AirSync:ServerId")).toBe(id1);
+    expect(textOf(again, "AirSync:SyncKey")).toBe(textOf(first, "AirSync:SyncKey"));
+    expect(await getDb().select().from(schema.contacts).where(eq(schema.contacts.lastName, "Once"))).toHaveLength(1);
+    expect(commandsOf(await sync(contacts), "AirSync:Add")).toHaveLength(0);
+  });
+
+  it("merges a phone's contact change into what the phone can't hold", async () => {
+    const contacts = folderId(9);
+    const me = (await getDb().query.users.findFirst({ where: eq(schema.users.email, "ann@eas.test") }))!;
+    const member = (await getDb().query.orgMembers.findFirst({ where: eq(schema.orgMembers.userId, me.id) }))!;
+    const notes = "A long note about Eve that the phone only gets the start of. ".repeat(10);
+    const [c] = await getDb().insert(schema.contacts).values({
+      orgId: member.orgId, ownerUserId: me.id, displayName: "Eve Full", firstName: "Eve", lastName: "Full", company: "Acme", birthday: "1990-04-05", notes,
+      emails: ["e1@x.example", "e2@x.example", "e3@x.example", "e4@x.example"], phones: ["1", "2", "3", "4", "5", "6", "7"],
+    }).returning();
+    const got = commandsOf(await sync(contacts), "AirSync:Add").find((a) => textOf(a, "AirSync:ServerId") === c!.id)!;
+    const shown = textOf(child(child(got, "AirSync:ApplicationData"), "AirSyncBase:Body"), "AirSyncBase:Data")!;
+    expect(shown.length).toBeLessThan(notes.length);
+    await sync(contacts, [el("AirSync:Change", [el("AirSync:ServerId", c!.id), el("AirSync:ApplicationData", [
+      el("AirSyncBase:Body", [el("AirSyncBase:Type", 1), el("AirSyncBase:Data", shown)]),
+      el("Contacts:Email1Address", "e1@x.example"), el("Contacts:Email2Address", "new2@x.example"), el("Contacts:Email3Address", "e3@x.example"),
+      el("Contacts:FirstName", "Evelyn"), el("Contacts:LastName", "Full"),
+      ...["1b", "2", "3", "4", "5", "6"].map((p, i) => el(["Contacts:MobilePhoneNumber", "Contacts:BusinessPhoneNumber", "Contacts:HomePhoneNumber", "Contacts:Business2PhoneNumber", "Contacts:Home2PhoneNumber", "Contacts:CarPhoneNumber"][i]!, p)),
+    ])])]);
+    const after = (await getDb().query.contacts.findFirst({ where: eq(schema.contacts.id, c!.id) }))!;
+    expect(after).toMatchObject({
+      firstName: "Evelyn", displayName: "Evelyn Full", company: "Acme", birthday: "1990-04-05", notes,
+      emails: ["e1@x.example", "new2@x.example", "e3@x.example", "e4@x.example"], phones: ["1b", "2", "3", "4", "5", "6", "7"],
+    });
+  });
+
+  it("waits in a Sync with a heartbeat until something changes", async () => {
+    setPingTiming({ min: 1, pollMs: 50, debounceMs: 10 });
+    const inbox = folderId(2);
+    await sync(inbox);
+    const waitSync = (hb: number) => call("Sync", el("AirSync:Sync", [el("AirSync:Collections", [el("AirSync:Collection", [
+      el("AirSync:SyncKey", keys[inbox]!), el("AirSync:CollectionId", inbox), el("AirSync:GetChanges", 1), el("AirSync:WindowSize", 50),
+    ])]), el("AirSync:HeartbeatInterval", hb)]));
+    const quiet = await waitSync(1);
+    expect(quiet.status).toBe(200);
+    expect(quiet.body).toBeUndefined();
+    const waiting = waitSync(5);
+    await new Promise((r) => setTimeout(r, 100));
+    await deliver("While you waited");
+    const woke = await waiting;
+    const col = child(child(woke.doc, "AirSync:Collections"), "AirSync:Collection")!;
+    expect(commandsOf(col, "AirSync:Add").map((a) => textOf(child(a, "AirSync:ApplicationData"), "Email:Subject"))).toEqual(["While you waited"]);
+    keys[inbox] = textOf(col, "AirSync:SyncKey")!;
+    const tooLong = await waitSync(99_999);
+    expect(textOf(tooLong.doc, "AirSync:Status")).toBe("14");
+  });
+
+  it("ends a waiting Ping when the phone hangs up or pings again", async () => {
+    setPingTiming({ min: 1, pollMs: 50, debounceMs: 10 });
+    const inbox = folderId(2);
+    await sync(inbox);
+    const body = encode(el("Ping:Ping", [el("Ping:HeartbeatInterval", 30), el("Ping:Folders", [el("Ping:Folder", [el("Ping:Id", inbox), el("Ping:Class", "Email")])])]));
+    const ping = (signal?: AbortSignal) => handleEas({ method: "POST", query: "?Cmd=Ping&User=ann&DeviceId=PHONE1&DeviceType=iPhone", headers: headers({ authorization: AUTH, "ms-asprotocolversion": "14.1" }), body, ip: "127.0.0.1", signal });
+    const status = async (p: ReturnType<typeof ping>) => textOf(decode((await p).body!), "Ping:Status");
+    const t0 = Date.now();
+    const hangUp = new AbortController();
+    const hung = ping(hangUp.signal);
+    await new Promise((r) => setTimeout(r, 100));
+    hangUp.abort();
+    expect(await status(hung)).toBe("1");
+    const older = ping();
+    await new Promise((r) => setTimeout(r, 100));
+    const last = new AbortController();
+    const newer = ping(last.signal);
+    expect(await status(older)).toBe("1");
+    last.abort();
+    expect(await status(newer)).toBe("1");
+    expect(Date.now() - t0).toBeLessThan(10_000);
+  });
+
+  it("reads the body only once signed in, and notices a revoked app password at once", async () => {
+    let read = false;
+    const reader = async () => { read = true; return Buffer.alloc(0); };
+    const bad = await handleEas({ method: "POST", query: "?Cmd=Settings&User=ann&DeviceId=PHONE1&DeviceType=iPhone", headers: headers({ authorization: `Basic ${Buffer.from("ann@eas.test:nope").toString("base64")}` }), body: reader, ip: "127.0.0.1" });
+    expect(bad.status).toBe(401);
+    expect(read).toBe(false);
+    const big = await handleEas({ method: "POST", query: "?Cmd=Settings&User=ann&DeviceId=PHONE1&DeviceType=iPhone", headers: headers({ authorization: AUTH }), body: async () => { throw new AppError("quota_exceeded", "too big"); }, ip: "127.0.0.1" });
+    expect(big.status).toBe(413);
+
+    const me = (await getDb().query.users.findFirst({ where: eq(schema.users.email, "ann@eas.test") }))!;
+    const app = await createAppPassword(me.id, "Phone");
+    const auth = `Basic ${Buffer.from(`ann@eas.test:${app.password}`).toString("base64")}`;
+    const settingsDoc = el("Settings:Settings", [el("Settings:UserInformation", [el("Settings:Get")])]);
+    expect((await call("Settings", settingsDoc, { auth })).status).toBe(200);
+    expect((await call("Settings", settingsDoc, { auth })).status).toBe(200);
+    await revokeAppPassword(me.id, app.id);
+    expect((await call("Settings", settingsDoc, { auth })).status).toBe(401);
+  });
+
+  it("searches the mailbox a page at a time", async () => {
+    const search = (range: string) => call("Search", el("Search:Search", [el("Search:Store", [el("Search:Name", "Mailbox"),
+      el("Search:Query", [el("Search:And", [el("Search:FreeText", "Hello")])]), el("Search:Options", [el("Search:Range", range)])])]));
+    const store = (r: Awaited<ReturnType<typeof search>>) => child(child(r.doc, "Search:Response"), "Search:Store");
+    const one = store(await search("0-0"));
+    expect(kids(one, "Search:Result")).toHaveLength(1);
+    expect(Number(textOf(one, "Search:Total"))).toBeGreaterThan(1);
+    const far = store(await search("900000000-900000099"));
+    expect(kids(far, "Search:Result")).toHaveLength(0);
   });
 
   it("answers Settings and the address book search", async () => {

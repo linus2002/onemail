@@ -742,6 +742,36 @@ export const easSyncStates = pgTable("eas_sync_states", {
 }, (t) => [primaryKey({ columns: [t.userId, t.deviceId, t.collectionId] })]);
 
 /**
+ * ActiveSync item state of a collection (everything but "folders", whose small list stays in eas_sync_states):
+ * one row per item version the device has, valid from the sync key that added it up to (not including) the key
+ * that replaced or removed it. The state at a key is the rows with key_added <= key < key_removed, so a Sync
+ * round writes only what changed, and the previous key's state can still be read for a repeated request.
+ */
+export const easItems = pgTable("eas_items", {
+  userId: uuid("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+  deviceId: text("device_id").notNull(),
+  collectionId: text("collection_id").notNull(),
+  itemId: text("item_id").notNull(),
+  version: text("version").notNull(),
+  keyAdded: integer("key_added").notNull(),
+  keyRemoved: integer("key_removed"),
+}, (t) => [primaryKey({ columns: [t.userId, t.deviceId, t.collectionId, t.itemId, t.keyAdded] })]);
+
+/**
+ * ActiveSync Add commands a device sent (ClientId → ServerId), by the sync key the round produced: when the
+ * device repeats that round (it never got the answer), the stored answer is replayed instead of adding again.
+ */
+export const easClientIds = pgTable("eas_client_ids", {
+  userId: uuid("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+  deviceId: text("device_id").notNull(),
+  collectionId: text("collection_id").notNull(),
+  clientId: text("client_id").notNull(),
+  serverId: text("server_id").notNull(),
+  syncKey: integer("sync_key").notNull(),
+  createdAt: createdAt(),
+}, (t) => [primaryKey({ columns: [t.userId, t.deviceId, t.collectionId, t.clientId] })]);
+
+/**
  * JMAP (access/jmap.ts): messages deleted for good, so Email/changes can report them. Filled by a trigger on
  * deleting messages (migration 0089); entries older than 30 days are pruned, and older states start over.
  */

@@ -1,6 +1,6 @@
 "use client";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { CalendarPlus, ChevronLeft, ChevronRight, MoreVertical, Plus } from "lucide-react";
+import { CalendarClock, CalendarPlus, ChevronLeft, ChevronRight, MoreVertical, Plus } from "lucide-react";
 import { api, ApiError } from "../api";
 import { Modal, useMenu, useToast, pressable } from "../mail/ui";
 import { fmt as fmtDate, fromInput, fromWallDate, hourLabel, overrideZone, toInput, toWallDate, weekStart, zone } from "../time";
@@ -188,16 +188,17 @@ export function CalendarApp({ openEventId, openAt, onOpenedEvent }: { openEventI
             </label>
           ))}
         </div>
-        {sharing && <ShareCalendar calendar={sharing} onClose={() => setSharing(null)} />}
-        {feedFor && <FeedLink calendar={feedFor} onClose={() => { setFeedFor(null); void loadCalendars(); }} />}
-        <button className="btn btn-ghost" style={{ justifySelf: "start", margin: "8px 10px" }} onClick={() => setBookingOpen(true)}>{tr("Booking pages")}</button>
-        {bookingOpen && <BookingPages calendars={calendars.filter((c) => !c.access || c.access === "owner")} onClose={() => setBookingOpen(false)} />}
-        <input ref={fileRef} type="file" accept=".ics,text/calendar" hidden onChange={(e) => { const f = e.target.files?.[0]; if (f) void onImport(f); e.target.value = ""; }} />
       </aside>
+      {/* Dialogs live outside the sidebar: on narrow screens it's a drawer that hides (and closes on any button). */}
+      {sharing && <ShareCalendar calendar={sharing} onClose={() => setSharing(null)} />}
+      {feedFor && <FeedLink calendar={feedFor} onClose={() => { setFeedFor(null); void loadCalendars(); }} />}
+      {bookingOpen && <BookingPages calendars={calendars.filter((c) => !c.access || c.access === "owner")} onClose={() => setBookingOpen(false)} />}
+      <input ref={fileRef} type="file" accept=".ics,text/calendar" hidden onChange={(e) => { const f = e.target.files?.[0]; if (f) void onImport(f); e.target.value = ""; }} />
 
       <div className="app-main">
         <div className="app-toolbar">
           <button className="btn" onClick={() => setCursor(toWallDate(new Date()))}>{tr("Today")}</button>
+          <button className="btn" title={tr("Public links where people pick a free time with you")} onClick={() => setBookingOpen(true)}><CalendarClock size={16} strokeWidth={1.6} />{tr("Booking pages")}</button>
           <span className="muted" style={{ fontSize: 11 }} title={tr("Change it in Settings → Language & region")}>{zone()}</span>
           <button className="icon-btn" onClick={() => step(-1)} aria-label={tr("Previous")}><ChevronLeft size={16} strokeWidth={1.6} /></button>
           <button className="icon-btn" onClick={() => step(1)} aria-label={tr("Next")}><ChevronRight size={16} strokeWidth={1.6} /></button>
@@ -547,25 +548,40 @@ const WEEKDAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Frida
 function BookingPages({ calendars, onClose }: { calendars: Calendar[]; onClose: () => void }) {
   const toast = useToast();
   const [pages, setPages] = useState<BookingPage[] | null>(null);
-  const [edit, setEdit] = useState<BookingPage | null>(null);
+  const [edit, setEditRaw] = useState<BookingPage | null>(null);
+  // What the form held when opened: a stray click outside doesn't throw away changes, it asks first.
+  const [opened, setOpened] = useState<string>("");
+  const [saving, setSaving] = useState(false);
+  const [slugError, setSlugError] = useState<string | null>(null);
+  const startEdit = (p: BookingPage | null) => { setEditRaw(p); setOpened(p ? JSON.stringify(p) : ""); setSlugError(null); };
+  const setEdit = (p: BookingPage) => setEditRaw(p);
   const load = useCallback(() => { void api<BookingPage[]>("calendar/booking-pages").then(setPages, (e) => toast({ text: errText(e), kind: "error" })); }, [toast]);
   useEffect(load, [load]);
   const fresh = (): BookingPage => ({ id: "", slug: "", title: tr("Meeting"), description: "", durationMinutes: 30, bufferMinutes: 0,
     hours: Object.fromEntries([1, 2, 3, 4, 5].map((d) => [String(d), [{ start: "09:00", end: "17:00" }]])), timezone: zone(), minNoticeHours: 4, maxDaysAhead: 30, location: "", calendarId: null, active: true });
   const link = (p: BookingPage) => `${window.location.origin}/book/${p.slug}`;
   const save = async () => {
-    if (!edit) return;
-    const { id, ...body } = edit;
-    try { await api(id ? `calendar/booking-pages/${id}` : "calendar/booking-pages", { method: id ? "PATCH" : "POST", body }); setEdit(null); load(); }
+    if (!edit || saving) return;
+    const slug = edit.slug.trim();
+    if (!/^[a-z0-9](?:[a-z0-9-]{1,48}[a-z0-9])$/.test(slug)) {
+      setSlugError(tr("The link needs 3–50 lowercase letters, numbers or dashes, and can't start or end with a dash."));
+      return;
+    }
+    setSlugError(null);
+    const { id, ...body } = { ...edit, slug };
+    setSaving(true);
+    try { await api(id ? `calendar/booking-pages/${id}` : "calendar/booking-pages", { method: id ? "PATCH" : "POST", body }); startEdit(null); load(); }
     catch (e) { toast({ text: errText(e), kind: "error" }); }
+    finally { setSaving(false); }
   };
   if (edit) {
     const setDay = (d: number, on: boolean) => setEdit({ ...edit, hours: { ...edit.hours, [String(d)]: on ? [{ start: "09:00", end: "17:00" }] : [] } });
     const setWin = (d: number, k: "start" | "end", v: string) => setEdit({ ...edit, hours: { ...edit.hours, [String(d)]: [{ ...(edit.hours[String(d)]?.[0] ?? { start: "09:00", end: "17:00" }), [k]: v }] } });
     return (
-      <Modal title={edit.id ? tr("Edit booking page") : tr("New booking page")} onClose={() => setEdit(null)}>
+      <Modal title={edit.id ? tr("Edit booking page") : tr("New booking page")} onClose={() => { if (!saving) startEdit(null); }} dirty={JSON.stringify(edit) !== opened}>
         <label className="muted">{tr("Title")}<input className="input" maxLength={120} value={edit.title} onChange={(e) => setEdit({ ...edit, title: e.target.value })} /></label>
-        <label className="muted">{tr("Link")}<div className="row"><span className="muted">/book/</span><input className="input" maxLength={50} placeholder="ann-30min" value={edit.slug} onChange={(e) => setEdit({ ...edit, slug: e.target.value.toLowerCase().replace(/[^a-z0-9-]/g, "-") })} /></div></label>
+        <label className="muted">{tr("Link")}<div className="row"><span className="muted">/book/</span><input className="input" maxLength={50} placeholder="ann-30min" aria-invalid={Boolean(slugError)} aria-describedby={slugError ? "booking-slug-error" : undefined} value={edit.slug} onChange={(e) => { setSlugError(null); setEdit({ ...edit, slug: e.target.value.toLowerCase().replace(/[^a-z0-9-]/g, "-") }); }} /></div></label>
+        {slugError && <div id="booking-slug-error" className="error" role="alert">{slugError}</div>}
         <label className="muted">{tr("Description")}<textarea className="input" rows={2} maxLength={2000} value={edit.description} onChange={(e) => setEdit({ ...edit, description: e.target.value })} /></label>
         <div className="row">
           <label className="muted" style={{ flex: 1 }}>{tr("Length (minutes)")}<input className="input" type="number" min={5} max={480} value={edit.durationMinutes} onChange={(e) => setEdit({ ...edit, durationMinutes: Number(e.target.value) })} /></label>
@@ -590,30 +606,30 @@ function BookingPages({ calendars, onClose }: { calendars: Calendar[]; onClose: 
         </fieldset>
         {calendars.length > 1 && <label className="muted">{tr("Add bookings to")}<select className="input" value={edit.calendarId ?? ""} onChange={(e) => setEdit({ ...edit, calendarId: e.target.value || null })}><option value="">{tr("Default calendar")}</option>{calendars.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}</select></label>}
         <label className="row"><input type="checkbox" checked={edit.active} onChange={(e) => setEdit({ ...edit, active: e.target.checked })} /> {tr("Page is on")}</label>
-        <div className="row" style={{ justifyContent: "flex-end" }}><button className="btn" onClick={() => setEdit(null)}>{tr("Cancel")}</button><button className="btn btn-primary" onClick={() => void save()}>{tr("Save")}</button></div>
+        <div className="row" style={{ justifyContent: "flex-end" }}><button className="btn" disabled={saving} onClick={() => startEdit(null)}>{tr("Cancel")}</button><button className="btn btn-primary" disabled={saving} onClick={() => void save()}>{saving ? tr("Saving…") : tr("Save")}</button></div>
       </Modal>
     );
   }
   return (
     <Modal title={tr("Booking pages")} onClose={onClose}>
-      <div className="muted" style={{ fontSize: 12.5 }}>{tr("Share a link where people pick a free time with you. Times you're busy in your calendar are never offered, and bookings go straight into your calendar.")}</div>
+      <div className="muted" style={{ fontSize: 12.5 }}>{tr("Share a link where people pick a free time with you. Times you're busy in your calendar are never offered. A booking goes into your calendar once the visitor confirms it from the email we send them.")}</div>
       {pages?.map((p) => (
         <div key={p.id} className="row" style={{ justifyContent: "space-between", gap: 8 }}>
           <div style={{ minWidth: 0 }}><strong>{p.title}</strong>{!p.active && <span className="muted"> · {tr("off")}</span>}<div className="muted ellipsis" style={{ fontSize: 11.5 }}>{link(p)}</div></div>
           <div className="row" style={{ gap: 4 }}>
             <button className="btn" onClick={() => void navigator.clipboard.writeText(link(p)).then(() => toast({ text: tr("Link copied") }))}>{tr("Copy link")}</button>
-            <button className="btn" onClick={() => setEdit(p)}>{tr("Edit")}</button>
+            <button className="btn" onClick={() => startEdit(p)}>{tr("Edit")}</button>
             <button className="btn btn-ghost btn-danger" onClick={async () => { if (await askConfirm(tr("Delete the booking page \"{name}\"? Its link stops working; booked events stay.", { name: p.title }), { ok: tr("Delete"), danger: true })) { await api(`calendar/booking-pages/${p.id}`, { method: "DELETE" }).catch((e) => toast({ text: errText(e), kind: "error" })); load(); } }}>{tr("Delete")}</button>
           </div>
         </div>
       ))}
       {pages && !pages.length && <div className="muted">{tr("No booking pages yet.")}</div>}
-      <div className="row" style={{ justifyContent: "space-between" }}><button className="btn btn-primary" onClick={() => setEdit(fresh())}>{tr("New booking page")}</button><button className="btn" onClick={onClose}>{tr("Close")}</button></div>
+      <div className="row" style={{ justifyContent: "space-between" }}><button className="btn btn-primary" onClick={() => startEdit(fresh())}>{tr("New booking page")}</button><button className="btn" onClick={onClose}>{tr("Close")}</button></div>
     </Modal>
   );
 }
 
-type BookableResource = { id: string; name: string; kind: "room" | "equipment"; capacity: number | null; location: string; busy: { startsAt: string; endsAt: string }[] };
+type BookableResource = { id: string; name: string; kind: "room" | "equipment"; capacity: number | null; location: string; archivedAt?: string | null; busy: { startsAt: string; endsAt: string }[] };
 
 /** Rooms and equipment for the event, each marked free or taken at the chosen time (the server refuses a clash too). */
 function ResourcePicker({ selected, start, end, eventId, disabled, onChange }: { selected: string[]; start: Date; end: Date; eventId?: string; disabled: boolean; onChange: (ids: string[]) => void }) {
@@ -631,12 +647,13 @@ function ResourcePicker({ selected, start, end, eventId, disabled, onChange }: {
     <fieldset style={{ border: 0, padding: 0, margin: 0, display: "grid", gap: 4 }}>
       <legend className="muted" style={{ fontSize: 11 }}>{tr("Rooms and equipment")}</legend>
       {list.map((r) => {
-        const on = selected.includes(r.id), busy = taken(r);
+        const on = selected.includes(r.id), busy = taken(r), archived = Boolean(r.archivedAt);
+        // An archived room the event already has: shown so it can be removed, but it can't be picked again.
         return (
           <label key={r.id} className="row" style={{ fontSize: 12.5, gap: 6 }}>
-            <input type="checkbox" disabled={disabled || (busy && !on)} checked={on} onChange={(ev) => onChange(ev.target.checked ? [...selected, r.id] : selected.filter((x) => x !== r.id))} />
+            <input type="checkbox" disabled={disabled || ((busy || archived) && !on)} checked={on} onChange={(ev) => onChange(ev.target.checked ? [...selected, r.id] : selected.filter((x) => x !== r.id))} />
             <span>{r.name}{r.capacity ? ` · ${tr("{n} people", { n: r.capacity })}` : ""}{r.location ? ` · ${r.location}` : ""}</span>
-            <span className={busy ? "error" : "muted"} style={{ fontSize: 11 }}>{busy ? tr("Booked at this time") : tr("Free")}</span>
+            <span className={busy ? "error" : "muted"} style={{ fontSize: 11 }}>{archived ? tr("No longer bookable") : busy ? tr("Booked at this time") : tr("Free")}</span>
           </label>
         );
       })}

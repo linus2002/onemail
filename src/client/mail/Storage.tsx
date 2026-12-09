@@ -49,7 +49,7 @@ export function StorageView({ mailboxId, canChange, onShowFolder }: { mailboxId:
           <span className={pct >= 90 ? "error" : "muted"}>{pct}% · {num(d.messages)} messages</span>
         </div>
         <div className="meter" style={{ height: 10 }} role="progressbar" aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100}><span style={{ width: `${Math.min(100, pct)}%`, background: pct >= 90 ? "var(--danger)" : undefined }} /></div>
-        {pct >= 90 && <div className="error" style={{ fontSize: 11.5 }}>Your mailbox is almost full. New mail is refused once it's full, so free up space or ask your administrator for more.</div>}
+        {pct >= 90 && <div className="error" style={{ fontSize: 11.5 }}>Your mailbox is almost full. New mail is refused once it’s full, so free up space or ask your administrator for more.</div>}
         <div className="muted" style={{ fontSize: 11.5 }}>Attachments make up {formatSize(d.attachments.bytes)} ({num(d.attachments.count)} files). Trash is emptied automatically after 30 days, unless your organization keeps mail longer.</div>
         {canChange && reclaimable > 0 && (
           <div className="row" style={{ flexWrap: "wrap" }}>

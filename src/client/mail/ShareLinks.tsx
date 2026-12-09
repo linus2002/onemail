@@ -67,7 +67,7 @@ export function ShareLinksDialog({ mailboxId, messageId, subject, canShare, onCl
             </div>
           );
         })}
-        {active.length > 0 && <div className="muted" style={{ fontSize: 11.5 }}>The link itself is shown only once, when it's created.</div>}
+        {active.length > 0 && <div className="muted" style={{ fontSize: 11.5 }}>The link itself is shown only once, when it’s created.</div>}
       </div>
     </Modal>
   );

@@ -13,7 +13,7 @@
  *    only when the sender is the matching attendee/organizer.
  */
 import { and, eq, inArray, sql } from "drizzle-orm";
-import { getDb, schema } from "../db";
+import { getDb, schema, type Tx } from "../db";
 import type { Attendee } from "../db/schema";
 import { AppError, notFound } from "../platform/errors";
 import { enqueue, type JobHandler } from "../platform/jobs";
@@ -27,6 +27,7 @@ import { buildItip, parseItip, type ItipEvent, type ItipMethod, type PartStat } 
 import { formatForUser } from "../settings/preferences";
 import { writableCalendar } from "./calendar-sharing";
 import { bookResources } from "./resources";
+import { requireMailbox } from "../auth/authz";
 
 type EventRow = typeof schema.events.$inferSelect;
 export interface EventInput {
@@ -80,34 +81,73 @@ function toItip(e: EventRow, organizer: { email: string; name?: string } | null,
 }
 
 // ================================================================ event writes
-export async function createEvent(userId: string, input: EventInput) {
+/**
+ * A new event is made in three steps, so callers that already hold a transaction (booking pages) can do the
+ * write on that same connection: prepareEvent (checks and lookups, outside any transaction), insertEvent
+ * (inside one), announceEvent (reminder and invitations, after it committed).
+ */
+export type PreparedEvent = { input: EventInput; attendees: Attendee[]; orgId: string | null };
+
+export async function prepareEvent(userId: string, input: EventInput): Promise<PreparedEvent> {
   const { level } = await writableCalendar(userId, input.calendarId);
   if (level !== "owner" && input.attendees.length) throw guestsNeedOwner();
   const me = await primaryMailbox(userId);
   const attendees = dedupeAttendees(input.attendees.map((a) => ({ ...a, status: "needs_action" as const })), me?.address);
-  const { resourceIds, ...fields } = input;
-  // The event and its room bookings are saved together: a clash refuses both.
-  const row = await getDb().transaction(async (tx) => {
-    const [r] = await tx.insert(schema.events).values({ ...fields, attendees, uid: `${crypto.randomUUID()}@relaymail` }).returning();
-    if (resourceIds?.length) await bookResources(tx, await orgOf(userId), r!, resourceIds);
-    return r!;
-  });
-  await scheduleReminder(row!);
-  if (attendees.length) await enqueue("calendar.invite", { eventId: row!.id, method: "REQUEST", to: attendees.map((a) => a.email) });
-  return row!;
+  return { input, attendees, orgId: input.resourceIds?.length ? await orgOf(userId) : null };
+}
+
+/** Saves the event and its room bookings with `tx` only: a clash refuses both. */
+export async function insertEvent(tx: Tx, p: PreparedEvent) {
+  const { resourceIds, ...fields } = p.input;
+  const [r] = await tx.insert(schema.events).values({ ...fields, attendees: p.attendees, uid: `${crypto.randomUUID()}@relaymail` }).returning();
+  if (resourceIds?.length) await bookResources(tx, p.orgId!, r!, resourceIds);
+  return r!;
+}
+
+/** After the event is committed: its reminder, and invitations to its guests. */
+export async function announceEvent(row: EventRow) {
+  await scheduleReminder(row);
+  if (row.attendees.length) await enqueue("calendar.invite", { eventId: row.id, method: "REQUEST", to: row.attendees.map((a) => a.email) });
+}
+
+export async function createEvent(userId: string, input: EventInput) {
+  const p = await prepareEvent(userId, input);
+  const row = await getDb().transaction((tx) => insertEvent(tx, p));
+  await announceEvent(row);
+  return row;
 }
 
 /**
  * Change one date of a repeating event: that occurrence leaves the series (guests get a
  * cancellation for that date) and becomes its own event with the changes (guests get an
- * invitation for it). Works with any calendar app the guests use.
+ * invitation for it). Works with any calendar app the guests use. Both happen in one
+ * transaction, and guests hear about it only once it's saved: a room clash changes nothing.
  */
 export async function detachOccurrence(userId: string, id: string, occurrence: string, input: EventInput) {
-  const { event } = await ownEvent(userId, id);
+  const { event, level } = await ownEvent(userId, id);
   if (!event.rrule) throw new AppError("invalid_input", "This event doesn't repeat");
   if (event.organizer) throw new AppError("forbidden", "Only the organizer can change this event");
-  await deleteEvent(userId, id, occurrence);
-  return createEvent(userId, { ...input, rrule: null });
+  if (level !== "owner" && event.attendees.length) throw guestsNeedOwner();
+  const occ = new Date(occurrence);
+  if (Number.isNaN(occ.getTime())) throw new AppError("invalid_input", "Unknown date");
+  const p = await prepareEvent(userId, { ...input, rrule: null });
+  const sequence = event.sequence + 1;
+  const row = await getDb().transaction(async (tx) => {
+    // The date leaves the series first, so the series' own room booking for it doesn't count as a clash.
+    await tx.update(schema.events).set({ exdates: [...event.exdates, occ.toISOString()], sequence }).where(eq(schema.events.id, id));
+    return insertEvent(tx, p);
+  });
+  await cancelOccurrenceForGuests(userId, event, occ, sequence);
+  await announceEvent(row);
+  return row;
+}
+
+/** Guests hear about one date only (RECURRENCE-ID); the rest of the series stays. */
+async function cancelOccurrenceForGuests(userId: string, event: EventRow, occ: Date, sequence: number) {
+  if (event.organizer || !event.attendees.length) return;
+  const dur = event.endsAt.getTime() - event.startsAt.getTime();
+  await enqueue("calendar.invite", { method: "CANCEL", to: event.attendees.map((a) => a.email), ownerId: userId, recurrenceId: occ.toISOString(),
+    snapshot: snapshot({ ...event, sequence, startsAt: occ, endsAt: new Date(occ.getTime() + dur) }) });
 }
 
 export async function updateEvent(userId: string, id: string, input: EventInput) {
@@ -149,12 +189,7 @@ export async function deleteEvent(userId: string, id: string, occurrence: string
     const occ = new Date(occurrence);
     const sequence = event.sequence + 1;
     await db.update(schema.events).set({ exdates: [...event.exdates, occ.toISOString()], sequence }).where(eq(schema.events.id, id));
-    // Guests hear about this date only (RECURRENCE-ID); the rest of the series stays.
-    if (!event.organizer && event.attendees.length) {
-      const dur = event.endsAt.getTime() - event.startsAt.getTime();
-      await enqueue("calendar.invite", { method: "CANCEL", to: event.attendees.map((a) => a.email), ownerId: userId, recurrenceId: occ.toISOString(),
-        snapshot: snapshot({ ...event, sequence, startsAt: occ, endsAt: new Date(occ.getTime() + dur) }) });
-    }
+    await cancelOccurrenceForGuests(userId, event, occ, sequence);
     return;
   }
   await db.delete(schema.events).where(eq(schema.events.id, id));
@@ -298,6 +333,8 @@ export async function getInvitation(userId: string, mailboxId: string, messageId
 }
 
 export async function rsvp(userId: string, mailboxId: string, messageId: string, status: "accepted" | "tentative" | "declined") {
+  // The invitation must be in a mailbox this person can send from (callers check too; this keeps it safe for any new caller).
+  await requireMailbox(userId, mailboxId, "send");
   const { itip } = await messageItip(mailboxId, messageId);
   if (!itip || itip.method !== "REQUEST") throw new AppError("invalid_input", "This message is not an open invitation");
   const ev = itip.event;
@@ -342,8 +379,14 @@ export async function rsvp(userId: string, mailboxId: string, messageId: string,
  */
 export async function respondFromEvent(userId: string, eventId: string, status: "accepted" | "tentative" | "declined") {
   const db = getDb();
-  const e = await db.query.events.findFirst({ where: eq(schema.events.id, eventId) });
-  if (!e?.organizer) throw new AppError("invalid_input", "This event isn't an invitation");
+  // Only the person's own copy: the id may come from a device (Exchange ActiveSync MeetingResponse), so an
+  // event in someone else's calendar is "not found" rather than answered (or, declining, deleted).
+  const [own] = await db.select({ e: schema.events }).from(schema.events)
+    .innerJoin(schema.calendars, eq(schema.calendars.id, schema.events.calendarId))
+    .where(and(eq(schema.events.id, eventId), eq(schema.calendars.userId, userId))).limit(1);
+  if (!own) throw notFound("Event");
+  const e = own.e;
+  if (!e.organizer) throw new AppError("invalid_input", "This event isn't an invitation");
   const me = await primaryMailbox(userId);
   if (!me) throw new AppError("invalid_input", "No mailbox to answer from");
   const mine = await myAddresses(me.id);

@@ -9,6 +9,7 @@ import { Sparkles, X } from "lucide-react";
 import { api } from "../api";
 import { t as tr } from "../i18n";
 import { askPrompt } from "../apps/dialogs";
+import { useMenu } from "./ui";
 
 const I = { size: 16, strokeWidth: 1.6 } as const;
 
@@ -63,10 +64,11 @@ export function AiWriteButton({ getText, apply, mailboxId, replyToMessageId, onE
   getText: () => string; apply: (text: string) => void; mailboxId: string; replyToMessageId?: string; onError: (message: string) => void;
 }) {
   const [busy, setBusy] = useState(false);
+  const menu = useMenu();
   const run = async (action: WriteAction) => {
     let instructions: string | undefined;
     if (action === "draft") {
-      instructions = (await askPrompt("What should the email say?", "", { title: "Write with AI", ok: "Write" }))?.trim();
+      instructions = (await askPrompt(tr("What should the email say?"), "", { title: tr("Write with AI"), ok: "Write" }))?.trim();
       if (!instructions) return;
     } else if (!getText().trim()) { onError(tr("Write something first.")); return; }
     setBusy(true);
@@ -76,18 +78,19 @@ export function AiWriteButton({ getText, apply, mailboxId, replyToMessageId, onE
     } catch (e) { onError((e as Error).message); }
     finally { setBusy(false); }
   };
+  // A menu button, not a <select>: arrowing through a select's options would run each action.
+  const actions: [WriteAction, string][] = [
+    ["draft", tr("Write a draft for me…")], ["improve", tr("Improve writing")], ["proofread", tr("Fix spelling and grammar")], ["shorter", tr("Make shorter")],
+    ["longer", tr("Make longer")], ["formal", tr("More formal")], ["friendly", tr("Friendlier")],
+  ];
   return (
-    <select className="btn" value="" disabled={busy} aria-label={tr("Write with AI")} title={tr("Writing help from your organization's AI service")}
-      onChange={(e) => { const v = e.target.value as WriteAction; e.target.value = ""; if (v) void run(v); }}>
-      <option value="">{busy ? tr("Writing…") : `✨ ${tr("Write with AI")}`}</option>
-      <option value="draft">{tr("Write a draft for me…")}</option>
-      <option value="improve">{tr("Improve writing")}</option>
-      <option value="proofread">{tr("Fix spelling and grammar")}</option>
-      <option value="shorter">{tr("Make shorter")}</option>
-      <option value="longer">{tr("Make longer")}</option>
-      <option value="formal">{tr("More formal")}</option>
-      <option value="friendly">{tr("Friendlier")}</option>
-    </select>
+    <>
+      <button type="button" className="btn" disabled={busy} aria-haspopup="menu" aria-busy={busy} title={tr("Writing help from your organization's AI service")}
+        onClick={(e) => menu.openAt(e.currentTarget, actions.map(([v, label]) => ({ label, onClick: () => void run(v) })))}>
+        <Sparkles {...I} aria-hidden />{busy ? tr("Writing…") : tr("Write with AI")}
+      </button>
+      {menu.node}
+    </>
   );
 }
 

@@ -124,29 +124,29 @@ export async function stsPolicyFor(domain: string): Promise<StsPolicy | null> {
   const db = getDb();
   const row = await db.query.mtaStsPolicies.findFirst({ where: eq(schema.mtaStsPolicies.domain, d) });
   const cached = row && row.expiresAt > now ? row : null;
-  const use = (p: { mode: StsMode; mx: string[]; maxAge: number } | null) => (p && p.mode !== "none" ? { mode: p.mode, mx: p.mx, maxAge: p.maxAge } : null);
+  const enforced = (p: { mode: StsMode; mx: string[]; maxAge: number } | null) => (p && p.mode !== "none" ? { mode: p.mode, mx: p.mx, maxAge: p.maxAge } : null);
 
   let id: string | null;
   try {
     id = stsRecordId((await deps.txt(`_mta-sts.${d}`)).map((parts) => parts.join("")));
   } catch (e) {
     const code = (e as { code?: string }).code;
-    if (code !== "ENOTFOUND" && code !== "ENODATA") return use(cached); // lookup failed: keep what we had
+    if (code !== "ENOTFOUND" && code !== "ENODATA") return enforced(cached); // lookup failed: keep what we had
     id = null;
   }
-  if (!id) return use(cached); // record removed: a cached policy stays in force until it expires
-  if (cached && cached.policyId === id) return use(cached);
+  if (!id) return enforced(cached); // record removed: a cached policy stays in force until it expires
+  if (cached && cached.policyId === id) return enforced(cached);
   let policy: StsPolicy | null = null;
   try {
     policy = parsePolicy(await deps.fetchPolicy(d));
   } catch (e) {
     console.warn(`[mta-sts] fetching the policy of ${d} failed: ${(e as Error).message}`);
   }
-  if (!policy) return use(cached);
+  if (!policy) return enforced(cached);
   const expiresAt = new Date(now.getTime() + policy.maxAge * 1000);
   await db.insert(schema.mtaStsPolicies).values({ domain: d, policyId: id, mode: policy.mode, mx: policy.mx, maxAge: policy.maxAge, fetchedAt: now, expiresAt })
     .onConflictDoUpdate({ target: schema.mtaStsPolicies.domain, set: { policyId: id, mode: policy.mode, mx: policy.mx, maxAge: policy.maxAge, fetchedAt: now, expiresAt } });
-  return use(policy);
+  return enforced(policy);
 }
 
 /**

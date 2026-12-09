@@ -307,7 +307,10 @@ function JournalCard() {
   const toast = useToast();
   const [s, setS] = useState<{ address: string | null; scope: "all" | "external" } | null>(null);
   const [draft, setDraft] = useState("");
-  useEffect(() => { void api<NonNullable<typeof s>>("admin/retention/journal").then((r) => { setS(r); setDraft(r.address ?? ""); }, () => undefined); }, []);
+  const [loadErr, setLoadErr] = useState<string | null>(null);
+  const load = useCallback(() => { void api<NonNullable<typeof s>>("admin/retention/journal").then((r) => { setS(r); setDraft(r.address ?? ""); }, (e) => setLoadErr(errText(e))); }, []);
+  useEffect(load, [load]);
+  if (loadErr && !s) return <LoadError what="the journaling settings" error={loadErr} onRetry={() => { setLoadErr(null); load(); }} />;
   if (!s) return null;
   const save = async (next: { address: string | null; scope: "all" | "external" }) => {
     try { setS(await api<NonNullable<typeof s>>("admin/retention/journal", { method: "PUT", body: next })); toast({ text: next.address ? tr("Journaling is on") : tr("Journaling is off") }); }
@@ -323,7 +326,10 @@ function JournalCard() {
           <option value="all">{tr("All mail")}</option><option value="external">{tr("Only mail to or from outside")}</option>
         </select>
         <button className="btn btn-primary" disabled={!draft.trim()} onClick={() => void save({ address: draft.trim(), scope: s.scope })}>{tr("Save")}</button>
-        {s.address && <button className="btn" onClick={() => { setDraft(""); void save({ address: null, scope: s.scope }); }}>{tr("Turn off")}</button>}
+        {s.address && <button className="btn" onClick={async () => {
+          if (!await askConfirm(tr("Turn off journaling? Messages will no longer be copied to {address}.", { address: s.address ?? "" }), { danger: true, ok: "Turn off" })) return;
+          setDraft(""); void save({ address: null, scope: s.scope });
+        }}>{tr("Turn off")}</button>}
       </div>
     </div>
   );

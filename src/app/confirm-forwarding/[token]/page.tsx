@@ -36,7 +36,7 @@ export default function ConfirmForwardingPage({ params }: { params: Promise<{ to
           <>
             <h1>Accept forwarded mail?</h1>
             <div className="muted"><strong style={{ color: "var(--fg)" }}>{info.from?.displayName ?? "Someone"}</strong>{info.from ? ` (${info.from.address})` : ""} wants to forward all of their incoming mail to <strong style={{ color: "var(--fg)" }}>{info.to}</strong>.</div>
-            <div className="muted">Only accept if you expect this. You can't stop it from here later; ask them to remove your address.</div>
+            <div className="muted">Only accept if you expect this. You can’t stop it from here later; ask them to remove your address.</div>
             {error && <div className="error" role="alert">{error}</div>}
             <button className="btn btn-primary" disabled={busy} onClick={() => void confirm()}>{busy ? "Confirming…" : "Yes, forward mail to me"}</button>
             <a className="btn btn-ghost" href="/mail">Not now, go to Relaymail</a>

@@ -13,7 +13,7 @@
  */
 import { createHash, randomBytes } from "node:crypto";
 import * as openpgp from "openpgp";
-import { and, desc, eq, inArray } from "drizzle-orm";
+import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import { getDb, schema } from "../db";
 import { AppError, notFound } from "../platform/errors";
 import { decryptSecret, encryptSecret } from "../security/crypto";
@@ -33,6 +33,7 @@ async function keepPrivateKey(userId: string, priv: openpgp.PrivateKey) {
     privateEnc: encryptSecret(priv.armor()), expiresAt: expires instanceof Date ? expires : null,
   }).onConflictDoNothing().returning();
   if (!row) throw new AppError("conflict", "You already have this key");
+  wkdCache.clear();
   return summary(row);
 }
 
@@ -42,11 +43,21 @@ export async function listKeys(userId: string) {
   return (await getDb().select().from(K).where(eq(K.userId, userId)).orderBy(desc(K.createdAt))).map(summary);
 }
 
-/** A new Curve25519 key for the person's addresses (no passphrase: the server keeps it encrypted). */
-export async function generateKeyFor(userId: string, name: string, emails: string[]) {
+/**
+ * A new Curve25519 key for the person's addresses (no passphrase: the server keeps it encrypted). When they already
+ * have a usable key for one of them, only with `replace` (the new key then takes over; the old one stays, so mail
+ * encrypted to it can still be opened).
+ */
+export async function generateKeyFor(userId: string, name: string, emails: string[], opts: { replace?: boolean } = {}) {
   const mine = await ownAddresses(userId);
   const want = emails.map(lower).filter((e) => mine.has(e));
   if (!want.length) throw new AppError("invalid_input", "Choose at least one of your own addresses");
+  if (!opts.replace) {
+    const now = new Date();
+    const have = (await getDb().select({ emails: K.emails, expiresAt: K.expiresAt }).from(K).where(eq(K.userId, userId)))
+      .filter((r) => !r.expiresAt || r.expiresAt > now).flatMap((r) => r.emails).filter((e) => want.includes(e));
+    if (have.length) throw new AppError("conflict", `You already have a key for ${[...new Set(have)].join(", ")}`);
+  }
   const { privateKey } = await openpgp.generateKey({ type: "curve25519", userIDs: want.map((email) => ({ name, email })), format: "object" });
   return keepPrivateKey(userId, privateKey);
 }
@@ -69,6 +80,7 @@ export async function importKey(userId: string, armored: string, passphrase: str
 export async function deleteKey(userId: string, id: string) {
   const [row] = await getDb().delete(K).where(and(eq(K.id, id), eq(K.userId, userId))).returning();
   if (!row) throw notFound("Key");
+  wkdCache.clear();
 }
 
 export async function publicKeyArmored(userId: string, id: string) {
@@ -96,16 +108,44 @@ async function allPrivateKeys(userIds: string[]): Promise<openpgp.PrivateKey[]> 
 
 // ---------------------------------------------------------------- others' public keys
 
-/** A recipient's key: a colleague's own key, else one collected, imported or found in their Web Key Directory. */
-export async function recipientKey(orgId: string, email: string, opts: { wkd?: boolean } = {}): Promise<openpgp.PublicKey | null> {
+/*
+ * Where a stored public key came from (pgp_public_keys.source). A key someone imported by hand is theirs alone:
+ * "import:<userId> <userId>…" lists everyone who imported it, and nobody else uses it, so one member can't swap an
+ * outside contact's key for the whole organization. Keys that came over a channel proving the address (Autocrypt
+ * on mail that passed DMARC, the domain's Web Key Directory) and keys an administrator imported ("import") are
+ * shared with the organization.
+ */
+type SharedSource = "autocrypt" | "import" | "wkd";
+const PERSONAL = "import:";
+const isShared = (source: string) => !source.startsWith(PERSONAL);
+const importersOf = (source: string) => (isShared(source) ? [] : source.slice(PERSONAL.length).split(" ").filter(Boolean));
+/** Which of an address's keys a person uses (lower first; -1: not theirs to use): their own import, then proven keys, then an administrator's import. */
+function rank(source: string, userId: string | null | undefined): number {
+  if (!isShared(source)) return userId && importersOf(source).includes(userId) ? 0 : -1;
+  return source === "import" ? 2 : 1;
+}
+
+/** Whether this person administers the organization (their imports are shared with everyone, they can remove shared keys). */
+export async function isOrgAdmin(userId: string, orgId: string): Promise<boolean> {
+  const m = await getDb().query.orgMembers.findFirst({ where: and(eq(schema.orgMembers.orgId, orgId), eq(schema.orgMembers.userId, userId)), columns: { role: true, status: true } });
+  return Boolean(m && m.status === "active" && (m.role === "admin" || m.role === "super_admin"));
+}
+
+/**
+ * A recipient's key: a colleague's own key, else a stored one (see rank: the person's own import, then Autocrypt /
+ * WKD, then an administrator's import), else one found in their Web Key Directory. `userId`: whose personal imports count.
+ */
+export async function recipientKey(orgId: string, email: string, opts: { wkd?: boolean; userId?: string | null } = {}): Promise<openpgp.PublicKey | null> {
   const a = lower(email);
   const db = getDb();
   const own = await db.select({ armored: K.publicArmored, emails: K.emails, expiresAt: K.expiresAt }).from(K)
     .innerJoin(schema.orgMembers, eq(schema.orgMembers.userId, K.userId)).where(eq(schema.orgMembers.orgId, orgId)).orderBy(desc(K.createdAt));
   const mineKey = own.find((r) => r.emails.includes(a) && (!r.expiresAt || r.expiresAt > new Date()));
   if (mineKey) return openpgp.readKey({ armoredKey: mineKey.armored });
-  const [kept] = await db.select().from(PK).where(and(eq(PK.orgId, orgId), eq(PK.email, a))).orderBy(desc(PK.lastSeenAt)).limit(1);
-  if (kept) return openpgp.readKey({ armoredKey: kept.armored });
+  const rows = await db.select({ armored: PK.armored, source: PK.source }).from(PK).where(and(eq(PK.orgId, orgId), eq(PK.email, a))).orderBy(desc(PK.lastSeenAt));
+  let best: { armored: string } | null = null, bestRank = Infinity;
+  for (const r of rows) { const k = rank(r.source, opts.userId); if (k >= 0 && k < bestRank) { best = r; bestRank = k; } }
+  if (best) return openpgp.readKey({ armoredKey: best.armored });
   if (opts.wkd) {
     const found = await wkdLookup(a).catch(() => null);
     if (found) { await rememberKey(orgId, a, found, "wkd"); return found; }
@@ -113,23 +153,60 @@ export async function recipientKey(orgId: string, email: string, opts: { wkd?: b
   return null;
 }
 
-async function rememberKey(orgId: string, email: string, key: openpgp.PublicKey, source: "autocrypt" | "import" | "wkd") {
+/** Stores a key for an address: shared with the organization, or (with `importer`) for that person alone. */
+async function rememberKey(orgId: string, email: string, key: openpgp.PublicKey, source: SharedSource, importer?: string) {
   if (!emailsOf(key).includes(lower(email))) return;
-  await getDb().insert(PK).values({ orgId, email: lower(email), fingerprint: key.getFingerprint().toUpperCase(), armored: key.armor(), source })
-    .onConflictDoUpdate({ target: [PK.orgId, PK.email, PK.fingerprint], set: { lastSeenAt: new Date() } });
+  const values = { orgId, email: lower(email), fingerprint: key.getFingerprint().toUpperCase(), armored: key.armor() };
+  const db = getDb();
+  if (importer) {
+    await db.transaction(async (tx) => {
+      const [row] = await tx.select({ id: PK.id, source: PK.source }).from(PK)
+        .where(and(eq(PK.orgId, orgId), eq(PK.email, values.email), eq(PK.fingerprint, values.fingerprint))).for("update");
+      if (!row) { await tx.insert(PK).values({ ...values, source: `${PERSONAL}${importer}` as SharedSource }).onConflictDoNothing(); return; }
+      const source = isShared(row.source) ? row.source : `${PERSONAL}${[...new Set([...importersOf(row.source), importer])].join(" ")}`;
+      await tx.update(PK).set({ source: source as SharedSource, lastSeenAt: new Date() }).where(eq(PK.id, row.id));
+    });
+    return;
+  }
+  // A key someone imported for themselves becomes shared once Autocrypt, WKD or an administrator vouches for it too.
+  await db.insert(PK).values({ ...values, source })
+    .onConflictDoUpdate({ target: [PK.orgId, PK.email, PK.fingerprint], set: { lastSeenAt: new Date(), source: sql`case when ${PK.source} like ${`${PERSONAL}%`} then excluded.source else ${PK.source} end` } });
 }
 
-export async function importPublicKey(orgId: string, armored: string) {
+/** Imports someone's public key: for the importer alone, or for the whole organization when an administrator imports it. */
+export async function importPublicKey(orgId: string, armored: string, by: { userId: string; shared: boolean }) {
   let key: openpgp.PublicKey;
   try { key = await openpgp.readKey({ armoredKey: armored }); } catch { throw new AppError("invalid_input", "That isn't an OpenPGP public key"); }
   const emails = emailsOf(key);
   if (!emails.length) throw new AppError("invalid_input", "This key has no email address");
-  for (const e of emails) await rememberKey(orgId, e, key.isPrivate() ? key.toPublic() : key, "import");
-  return { fingerprint: key.getFingerprint().toUpperCase(), emails };
+  for (const e of emails) await rememberKey(orgId, e, key.isPrivate() ? key.toPublic() : key, "import", by.shared ? undefined : by.userId);
+  return { fingerprint: key.getFingerprint().toUpperCase(), emails, shared: by.shared };
 }
 
-export async function listPublicKeys(orgId: string) {
-  return getDb().select({ id: PK.id, email: PK.email, fingerprint: PK.fingerprint, source: PK.source, lastSeenAt: PK.lastSeenAt }).from(PK).where(eq(PK.orgId, orgId)).orderBy(PK.email).limit(1000);
+/** The keys this person uses: their own imports and the organization's shared keys (`personal` tells which). */
+export async function listPublicKeys(orgId: string, userId: string | null = null, isAdmin = false) {
+  const rows = await getDb().select({ id: PK.id, email: PK.email, fingerprint: PK.fingerprint, source: PK.source, lastSeenAt: PK.lastSeenAt }).from(PK)
+    .where(and(eq(PK.orgId, orgId), userId ? sql`(${PK.source} not like ${`${PERSONAL}%`} or ${PK.source} like ${`%${userId}%`})` : sql`${PK.source} not like ${`${PERSONAL}%`}`))
+    .orderBy(PK.email).limit(1000);
+  return rows.filter((r) => rank(r.source, userId) >= 0).map((r) => ({
+    id: r.id, email: r.email, fingerprint: r.fingerprint, source: (isShared(r.source) ? r.source : "import") as SharedSource, lastSeenAt: r.lastSeenAt,
+    personal: !isShared(r.source), canRemove: !isShared(r.source) || isAdmin,
+  }));
+}
+
+/** Removes a key from this person's list: their own import (others who imported it keep it), or a shared key (administrators only). */
+export async function removePublicKey(orgId: string, userId: string, id: string, isAdmin: boolean) {
+  const db = getDb();
+  const row = await db.query.pgpPublicKeys.findFirst({ where: and(eq(PK.id, id), eq(PK.orgId, orgId)) });
+  if (!row || rank(row.source, userId) < 0) throw notFound("Key");
+  if (!isShared(row.source)) {
+    const rest = importersOf(row.source).filter((u) => u !== userId);
+    if (rest.length) await db.update(PK).set({ source: `${PERSONAL}${rest.join(" ")}` as SharedSource }).where(eq(PK.id, id));
+    else await db.delete(PK).where(eq(PK.id, id));
+    return;
+  }
+  if (!isAdmin) throw new AppError("forbidden", "Only an administrator can remove a key shared with the organization");
+  await db.delete(PK).where(eq(PK.id, id));
 }
 
 // ---------------------------------------------------------------- Web Key Directory (draft-koch-openpgp-webkey-service)
@@ -150,10 +227,26 @@ const httpFetch: Fetcher = async (url) => {
   return r.status === 200 ? r.body : null;
 };
 let fetchWkd: Fetcher = httpFetch;
-/** Tests: replace the WKD download (null restores it). */
-export function setWkdFetcher(f: Fetcher | null) { fetchWkd = f ?? httpFetch; }
+/** Tests: replace the WKD download (null restores it). Also forgets earlier misses. */
+export function setWkdFetcher(f: Fetcher | null) { fetchWkd = f ?? httpFetch; wkdMisses.clear(); }
+
+/** Addresses whose domain had no key for them, and until when that answer is reused (a miss costs two HTTP requests). */
+const wkdMisses = new Map<string, number>();
+const WKD_MISS_TTL_MS = 30 * 60_000, WKD_MISS_MAX = 5000;
 
 async function wkdLookup(email: string): Promise<openpgp.PublicKey | null> {
+  const until = wkdMisses.get(email);
+  if (until && until > Date.now()) return null;
+  const found = await wkdFetch(email);
+  if (found) wkdMisses.delete(email);
+  else {
+    if (wkdMisses.size >= WKD_MISS_MAX) for (const [k, t] of wkdMisses) if (t <= Date.now() || wkdMisses.size >= WKD_MISS_MAX) wkdMisses.delete(k);
+    wkdMisses.set(email, Date.now() + WKD_MISS_TTL_MS);
+  }
+  return found;
+}
+
+async function wkdFetch(email: string): Promise<openpgp.PublicKey | null> {
   const [local, domain] = email.split("@") as [string, string];
   const h = wkdHash(local);
   const urls = [`https://openpgpkey.${domain}/.well-known/openpgpkey/${domain}/hu/${h}?l=${encodeURIComponent(local)}`, `https://${domain}/.well-known/openpgpkey/hu/${h}?l=${encodeURIComponent(local)}`];
@@ -166,22 +259,56 @@ async function wkdLookup(email: string): Promise<openpgp.PublicKey | null> {
   return null;
 }
 
-/** Our side of WKD: the binary public key for <hash> on a hosted domain, or null. */
-export async function wkdServe(domain: string, hash: string): Promise<Buffer | null> {
-  const d = lower(domain).replace(/^openpgpkey\./, "");
-  if (!/^[a-z0-9.-]+$/.test(d) || !/^[a-z0-9]{32}$/.test(hash)) return null;
-  const rows = await getDb().select({ armored: K.publicArmored, emails: K.emails, expiresAt: K.expiresAt }).from(K).orderBy(desc(K.createdAt));
+/**
+ * Per hosted domain, WKD hash → armored key (the newest usable key for that address), kept briefly so the public
+ * endpoint doesn't read the key table on every request. Cleared whenever someone's own keys change.
+ */
+const wkdCache = new Map<string, { until: number; byHash: Map<string, { armored: string; expiresAt: Date | null }> }>();
+const WKD_CACHE_TTL_MS = 60_000, WKD_CACHE_MAX_DOMAINS = 1000;
+/** Requests per client address per minute on the public WKD endpoint. */
+const WKD_RATE_PER_MIN = 120;
+const wkdHits = new Map<string, number[]>();
+
+function wkdRateLimit(ip: string | null | undefined) {
+  const key = ip ?? "?", now = Date.now();
+  const recent = (wkdHits.get(key) ?? []).filter((t) => now - t < 60_000);
+  if (recent.length >= WKD_RATE_PER_MIN) throw new AppError("rate_limited", "Too many key lookups. Try again in a minute.");
+  recent.push(now);
+  wkdHits.set(key, recent);
+  if (wkdHits.size > 10_000) for (const [k, ts] of wkdHits) if (!ts.some((t) => now - t < 60_000)) wkdHits.delete(k);
+}
+
+async function wkdKeysFor(domain: string) {
+  const hit = wkdCache.get(domain);
+  if (hit && hit.until > Date.now()) return hit.byHash;
+  // Only keys with an address on this domain (the jsonb array is searched in SQL), newest first.
+  const rows = await getDb().select({ armored: K.publicArmored, emails: K.emails, expiresAt: K.expiresAt }).from(K)
+    .where(sql`exists (select 1 from jsonb_array_elements_text(${K.emails}) as e where lower(split_part(e, '@', 2)) = ${domain})`)
+    .orderBy(desc(K.createdAt));
+  const byHash = new Map<string, { armored: string; expiresAt: Date | null }>();
+  const now = new Date();
   for (const r of rows) {
-    if (r.expiresAt && r.expiresAt < new Date()) continue;
+    if (r.expiresAt && r.expiresAt < now) continue;
     for (const e of r.emails) {
       const [l, dom] = e.split("@");
-      if (dom === d && wkdHash(l!) === hash) {
-        const key = await openpgp.readKey({ armoredKey: r.armored });
-        return Buffer.from(key.write());
-      }
+      const h = dom === domain && l ? wkdHash(l) : null;
+      if (h && !byHash.has(h)) byHash.set(h, { armored: r.armored, expiresAt: r.expiresAt });
     }
   }
-  return null;
+  if (wkdCache.size >= WKD_CACHE_MAX_DOMAINS) wkdCache.clear();
+  wkdCache.set(domain, { until: Date.now() + WKD_CACHE_TTL_MS, byHash });
+  return byHash;
+}
+
+/** Our side of WKD: the binary public key for <hash> on a hosted domain, or null. `ip`: the client, for the rate limit. */
+export async function wkdServe(domain: string, hash: string, ip?: string | null): Promise<Buffer | null> {
+  const d = lower(domain).replace(/^openpgpkey\./, "");
+  if (!/^[a-z0-9.-]+$/.test(d) || !/^[a-z0-9]{32}$/.test(hash)) return null;
+  wkdRateLimit(ip);
+  const r = (await wkdKeysFor(d)).get(hash);
+  if (!r || (r.expiresAt && r.expiresAt < new Date())) return null;
+  const key = await openpgp.readKey({ armoredKey: r.armored });
+  return Buffer.from(key.write());
 }
 
 // ---------------------------------------------------------------- sending
@@ -189,30 +316,72 @@ export async function wkdServe(domain: string, hash: string): Promise<Buffer | n
 export type PgpRequest = { sign: boolean; encrypt: boolean };
 
 /** Whether the From address can sign, and which recipients have no key (the composer shows this before sending). */
+/** At most this many recipients are looked up in their domains' Web Key Directories per check, this many at a time. */
+const READINESS_WKD_MAX = 40, READINESS_CONCURRENCY = 5;
+
+/** Runs `fn` over `items`, `limit` at a time, keeping the order of results. */
+async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
+  const out: R[] = new Array(items.length);
+  let next = 0;
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (next < items.length) { const i = next++; out[i] = await fn(items[i]!); }
+  }));
+  return out;
+}
+
+/**
+ * Whether the From address can sign, and which recipients have no key (the composer shows this before sending).
+ * Stored keys are checked for everyone; WKD lookups (network) are capped and run a few at a time, and misses are
+ * remembered for a while (wkdLookup), so a long recipient list can't tie the server up.
+ */
 export async function pgpReadiness(userIds: string[], orgId: string, from: string, recipients: string[]) {
   const signer = await privateKeyFor(userIds, from);
-  const missing: string[] = [];
-  for (const r of [...new Set(recipients.map(lower))]) if (!(await recipientKey(orgId, r, { wkd: true }))) missing.push(r);
+  const all = [...new Set(recipients.map(lower))];
+  const known = await mapLimit(all, READINESS_CONCURRENCY, (r) => recipientKey(orgId, r, { userId: userIds[0] }).catch(() => null));
+  const unknown = all.filter((_, i) => !known[i]);
+  // Addresses that recently had no key in WKD aren't asked again (and don't use up the cap).
+  const ask = unknown.filter((r) => !((wkdMisses.get(r) ?? 0) > Date.now())).slice(0, READINESS_WKD_MAX);
+  const looked = await mapLimit(ask, READINESS_CONCURRENCY, (r) => recipientKey(orgId, r, { wkd: true, userId: userIds[0] }).catch(() => null));
+  const found = new Set(ask.filter((_, i) => looked[i]));
+  const missing = unknown.filter((r) => !found.has(r));
   return { canSign: Boolean(signer), missing };
 }
 
-/** Signs and/or encrypts a built message as PGP/MIME. */
-export async function protectOutgoingPgp(raw: Buffer, req: PgpRequest, ctx: { userIds: string[]; orgId: string; from: string; recipients: string[] }): Promise<Buffer> {
+/**
+ * Signs and/or encrypts a built message as PGP/MIME. `bcc`: recipients (among `recipients`) the others mustn't learn
+ * about: they get the session key under an anonymous (wildcard) key id, so the message doesn't reveal their keys.
+ */
+export async function protectOutgoingPgp(raw: Buffer, req: PgpRequest, ctx: { userIds: string[]; orgId: string; from: string; recipients: string[]; bcc?: string[] }): Promise<Buffer> {
   if (!req.sign && !req.encrypt) return raw;
   const signer = await privateKeyFor(ctx.userIds, ctx.from);
   if (!signer) throw new AppError("invalid_input", `You have no OpenPGP key for ${ctx.from}. Create or import one in Settings → Encryption.`);
   let { outer, entity } = contentEntity(raw);
   const boundary = () => `----=_pgp_${randomBytes(12).toString("hex")}`;
   if (req.encrypt) {
-    const keys: openpgp.PublicKey[] = [];
+    const visible: openpgp.PublicKey[] = [], hidden: openpgp.PublicKey[] = [];
     const missing: string[] = [];
-    for (const r of [...new Set(ctx.recipients.map(lower))]) {
-      const k = await recipientKey(ctx.orgId, r, { wkd: true });
-      if (k) keys.push(k); else missing.push(r);
+    const bcc = new Set((ctx.bcc ?? []).map(lower));
+    const all = [...new Set(ctx.recipients.map(lower))];
+    // Someone listed in To or Cc as well as Bcc is visible anyway.
+    const listed = new Set(ctx.recipients.map(lower).filter((r) => !bcc.has(r)));
+    for (const r of all) {
+      const k = await recipientKey(ctx.orgId, r, { wkd: true, userId: ctx.userIds[0] });
+      if (!k) missing.push(r);
+      else (bcc.has(r) && !listed.has(r) ? hidden : visible).push(k);
     }
     if (missing.length) throw new AppError("invalid_input", `Can't encrypt: no OpenPGP key for ${missing.join(", ")}.`);
     const message = await openpgp.createMessage({ text: entity, format: "binary" });
-    const armored = await openpgp.encrypt({ message, encryptionKeys: [...keys, signer.toPublic()], ...(req.sign ? { signingKeys: signer } : {}) }) as string;
+    const encryptionKeys = [...visible, signer.toPublic()];
+    let armored: string;
+    if (!hidden.length) {
+      armored = await openpgp.encrypt({ message, encryptionKeys, ...(req.sign ? { signingKeys: signer } : {}) }) as string;
+    } else {
+      const sessionKey = await openpgp.generateSessionKey({ encryptionKeys: [...encryptionKeys, ...hidden] });
+      const enc = await openpgp.encrypt({ message, encryptionKeys, sessionKey, format: "binary", ...(req.sign ? { signingKeys: signer } : {}) }) as Uint8Array;
+      const anon = await openpgp.encryptSessionKey({ ...sessionKey, encryptionKeys: hidden, wildcard: true, format: "binary" }) as Uint8Array;
+      // The Bcc recipients' key packets first, then the visible ones and the encrypted data: one OpenPGP message.
+      armored = openpgp.armor(openpgp.enums.armor.message, Buffer.concat([Buffer.from(anon), Buffer.from(enc)]));
+    }
     const b = boundary();
     entity = [
       `Content-Type: multipart/encrypted; protocol="application/pgp-encrypted";\r\n boundary="${b}"`, "",
@@ -249,7 +418,8 @@ export async function autocryptHeader(userIds: string[], from: string): Promise<
 
 export type PgpStatus = {
   encrypted?: { decrypted: boolean; reason?: string };
-  signed?: { valid: boolean; reason?: string; fingerprint: string | null; fromMatches: boolean; known: boolean };
+  /** partial: only part of the message was signed (inline PGP with text around the signed block); only that part is shown. */
+  signed?: { valid: boolean; reason?: string; fingerprint: string | null; fromMatches: boolean; known: boolean; partial?: boolean };
 };
 
 export function looksLikePgp(raw: Buffer): boolean {
@@ -281,26 +451,33 @@ function parts(entity: string): string[] {
   return out;
 }
 
-/** The sender's known key (a colleague's own, or one collected or imported); signatures are checked against it. */
-async function signerFor(orgId: string | null, _fingerprint: string | null, from: string | null): Promise<openpgp.PublicKey | null> {
+/**
+ * The sender's known key (a colleague's own, one collected over Autocrypt / WKD, one an administrator imported, or
+ * one the recipient imported themselves); signatures are checked against it.
+ */
+async function signerFor(orgId: string | null, userId: string | null, from: string | null): Promise<openpgp.PublicKey | null> {
   if (!orgId || !from) return null;
-  return recipientKey(orgId, from).catch(() => null);
+  return recipientKey(orgId, from, { userId }).catch(() => null);
 }
 
 /**
  * Opens PGP mail for display: decrypts with the recipient's keys and checks signatures against the
- * sender's known key. Returns the bytes to parse (the original headers with the inner content) and a status.
+ * sender's known key. Returns the bytes to parse (the original headers with the inner content), a status, and
+ * `consumed`: the bodies of the PGP/MIME parts used up here (version, encrypted data, detached signature), the
+ * only parts that aren't attachments for the reader.
  */
-export async function unwrapIncomingPgp(raw: Buffer, opts: { userIds: string[]; orgIds: string[] }): Promise<{ parseRaw: Buffer; status: PgpStatus } | null> {
+export async function unwrapIncomingPgp(raw: Buffer, opts: { userIds: string[]; orgIds: string[] }): Promise<{ parseRaw: Buffer; status: PgpStatus; consumed: string[] } | null> {
   if (!looksLikePgp(raw)) return null;
   const status: PgpStatus = {};
+  const consumed: string[] = [];
   const { outer, entity } = contentEntity(raw);
   const from = fromOf(outer);
   const orgId = opts.orgIds[0] ?? null;
+  const reader = opts.userIds.length === 1 ? opts.userIds[0]! : null;
   let inner = entity;
   const ct = () => value(headers(splitMessage(Buffer.from(inner, "latin1")).head), "content-type").toLowerCase();
   const verifyWith = async (msg: openpgp.Message<string | Uint8Array> | null, signature: openpgp.Signature | null, data?: string) => {
-    const sender = await signerFor(orgId, null, from);
+    const sender = await signerFor(orgId, reader, from);
     if (!sender) {
       const fp = signature?.getSigningKeyIDs?.()[0]?.toHex().toUpperCase() ?? null;
       status.signed = { valid: false, known: false, fingerprint: fp, fromMatches: false, reason: "The sender's key isn't known here yet, so the signature can't be checked" };
@@ -320,11 +497,12 @@ export async function unwrapIncomingPgp(raw: Buffer, opts: { userIds: string[]; 
     if (/^multipart\/encrypted/.test(ct())) {
       const p = parts(inner);
       const encPart = p[1] ? splitMessage(Buffer.from(p[1], "latin1")).body : "";
+      for (const x of p.slice(0, 2)) consumed.push(splitMessage(Buffer.from(x, "latin1")).body);
       const keys = await allPrivateKeys(opts.userIds);
-      if (!keys.length) { status.encrypted = { decrypted: false, reason: "You have no OpenPGP key here to open it" }; return { parseRaw: raw, status }; }
+      if (!keys.length) { status.encrypted = { decrypted: false, reason: "You have no OpenPGP key here to open it" }; return { parseRaw: raw, status, consumed }; }
       try {
         const message = await openpgp.readMessage({ armoredMessage: encPart.trim() });
-        const sender = await signerFor(orgId, null, from);
+        const sender = await signerFor(orgId, reader, from);
         const r = await openpgp.decrypt({ message, decryptionKeys: keys, format: "binary", ...(sender ? { verificationKeys: sender } : {}) });
         inner = crlf(Buffer.from(r.data as Uint8Array).toString("latin1"));
         status.encrypted = { decrypted: true };
@@ -335,7 +513,7 @@ export async function unwrapIncomingPgp(raw: Buffer, opts: { userIds: string[]; 
         }
       } catch {
         status.encrypted = { decrypted: false, reason: "The message wasn't encrypted for any of your keys" };
-        return { parseRaw: raw, status };
+        return { parseRaw: raw, status, consumed };
       }
     }
     if (/^multipart\/signed/.test(ct()) && /pgp-signature/.test(ct())) {
@@ -343,6 +521,7 @@ export async function unwrapIncomingPgp(raw: Buffer, opts: { userIds: string[]; 
       if (p.length >= 2) {
         const signed = p[0]!.replace(/\r?\n$/, "");
         const sigBody = splitMessage(Buffer.from(p[1]!, "latin1")).body;
+        consumed.push(sigBody);
         const signature = await openpgp.readSignature({ armoredSignature: sigBody.trim() }).catch(() => null);
         if (signature) await verifyWith(null, signature, crlf(signed));
         inner = crlf(signed);
@@ -360,17 +539,26 @@ export async function unwrapIncomingPgp(raw: Buffer, opts: { userIds: string[]; 
         } catch { status.encrypted = { decrypted: false, reason: "The message wasn't encrypted for any of your keys" }; }
       } else status.encrypted = { decrypted: false, reason: "You have no OpenPGP key here to open it" };
     } else if (/-----BEGIN PGP SIGNED MESSAGE-----/.test(inner)) {
-      const { body } = splitMessage(Buffer.from(inner, "latin1"));
-      const block = /-----BEGIN PGP SIGNED MESSAGE-----[\s\S]+?-----END PGP SIGNATURE-----/.exec(body)?.[0];
-      if (block) {
+      const { head, body } = splitMessage(Buffer.from(inner, "latin1"));
+      const m = /-----BEGIN PGP SIGNED MESSAGE-----[\s\S]+?-----END PGP SIGNATURE-----/.exec(body);
+      const block = m?.[0];
+      if (m && block) {
         const msg = await openpgp.readCleartextMessage({ cleartextMessage: block }).catch(() => null);
         if (msg) {
-          const sender = await signerFor(orgId, null, from);
+          const sender = await signerFor(orgId, reader, from);
           if (!sender) status.signed = { valid: false, known: false, fingerprint: null, fromMatches: false, reason: "The sender's key isn't known here yet, so the signature can't be checked" };
           else {
             const v = await openpgp.verify({ message: msg, verificationKeys: sender });
             const ok = await v.signatures[0]?.verified.then(() => true, () => false) ?? false;
             status.signed = { valid: ok, known: true, fingerprint: sender.getFingerprint().toUpperCase(), fromMatches: emailsOf(sender).includes(from ?? "") };
+            if (ok) {
+              // A valid badge covers only what was signed: show the signed text alone. Text before or after the
+              // block (anyone on the way could have added it) is dropped, and the status says so.
+              const outside = `${body.slice(0, m.index)}${body.slice(m.index + block.length)}`;
+              if (outside.trim()) { status.signed.partial = true; status.signed.reason = "Only the signed part of this message is shown: it also had text that wasn't signed"; }
+              const type = value(headers(head), "content-type") || "text/plain; charset=utf-8";
+              inner = `Content-Type: ${type}\r\nContent-Transfer-Encoding: 8bit\r\n\r\n${crlf(msg.getText())}\r\n`;
+            }
           }
         }
       }
@@ -378,7 +566,7 @@ export async function unwrapIncomingPgp(raw: Buffer, opts: { userIds: string[]; 
   } catch (e) {
     console.warn("[pgp] couldn't open a message", e);
   }
-  return { parseRaw: assemble(outer, inner), status };
+  return { parseRaw: assemble(outer, inner), status, consumed };
 }
 
 /**

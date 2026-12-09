@@ -74,7 +74,7 @@ import * as groupDelivery from "../mail/group-delivery";
 
 type Ctx = { req: NextRequest; params: Record<string, string>; user: SessionUser; body: unknown; query: URLSearchParams };
 type Handler = (ctx: Ctx) => Promise<unknown>;
-interface Route { method: string; pattern: string; handler: Handler; public?: boolean; raw?: boolean; restricted?: boolean; crossSite?: boolean }
+interface Route { method: string; pattern: string; handler: Handler; public?: boolean; raw?: boolean; rawBody?: boolean; restricted?: boolean; crossSite?: boolean }
 
 const routes: Route[] = [];
 /**
@@ -82,7 +82,7 @@ const routes: Route[] = [];
  * crossSite: skips the same-origin check, for posts other sites make on purpose (the SAML ACS). Such a route must
  * authenticate the request itself and must not act on the session cookie.
  */
-const route = (method: string, pattern: string, handler: Handler, opts: { public?: boolean; raw?: boolean; restricted?: boolean; crossSite?: boolean } = {}) => routes.push({ method, pattern, handler, ...opts });
+const route = (method: string, pattern: string, handler: Handler, opts: { public?: boolean; raw?: boolean; rawBody?: boolean; restricted?: boolean; crossSite?: boolean } = {}) => routes.push({ method, pattern, handler, ...opts });
 export type RouteRegistrar = typeof route;
 
 const mb = (ctx: Ctx, cap: Capability) => requireMailbox(ctx.user.userId, ctx.params.mb!, cap);
@@ -269,11 +269,14 @@ route("POST", "mailboxes/:mb/smime/readiness", async (c) => {
   return smime.sendReadiness([c.user.userId, ...owners.map((o) => o.userId)], x.orgId, v.from, v.recipients.filter((r) => r.includes("@")));
 });
 // ---------------------------------------------------------------- OpenPGP (mail/pgp.ts)
-route("GET", "me/pgp", async ({ user }) => ({ keys: await pgp.listKeys(user.userId), people: user.orgId ? await pgp.listPublicKeys(user.orgId) : [] }));
+route("GET", "me/pgp", async ({ user }) => {
+  const admin = user.orgId ? await pgp.isOrgAdmin(user.userId, user.orgId) : false;
+  return { keys: await pgp.listKeys(user.userId), people: user.orgId ? await pgp.listPublicKeys(user.orgId, user.userId, admin) : [], admin };
+});
 route("POST", "me/pgp/generate", async ({ user, body }) => {
-  const v = z.object({ emails: z.array(z.string().email()).min(1).max(20) }).parse(body);
+  const v = z.object({ emails: z.array(z.string().email()).min(1).max(20), replace: z.boolean().default(false) }).parse(body);
   const u = (await getDb().query.users.findFirst({ where: eq(schema.users.id, user.userId), columns: { displayName: true } }))!;
-  return pgp.generateKeyFor(user.userId, u.displayName, v.emails);
+  return pgp.generateKeyFor(user.userId, u.displayName, v.emails, { replace: v.replace });
 });
 route("POST", "me/pgp/import", async ({ user, body }) => {
   const v = z.object({ armored: z.string().min(1).max(200_000), passphrase: z.string().max(1000).default("") }).parse(body);
@@ -284,7 +287,14 @@ route("GET", "me/pgp/:id/public", async ({ user, params }) => new NextResponse(a
 route("DELETE", "me/pgp/:id", async ({ user, params }) => { await pgp.deleteKey(user.userId, uuid.parse(params.id)); return { ok: true }; });
 route("POST", "me/pgp/people", async ({ user, body }) => {
   if (!user.orgId) throw new AppError("forbidden", "Not a member of an organization");
-  return pgp.importPublicKey(user.orgId, z.object({ armored: z.string().min(1).max(200_000) }).parse(body).armored);
+  const armored = z.object({ armored: z.string().min(1).max(200_000) }).parse(body).armored;
+  // Only an administrator's import is used by everyone in the organization; anyone else's is theirs alone.
+  return pgp.importPublicKey(user.orgId, armored, { userId: user.userId, shared: await pgp.isOrgAdmin(user.userId, user.orgId) });
+});
+route("DELETE", "me/pgp/people/:id", async ({ user, params }) => {
+  if (!user.orgId) throw new AppError("forbidden", "Not a member of an organization");
+  await pgp.removePublicKey(user.orgId, user.userId, uuid.parse(params.id), await pgp.isOrgAdmin(user.userId, user.orgId));
+  return { ok: true };
 });
 route("POST", "mailboxes/:mb/pgp/readiness", async (c) => {
   const x = await mb(c, "send");
@@ -296,7 +306,7 @@ route("POST", "mailboxes/:mb/pgp/readiness", async (c) => {
 route("GET", "wkd/:hash", async ({ req, params }) => {
   const host = (trustProxyHops() > 0 ? req.headers.get("x-forwarded-host")?.split(",")[0]?.trim() : null) || req.headers.get("host") || "";
   const domain = req.nextUrl.searchParams.get("d") || host.split(":")[0]!;
-  const key = await pgp.wkdServe(domain, params.hash!);
+  const key = await pgp.wkdServe(domain, params.hash!, clientInfo(req).ip);
   if (!key) return new NextResponse("", { status: 404 });
   return new NextResponse(new Uint8Array(key), { headers: { "Content-Type": "application/octet-stream", "Access-Control-Allow-Origin": "*", "Cache-Control": "public, max-age=3600" } });
 }, { public: true, raw: true });
@@ -575,23 +585,38 @@ route("GET", "mta-sts/policy", async ({ req }) => {
   return new NextResponse(text, { headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "public, max-age=300", "X-Content-Type-Options": "nosniff" } });
 }, { public: true, raw: true });
 
-/** Booking pages (apps/booking-pages.ts): anyone with the link sees free times and books one. */
+/**
+ * Booking pages (apps/booking-pages.ts): anyone with the link sees free times and asks for one (the visitor
+ * confirms by email). Limited per address and page; when the address isn't known (TRUST_PROXY off behind a
+ * proxy) per page instead, with a larger allowance, so one page's visitors can't use up everyone's.
+ */
 const bookingHits = new Map<string, number[]>();
-function bookingRateLimit(ip: string | null) {
-  const key = ip ?? "?", now = Date.now();
-  const recent = (bookingHits.get(key) ?? []).filter((t) => now - t < 3600_000);
-  if (recent.length >= 10) throw new AppError("rate_limited", "Too many bookings from this address. Try again later.");
+function bookingRateLimit(kind: "view" | "book" | "confirm", ip: string | null, slug: string) {
+  const s = slug.toLowerCase().slice(0, 60);
+  const [windowMs, perIp, perPage] = { view: [600_000, 120, 600], book: [3600_000, 10, 30], confirm: [3600_000, 30, 120] }[kind] as [number, number, number];
+  const key = ip ? `${kind}:${ip}:${s}` : `${kind}:?:${s}`, limit = ip ? perIp : perPage, now = Date.now();
+  const recent = (bookingHits.get(key) ?? []).filter((t) => now - t < windowMs);
+  if (recent.length >= limit) throw new AppError("rate_limited", kind === "view" ? "Too many requests. Wait a few minutes." : "Too many bookings from this address. Try again later.");
   recent.push(now);
   bookingHits.set(key, recent);
   if (bookingHits.size > 10_000) bookingHits.delete(bookingHits.keys().next().value!);
 }
-route("GET", "book/:slug", async ({ params, query }) => {
+route("GET", "book/:slug", async ({ req, params, query }) => {
+  bookingRateLimit("view", clientInfo(req).ip, params.slug!);
   const from = new Date(query.get("from") ?? Date.now());
   return bookingPagesApi.publicPage(params.slug!, Number.isNaN(from.getTime()) ? new Date() : from, Math.min(31, Number(query.get("days") ?? 14) || 14));
 }, { public: true });
 route("POST", "book/:slug", async ({ req, params, body }) => {
-  bookingRateLimit(clientInfo(req).ip);
-  return bookingPagesApi.book(params.slug!, body);
+  bookingRateLimit("book", clientInfo(req).ip, params.slug!);
+  return bookingPagesApi.requestBooking(params.slug!, body);
+}, { public: true });
+route("GET", "book/:slug/confirm", async ({ req, params, query }) => {
+  bookingRateLimit("confirm", clientInfo(req).ip, params.slug!);
+  return bookingPagesApi.previewBooking(params.slug!, query.get("token") ?? "");
+}, { public: true });
+route("POST", "book/:slug/confirm", async ({ req, params, body }) => {
+  bookingRateLimit("confirm", clientInfo(req).ip, params.slug!);
+  return bookingPagesApi.confirmBooking(params.slug!, z.object({ token: z.string().max(8000) }).parse(body).token);
 }, { public: true });
 
 /** Confidential mail (mail/confidential.ts): the recipient's viewer. The link is the key; codes when asked for. */
@@ -656,13 +681,13 @@ route("GET", "jmap/download/:account/:blob/:name", async ({ req, params, query }
   const name = (params.name || blob.name).replace(/[\r\n"\\]/g, "_");
   return new NextResponse(new Uint8Array(blob.body), { headers: { "Content-Type": type, "Content-Disposition": `attachment; filename*=UTF-8''${encodeURIComponent(name)}`, "Cache-Control": "private, immutable, max-age=31536000", "X-Content-Type-Options": "nosniff" } });
 }, { public: true, crossSite: true });
-route("POST", "jmap/upload/:account", async ({ req, params, body }) => {
+route("POST", "jmap/upload/:account", async ({ req, params }) => {
   let user;
   try { user = await jmapUser(req); } catch (e) { return jmapUnauthorized(e); }
-  // A JSON upload was already read by the router; anything else is read here.
-  const bytes = body !== undefined ? Buffer.from(JSON.stringify(body)) : await readBodyLimited(req, jmap.MAX_UPLOAD, "Uploads are limited to 25 MB");
+  // rawBody: the router leaves the body alone (a JSON file stays byte for byte); read here, after sign-in, with the upload limit.
+  const bytes = await readBodyLimited(req, jmap.MAX_UPLOAD, "Uploads are limited to 25 MB");
   return NextResponse.json(await jmap.upload(user, params.account!, bytes, req.headers.get("content-type") ?? "application/octet-stream"), { status: 201 });
-}, { public: true, crossSite: true });
+}, { public: true, crossSite: true, rawBody: true });
 
 /** AI help (mail/ai.ts): only when someone asks, for mail they can read. */
 route("POST", "mailboxes/:mb/messages/:id/ai/summary", async (c) => ai.summarize(c.user.userId, (await mb(c, "read")).mailboxId, uuid.parse(c.params.id)));
@@ -1059,7 +1084,7 @@ export async function dispatch(req: NextRequest, segments: string[]): Promise<Ne
       : viaToken ? await tokenUser(bearer!, clientInfo(req).ip, { pattern: found.r.pattern, method: req.method })
         : await sessionUser(req, { allowRestricted: found.r.restricted });
     const isJson = req.headers.get("content-type")?.includes("application/json");
-    const body = ["POST", "PUT", "PATCH", "DELETE"].includes(req.method) && isJson ? await readJson(req, found.r.public ? MAX_PUBLIC_JSON_BYTES : MAX_JSON_BYTES) : undefined;
+    const body = ["POST", "PUT", "PATCH", "DELETE"].includes(req.method) && isJson && !found.r.rawBody ? await readJson(req, found.r.public ? MAX_PUBLIC_JSON_BYTES : MAX_JSON_BYTES) : undefined;
     const result = await found.r.handler({ req, params: found.params, user, body, query: req.nextUrl.searchParams });
     if (result instanceof NextResponse) return result;
     return NextResponse.json(result ?? { ok: true }, { headers: { "Cache-Control": "private, no-store" } });

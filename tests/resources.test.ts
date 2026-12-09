@@ -4,7 +4,7 @@ import { eq } from "drizzle-orm";
 import { resetDb } from "./helpers";
 import { register } from "@/server/auth/service";
 import { acceptInvitation, adminContext, createInvitation } from "@/server/admin/admin";
-import { createEvent, updateEvent, type EventInput } from "@/server/apps/calendar-service";
+import { createEvent, detachOccurrence, updateEvent, type EventInput } from "@/server/apps/calendar-service";
 import { archiveResource, createResource, listResources, resourceAvailability } from "@/server/apps/resources";
 import { getDb, schema } from "@/server/db";
 
@@ -29,10 +29,12 @@ beforeAll(async () => {
 });
 
 describe("rooms and equipment", () => {
-  it("can't be booked twice for the same time, and says who has it", async () => {
+  it("can't be booked twice for the same time, without saying whose booking it is", async () => {
     await createEvent(ann, ev(annCal, at(9), at(10), { title: "Planning", resourceIds: [room] }));
-    await expect(createEvent(ben, ev(benCal, at(9, 10).getTime() ? new Date(at(9).getTime() + 30 * 60_000) : at(9), at(11), { resourceIds: [room] })))
-      .rejects.toThrow(/Boardroom is already booked .* by Ann \("Planning"\)/);
+    const refused = createEvent(ben, ev(benCal, new Date(at(9).getTime() + 30 * 60_000), at(11), { resourceIds: [room] }));
+    await expect(refused).rejects.toThrow(/Boardroom is already booked at that time/);
+    const msg = await refused.catch((e: Error) => e.message);
+    expect(msg).not.toMatch(/Ann|Planning/);
     // Nothing was saved for the refused event.
     expect(await getDb().select().from(schema.events).where(eq(schema.events.calendarId, benCal))).toHaveLength(0);
     // Right after is fine.
@@ -59,5 +61,35 @@ describe("rooms and equipment", () => {
     await archiveResource(ctx, projector);
     expect((await listResources(orgId)).map((r) => r.name)).toEqual(["Boardroom"]);
     await expect(createEvent(ann, ev(annCal, at(18), at(19), { resourceIds: [projector] }))).rejects.toThrow(/isn't available/);
+  });
+
+  it("an event that already has a room that was archived can still be saved, and the room removed", async () => {
+    const ctx = await adminContext(ann);
+    const van = (await createResource(ctx, { name: "Van", kind: "equipment" })).id;
+    const e = await createEvent(ann, ev(annCal, at(20), at(21), { title: "Trip", resourceIds: [van] }));
+    await archiveResource(ctx, van);
+    // Saved as it is (bookings kept), or with the room given again: both fine.
+    await updateEvent(ann, e.id, ev(annCal, at(20), at(21), { title: "Trip (moved)" }));
+    await updateEvent(ann, e.id, ev(annCal, at(20), at(21), { title: "Trip", resourceIds: [van] }));
+    // The picker shows it for this event (so it can be removed), not for others.
+    expect((await resourceAvailability(orgId, at(0), at(23), e.id)).map((r) => r.name)).toContain("Van");
+    expect((await resourceAvailability(orgId, at(0), at(23))).map((r) => r.name)).not.toContain("Van");
+    // Removed: it can't be added back.
+    await updateEvent(ann, e.id, ev(annCal, at(20), at(21), { title: "Trip", resourceIds: [] }));
+    await expect(updateEvent(ann, e.id, ev(annCal, at(20), at(21), { title: "Trip", resourceIds: [van] }))).rejects.toThrow(/isn't available/);
+  });
+
+  it("changing one date of a repeating event is all or nothing when the room is taken", async () => {
+    const other = (await createResource(await adminContext(ann), { name: "Studio", kind: "room" })).id;
+    const series = await createEvent(ann, ev(annCal, at(8, 7), at(9, 7), { title: "Weekly", rrule: "FREQ=WEEKLY;COUNT=3", resourceIds: [room] }));
+    await createEvent(ben, ev(benCal, at(12, 14), at(13, 14), { resourceIds: [other] }));
+    // Move the 14th's occurrence to 12:00 with the Studio, which Ben has then: refused, and the series is untouched.
+    await expect(detachOccurrence(ann, series.id, at(8, 14).toISOString(), ev(annCal, at(12, 14), at(13, 14), { title: "Weekly", resourceIds: [other] }))).rejects.toThrow(/already booked/);
+    const after = (await getDb().query.events.findFirst({ where: eq(schema.events.id, series.id) }))!;
+    expect(after.exdates).toEqual([]);
+    expect(await getDb().select().from(schema.events).where(eq(schema.events.title, "Weekly"))).toHaveLength(1);
+    // Keeping the series' own room for that date is fine (its own booking doesn't count as a clash).
+    await detachOccurrence(ann, series.id, at(8, 14).toISOString(), ev(annCal, at(8, 14), at(9, 14), { title: "Weekly", resourceIds: [room] }));
+    expect((await getDb().query.events.findFirst({ where: eq(schema.events.id, series.id) }))!.exdates).toEqual([at(8, 14).toISOString()]);
   });
 });

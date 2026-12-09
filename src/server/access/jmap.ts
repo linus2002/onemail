@@ -21,7 +21,7 @@ import { getDb, schema } from "../db";
 import { AppError } from "../platform/errors";
 import { blobStore } from "../platform/storage";
 import { listAccessibleMailboxes, requireMailbox, type MailboxContext } from "../auth/authz";
-import { authenticateClient, ClientAuthError } from "./auth";
+import { authenticateClient, ClientAuthError, clientCredentialStamp, clientRequestAllowed } from "./auth";
 import { tokenUser } from "../api/tokens";
 import { appendMessage, keywordOf, storeFlags, tagNameOf, type Box } from "./imap-store";
 import { applyAction, createFolder, deleteFolder, searchConditions, updateFolder } from "../mail/mailbox-service";
@@ -42,34 +42,46 @@ const KEEP_DESTROYED_DAYS = 30;
 // ================================================================ sign-in
 
 export type JmapUser = { userId: string; email: string; readOnly: boolean };
-const authCache = new Map<string, { user: JmapUser; until: number }>();
+const authCache = new Map<string, { user: JmapUser; until: number; stamp: string }>();
 
-/** Basic (email + app password or password) or Bearer (an API token). Throws AppError("unauthenticated"). */
+/**
+ * Basic (email + app password or password) or Bearer (an API token). Throws AppError("unauthenticated").
+ * Tokens are checked in full every time (one query; that also counts the token's rate limit). A Basic sign-in is
+ * cached for a minute so the password isn't hashed on every request, but each request still compares the
+ * account's credential stamp (access/auth.ts), so a revoked app password, a new password or a suspension takes
+ * effect at once, and counts against the per-minute request budget.
+ */
 export async function jmapAuth(authorization: string | null, ip: string | null, method: string): Promise<JmapUser> {
   if (!authorization) throw new AppError("unauthenticated", "Sign in with your email address and an app password");
-  const key = createHash("sha256").update(authorization).update("\0").update(ip ?? "").digest("hex");
-  const hit = authCache.get(key);
-  if (hit && hit.until > Date.now()) return hit.user;
-  let user: JmapUser;
   if (/^Bearer\s+/i.test(authorization)) {
     const t = await tokenUser(authorization, ip, { pattern: "jmap", method });
-    user = { userId: t.userId, email: t.email, readOnly: t.apiToken.access === "read" };
-  } else {
-    const m = /^Basic\s+([A-Za-z0-9+/=]+)\s*$/i.exec(authorization);
-    const decoded = m ? Buffer.from(m[1]!, "base64").toString("utf8") : "";
-    const i = decoded.indexOf(":");
-    if (i < 1) throw new AppError("unauthenticated", "Sign in with your email address and an app password");
+    return { userId: t.userId, email: t.email, readOnly: t.apiToken.access === "read" };
+  }
+  const m = /^Basic\s+([A-Za-z0-9+/=]+)\s*$/i.exec(authorization);
+  const decoded = m ? Buffer.from(m[1]!, "base64").toString("utf8") : "";
+  const i = decoded.indexOf(":");
+  if (i < 1) throw new AppError("unauthenticated", "Sign in with your email address and an app password");
+  const password = decoded.slice(i + 1);
+  const key = createHash("sha256").update(authorization).update("\0").update(ip ?? "").digest("hex");
+  let user: JmapUser | undefined;
+  const hit = authCache.get(key);
+  if (hit && hit.until > Date.now() && (await clientCredentialStamp(hit.user.userId, password)) === hit.stamp) user = hit.user;
+  else {
+    authCache.delete(key);
     try {
-      const u = await authenticateClient(decoded.slice(0, i), decoded.slice(i + 1), "jmap", ip);
+      const u = await authenticateClient(decoded.slice(0, i), password, "jmap", ip);
       user = { userId: u.userId, email: u.email, readOnly: false };
     } catch (e) {
       if (e instanceof ClientAuthError) throw new AppError("unauthenticated", e.message);
       throw e;
     }
+    const stamp = await clientCredentialStamp(user.userId, password);
+    if (stamp) {
+      authCache.set(key, { user, until: Date.now() + 60_000, stamp });
+      if (authCache.size > 5000) authCache.delete(authCache.keys().next().value!);
+    }
   }
-  // Mail apps send a request every few seconds: a minute's cache keeps password hashing off the hot path.
-  authCache.set(key, { user, until: Date.now() + 60_000 });
-  if (authCache.size > 5000) authCache.delete(authCache.keys().next().value!);
+  if (!clientRequestAllowed(`jmap:${user.userId}`)) throw new AppError("rate_limited", "Too many requests; slow down");
   return user;
 }
 export function clearJmapAuthCache() { authCache.clear(); }
@@ -130,19 +142,36 @@ const setError = (e: unknown) => {
 
 // ================================================================ state
 
-/** Highest change of the account's mail (messages and deletions) and the database clock, as one string. */
+/**
+ * Highest change of the account's mail (messages and deletions) and the database clock, as one string
+ * "<modseq>.<ms>[.<xid>]".
+ *
+ * Mod-sequences come from one global sequence and are taken when a transaction writes, not when it commits:
+ * a slow transaction can hold modseq 100 and commit after this state already says 105, so "changes after 105"
+ * would never show it. The rows such a transaction writes are exactly the ones not yet visible to this
+ * statement's snapshot, and its transaction id is at least the snapshot's xmin. So when other transactions are
+ * in flight, the state also records that xmin, and Email/changes from it also reports every row (and deletion)
+ * last written by a transaction at or after it (age(xmin) tells), whatever its modseq. That can report a few
+ * ids again as updated, which JMAP allows; it never misses one.
+ */
 async function emailState(accountId: string) {
   const { rows } = await getDb().execute(sql`select greatest(
       coalesce((select max(imap_modseq) from messages where mailbox_id = ${accountId}), 0),
       coalesce((select max(modseq) from jmap_destroyed where mailbox_id = ${accountId}), 0))::bigint as m,
-    (extract(epoch from now()) * 1000)::bigint as t`);
-  const r = rows[0] as { m: string | number; t: string | number };
-  return { modseq: Number(r.m), at: Number(r.t), state: `${r.m}.${r.t}` };
+    (extract(epoch from now()) * 1000)::bigint as t,
+    case when exists (select 1 from pg_snapshot_xip(pg_current_snapshot())) then pg_snapshot_xmin(pg_current_snapshot())::text end as x`);
+  const r = rows[0] as { m: string | number; t: string | number; x: string | null };
+  return { modseq: Number(r.m), at: Number(r.t), state: r.x ? `${r.m}.${r.t}.${r.x}` : `${r.m}.${r.t}` };
 }
 const parseEmailState = (s: unknown) => {
-  const m = typeof s === "string" ? /^(\d+)\.(\d+)$/.exec(s) : null;
-  return m ? { modseq: Number(m[1]), at: Number(m[2]) } : null;
+  const m = typeof s === "string" ? /^(\d+)\.(\d+)(?:\.(\d+))?$/.exec(s) : null;
+  return m ? { modseq: Number(m[1]), at: Number(m[2]), xid: m[3] ?? null } : null;
 };
+/** Rows (of `table`) last written by a transaction with id >= xid (an xid8 as text): see emailState. */
+const writtenSince = (table: typeof M | typeof schema.jmapDestroyed, xid: string) =>
+  sql`age(${table}.xmin) <= (pg_snapshot_xmax(pg_current_snapshot())::text::bigint - ${xid}::bigint + 16)`;
+/** How long before a state a late-committing transaction's new message may have been made (to call it created). */
+const LATE_CREATE_MS = 15 * 60_000;
 
 async function folderRows(accountId: string) {
   return getDb().select().from(F).where(and(eq(F.mailboxId, accountId), notInArray(F.kind, [...HIDDEN]))).orderBy(asc(F.position), asc(F.name));
@@ -441,8 +470,8 @@ async function emailGet(acc: Account, args: Record<string, unknown>) {
   const maxBytes = Number(args.maxBodyValueBytes ?? 0) || 0;
   const fetchAll = Boolean(args.fetchAllBodyValues), fetchText = fetchAll || Boolean(args.fetchTextBodyValues), fetchHtml = fetchAll || Boolean(args.fetchHTMLBodyValues);
   const list = rows.map((m) => {
-    const textPart = m.textBody != null ? { partId: "t", blobId: `t${m.id}`, size: Buffer.byteLength(m.textBody), name: null, type: "text/plain", charset: "utf-8", disposition: null, cid: null, language: null, location: null } : null;
-    const htmlPart = m.htmlBody != null ? { partId: "h", blobId: `h${m.id}`, size: Buffer.byteLength(m.htmlBody), name: null, type: "text/html", charset: "utf-8", disposition: null, cid: null, language: null, location: null } : null;
+    const textPart = m.textBody != null ? { partId: "t", blobId: `t${m.id}${blobVersion(m)}`, size: Buffer.byteLength(m.textBody), name: null, type: "text/plain", charset: "utf-8", disposition: null, cid: null, language: null, location: null } : null;
+    const htmlPart = m.htmlBody != null ? { partId: "h", blobId: `h${m.id}${blobVersion(m)}`, size: Buffer.byteLength(m.htmlBody), name: null, type: "text/html", charset: "utf-8", disposition: null, cid: null, language: null, location: null } : null;
     const attachments = atts.filter((a) => a.messageId === m.id).map((a) => ({ partId: `a${a.id}`, blobId: `a${a.id}`, size: a.sizeBytes, name: a.filename, type: a.contentType, charset: null, disposition: a.isInline ? "inline" : "attachment", cid: a.contentId, language: null, location: null }));
     const textBody = textPart ? [textPart] : htmlPart ? [htmlPart] : [];
     const htmlBody = htmlPart ? [htmlPart] : textPart ? [textPart] : [];
@@ -459,7 +488,7 @@ async function emailGet(acc: Account, args: Record<string, unknown>) {
       subParts: attachments.length ? [{ partId: null, blobId: null, size: 0, name: null, type: "multipart/alternative", charset: null, disposition: null, cid: null, language: null, location: null, subParts: alt }, ...attachments] : alt,
     };
     const full: Record<string, unknown> = {
-      id: m.id, blobId: `m${m.id}`, threadId: m.conversationId ?? m.id, mailboxIds: { [m.folderId]: true }, keywords: keywordsOf(m, tags.get(m.id) ?? []),
+      id: m.id, blobId: `m${m.id}${blobVersion(m)}`, threadId: m.conversationId ?? m.id, mailboxIds: { [m.folderId]: true }, keywords: keywordsOf(m, tags.get(m.id) ?? []),
       size: m.sizeBytes, receivedAt: utc(m.receivedAt), messageId: msgIds(m.messageIdHeader), inReplyTo: msgIds(m.inReplyTo), references: m.references.length ? m.references.map((r) => r.replace(/[<>]/g, "")) : null,
       sender: null, from: m.fromAddress ? [{ name: m.fromName || null, email: m.fromAddress }] : null, to: addr(m.toList), cc: addr(m.ccList), bcc: addr(m.bccList), replyTo: addr(m.replyTo),
       subject: m.subject, sentAt: m.sentAt ? m.sentAt.toISOString().replace(/\.\d{3}Z$/, "Z") : null, hasAttachment: m.hasAttachments, preview: m.snippet.slice(0, 256),
@@ -547,12 +576,16 @@ async function changedSince(acc: Account, sinceState: unknown) {
   if (!since) throw new MethodError("invalidArguments", "Not a state from this server");
   if (Date.now() - since.at > KEEP_DESTROYED_DAYS * 86_400_000) throw new MethodError("cannotCalculateChanges");
   const now = await emailState(acc.id);
-  const changed = await getDb().select({ id: M.id, createdAt: M.createdAt, hidden: sql<boolean>`not (${visibleFolders(acc.id)})`, thread: sql<string>`coalesce(${M.conversationId}, ${M.id})` })
-    .from(M).where(and(eq(M.mailboxId, acc.id), gt(M.imapModseq, since.modseq))).limit(10_001);
-  const gone = await getDb().select({ id: schema.jmapDestroyed.messageId, thread: sql<string>`coalesce(${schema.jmapDestroyed.conversationId}, ${schema.jmapDestroyed.messageId})` })
-    .from(schema.jmapDestroyed).where(and(eq(schema.jmapDestroyed.mailboxId, acc.id), gt(schema.jmapDestroyed.modseq, since.modseq))).limit(10_001);
+  const D = schema.jmapDestroyed;
+  const changed = await getDb().select({ id: M.id, createdAt: M.createdAt, modseq: M.imapModseq, hidden: sql<boolean>`not (${visibleFolders(acc.id)})`, thread: sql<string>`coalesce(${M.conversationId}, ${M.id})` })
+    .from(M).where(and(eq(M.mailboxId, acc.id), since.xid ? or(gt(M.imapModseq, since.modseq), writtenSince(M, since.xid)) : gt(M.imapModseq, since.modseq))).limit(10_001);
+  const gone = await getDb().select({ id: D.messageId, thread: sql<string>`coalesce(${D.conversationId}, ${D.messageId})` })
+    .from(D).where(and(eq(D.mailboxId, acc.id), since.xid ? or(gt(D.modseq, since.modseq), writtenSince(D, since.xid)) : gt(D.modseq, since.modseq))).limit(10_001);
   if (changed.length > 10_000 || gone.length > 10_000) throw new MethodError("cannotCalculateChanges");
-  const isNew = (r: { createdAt: Date }) => r.createdAt.getTime() > since.at;
+  // A late commit (modseq at or below the state's) was invisible then. If the message was made shortly before, it
+  // may be new to the client: reported as created (a client that has it already just updates it; one that ignored
+  // an unknown id in "updated" would miss it).
+  const isNew = (r: { createdAt: Date; modseq: number }) => r.createdAt.getTime() > (r.modseq > since.modseq ? since.at : since.at - LATE_CREATE_MS);
   return {
     since, now,
     created: changed.filter((r) => !r.hidden && isNew(r)),
@@ -688,8 +721,8 @@ async function createDraft(ctx: Ctx, acc: Account, e: Record<string, unknown>) {
     html: html ?? text ?? "", plainText: html == null, attachmentIds,
   });
   const { id } = await saveDraft(mctx, input);
-  const row = await getDb().query.messages.findFirst({ where: eq(M.id, id), columns: { sizeBytes: true, conversationId: true } });
-  return { id, blobId: `m${id}`, threadId: row?.conversationId ?? id, size: row?.sizeBytes ?? 0 };
+  const row = await getDb().query.messages.findFirst({ where: eq(M.id, id), columns: { sizeBytes: true, conversationId: true, imapModseq: true } });
+  return { id, blobId: `m${id}${row ? blobVersion({ folderKind: "drafts", imapModseq: row.imapModseq }) : ""}`, threadId: row?.conversationId ?? id, size: row?.sizeBytes ?? 0 };
 }
 
 async function emailImport(ctx: Ctx, acc: Account, args: Record<string, unknown>) {
@@ -802,13 +835,22 @@ async function submissionSet(ctx: Ctx, acc: Account, args: Record<string, unknow
 
 // ================================================================ blobs
 
+/** Drafts and templates are saved again in place: their blob ids carry the mod-sequence, so a blob id never changes content. */
+const MUTABLE_KINDS = new Set(["drafts", "templates"]);
+function blobVersion(m: { folderKind: string; imapModseq: number }) {
+  return MUTABLE_KINDS.has(m.folderKind) ? `~${m.imapModseq}` : "";
+}
+
 /**
  * Blob ids: m<message> (the message as sent/received), t<message> / h<message> (its text / HTML body),
- * a<attachment> (an attachment, or a file uploaded here).
+ * a<attachment> (an attachment, or a file uploaded here). A draft's m/t/h ids end in ~<modseq>; an older
+ * version's id is not found (blobs are immutable, so they can be cached for good).
  */
 export async function blobBytes(acc: { id: string }, blobId: string): Promise<{ body: Buffer; type: string; name: string } | null> {
-  const kind = blobId[0], id = blobId.slice(1);
+  const kind = blobId[0];
+  const [id = "", version] = blobId.slice(1).split("~");
   if (!/^[0-9a-f-]{36}$/i.test(id)) return null;
+  if (kind === "a" && version !== undefined) return null;
   if (kind === "a") {
     const a = await getDb().query.attachments.findFirst({ where: and(eq(schema.attachments.id, id), eq(schema.attachments.mailboxId, acc.id)) });
     if (!a) return null;
@@ -817,6 +859,7 @@ export async function blobBytes(acc: { id: string }, blobId: string): Promise<{ 
   }
   const [m] = await emailRows(acc.id, [id]);
   if (!m) return null;
+  if (blobVersion(m) !== (version === undefined ? "" : `~${version}`)) return null;
   if (kind === "t") return m.textBody != null ? { body: Buffer.from(m.textBody), type: "text/plain; charset=utf-8", name: "body.txt" } : null;
   if (kind === "h") return m.htmlBody != null ? { body: Buffer.from(m.htmlBody), type: "text/html; charset=utf-8", name: "body.html" } : null;
   if (kind === "m") {

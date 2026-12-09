@@ -56,7 +56,7 @@ const de: Record<string, string> = {
   // Settings
   "Appearance & layout": "Darstellung und Layout", "Language & region": "Sprache und Region", "Mail view options": "Ansichtsoptionen", "Compose": "Verfassen", "Signatures": "Signaturen",
   "Filters": "Filter", "Auto-archive": "Automatisch archivieren", "Group moderation": "Gruppenmoderation", "Vacation reply": "Abwesenheitsnotiz", "Anti-spam lists": "Anti-Spam-Listen",
-  "Send mail as": "E-Mail senden als", "Forwarding": "Weiterleitung", "External accounts": "Externe Konten", "Mail apps (IMAP, POP)": "Mail-Apps (IMAP, POP)", "API & webhooks": "API und Webhooks",
+  "Send mail as": "E-Mail senden als", "Forwarding": "Weiterleitung", "External accounts": "Externe Konten", "API & webhooks": "API und Webhooks",
   "S/MIME": "S/MIME", "Mail merges": "Serienbriefe", "Storage": "Speicher", "Import mail": "E-Mails importieren", "Large files": "Große Dateien", "Security & sessions": "Sicherheit und Sitzungen",
   "Display language": "Sprache der Oberfläche", "Same as my browser": "Wie mein Browser",
   "Menus, buttons and messages in Relaymail. Parts not translated yet are shown in English.": "Menüs, Schaltflächen und Meldungen in Relaymail. Noch nicht übersetzte Teile erscheinen auf Englisch.",

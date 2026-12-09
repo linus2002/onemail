@@ -6,7 +6,11 @@ import adminMigrationReports from "./admin-migration-reports";
 import adminPoliciesSecurity from "./admin-policies-security";
 import adminDirectory from "./admin-directory";
 import features from "./features";
+import fixesCalendar from "./fixes-calendar";
+import fixesSync from "./fixes-sync";
+import fixesMail from "./fixes-mail";
+import fixesUi from "./fixes-ui";
 
 export type AreaCatalog = { es: Record<string, string>; fr: Record<string, string>; de: Record<string, string>; pt: Record<string, string>; fil: Record<string, string> };
 
-export const AREAS: AreaCatalog[] = [calendarStreams, appsSmall, adminShell, adminMigrationReports, adminPoliciesSecurity, adminDirectory, features];
+export const AREAS: AreaCatalog[] = [calendarStreams, appsSmall, adminShell, adminMigrationReports, adminPoliciesSecurity, adminDirectory, features, fixesCalendar, fixesSync, fixesMail, fixesUi];

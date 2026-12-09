@@ -8,14 +8,15 @@ import { fmt as fmtDate } from "../time";
 import { t } from "../i18n";
 
 type Key = { id: string; fingerprint: string; emails: string[]; createdAt: string; expiresAt: string | null };
-type Person = { id: string; email: string; fingerprint: string; source: "autocrypt" | "import" | "wkd"; lastSeenAt: string };
+/** personal: imported by this person and used by them alone; otherwise shared with the whole organization. */
+type Person = { id: string; email: string; fingerprint: string; source: "autocrypt" | "import" | "wkd"; lastSeenAt: string; personal: boolean; canRemove: boolean };
 const I = { size: 16, strokeWidth: 1.6 } as const;
 const fp = (f: string) => f.replace(/(.{4})/g, "$1 ").trim();
 
 /** Settings → OpenPGP: your keys, and the keys of people you write to. */
 export function PgpSettings({ address }: { address: string }) {
   const toast = useToast();
-  const [d, setD] = useState<{ keys: Key[]; people: Person[] } | null>(null);
+  const [d, setD] = useState<{ keys: Key[]; people: Person[]; admin?: boolean } | null>(null);
   const [importing, setImporting] = useState<"private" | "public" | null>(null);
   const [armored, setArmored] = useState("");
   const [passphrase, setPassphrase] = useState("");
@@ -28,6 +29,9 @@ export function PgpSettings({ address }: { address: string }) {
     setBusy(true);
     try { await fn(); toast({ text: ok }); load(); return true; } catch (e) { toast({ text: errText(e), kind: "error" }); return false; } finally { setBusy(false); }
   };
+  const lower = address.toLowerCase();
+  // A usable key for this address already: creating another needs an explicit "replace".
+  const hasKey = d.keys.some((k) => k.emails.includes(lower) && (!k.expiresAt || Date.parse(k.expiresAt) > Date.now()));
 
   return (
     <>
@@ -49,16 +53,30 @@ export function PgpSettings({ address }: { address: string }) {
         </div>
       ))}
       <div className="row">
-        <button className="btn btn-primary" disabled={busy} onClick={() => void run(() => api("me/pgp/generate", { body: { emails: [address] } }), t("Key created"))}>{t("Create a key for {address}", { address })}</button>
+        {hasKey
+          ? <button className="btn" disabled={busy} onClick={async () => {
+            if (await askConfirm(t("Replace your key for {address} with a new one? People will need your new public key; mail encrypted to the old key can still be opened here.", { address }), { ok: t("Create a new key") })) {
+              await run(() => api("me/pgp/generate", { body: { emails: [address], replace: true } }), t("Key created"));
+            }
+          }}>{t("Replace with a new key")}</button>
+          : <button className="btn btn-primary" disabled={busy} onClick={() => void run(() => api("me/pgp/generate", { body: { emails: [address] } }), t("Key created"))}>{t("Create a key for {address}", { address })}</button>}
         <button className="btn" onClick={() => { setImporting("private"); setArmored(""); setPassphrase(""); }}>{t("Import my key")}</button>
       </div>
 
       <h3>{t("Other people's keys")}</h3>
       <div className="muted" style={{ fontSize: 12 }}>{t("Used to encrypt mail to them and to check their signatures.")}</div>
+      <div className="muted" style={{ fontSize: 12 }}>{d.admin
+        ? t("Keys you add here are shared with everyone in your organization, because you're an administrator. Keys found automatically are shared too.")
+        : t("Keys you add here are yours alone: nobody else in your organization uses them. Keys found automatically, and keys your administrators add, are shared with the organization.")}</div>
       {d.people.length > 0 && (
         <table className="table"><tbody>{d.people.map((p) => (
           <tr key={p.id}><td>{p.email}</td><td className="muted" style={{ fontSize: 11.5, fontFamily: "monospace" }}>{fp(p.fingerprint).slice(-19)}</td>
-            <td className="muted" style={{ fontSize: 11.5 }}>{t(p.source === "autocrypt" ? "From their mail (Autocrypt)" : p.source === "wkd" ? "From their domain (WKD)" : "Imported")}</td></tr>
+            <td className="muted" style={{ fontSize: 11.5 }}>{t(p.source === "autocrypt" ? "From their mail (Autocrypt)" : p.source === "wkd" ? "From their domain (WKD)" : p.personal ? "Imported by you (only you)" : "Imported by an administrator")}
+              {" · "}{p.personal ? t("Personal") : t("Shared with the organization")}</td>
+            <td>{p.canRemove && <button className="icon-btn sm" title={t("Remove")} disabled={busy} onClick={async () => {
+              const q = p.personal ? t("Remove this key for {email}? You won't use it any more.", { email: p.email }) : t("Remove this key for {email} for everyone in the organization?", { email: p.email });
+              if (await askConfirm(q, { ok: t("Remove"), danger: true })) await run(() => api(`me/pgp/people/${p.id}`, { method: "DELETE" }), t("Removed"));
+            }}><Trash2 size={15} /></button>}</td></tr>
         ))}</tbody></table>
       )}
       <div className="row"><button className="btn" onClick={() => { setImporting("public"); setArmored(""); }}>{t("Add someone's public key")}</button></div>

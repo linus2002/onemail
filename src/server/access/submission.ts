@@ -29,6 +29,7 @@ import { checkOutbound } from "../mail/policy";
 import { assertWarmup } from "../mail/reputation";
 import { attachmentText } from "../mail/attachment-text";
 import { deliverLocal, LOCAL_DELIVERY_QUEUE } from "../mail/delivery";
+import { journal } from "../mail/journal";
 import { sendAsFor } from "../mail/send-as";
 import { normalizeSubject } from "../mail/threading";
 import { makeSnippet, htmlToText, sanitizeEmailHtml } from "../mail/sanitize";
@@ -142,6 +143,10 @@ export async function submitRaw(user: ClientUser, mailFrom: string, rcptTo: stri
   // Accepted from here on: nothing below may turn into an error for the app.
   await recordStat(mb.orgId, mb.id, "sent").catch(() => undefined);
   await recordStat(mb.orgId, mb.id, "external_recipients", remote.length).catch(() => undefined);
+  // Journaling (mail/journal.ts), once, with every envelope recipient (Bcc included), as for mail sent on the web.
+  // Local recipients get it as trusted local mail, which isn't journaled again on arrival.
+  await journal(mb.orgId, { blobKey: key }, { sender: envFrom, recipients: to, subject: parsed.subject ?? "", messageId, direction: "sent" })
+    .catch((e: unknown) => console.error("[journal] couldn't queue a report", e));
   if (committed.job) await deliverLocal(committed.job).catch((e: unknown) => console.error("[submission] local delivery failed (will retry)", e));
   await publish({ type: "mail.changed", mailboxId: mb.id, messageIds: [messageRowId] }).catch(() => undefined);
   return { messageId: messageRowId, mailboxId: mb.id };

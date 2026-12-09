@@ -68,6 +68,9 @@ export async function trainJob(p: Record<string, unknown>) {
     if (r.direction !== "inbound") continue; // only mail received from others says anything about spam
     const tokens = tokenize({ subject: r.subject, text: r.text ?? "", html: r.html, from: r.from });
     await db.transaction(async (tx) => {
+      // "for update" locks nothing while the message has no spam_trained row yet, so two quick jobs (spam, then
+      // not spam) could both count it. A transaction-level advisory lock on the message id serializes them.
+      await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`spam-train:${r.id}`}, 0))`);
       const [prev] = await tx.select().from(schema.spamTrained).where(eq(schema.spamTrained.messageId, r.id)).for("update");
       if (prev?.label === label) return;
       if (prev) await adjust(mailbox.orgId, tokens, prev.label as "spam" | "ham", -1, tx as unknown as ReturnType<typeof getDb>);

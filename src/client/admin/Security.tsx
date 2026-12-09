@@ -90,7 +90,10 @@ function TrustedCas() {
 function AiCard() {
   const toast = useToast();
   const [s, setS] = useState<{ configured: boolean; provider: string | null; model: string | null; enabled: boolean } | null>(null);
-  useEffect(() => { void api<NonNullable<typeof s>>("admin/security/ai").then(setS, () => undefined); }, []);
+  const [loadErr, setLoadErr] = useState<string | null>(null);
+  const load = useCallback(() => { void api<NonNullable<typeof s>>("admin/security/ai").then(setS, (e) => setLoadErr(errText(e))); }, []);
+  useEffect(load, [load]);
+  if (loadErr && !s) return <LoadError what="the AI help settings" error={loadErr} onRetry={() => { setLoadErr(null); load(); }} />;
   if (!s) return null;
   const toggle = (enabled: boolean) => void api<NonNullable<typeof s>>("admin/security/ai", { method: "PUT", body: { enabled } })
     .then((r) => { setS(r); toast({ text: enabled ? tr("AI help is on") : tr("AI help is off") }); }, (e) => toast({ text: errText(e), kind: "error" }));

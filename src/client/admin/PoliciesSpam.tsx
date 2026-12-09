@@ -186,7 +186,7 @@ function PolicyDetail({ id, defaultId, onBack }: { id: string; defaultId: string
   if (!p || !edit) return <LoadingMail />;
   const r = edit.rules;
   const setRules = (patch: Partial<Rules>) => setEdit({ ...edit, rules: { ...r, ...patch } });
-  const run = async (fn: () => Promise<unknown>, ok: string, after?: () => void) => { try { await fn(); toast({ text: ok }); after ? after() : load(); } catch (e) { toast({ text: errText(e), kind: "error" }); } };
+  const run = async (fn: () => Promise<unknown>, ok: string, after?: () => void) => { try { await fn(); toast({ text: ok }); if (after) after(); else load(); } catch (e) { toast({ text: errText(e), kind: "error" }); } };
 
   async function save(e: React.FormEvent) {
     e.preventDefault(); setBusy(true);

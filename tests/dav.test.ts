@@ -5,7 +5,8 @@ import { drainJobs, resetDb } from "./helpers";
 import { register } from "@/server/auth/service";
 import { acceptInvitation, adminContext, createInvitation } from "@/server/admin/admin";
 import { ensureDefaultCalendar } from "@/server/apps/routes";
-import { updateEvent, deleteEvent } from "@/server/apps/calendar-service";
+import { createEvent, updateEvent, deleteEvent, respondFromEvent } from "@/server/apps/calendar-service";
+import { createResource } from "@/server/apps/resources";
 import { shareCalendar } from "@/server/apps/calendar-sharing";
 import { createAppPassword } from "@/server/access/auth";
 import { clearDavAuthCache, handleDav, pruneDavChanges, type DavResponse } from "@/server/dav/server";
@@ -268,5 +269,36 @@ describe("iCalendar details", () => {
     const fresh = await syncReport(`/dav/addressbooks/${ann}/personal/`, "");
     expect((await syncReport(`/dav/addressbooks/${ann}/personal/`, tokenOf(fresh.body))).status).toBe(207);
     expect(await getDb().select().from(schema.davChanges).where(and(eq(schema.davChanges.collection, `ab:${ann}`)))).not.toHaveLength(0);
+  });
+});
+
+describe("rooms and other people's events", () => {
+  const utcEvent = (uid: string, start: string, end: string) => ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Test//EN", "BEGIN:VEVENT", `UID:${uid}`,
+    "DTSTAMP:20270101T000000Z", `DTSTART:${start}`, `DTEND:${end}`, "SUMMARY:Room test", "END:VEVENT", "END:VCALENDAR", ""].join("\r\n");
+
+  it("a device moving an event onto a time its room is taken gets 409, and nothing changes", async () => {
+    const ctx = await adminContext(ann);
+    const room = (await createResource(ctx, { name: "Lab", kind: "room" })).id;
+    // Ben has the Lab 10:00-11:00; Ann's event (made on the device) has it 12:00-13:00.
+    await createEvent(ben, { calendarId: benCal, title: "Ben's", description: "", location: "", startsAt: new Date("2031-03-03T10:00:00Z"), endsAt: new Date("2031-03-03T11:00:00Z"),
+      allDay: false, timezone: "UTC", rrule: null, reminderMinutes: null, attendees: [], resourceIds: [room] });
+    const p = `/dav/calendars/${ann}/${annCal}/room-test.ics`;
+    expect((await dav("PUT", p, { body: utcEvent("room-test@device", "20310303T120000Z", "20310303T130000Z") })).status).toBe(201);
+    const row = (await getDb().query.events.findFirst({ where: eq(schema.events.uid, "room-test@device") }))!;
+    await updateEvent(ann, row.id, { calendarId: annCal, title: "Room test", description: "", location: "", startsAt: row.startsAt, endsAt: row.endsAt, allDay: false, timezone: "UTC", rrule: null, reminderMinutes: null, attendees: [], resourceIds: [room] });
+    const moved = await dav("PUT", p, { body: utcEvent("room-test@device", "20310303T103000Z", "20310303T113000Z") });
+    expect(moved.status).toBe(409);
+    expect((await getDb().query.events.findFirst({ where: eq(schema.events.id, row.id) }))!.startsAt.toISOString()).toBe("2031-03-03T12:00:00.000Z");
+    // A free time is fine, and the room moves with it.
+    expect((await dav("PUT", p, { body: utcEvent("room-test@device", "20310303T140000Z", "20310303T150000Z") })).status).toBe(204);
+    expect(await getDb().select().from(schema.resourceBookings).where(eq(schema.resourceBookings.eventId, row.id))).toHaveLength(1);
+  });
+
+  it("answering an invitation by id only works for the person's own copy", async () => {
+    const copy = (await getDb().insert(schema.events).values({ calendarId: annCal, uid: "invite@elsewhere", title: "Invited", startsAt: new Date("2031-04-01T09:00:00Z"), endsAt: new Date("2031-04-01T10:00:00Z"),
+      organizer: "boss@elsewhere.example", attendees: [{ email: "ann@dav.test", status: "needs_action" }] }).returning())[0]!;
+    // Ben (e.g. an ActiveSync MeetingResponse with Ann's event id) can't decline, i.e. delete, it.
+    await expect(respondFromEvent(ben, copy.id, "declined")).rejects.toThrow(/not found/i);
+    expect(await getDb().query.events.findFirst({ where: eq(schema.events.id, copy.id) })).toBeTruthy();
   });
 });

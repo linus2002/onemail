@@ -63,7 +63,7 @@ export function ShareFolderDialog({ mailboxId, folder, onClose, onChanged }: { m
       <div style={{ display: "grid", gap: 12, minWidth: "min(480px, 80vw)" }}>
         <p className="muted" style={{ margin: 0 }}>People in your organization see this folder under “Shared with me”. Subfolders, tags and the rest of your mailbox stay private.</p>
         <form onSubmit={add} style={{ display: "grid", gap: 8 }}>
-          <label className="muted">Colleague's email address
+          <label className="muted">Colleague’s email address
             <input className="input" type="email" value={email} onChange={(e) => setEmail(e.target.value)} placeholder="name@yourcompany.com" autoFocus />
           </label>
           <label className="muted">Permission

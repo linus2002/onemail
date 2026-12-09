@@ -71,7 +71,7 @@ export function ReplyReminderDialog({ mailboxId, m, onSaved, onClose }: { mailbo
   };
   return (
     <Modal title="Remind me if no reply" onClose={onClose}>
-      <p className="muted" style={{ marginTop: 0, fontSize: 12.5 }}>If nobody has replied by then, you get a notification and the message is flagged for follow-up. Automatic replies (such as out-of-office) don't count.</p>
+      <p className="muted" style={{ marginTop: 0, fontSize: 12.5 }}>If nobody has replied by then, you get a notification and the message is flagged for follow-up. Automatic replies (such as out-of-office) don’t count.</p>
       <div className="row" style={{ flexWrap: "wrap", gap: 8 }}>
         {REMINDER_PRESETS.map((p) => <button key={p.label} className="btn" disabled={busy} onClick={() => void save(new Date(Date.now() + p.ms))}>{p.label}</button>)}
       </div>

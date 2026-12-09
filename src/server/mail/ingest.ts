@@ -82,6 +82,8 @@ export interface IngestOptions {
   importRules?: boolean;
   /** A moderator approved this message for that group: deliver without moderation or posting checks. */
   approvedGroupId?: string;
+  /** Internal: one recipient's part of a split delivery (encrypted mail); the outer call journals the whole message. */
+  skipJournal?: boolean;
 }
 
 export interface ImportMeta {
@@ -312,7 +314,14 @@ export async function ingestRaw(raw: Buffer, envelope: Envelope, opts: IngestOpt
   // mail encrypted for someone else must not hand you the plaintext.
   if ((looksLikeSmime(raw) || looksLikePgp(raw)) && !opts.importMailboxId && envelope.rcptTo.length > 1) {
     const out: RecipientResult[] = [];
-    for (const rcpt of envelope.rcptTo) out.push(...await ingestRaw(raw, { ...envelope, rcptTo: [rcpt] }, opts));
+    // The per-recipient deliveries don't journal: the message is journaled once below, with every recipient.
+    for (const rcpt of envelope.rcptTo) out.push(...await ingestRaw(raw, { ...envelope, rcptTo: [rcpt] }, { ...opts, skipJournal: true }));
+    if (!opts.trustedLocal && !opts.importToFolderId && !opts.skipJournal) {
+      const end = raw.indexOf("\r\n\r\n");
+      const head = await simpleParser(end >= 0 ? raw.subarray(0, end + 4) : raw, { skipImageLinks: true, skipTextToHtml: true }).catch(() => null);
+      await journalReceived(raw, out, { sender: envelope.mailFrom || (head?.from?.value[0]?.address ?? ""), subject: head?.subject ?? "", messageId: head?.messageId ?? null })
+        .catch((e: unknown) => console.error("[journal] couldn't queue a report", e));
+    }
     return out;
   }
   if (looksLikeSmime(raw)) {
@@ -328,14 +337,20 @@ export async function ingestRaw(raw: Buffer, envelope: Envelope, opts: IngestOpt
   if (!opts.importToFolderId) await collectAutocrypt(raw, (await smimeRecipients(envelope, opts)).orgIds, auth.dmarc === "pass").catch(() => undefined);
   // OpenPGP (mail/pgp.ts): the same, for PGP/MIME and inline PGP.
   let pgpStatus: PgpStatus | null = null;
+  let pgpConsumed: string[] = [];
   if (!smimeStatus && looksLikePgp(raw)) {
     const r = await unwrapIncomingPgp(raw, await smimeRecipients(envelope, opts)).catch((e: unknown) => { console.error("[pgp] unwrapping failed", e); return null; });
-    if (r) { parseRaw = r.parseRaw; pgpStatus = r.status; }
+    if (r) { parseRaw = r.parseRaw; pgpStatus = r.status; pgpConsumed = r.consumed; }
   }
   const parsed = await simpleParser(parseRaw, { skipImageLinks: true, skipTextToHtml: true });
   // The signature / encrypted-message parts aren't attachments for the reader.
   if (smimeStatus) parsed.attachments = parsed.attachments.filter((a) => !/^application\/(x-)?pkcs7-(signature|mime)$/i.test(a.contentType ?? ""));
-  if (pgpStatus) parsed.attachments = parsed.attachments.filter((a) => !/^application\/(pgp-(signature|encrypted|keys)|octet-stream)$/i.test(a.contentType ?? "") || !/\.(asc|sig|gpg)$|^(signature|encrypted)\.asc$/i.test(a.filename ?? ""));
+  // OpenPGP: only the parts used up while unwrapping (version, encrypted data, detached signature) are left out;
+  // a key or signature file someone attached on purpose stays an attachment.
+  if (pgpConsumed.length) {
+    const gone = new Set(pgpConsumed.map((s) => s.trim()).filter(Boolean));
+    parsed.attachments = parsed.attachments.filter((a) => !gone.has(a.content.toString("latin1").trim()));
+  }
   const rawBlob = await blobStore().put(raw);
 
   // Malware scan, once per message. Throws ScannerUnavailableError when the scanner is configured but down:
@@ -439,8 +454,10 @@ export async function ingestRaw(raw: Buffer, envelope: Envelope, opts: IngestOpt
     }
   }
   // Journaling (mail/journal.ts): mail from outside, once per organization. Local delivery of mail sent here
-  // (trustedLocal) was journaled when it was sent; imports aren't new mail.
-  if (!opts.trustedLocal && !opts.importToFolderId) {
+  // (trustedLocal: web sending, mail apps, system mail) was journaled when it was sent; imports aren't new mail.
+  // Journal reports are delivered as trusted local mail, so they never come through here; a header claiming to be
+  // a report counts only with the server's keyed marker (journal.ts isReport).
+  if (!opts.trustedLocal && !opts.importToFolderId && !opts.skipJournal) {
     await journalReceived(raw, results, { sender: envelope.mailFrom || (parsed.from?.value[0]?.address ?? ""), subject: parsed.subject ?? "", messageId: parsed.messageId ?? null })
       .catch((e: unknown) => console.error("[journal] couldn't queue a report", e));
   }
