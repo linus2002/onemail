@@ -23,7 +23,8 @@ import { publish } from "../platform/realtime";
 import { folderByKind } from "../org/provisioning";
 import { listAccessibleMailboxes } from "../auth/authz";
 import { allowedFromAddresses, bumpRecipientStats, domainDisclaimer, onBehalfSender } from "../mail/compose-service";
-import { addDisclaimerToMime } from "../mail/disclaimer-mime";
+import { addDisclaimerToMime, addFooterToMime } from "../mail/disclaimer-mime";
+import { forMailApps, renderFor, signatureBlock } from "../mail/org-signatures";
 import { ingestRaw, resolveRecipient } from "../mail/ingest";
 import { checkOutbound } from "../mail/policy";
 import { assertWarmup } from "../mail/reputation";
@@ -94,7 +95,15 @@ export async function submitRaw(user: ClientUser, mailFrom: string, rcptTo: stri
   const messageId = prepared.messageId;
   // The From domain's disclaimer (Admin → Domains), as on the web; signed or encrypted mail is left as is.
   const disclaimer = await domainDisclaimer(getDb(), mb.orgId, fromAddrs[0]!, to);
-  const raw = disclaimer ? addDisclaimerToMime(prepared.raw, disclaimer).raw : prepared.raw;
+  // An organization signature set to "auto" or "locked" (Admin → Signatures) is added before it; its images are linked.
+  const reply = /^in-reply-to:/im.test(head) || /^references:/im.test(head);
+  const orgSig = await renderFor(user.userId, mb.orgId, mb.id, fromAddrs[0]!, reply);
+  let raw = prepared.raw;
+  if (orgSig && orgSig.mode !== "default" && orgSig.html.trim()) {
+    const html = signatureBlock(forMailApps(orgSig.html));
+    raw = addFooterToMime(raw, `-- \r\n${htmlToText(orgSig.html)}`, html).raw;
+  }
+  if (disclaimer) raw = addDisclaimerToMime(raw, disclaimer).raw;
   const parsed = await simpleParser(raw, { skipImageLinks: true, skipTextToHtml: true });
   const content = [parsed.subject ?? "", parsed.text ?? (parsed.html ? htmlToText(parsed.html) : ""),
     ...(await Promise.all(parsed.attachments.map(async (a) => `${a.filename ?? ""}\n${(await attachmentText(a.content, a.contentType || "", a.filename ?? "")) ?? ""}`)))].join("\n");

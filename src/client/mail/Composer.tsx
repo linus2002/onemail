@@ -17,6 +17,13 @@ import { fmt as fmtDate, fromInput, toInput, zone } from "../time";
 import { templateFolderIds } from "./folders";
 import { AiWriteButton } from "./AiHelp";
 
+/** The organization signature for a From address: "default" can be changed, "locked" is shown read-only, "auto" is added unseen. */
+type OrgSig = { templateId: string; name: string; mode: "default" | "auto" | "locked"; html: string } | null;
+const fetchOrgSig = (mailboxId: string, from: string, reply: boolean) =>
+  api<OrgSig>(`mailboxes/${mailboxId}/org-signature?from=${encodeURIComponent(from)}${reply ? "&reply=1" : ""}`).catch(() => null);
+/** Images of an organization signature are referenced by cid; show them from the server while editing. */
+const showSigAssets = (html: string) => html.replace(/src="cid:(sigasset-([0-9a-f-]{36})@relaymail)"/gi, (_m, cid: string, id: string) => `src="/api/signature-assets/${id}" data-cid="${cid}"`);
+
 export interface ComposeInit {
   key: string;
   draftId?: string;
@@ -109,6 +116,7 @@ function RecipientField({ label, value, onChange, autoFocus }: { label: string; 
 export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTitle, canPopOut = true, closeSignal = 0, ai = false }: Props) {
   const toast = useToast();
   const [from, setFrom] = useState(init.from);
+  const [orgSig, setOrgSig] = useState<OrgSig>(null);
   const [to, setTo] = useState(init.to ?? "");
   const [cc, setCc] = useState(init.cc ?? "");
   const [bcc, setBcc] = useState(init.bcc ?? "");
@@ -202,13 +210,15 @@ export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTit
   useEffect(() => {
     if (editor.current && !plain) {
       const byCid = new Map((init.attachments ?? []).filter((a) => a.contentId).map((a) => [a.contentId!, a.id]));
-      editor.current.innerHTML = (init.html ?? "").replace(/src="cid:([^"]+)"/gi, (m, cid: string) =>
-        byCid.has(cid) ? `src="/api/mailboxes/${mailboxId}/attachments/${byCid.get(cid)}" data-cid="${cid}"` : m);
+      editor.current.innerHTML = showSigAssets((init.html ?? "").replace(/src="cid:([^"]+)"/gi, (m, cid: string) =>
+        byCid.has(cid) ? `src="/api/mailboxes/${mailboxId}/attachments/${byCid.get(cid)}" data-cid="${cid}"` : m));
     }
     if (plain) setPlainBody(init.html ? htmlToPlain(init.html) : "");
-    api<typeof signatures>("signatures").then((list) => {
+    void Promise.all([api<typeof signatures>("signatures").catch(() => [] as typeof signatures), fetchOrgSig(mailboxId, init.from, Boolean(init.replyMode))]).then(([list, org]) => {
       setSignatures(list);
-      const def = list.find((s) => (init.replyMode ? s.defaultForReply : s.defaultForNew).includes(init.from));
+      setOrgSig(org);
+      // A personal default wins; otherwise the organization's changeable signature is put in.
+      const def = list.find((s) => (init.replyMode ? s.defaultForReply : s.defaultForNew).includes(init.from)) ?? (org?.mode === "default" ? { html: org.html } : undefined);
       if (def && !init.draftId && editor.current && !plain) {
         // Signature goes above quoted text for replies, at the end for new messages.
         const sig = `<div data-signature="1" data-auto="1"><br>-- <br>${def.html}</div>`;
@@ -217,18 +227,21 @@ export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTit
         const auto = editor.current.querySelector<HTMLElement>('[data-auto="1"]');
         if (auto) auto.dataset.html = auto.innerHTML; // to tell later whether it was edited
       }
-    }, () => undefined);
+    });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   /** Changing From swaps the automatic signature for that address's default (unless it was edited). */
   function changeFrom(next: string) {
     setFrom(next);
+    void fetchOrgSig(mailboxId, next, Boolean(init.replyMode)).then((org) => { setOrgSig(org); swapSignature(next, org); });
+  }
+  function swapSignature(next: string, org: OrgSig) {
     const root = editor.current;
     if (!root || plain) return;
     const current = root.querySelector<HTMLElement>('[data-signature][data-auto="1"]');
     if (current && current.dataset.html !== undefined && current.innerHTML !== current.dataset.html) return; // edited by hand: leave it
-    const def = signatures.find((s) => (init.replyMode ? s.defaultForReply : s.defaultForNew).map((a) => a.toLowerCase()).includes(next.toLowerCase()));
+    const def = signatures.find((s) => (init.replyMode ? s.defaultForReply : s.defaultForNew).map((a) => a.toLowerCase()).includes(next.toLowerCase())) ?? (org?.mode === "default" ? { html: org.html } : undefined);
     if (current) current.remove();
     if (!def) return;
     const el = document.createElement("div");
@@ -512,7 +525,7 @@ Download link, available until ${until}.
       setPlainBody((cur) => (cur ? `${cur.replace(/\s+$/, "")}\n\n${text}` : text));
     } else if (editor.current) {
       const byCid = new Map(t.attachments.filter((a) => a.contentId).map((a) => [a.contentId!, a.id]));
-      const shown = html.replace(/src="cid:([^"]+)"/gi, (m, cid: string) => (byCid.has(cid) ? `src="/api/mailboxes/${mailboxId}/attachments/${byCid.get(cid)}" data-cid="${cid}"` : m));
+      const shown = showSigAssets(html.replace(/src="cid:([^"]+)"/gi, (m, cid: string) => (byCid.has(cid) ? `src="/api/mailboxes/${mailboxId}/attachments/${byCid.get(cid)}" data-cid="${cid}"` : m)));
       editor.current.focus();
       const sel = window.getSelection();
       if (savedRange.current && sel) { sel.removeAllRanges(); sel.addRange(savedRange.current); }
@@ -728,9 +741,10 @@ Download link, available until ${until}.
           <button title={tr("Remove formatting")} onClick={() => exec("removeFormat")}><RemoveFormatting {...I} /></button>
           <button title={tr("Undo")} onClick={() => exec("undo")}><Undo2 {...I} /></button>
           <button title={tr("Redo")} onClick={() => exec("redo")}><Redo2 {...I} /></button>
-          {signatures.length > 0 && (
-            <select title={tr("Insert signature")} value="" onChange={(e) => { const s = signatures.find((x) => x.id === e.target.value); if (s) exec("insertHTML", `<div data-signature="1">-- <br>${s.html}</div>`); }}>
+          {(signatures.length > 0 || orgSig?.mode === "default") && (
+            <select title={tr("Insert signature")} value="" onChange={(e) => { const s = e.target.value === "org" && orgSig ? orgSig : signatures.find((x) => x.id === e.target.value); if (s) exec("insertHTML", `<div data-signature="1">-- <br>${s.html}</div>`); }}>
               <option value="">{tr("Signature…")}</option>
+              {orgSig?.mode === "default" && <option value="org">{tr("{name} (organization)", { name: orgSig.name })}</option>}
               {signatures.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
             </select>
           )}
@@ -745,6 +759,13 @@ Download link, available until ${until}.
               const img = [...e.clipboardData.files].find((f) => f.type.startsWith("image/"));
               if (img) { e.preventDefault(); void insertImage(img); }
             }} />}
+      {orgSig?.mode === "locked" && (
+        <div className="org-sig-locked" aria-label={tr("Organization signature")}>
+          <div className="org-sig-note">{tr("Your organization adds this signature when you send.")}</div>
+          {/* Rendered by the server from the admin's sanitized template. */}
+          <div className="org-sig-body" dangerouslySetInnerHTML={{ __html: orgSig.html }} />
+        </div>
+      )}
       {uploads.length > 0 && (
         <div className="atts" style={{ padding: "0 24px 10px" }}>
           {uploads.map((u, i) => (

@@ -13,7 +13,8 @@
 import { disclaimerHtml } from "./compose-service";
 
 type Ct = { type: string; params: Record<string, string> };
-type State = { plain: boolean; html: boolean; text: string };
+/** text: added to text/plain parts; block: the HTML added to text/html parts. */
+type State = { plain: boolean; html: boolean; text: string; block: string };
 
 function splitEntity(s: string): { head: string; body: string } {
   const lead = /^\r?\n/.exec(s);
@@ -70,7 +71,7 @@ function rewriteLeaf(head: string, body: string, ct: Ct, kind: "plain" | "html",
   let out: string;
   if (kind === "plain") out = `${text.replace(/\s+$/, "")}\r\n\r\n${st.text.replace(/\r?\n/g, "\r\n")}\r\n`;
   else {
-    const block = disclaimerHtml(st.text);
+    const block = st.block;
     const at = text.search(/<\/body\s*>(?![\s\S]*<\/body\s*>)/i);
     out = at >= 0 ? text.slice(0, at) + block + text.slice(at) : text + block;
   }
@@ -115,7 +116,12 @@ function transform(s: string, st: State, top: boolean): string {
 
 /** Add the disclaimer text to raw MIME. `added` is false when nothing could be changed (sealed mail, no text part). */
 export function addDisclaimerToMime(raw: Buffer, disclaimer: string): { raw: Buffer; added: boolean } {
-  const st: State = { plain: false, html: false, text: disclaimer.trim() };
+  return addFooterToMime(raw, disclaimer.trim(), disclaimerHtml(disclaimer.trim()));
+}
+
+/** Add a footer to raw MIME: `text` to the first text/plain part, `html` to the first text/html part (same rules as the disclaimer). */
+export function addFooterToMime(raw: Buffer, text: string, html: string): { raw: Buffer; added: boolean } {
+  const st: State = { plain: false, html: false, text: text.trim(), block: html };
   if (!st.text) return { raw, added: false };
   const out = transform(raw.toString("latin1"), st, true);
   if (!st.plain && !st.html) return { raw, added: false };

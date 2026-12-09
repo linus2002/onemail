@@ -26,6 +26,8 @@ import { registerDomainRoutingRoutes } from "./domain-routing";
 import { auditSettings, exportAudit, setAuditSettings } from "./audit-log";
 import { publicBranding, setAnnouncement, setLogo } from "./branding";
 import { registerPolicyRoutes } from "./policies";
+import { registerSignatureRoutes } from "./signatures";
+import { profileSchema, profileValues, type ProfilePatch } from "../mail/org-signatures";
 import { registerSecurityRoutes } from "./security";
 import { registerReportRoutes } from "./reports";
 import { registerRetentionRoutes } from "./retention";
@@ -164,7 +166,7 @@ export async function acceptInvitation(token: string, input: { password: string;
 }
 
 // ================================================================ users
-export async function updateUser(ctx: AdminCtx, targetId: string, patch: { role?: "admin" | "user"; status?: "active" | "suspended"; displayName?: string; quotaBytes?: number }) {
+export async function updateUser(ctx: AdminCtx, targetId: string, patch: { role?: "admin" | "user"; status?: "active" | "suspended"; displayName?: string; quotaBytes?: number } & ProfilePatch) {
   const db = getDb();
   const member = await memberOf(ctx, targetId);
   if (targetId === ctx.userId && (patch.role || patch.status)) throw new AppError("invalid_input", "You cannot change your own role or status");
@@ -178,6 +180,8 @@ export async function updateUser(ctx: AdminCtx, targetId: string, patch: { role?
       if (patch.status === "suspended") await tx.update(schema.sessions).set({ revokedAt: new Date() }).where(and(eq(schema.sessions.userId, targetId), isNull(schema.sessions.revokedAt)));
     }
     if (patch.displayName) await tx.update(schema.users).set({ displayName: patch.displayName }).where(eq(schema.users.id, targetId));
+    const profile = profileValues(patch);
+    if (Object.keys(profile).length) await tx.update(schema.users).set(profile).where(eq(schema.users.id, targetId));
     if (patch.quotaBytes !== undefined) {
       const mb = await primaryMailbox(targetId);
       if (mb) await tx.update(schema.mailboxes).set({ quotaBytes: patch.quotaBytes }).where(eq(schema.mailboxes.id, mb.id));
@@ -289,7 +293,7 @@ export function registerAdminRoutes(baseRoute: RouteRegistrar) {
   route("GET", "admin/users", async ({ user }) => {
     const ctx = await adminContext(user.userId);
     const rows = await db().execute<Record<string, unknown>>(sql`
-      select u.id, u.email, u.display_name, u.status as user_status, u.totp_enabled_at is not null as mfa, u.created_at,
+      select u.id, u.email, u.display_name, u.job_title, u.department, u.mobile_phone, u.office_phone, u.status as user_status, u.totp_enabled_at is not null as mfa, u.created_at,
              u.recovery_email_verified_at is not null as recovery, u.directory_managed,
              (mb.forward_enabled and exists (select 1 from forwarding_addresses fa where fa.mailbox_id = mb.id and fa.verified_at is not null)) as forwarding,
              m.role, m.status, m.custom_role_id, (select name from admin_roles ar where ar.id = m.custom_role_id) as custom_role_name,
@@ -306,6 +310,7 @@ export function registerAdminRoutes(baseRoute: RouteRegistrar) {
       id: r.id, email: r.email, displayName: r.display_name, role: r.role, customRoleId: r.custom_role_id ?? null, customRoleName: r.custom_role_name ?? null, status: r.user_status === "deleted" ? "deleted" : r.status, mfa: r.mfa,
       createdAt: r.created_at, lastLogin: r.last_login, mailboxId: r.mailbox_id, usedBytes: Number(r.used_bytes ?? 0), quotaBytes: Number(r.quota_bytes ?? 0), isSelf: r.id === ctx.userId,
       aliases: (r.aliases as string[] | null) ?? [], recovery: Boolean(r.recovery), forwarding: Boolean(r.forwarding), directory: Boolean(r.directory_managed),
+      jobTitle: r.job_title ?? null, department: r.department ?? null, mobilePhone: r.mobile_phone ?? null, officePhone: r.office_phone ?? null,
     }));
   });
   route("POST", "admin/users/:id/password-reset", async ({ user, params }) => adminResetLink(await adminContext(user.userId), uuid.parse(params.id)));
@@ -314,7 +319,7 @@ export function registerAdminRoutes(baseRoute: RouteRegistrar) {
     const patch = z.object({
       role: z.enum(["admin", "user"]).optional(), status: z.enum(["active", "suspended"]).optional(),
       displayName: z.string().trim().min(1).max(100).optional(), quotaBytes: z.number().int().min(100 * 1024 ** 2).max(10 * 1024 ** 4).optional(),
-    }).parse(body);
+    }).merge(profileSchema).parse(body);
     await updateUser(ctx, uuid.parse(params.id), patch);
     return { ok: true };
   });
@@ -478,6 +483,7 @@ export function registerAdminRoutes(baseRoute: RouteRegistrar) {
   route("POST", "admin/users/import/preview", async ({ user, body }) => previewImport(await adminContext(user.userId), body));
   route("POST", "admin/users/import", async ({ user, body }) => runImport(await adminContext(user.userId), body));
   registerPolicyRoutes(route);
+  registerSignatureRoutes(route);
   registerSecurityRoutes(route);
   registerReportRoutes(route);
   registerRetentionRoutes(route);

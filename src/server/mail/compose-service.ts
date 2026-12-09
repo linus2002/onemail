@@ -26,6 +26,7 @@ import { formatForUser } from "../settings/preferences";
 import { assertDownloadable } from "../security/virus-scan";
 import { withDomainAliases } from "./domain-alias";
 import type { SendRepeat } from "./send-repeat";
+import { attachSignatureAssets, renderFor, signatureBlock } from "./org-signatures";
 
 const m = schema.messages;
 
@@ -218,8 +219,12 @@ export async function sendMessage(ctx: MailboxContext, raw: ComposeInput, opts: 
       const outside = [...extraCc, ...extraBcc].filter((a) => !addressInScope(rules.sending, a.address, internal));
       if (outside.length) throw new AppError("forbidden", `An outgoing filter adds ${outside[0]!.address}, which your organization's mail policy does not allow sending to`);
     }
+    // Organization signature set to "auto" or "locked" (Admin → Signatures): always added here, after the person's own text.
+    const signer = opts.actorUserId ?? (await smimeUserIds(ctx.mailboxId, null))[0];
+    const orgSig = signer ? await renderFor(signer, ctx.orgId, ctx.mailboxId, input.from, Boolean(input.replyMode), tx) : null;
     const appended = [
       ...await filterAppendix(tx, ctx.mailboxId, plan.appendTemplateIds, plan.appendSignatureIds),
+      ...(orgSig && orgSig.mode !== "default" && orgSig.html.trim() ? [signatureBlock(orgSig.html)] : []),
       ...await disclaimerFor(tx, ctx.orgId, input.from, [...all, ...extraCc, ...extraBcc].map((a) => a.address)),
     ];
     if (appended.length) {
@@ -229,6 +234,9 @@ export async function sendMessage(ctx: MailboxContext, raw: ComposeInput, opts: 
         ? { textBody: `${cur.textBody ?? ""}\n\n${appended.map((a) => htmlToText(a)).join("\n\n")}` }
         : { htmlBody: `${cur.htmlBody}${html}`, textBody: `${cur.textBody ?? ""}\n\n${htmlToText(html)}` }).where(eq(m.id, id));
     }
+    // Signature images (organization templates) travel inside the message as inline parts.
+    const sent = await tx.query.messages.findFirst({ where: eq(m.id, id), columns: { htmlBody: true } });
+    await attachSignatureAssets(tx, ctx.orgId, ctx.mailboxId, id, sent?.htmlBody ?? null);
     const outbox = await folderByKind(tx, ctx.mailboxId, "outbox");
     await tx.update(m).set({
       folderId: outbox.id, direction: "outbound", scheduledSendAt: runAt, sendRepeat: opts.repeat ?? null, sentByUserId: opts.actorUserId ?? null,

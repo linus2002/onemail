@@ -8,8 +8,8 @@ import { MessageList } from "./MessageList";
 import { Reader } from "./Reader";
 import { isSettingsSection, Settings } from "./Settings";
 import {
-  Archive, Bell, ChevronDown, Clock, Filter, FolderInput, Inbox, Keyboard, LayoutList, Mail, MailOpen, MessagesSquare, Moon, MoreVertical, ArrowDownUp,
-  BookmarkPlus, PanelBottom, PanelRight, Paperclip, PenLine, RefreshCw, Rows3, Search, SearchCheck, Settings as SettingsIcon, SquarePlus, Sun, Tag as TagIcon, Trash2, X,
+  Bell, ChevronDown, Clock, Filter, FolderInput, Inbox, Keyboard, LayoutList, Mail, MessagesSquare, Moon, MoreVertical, ArrowDownUp,
+  BookmarkPlus, PanelBottom, PanelRight, Paperclip, PenLine, RefreshCw, Rows3, Search, SearchCheck, Settings as SettingsIcon, SquarePlus, StickyNote, Sun, Tag as TagIcon, Trash2, X,
 } from "lucide-react";
 import { Bookmark, CalendarDays, FileText, ListTodo, Loader2, Menu as MenuIcon, MessageSquareText, NotebookPen, ShieldCheck, Sparkles, Users } from "lucide-react";
 import { aiSearchQuery } from "./AiHelp";
@@ -21,6 +21,7 @@ import { NotesApp } from "../apps/NotesApp";
 import { TodoApp } from "../apps/TodoApp";
 import { formatSize, type Action, type Folder, type ListItem, type Mailbox, type MessageDetail, type Preferences, type SavedSearch, type Tag, type View } from "./types";
 import SecureAccount from "./SecureAccount";
+import { mailSuggestions, ScopeMenu, scopeFromSlash, scopeLabel, SearchResults, useContactAddress, type ResultActions, type ScopeKey } from "./SearchScope";
 import { EmptyState, isModalOpen, LoadingBar, LoadingMail, Modal, PromptModal, ToastProvider, useMenu, useToast, type MenuItem } from "./ui";
 import { configureRegion, deviceTimeZone, fmt as fmtDate, fromInput, toInput } from "../time";
 import { folderLabel, t as tr } from "../i18n";
@@ -32,6 +33,7 @@ import { AppLauncher } from "./AppLauncher";
 import { Logo } from "../Logo";
 import { clearOfflineMail, flushOfflineOutbox, registerServiceWorker, setOfflineUser } from "../pwa";
 import { TeamStats } from "./TeamNotes";
+import { StickyNotes } from "./StickyNotes";
 import { ShareFolderDialog, SharedFolderView, type SharedFolder } from "./SharedFolders";
 
 const VIEWS: [View, string, boolean?][] = [
@@ -165,6 +167,10 @@ function Workspace() {
   const [histOpen, setHistOpen] = useState(false);
   const [aiSearching, setAiSearching] = useState(false);
   const [histIdx, setHistIdx] = useState(-1);
+  const [scope, setScope] = useState<ScopeKey>("mail");
+  const [scopeOpen, setScopeOpen] = useState(false);
+  const [results, setResults] = useState<{ scope: ScopeKey; query: string } | null>(null);
+  const typedAddress = useContactAddress(scope === "mail" ? query : "");
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [open, setOpen] = useState<ListItem | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
@@ -206,6 +212,7 @@ function Workspace() {
   const urlRestored = useRef<UrlState | null>(null);
   const [prompt, setPrompt] = useState<null | { title: string; label: string; initial?: string; onSubmit: (v: string) => Promise<void> }>(null);
   const [advanced, setAdvanced] = useState(false);
+  const [stickyOpen, setStickyOpen] = useState(false);
   const [shortcutsHelp, setShortcutsHelp] = useState(false);
   const [dropTarget, setDropTarget] = useState<string | null>(null);
   const [app, setApp] = useState<AppKey>("mail");
@@ -774,6 +781,7 @@ function Workspace() {
       }
       if (readOnly && ["#", "Delete", "e", "!", "s"].includes(e.key)) return;
       if ((e.ctrlKey || e.metaKey) && e.key === "z") { e.preventDefault(); lastUndo.current?.(); return; }
+      if ((e.ctrlKey || e.metaKey) && e.key === "/") { e.preventDefault(); setScope("all"); document.getElementById("rm-search")?.focus(); return; }
       if (e.ctrlKey || e.metaKey || e.altKey) return;
       switch (e.key) {
         case "c": case "n": e.preventDefault(); newMessage(); break;
@@ -844,6 +852,28 @@ function Workspace() {
   const typed = query.trim().toLowerCase();
   const shownHistory = history.filter((h) => !typed || (h.toLowerCase().includes(typed) && h !== query.trim()));
   const pickHistory = (h: string) => { setHistOpen(false); setHistIdx(-1); runSearch(h); (document.getElementById("rm-search") as HTMLInputElement | null)?.blur(); };
+  const suggestions = scope === "mail" ? mailSuggestions(query, typedAddress) : [];
+  // One keyboard list for the dropdown: suggestions for what was typed, then recent searches.
+  const dropItems: { key: string; run: () => void }[] = [
+    ...suggestions.map((sg) => ({ key: `s:${sg.query}`, run: () => pickHistory(sg.query) })),
+    ...(scope === "mail" ? shownHistory.map((h) => ({ key: `h:${h}`, run: () => pickHistory(h) })) : []),
+  ];
+  /** Runs a search where the scope says: the mail list, attachment names, or the results panel. */
+  const submitSearch = (raw: string) => {
+    const q = raw.trim();
+    setHistOpen(false); setHistIdx(-1); setScopeOpen(false);
+    if (scope === "mail") { setResults(null); setActiveQuery(q); setActiveTab("mail"); return; }
+    if (!q) return;
+    if (scope === "attachments") { setResults(null); setApp("mail"); runSearch(/^-?[a-z]+:/i.test(q) ? q : `filename:${/\s/.test(q) ? `"${q.replace(/"/g, "")}"` : q}`); return; }
+    setResults({ scope, query: q });
+  };
+  const resultActions: ResultActions = {
+    mailboxId: mailbox.id,
+    openMail: (id) => { setResults(null); setApp("mail"); setActiveTab("mail"); setPendingMsg(id); },
+    openApp: (a) => { setResults(null); setApp(a); },
+    openEvent: (id) => { setResults(null); setCalendarEvent(id); setApp("calendar"); },
+    openStream: (g) => { setResults(null); setStreamFocus(g); setApp("streams"); },
+  };
   const canOrganize = mailbox.permission !== "read";
   const saveSearch = (q: string) => setPrompt({ title: "Save this search", label: `Name for “${q.length > 60 ? `${q.slice(0, 57)}…` : q}”`, initial: q.slice(0, 60), onSubmit: async (name) => {
     await api(`mailboxes/${mailbox.id}/saved-searches`, { body: { name, query: q } });
@@ -925,32 +955,42 @@ function Workspace() {
   };
 
   const moveTargets = mailMoveTargets(folders);
+  const bi = { size: 16, strokeWidth: 1.6 } as const;
+  const selItems = items.filter((i) => selected.has(i.id));
+  const allRead = selItems.length > 0 && selItems.every((i) => i.isRead);
+  const allArchived = selItems.length > 0 && selItems.every((i) => i.isArchived);
+  const inTrashFolder = currentFolder?.kind === "trash", inSpamFolder = currentFolder?.kind === "spam";
   const bulkBar = sel.length > 0 && (
     <>
-      <span className="muted" style={{ marginRight: 6 }}>{tr("{n} selected", { n: sel.length })}</span>
-      <button className="tool" onClick={() => void act(sel, { op: "mark_read" }, tr("Marked as read"))}><MailOpen size={16} strokeWidth={1.6} />{tr("Read")}</button>
-      <button className="tool" onClick={() => void act(sel, { op: "mark_unread" }, tr("Marked as unread"))}><Mail size={16} strokeWidth={1.6} />{tr("Unread")}</button>
+      {sel.length > 1 && <span className="sel-count">{tr("{n} selected", { n: sel.length })}</span>}
       {canOrganize && <>
-      {currentFolder?.kind === "trash"
-        ? <button className="tool" onClick={() => void deleteForever(sel)} title={tr("Delete permanently")}><Trash2 size={16} strokeWidth={1.6} />{tr("Delete forever")}</button>
-        : <button className="tool" onClick={() => void act(sel, { op: "trash" }, tr("Moved to Trash"))}><Trash2 size={16} strokeWidth={1.6} />{tr("Delete")}</button>}
-      <button className="tool" onClick={() => void act(sel, { op: "archive" }, tr("Archived"))}><Archive size={16} strokeWidth={1.6} />{tr("Archive")}</button>
-      <button className="tool" onClick={(e) => menu.openAt(e.currentTarget, moveTargets.map((f) => ({ label: folderLabel(f), onClick: () => void act(sel, { op: "move", folderId: f.id }, tr("Moved to {name}", { name: folderLabel(f) })) })))}><FolderInput size={16} strokeWidth={1.6} />{tr("Move")}<ChevronDown size={15} /></button>
-      <button className="tool" onClick={(e) => menu.openAt(e.currentTarget, tags.length ? tags.map((t) => ({ label: t.name, onClick: () => void act(sel, { op: "tag_add", tagId: t.id }, tr("Tagged {name}", { name: t.name })) })) : [{ label: tr("No tags yet"), disabled: true }])}><TagIcon size={16} strokeWidth={1.6} />{tr("Tag")}<ChevronDown size={15} /></button>
+        <button className="tb label" onClick={(e) => menu.openAt(e.currentTarget, moveTargets.map((f) => ({ label: folderLabel(f), onClick: () => void act(sel, { op: "move", folderId: f.id }, tr("Moved to {name}", { name: folderLabel(f) })) })))}><FolderInput {...bi} />{tr("Move to")}</button>
+        <button className="tb label" onClick={(e) => menu.openAt(e.currentTarget, tags.length ? tags.map((t) => {
+          const on = selItems.length > 0 && selItems.every((i) => i.tagIds.includes(t.id));
+          return { label: `${on ? "✓ " : ""}${t.name}`, onClick: () => void act(sel, on ? { op: "tag_remove", tagId: t.id } : { op: "tag_add", tagId: t.id }, tr("Tags updated")) };
+        }) : [{ label: tr("No tags yet — create one in the folder pane"), disabled: true }])}><TagIcon {...bi} />{tr("Tag as")}</button>
+        <span className="tb-sep" />
+        {inTrashFolder
+          ? <button className="tb label danger" onClick={() => void deleteForever(sel)} title={tr("Delete permanently (#)")}><Trash2 {...bi} />{tr("Delete forever")}</button>
+          : <button className="tb label" onClick={() => void act(sel, { op: "trash" }, tr("Moved to Trash"))} title={tr("Delete (#)")}><Trash2 {...bi} />{tr("Delete")}</button>}
       </>}
-      <button className="icon-btn" title={tr("More actions")} onClick={(e) => menu.openAt(e.currentTarget, !canOrganize ? [
+      <button className="tb" title={tr("More actions")} aria-label={tr("More actions")} onClick={(e) => menu.openAt(e.currentTarget, [
+        ...(canOrganize ? [
+          inSpamFolder ? { label: tr("Not spam"), onClick: () => void act(sel, { op: "not_spam" }, tr("Moved to Inbox")) } : { label: tr("Mark as spam"), onClick: () => void act(sel, { op: "spam" }, tr("Marked as spam")) },
+          allArchived ? { label: tr("Unarchive"), onClick: () => void act(sel, { op: "unarchive" }, tr("Unarchived")) } : { label: tr("Archive (e)"), onClick: () => void act(sel, { op: "archive" }, tr("Archived")) },
+          ...(inTrashFolder ? [{ label: tr("Restore"), onClick: () => void act(sel, { op: "restore" }, tr("Restored")) }] : []),
+          { label: tr("Snooze"), items: snoozeItems(sel) },
+        ] as MenuItem[] : []),
+        allRead ? { label: tr("Mark as unread"), onClick: () => void act(sel, { op: "mark_unread" }, tr("Marked as unread")) } : { label: tr("Mark as read"), onClick: () => void act(sel, { op: "mark_read" }, tr("Marked as read")) },
+        ...(canOrganize ? [{ label: tr("Flag as"), items: [
+          { label: tr("Flag as important"), onClick: () => void act(sel, { op: "flag", flag: "important" }, tr("Flagged")) },
+          { label: tr("Flag as info"), onClick: () => void act(sel, { op: "flag", flag: "info" }, tr("Flagged")) },
+          { label: tr("Flag for follow-up"), onClick: () => void act(sel, { op: "flag", flag: "followup" }, tr("Flagged")) },
+          { label: tr("Clear flag"), onClick: () => void act(sel, { op: "flag", flag: "none" }, tr("Flag cleared")) },
+        ] }] : []),
         { label: sel.length > 1 ? tr("Forward {n} as attachments", { n: sel.length }) : tr("Forward as attachment"), onClick: () => void forwardAsAttachment(sel) },
-      ] : [
-        { label: tr("Flag as important"), onClick: () => void act(sel, { op: "flag", flag: "important" }, tr("Flagged")) },
-        { label: tr("Flag as info"), onClick: () => void act(sel, { op: "flag", flag: "info" }, tr("Flagged")) },
-        { label: tr("Flag for follow-up"), onClick: () => void act(sel, { op: "flag", flag: "followup" }, tr("Flagged")) },
-        { label: tr("Clear flag"), onClick: () => void act(sel, { op: "flag", flag: "none" }, tr("Flag cleared")) },
-        { divider: true, label: "" }, ...snoozeItems(sel),
-        { divider: true, label: "" },
-        { label: sel.length > 1 ? tr("Forward {n} as attachments", { n: sel.length }) : tr("Forward as attachment"), onClick: () => void forwardAsAttachment(sel) },
-        ...(currentFolder?.kind === "spam" ? [{ label: tr("Not spam"), onClick: () => void act(sel, { op: "not_spam" }, tr("Moved to Inbox")) }] : [{ label: tr("Mark as spam"), onClick: () => void act(sel, { op: "spam" }, tr("Marked as spam")) }]),
-        ...(currentFolder?.kind === "trash" ? [{ label: tr("Restore"), onClick: () => void act(sel, { op: "restore" }, tr("Restored")) }] : []),
-      ])}><MoreVertical size={17} strokeWidth={1.6} /></button>
+        ...(currentFolder ? [{ divider: true, label: "" }, { label: tr("Mark all as read"), onClick: () => void api(`mailboxes/${mailboxId}/folders/${currentFolder.id}/mark-read`, { method: "POST" }).then(refresh, toastError) }] : []),
+      ])}><MoreVertical {...bi} /></button>
     </>
   );
 
@@ -1035,34 +1075,50 @@ function Workspace() {
           ))}
         </div>
         <div className="head-tools">
-          <form className="search" role="search" onSubmit={(e) => { e.preventDefault(); setHistOpen(false); setActiveQuery(query.trim()); setActiveTab("mail"); }}>
+          <form className="search" role="search" onSubmit={(e) => { e.preventDefault(); submitSearch(query); }}>
             <Search size={17} strokeWidth={1.6} />
-            <button type="button" className="scope" onClick={() => setAdvanced(true)} title={tr("Advanced search")}>{tr("Mail")}<ChevronDown size={15} /></button>
-            <input id="rm-search" placeholder={tr("Search ( / )")} value={query} aria-label={tr("Search mail")} autoComplete="off"
-              role="combobox" aria-expanded={histOpen && shownHistory.length > 0} aria-controls="rm-search-history" aria-autocomplete="list" aria-activedescendant={histOpen && histIdx >= 0 ? `rm-sh-${histIdx}` : undefined}
-              onChange={(e) => { setQuery(e.target.value); setHistOpen(true); setHistIdx(-1); }}
-              onFocus={() => { setHistOpen(true); setHistIdx(-1); }} onBlur={() => setHistOpen(false)}
+            <button type="button" className="scope" aria-haspopup="menu" aria-expanded={scopeOpen} title={tr("Search in")}
+              onClick={() => { setScopeOpen((v) => !v); setHistOpen(false); document.getElementById("rm-search")?.focus(); }}>{scopeLabel(scope)}<ChevronDown size={15} /></button>
+            <input id="rm-search" placeholder={tr("Search ( / )")} value={query} aria-label={scope === "mail" ? tr("Search mail") : tr("Search {scope}", { scope: scopeLabel(scope) })} autoComplete="off"
+              role="combobox" aria-expanded={histOpen && dropItems.length > 0} aria-controls="rm-search-history" aria-autocomplete="list" aria-activedescendant={histOpen && histIdx >= 0 ? `rm-sh-${histIdx}` : undefined}
+              onChange={(e) => {
+                const to = scopeFromSlash(e.target.value);
+                if (to) { setScope(to); setQuery(""); setScopeOpen(false); setHistOpen(true); setHistIdx(-1); return; }
+                setQuery(e.target.value); setHistOpen(true); setHistIdx(-1); setScopeOpen(false);
+              }}
+              onFocus={() => { setHistOpen(true); setHistIdx(-1); }} onBlur={() => { setHistOpen(false); setScopeOpen(false); }}
               onKeyDown={(e) => {
-                if (e.key === "Escape") { setHistOpen(false); return; }
-                if (!shownHistory.length) return;
-                if (e.key === "ArrowDown") { e.preventDefault(); setHistOpen(true); setHistIdx((i) => (i + 1) % shownHistory.length); }
-                else if (e.key === "ArrowUp") { e.preventDefault(); setHistOpen(true); setHistIdx((i) => (i <= 0 ? shownHistory.length - 1 : i - 1)); }
-                else if (e.key === "Enter" && histOpen && histIdx >= 0 && shownHistory[histIdx]) { e.preventDefault(); pickHistory(shownHistory[histIdx]); }
+                if (e.key === "Escape") { setHistOpen(false); setScopeOpen(false); if (results) setResults(null); return; }
+                if ((e.ctrlKey || e.metaKey) && e.key === "/") { e.preventDefault(); setScope("all"); return; }
+                if (!dropItems.length) return;
+                if (e.key === "ArrowDown") { e.preventDefault(); setHistOpen(true); setHistIdx((i) => (i + 1) % dropItems.length); }
+                else if (e.key === "ArrowUp") { e.preventDefault(); setHistOpen(true); setHistIdx((i) => (i <= 0 ? dropItems.length - 1 : i - 1)); }
+                else if (e.key === "Enter" && histOpen && histIdx >= 0 && dropItems[histIdx]) { e.preventDefault(); dropItems[histIdx].run(); }
               }} />
-            {histOpen && shownHistory.length > 0 && (
+            {scopeOpen && <ScopeMenu scope={scope} onPick={(sc) => { setScope(sc); setScopeOpen(false); if (sc !== "mail" && sc !== "attachments" && query.trim()) setResults({ scope: sc, query: query.trim() }); else if (results) setResults(null); }}
+              onAdvanced={() => { setScopeOpen(false); setAdvanced(true); }} />}
+            {!scopeOpen && histOpen && dropItems.length > 0 && (
               // preventDefault on mousedown keeps focus in the box, so a click lands before the list closes.
-              <div className="search-history" id="rm-search-history" role="listbox" aria-label="Recent searches" onMouseDown={(e) => e.preventDefault()}>
-                <div className="sh-title">{tr("Recent searches")}</div>
-                {shownHistory.map((h, i) => (
-                  <div key={h} id={`rm-sh-${i}`} role="option" aria-selected={i === histIdx} className={`sh-item${i === histIdx ? " active" : ""}`} onClick={() => pickHistory(h)} title={h}>
-                    <Clock size={15} strokeWidth={1.6} /><span className="sh-text">{h}</span>
-                    <button type="button" className="icon-btn sm" title={tr("Remove from history")} aria-label={`Remove “${h}” from history`}
-                      onClick={(e) => { e.stopPropagation(); setHistIdx(-1); setHistory(removeFromHistory(me.user.id, mailbox.id, h)); }}><X size={14} /></button>
+              <div className="search-history" id="rm-search-history" role="listbox" aria-label={tr("Search suggestions")} onMouseDown={(e) => e.preventDefault()}>
+                {suggestions.map((sg, i) => (
+                  <div key={sg.query} id={`rm-sh-${i}`} role="option" aria-selected={i === histIdx} className={`sh-item sh-suggest${i === histIdx ? " active" : ""}`} onClick={() => pickHistory(sg.query)} title={sg.query}>
+                    <span className="sh-text"><span className="sh-prefix">{sg.prefix}</span> {sg.value}</span>
                   </div>
                 ))}
-                <button type="button" className="sh-clear" onClick={() => { setHistory(clearHistory(me.user.id, mailbox.id)); setHistOpen(false); }}>{tr("Clear search history")}</button>
+                {shownHistory.length > 0 && <>
+                  <div className="sh-title">{tr("Recent searches")}</div>
+                  {shownHistory.map((h, j) => { const i = suggestions.length + j; return (
+                    <div key={h} id={`rm-sh-${i}`} role="option" aria-selected={i === histIdx} className={`sh-item${i === histIdx ? " active" : ""}`} onClick={() => pickHistory(h)} title={h}>
+                      <Clock size={15} strokeWidth={1.6} /><span className="sh-text">{h}</span>
+                      <button type="button" className="icon-btn sm" title={tr("Remove from history")} aria-label={`Remove “${h}” from history`}
+                        onClick={(e) => { e.stopPropagation(); setHistIdx(-1); setHistory(removeFromHistory(me.user.id, mailbox.id, h)); }}><X size={14} /></button>
+                    </div>
+                  ); })}
+                  <button type="button" className="sh-clear" onClick={() => { setHistory(clearHistory(me.user.id, mailbox.id)); setHistOpen(false); }}>{tr("Clear search history")}</button>
+                </>}
               </div>
             )}
+            {results && <SearchResults scope={results.scope} query={results.query} actions={resultActions} onClose={() => setResults(null)} />}
             {me.ai && (aiSearching || (query.trim() && query.trim() !== activeQuery)) && (
               <button type="button" className="icon-btn sm" disabled={aiSearching} aria-busy={aiSearching}
                 title={aiSearching ? tr("Searching with AI…") : tr("Search with AI: describe what you're looking for in your own words")} aria-label={aiSearching ? tr("Searching with AI…") : tr("Search with AI")}
@@ -1073,7 +1129,7 @@ function Workspace() {
                 }}>{aiSearching ? <Loader2 size={16} strokeWidth={1.6} className="spin" aria-hidden /> : <Sparkles size={16} strokeWidth={1.6} aria-hidden />}</button>
             )}
             {activeQuery && canOrganize && !savedHere && <button type="button" className="icon-btn sm" title={tr("Save this search")} aria-label={tr("Save this search")} onClick={() => saveSearch(activeQuery)}><BookmarkPlus size={16} strokeWidth={1.6} /></button>}
-            {activeQuery && <button type="button" className="icon-btn sm" title={tr("Clear search")} onClick={closeSearch}><X size={16} /></button>}
+            {(activeQuery || results) && <button type="button" className="icon-btn sm" title={tr("Clear search")} onClick={() => { setResults(null); setQuery(""); if (activeQuery) closeSearch(); }}><X size={16} /></button>}
           </form>
           <button className="icon-btn" title={tr("Sync now")} onClick={refresh}><RefreshCw {...ic} /></button>
           <AppLauncher
@@ -1272,6 +1328,7 @@ function Workspace() {
                   { label: tr("Read"), onClick: () => setSelected(new Set(items.filter((i) => i.isRead).map((i) => i.id))) },
                   { label: tr("Unread"), onClick: () => setSelected(new Set(items.filter((i) => !i.isRead).map((i) => i.id))) },
                   { label: tr("Flagged"), onClick: () => setSelected(new Set(items.filter((i) => i.flag !== "none").map((i) => i.id))) },
+                  { label: tr("Has attachments"), onClick: () => setSelected(new Set(items.filter((i) => i.hasAttachments).map((i) => i.id))) },
                 ])}><ChevronDown size={16} /></button>
                 {bulkBar || (
                   <>
@@ -1322,7 +1379,9 @@ function Workspace() {
         </button>
         <button className="icon-btn" title={tr("Keyboard shortcuts")} onClick={() => setShortcutsHelp(true)}><Keyboard {...ic} /></button>
         <button className="icon-btn" title={tr("Advanced search")} onClick={() => setAdvanced(true)}><SearchCheck {...ic} /></button>
+        <button className={`icon-btn${stickyOpen ? " active" : ""}`} title={tr("Sticky notes")} aria-pressed={stickyOpen} onClick={() => setStickyOpen((v) => !v)}><StickyNote {...ic} /></button>
       </aside>
+      {stickyOpen && <StickyNotes onClose={() => setStickyOpen(false)} />}
 
       {menu.node}
       {folderColor && (

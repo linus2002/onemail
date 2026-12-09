@@ -80,6 +80,7 @@ const RULES: { method?: string; re: RegExp; need: Need }[] = [
   { re: /^admin\/shared-mailboxes(\/|$)/, need: ["shared"] },
   { re: /^admin\/domains(\/|$)/, need: ["domains"] },
   { re: /^admin\/mail-policies(\/|$)/, need: ["policies"] },
+  { re: /^admin\/signatures(\/|$)/, need: ["policies"] },
   { re: /^admin\/(spam|quarantine)(\/|$)/, need: ["spam"] },
   { re: /^admin\/security(\/|$)/, need: ["security"] },
   { re: /^admin\/reports(\/|$)/, need: ["reports"] },

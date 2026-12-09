@@ -3,9 +3,10 @@ import { clearOfflineMail } from "../pwa";
 import { Suspense, useCallback, useEffect, useState } from "react";
 import { useSearchParams } from "next/navigation";
 import { SideToggle } from "../SideDrawer";
-import { Activity, DoorOpen, DatabaseBackup, FolderSync, LogIn, LogOut, Download, Upload, Archive, ArrowLeft, Inbox, ArrowLeftRight, FileSearch, AtSign, BarChart3, Building2, FileLock2, LockKeyhole, ShieldAlert, Check, Copy, Globe, KeyRound, LayoutDashboard, MailPlus, RefreshCw, ScrollText, ShieldCheck, Trash2, UserPlus, Users, UsersRound, X } from "lucide-react";
+import { Activity, DoorOpen, DatabaseBackup, FolderSync, LogIn, LogOut, Download, Upload, Archive, ArrowLeft, PenLine, Inbox, ArrowLeftRight, FileSearch, AtSign, BarChart3, Building2, FileLock2, LockKeyhole, ShieldAlert, Check, Copy, Globe, KeyRound, LayoutDashboard, MailPlus, RefreshCw, ScrollText, ShieldCheck, Trash2, UserPlus, Users, UsersRound, X } from "lucide-react";
 import { AliasesModal, AliasesSection, GroupsSection } from "./GroupsAliases";
 import { MailPoliciesSection, SpamControlSection } from "./PoliciesSpam";
+import { SignaturesSection, WorkDetailsModal } from "./Signatures";
 import { SecuritySection } from "./Security";
 import { Logo } from "../Logo";
 import { ReportsSection, RetentionSection, TrafficChart, type Counts } from "./ReportsRetention";
@@ -27,8 +28,8 @@ import { LoadError } from "./LoadError";
 import { clearAllHistory } from "../mail/search-history";
 import { t as tr } from "../i18n";
 
-type Section = "resources" | "status" | "backups" | "directory" | "sso" | "roles" | "dashboard" | "users" | "groups" | "shared" | "aliases" | "policies" | "spam" | "security" | "reports" | "retention" | "ediscovery" | "migration" | "domains" | "audit" | "org";
-interface UserRow { id: string; email: string; displayName: string; role: "super_admin" | "admin" | "user"; customRoleId: string | null; customRoleName: string | null; status: "active" | "suspended" | "deleted"; mfa: boolean; lastLogin: string | null; usedBytes: number; quotaBytes: number; isSelf: boolean; mailboxId: string | null; aliases: string[]; recovery: boolean; forwarding: boolean; directory: boolean }
+type Section = "signatures" | "resources" | "status" | "backups" | "directory" | "sso" | "roles" | "dashboard" | "users" | "groups" | "shared" | "aliases" | "policies" | "spam" | "security" | "reports" | "retention" | "ediscovery" | "migration" | "domains" | "audit" | "org";
+interface UserRow { id: string; email: string; displayName: string; role: "super_admin" | "admin" | "user"; customRoleId: string | null; customRoleName: string | null; status: "active" | "suspended" | "deleted"; mfa: boolean; lastLogin: string | null; usedBytes: number; quotaBytes: number; isSelf: boolean; mailboxId: string | null; aliases: string[]; recovery: boolean; forwarding: boolean; directory: boolean; jobTitle: string | null; department: string | null; mobilePhone: string | null; officePhone: string | null }
 interface Invite { id: string; address: string; displayName: string; role: string; notifyEmail: string | null; createdAt: string; expiresAt: string; expired: boolean }
 type RecordKey = "ownership" | "mx" | "spf" | "dkim" | "dkimNext" | "dmarc" | "tlsrpt" | "mtaSts" | "mtaStsHost" | "bimi" | "autoconfig" | "autodiscover" | "srvImaps" | "srvSubmission";
 interface DnsCheck { checkedAt?: string; details?: Partial<Record<RecordKey, { status: RecordStatus; note?: string }>>; [k: string]: unknown }
@@ -104,7 +105,7 @@ export default function AdminApp() {
   return <ToastProvider><Suspense fallback={<LoadingMail />}><Console /></Suspense></ToastProvider>;
 }
 
-const SECTIONS: Section[] = ["status", "backups", "directory", "sso", "roles", "dashboard", "users", "groups", "shared", "aliases", "policies", "spam", "security", "reports", "retention", "ediscovery", "migration", "domains", "audit", "org"];
+const SECTIONS: Section[] = ["signatures", "status", "backups", "directory", "sso", "roles", "dashboard", "users", "groups", "shared", "aliases", "policies", "spam", "security", "reports", "retention", "ediscovery", "migration", "domains", "audit", "org"];
 
 function Console() {
   // The open section lives in the URL (?section=users), so a refresh keeps it and Back/Forward move between sections.
@@ -129,9 +130,9 @@ function Console() {
       window.location.href = r.redirect ?? (r.next ? "/mail" : "/login");
     } catch (e) { setSigningOut(false); toast({ text: tr("Couldn't sign out: {error}", { error: errText(e) }), kind: "error" }); }
   };
-  const ALL: [Section, string, typeof Users][] = [["dashboard", "Dashboard", LayoutDashboard], ["users", "Users", Users], ["groups", "Groups", UsersRound], ["shared", "Shared mailboxes", Inbox], ["aliases", "Email aliases", AtSign], ["policies", "Mail policies", FileLock2], ["spam", "Spam control", ShieldAlert], ["security", "Security policies", LockKeyhole], ["reports", "Reports", BarChart3], ["status", "Status", Activity], ["retention", "Retention", Archive], ["ediscovery", "eDiscovery", FileSearch], ["migration", "Migration", ArrowLeftRight], ["backups", "Backups", DatabaseBackup], ["domains", "Domains", Globe], ["audit", "Audit log", ScrollText], ["org", "Organization", Building2], ["resources", "Rooms and equipment", DoorOpen], ["directory", "Directory sync", FolderSync], ["sso", "Single sign-on", LogIn], ["roles", "Admin roles", KeyRound]];
+  const ALL: [Section, string, typeof Users][] = [["dashboard", "Dashboard", LayoutDashboard], ["users", "Users", Users], ["groups", "Groups", UsersRound], ["shared", "Shared mailboxes", Inbox], ["aliases", "Email aliases", AtSign], ["policies", "Mail policies", FileLock2], ["signatures", "Signatures", PenLine], ["spam", "Spam control", ShieldAlert], ["security", "Security policies", LockKeyhole], ["reports", "Reports", BarChart3], ["status", "Status", Activity], ["retention", "Retention", Archive], ["ediscovery", "eDiscovery", FileSearch], ["migration", "Migration", ArrowLeftRight], ["backups", "Backups", DatabaseBackup], ["domains", "Domains", Globe], ["audit", "Audit log", ScrollText], ["org", "Organization", Building2], ["resources", "Rooms and equipment", DoorOpen], ["directory", "Directory sync", FolderSync], ["sso", "Single sign-on", LogIn], ["roles", "Admin roles", KeyRound]];
   // Each section needs a permission; the server checks the same table for every request.
-  const NEED: Record<Section, string | null> = { dashboard: null, users: "users", groups: "groups", aliases: "groups", shared: "shared", policies: "policies", spam: "spam", security: "security",
+  const NEED: Record<Section, string | null> = { dashboard: null, users: "users", groups: "groups", aliases: "groups", shared: "shared", policies: "policies", signatures: "policies", spam: "spam", security: "security",
     reports: "reports", status: "reports", retention: "retention", ediscovery: "ediscovery", migration: "migration", backups: "backups", domains: "domains", audit: "audit", org: "org", resources: "org", roles: "__full", directory: "directory", sso: "__full" };
   const NAV = ALL.filter(([k]) => { const n = NEED[k]; return n === null || (n === "__full" ? accessNow().full : can(n)); });
   useEffect(() => { const l = ALL.find(([k]) => k === section)?.[1]; document.title = `${l ? `${tr(l)} · ` : ""}${tr("Admin console")} · Relaymail`; }, [section]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -154,6 +155,7 @@ function Console() {
           {section === "shared" && <SharedMailboxesSection />}
           {section === "aliases" && <AliasesSection />}
           {section === "policies" && <MailPoliciesSection />}
+          {section === "signatures" && <SignaturesSection />}
           {section === "spam" && <SpamControlSection />}
           {section === "security" && <SecuritySection />}
           {section === "reports" && <ReportsSection />}
@@ -232,6 +234,7 @@ function UsersSection() {
   const [link, setLink] = useState<{ address: string; url: string; emailed: boolean } | null>(null);
   const [aliasUser, setAliasUser] = useState<UserRow | null>(null);
   const [roleUser, setRoleUser] = useState<UserRow | null>(null);
+  const [workUser, setWorkUser] = useState<UserRow | null>(null);
   const [importing, setImporting] = useState(false);
   const [resetLink, setResetLink] = useState<{ address: string; url: string; emailedTo: string | null } | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -273,6 +276,7 @@ function UsersSection() {
                 { label: tr("Require password change"), onClick: () => void run(() => api(`admin/users/${u.id}/require-password-change`, { method: "POST" }), tr("They will choose a new password next time they open Mail")) },
                 { label: tr("Sign out of all devices"), onClick: () => void run(() => api(`admin/users/${u.id}/sign-out`, { method: "POST" }), tr("Signed out everywhere")) },
                 { label: tr("Reset two-factor…"), onClick: async () => { if (await askConfirm(tr("Reset two-factor for {name}? Their authenticator app, passkeys and recovery codes are removed and they are signed out everywhere. Only do this after confirming who is asking (for example by phone): anyone with their password could then sign in with it alone.", { name: u.displayName }))) void run(() => api(`admin/users/${u.id}/reset-mfa`, { method: "POST" }), tr("Two-factor reset. They were emailed and can set it up again.")); } },
+                { label: tr("Edit work details…"), onClick: () => setWorkUser(u) },
                 { label: tr("Change storage quota…"), onClick: async () => { const gb = await askPrompt(tr("Mailbox quota in GB"), String(Math.round(u.quotaBytes / 1024 ** 3)), { title: tr("Storage quota for {name}", { name: u.displayName }) }); if (gb && !(Number(gb) > 0)) { toast({ text: tr("Enter a number of GB greater than 0") }); return; } if (gb && Number(gb) > 0) void run(() => api(`admin/users/${u.id}`, { method: "PATCH", body: { quotaBytes: Math.round(Number(gb) * 1024 ** 3) } }), tr("Quota updated")); } },
                 { divider: true, label: "" },
                 { label: tr("Delete user"), danger: true, onClick: async () => { if (await askConfirm(tr("Delete {name}? They can no longer sign in and their mailbox stops receiving mail. Data is kept.", { name: u.displayName }))) void run(() => api(`admin/users/${u.id}`, { method: "DELETE" }), tr("User deleted")); } },
@@ -303,6 +307,7 @@ function UsersSection() {
       {importing && <ImportUsersModal onClose={() => setImporting(false)} onDone={load} />}
       {roleUser && <AssignRoleModal user={roleUser} onClose={() => setRoleUser(null)} onSaved={() => { setRoleUser(null); toast({ text: tr("Admin role updated") }); load(); }} />}
       {resetLink && <ResetLinkModal {...resetLink} onClose={() => setResetLink(null)} />}
+      {workUser && <WorkDetailsModal user={workUser} onClose={() => setWorkUser(null)} onSaved={() => { setWorkUser(null); load(); }} />}
       {aliasUser && <AliasesModal user={aliasUser} onClose={() => setAliasUser(null)} onChanged={load} />}
       {menu.node}
     </div>

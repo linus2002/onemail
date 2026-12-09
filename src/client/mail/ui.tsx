@@ -5,12 +5,15 @@ import { X } from "lucide-react";
 import { api, loginUrl, onSessionExpired } from "../api";
 
 // ---------------------------------------------------------------- context menu / dropdown
-export interface MenuItem { label: string; onClick?: () => void; danger?: boolean; divider?: boolean; disabled?: boolean }
+export interface MenuItem { label: string; onClick?: () => void; danger?: boolean; divider?: boolean; disabled?: boolean; /** A submenu: opens in place, with a way back. */ items?: MenuItem[] }
 
 /** Keyboard: focus moves to the first item on open, arrows/Home/End move between items, Esc closes and returns focus. */
 export function Menu({ x, y, items, onClose }: { x: number; y: number; items: MenuItem[]; onClose: () => void }) {
   const ref = useRef<HTMLDivElement>(null);
   const [pos, setPos] = useState({ x, y });
+  // Submenus open in place of their parent; the stack is the path down, for "Back".
+  const [stack, setStack] = useState<MenuItem[]>([]);
+  const shown = stack.length ? stack[stack.length - 1]!.items ?? [] : items;
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
   // Where focus was when the menu opened (taken at first render, so a re-run effect doesn't see the menu itself).
@@ -33,6 +36,9 @@ export function Menu({ x, y, items, onClose }: { x: number; y: number; items: Me
       if (opener && opener.isConnected && (!now || now === document.body)) opener.focus({ preventScroll: true });
     };
   }, [opener]);
+  useEffect(() => {
+    if (stack.length) ref.current?.querySelector<HTMLElement>('[role="menuitem"]:not(:disabled)')?.focus({ preventScroll: true });
+  }, [stack.length]);
   const onKeyDown = (e: React.KeyboardEvent) => {
     const list = [...(ref.current?.querySelectorAll<HTMLElement>('[role="menuitem"]:not(:disabled)') ?? [])];
     if (!list.length) return;
@@ -43,6 +49,8 @@ export function Menu({ x, y, items, onClose }: { x: number; y: number; items: Me
     else if (e.key === "Home") next = 0;
     else if (e.key === "End") next = list.length - 1;
     else if (e.key === "Tab") { e.preventDefault(); onClose(); return; }
+    else if (e.key === "ArrowLeft" && stack.length) { e.preventDefault(); e.stopPropagation(); setStack((st) => st.slice(0, -1)); return; }
+    else if (e.key === "ArrowRight" && i >= 0) { list[i]!.dataset.sub === "1" && list[i]!.click(); e.preventDefault(); e.stopPropagation(); return; }
     if (next === null) return;
     e.preventDefault();
     e.stopPropagation(); // not the mail list's j/k / arrow shortcuts
@@ -50,8 +58,11 @@ export function Menu({ x, y, items, onClose }: { x: number; y: number; items: Me
   };
   return (
     <div ref={ref} className="menu" role="menu" style={{ left: pos.x, top: pos.y }} onKeyDown={onKeyDown}>
-      {items.map((it, i) => it.divider ? <hr key={i} /> : (
-        <button key={i} role="menuitem" tabIndex={-1} disabled={it.disabled} className={it.danger ? "btn-danger" : undefined} onClick={() => { onClose(); it.onClick?.(); }}>{it.label}</button>
+      {stack.length > 0 && <><button role="menuitem" tabIndex={-1} className="menu-back" onClick={() => setStack((st) => st.slice(0, -1))}>‹ {stack[stack.length - 1]!.label}</button><hr /></>}
+      {shown.map((it, i) => it.divider ? <hr key={i} /> : it.items ? (
+        <button key={`${stack.length}-${i}`} role="menuitem" tabIndex={-1} disabled={it.disabled} data-sub="1" className="menu-sub" aria-haspopup="menu" onClick={() => setStack((st) => [...st, it])}>{it.label}<span aria-hidden>›</span></button>
+      ) : (
+        <button key={`${stack.length}-${i}`} role="menuitem" tabIndex={-1} disabled={it.disabled} className={it.danger ? "btn-danger" : undefined} onClick={() => { onClose(); it.onClick?.(); }}>{it.label}</button>
       ))}
     </div>
   );

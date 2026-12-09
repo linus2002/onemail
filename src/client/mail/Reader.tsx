@@ -1,7 +1,7 @@
 "use client";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { CalendarDays, Check, CircleHelp, MapPin, UserRound, Users } from "lucide-react";
-import { AlertTriangle, Archive, ArchiveRestore, ChevronDown, Clock, CornerUpLeft, Download, CornerUpRight, FolderInput, MoreHorizontal, OctagonAlert, Paperclip, Pencil, ReplyAll, RotateCcw, ShieldCheck, Tag as TagIcon, Trash2, X } from "lucide-react";
+import { AlarmClock, AlertTriangle, ChevronDown, Clock, CornerUpLeft, CornerUpRight, ExternalLink, Link2, ListChecks, OctagonAlert, Pencil, Printer, ReplyAll, RotateCcw, ShieldCheck, X } from "lucide-react";
 import { api } from "../api";
 import { askChoice, askConfirm } from "../apps/dialogs";
 import { LoadingMail, useToast } from "./ui";
@@ -9,7 +9,23 @@ import { t as tr } from "../i18n";
 import { ShareToStreams } from "../apps/StreamsApp";
 import { AttachmentViewer, canPreview } from "./AttachmentViewer";
 
-const I = { size: 18, strokeWidth: 1.6 } as const;
+const I = { size: 17, strokeWidth: 1.6 } as const;
+
+/** The short type label and badge color shown on an attachment card. */
+function fileKind(filename: string, contentType: string): { label: string; color: string } {
+  const ext = (filename.match(/\.([a-z0-9]{1,5})$/i)?.[1] ?? "").toLowerCase();
+  const by = (exts: string[], label: string, color: string) => (exts.includes(ext) ? { label: label || ext.toUpperCase(), color } : null);
+  return by(["pdf"], "PDF", "#e5484d")
+    ?? by(["doc", "docx", "odt", "rtf"], "DOC", "#2f6fdf")
+    ?? by(["xls", "xlsx", "ods", "csv"], ext === "csv" ? "CSV" : "XLS", "#1f9d55")
+    ?? by(["ppt", "pptx", "odp", "key"], "PPT", "#e8711a")
+    ?? by(["png", "jpg", "jpeg", "gif", "webp", "bmp", "svg", "heic"], "", "#8b5cf6")
+    ?? by(["zip", "rar", "7z", "gz", "tar"], "", "#b7791f")
+    ?? by(["ics", "vcs"], "ICS", "#0f9fb5")
+    ?? by(["eml", "msg"], "EML", "#5b6b8c")
+    ?? by(["txt", "md", "log", "json", "xml", "html", "htm"], "", "#64748b")
+    ?? (contentType.startsWith("image/") ? { label: "IMG", color: "#8b5cf6" } : { label: ext ? ext.toUpperCase() : "FILE", color: "#64748b" });
+}
 import { displayFrom, formatSize, type Action, type Folder, type MessageDetail, type Preferences, type RecallResult, type Tag } from "./types";
 import type { MenuItem } from "./ui";
 import { fmt as fmtDate, regionNow, fromInput, toInput } from "../time";
@@ -165,17 +181,31 @@ export function MessageBody({ mailboxId, m, prefs, hl, attachmentBase }: { mailb
         onLoad={() => { const body = frame.current?.contentDocument?.body; if (body) markDom(body, hl?.body); measure(); setTimeout(measure, 300); }}
       />
       {files.length > 0 && (
-        <div className="atts">
-          {files.map((a) => a.scanStatus === "infected" ? (
-            <span key={a.id} className="att att-infected" title="This file contains a virus, so it can't be opened or downloaded"><OctagonAlert {...I} /> {highlight(a.filename, hl?.filename)} <span>{tr("Virus detected")}</span></span>
-          ) : canPreview(a) ? (
-            <span key={a.id} className="att-chip">
-              <button type="button" className="att" title="Preview" onClick={() => setViewing(previewable.indexOf(a))}><Paperclip {...I} /> {highlight(a.filename, hl?.filename)} <span className="muted">{formatSize(a.sizeBytes)}</span></button>
-              <a className="att-dl" title="Download" href={`${base}/${a.id}?download=1`}><Download size={15} /></a>
-            </span>
-          ) : (
-            <a key={a.id} className="att" title="Download" href={`${base}/${a.id}?download=1`}><Paperclip {...I} /> {highlight(a.filename, hl?.filename)} <span className="muted">{formatSize(a.sizeBytes)}</span></a>
-          ))}
+        <div className="att-cards">
+          {files.map((a) => {
+            const kind = fileKind(a.filename, a.contentType);
+            const infected = a.scanStatus === "infected";
+            const preview = !infected && canPreview(a);
+            return (
+              <div key={a.id} className={`att-card${infected ? " infected" : ""}`}>
+                <div className="att-card-top" title={a.filename}>
+                  <span className="att-badge" style={{ background: kind.color }} aria-hidden>{kind.label}</span>
+                  <div className="att-card-info">
+                    <div className="att-card-name">{highlight(a.filename, hl?.filename)}</div>
+                    <div className="att-card-meta">{infected ? tr("Virus detected") : <>{formatSize(a.sizeBytes)} &bull; {kind.label}</>}</div>
+                  </div>
+                </div>
+                {infected ? (
+                  <div className="att-card-actions"><span className="att-card-blocked"><OctagonAlert size={15} strokeWidth={1.7} />{tr("Virus detected")}</span></div>
+                ) : (
+                  <div className="att-card-actions">
+                    {preview && <button type="button" onClick={() => setViewing(previewable.indexOf(a))}>{tr("Preview")}</button>}
+                    <a href={`${base}/${a.id}?download=1`} download={a.filename}>{tr("Download")}</a>
+                  </div>
+                )}
+              </div>
+            );
+          })}
         </div>
       )}
       {viewing !== null && previewable.length > 0 && <AttachmentViewer mailboxId={mailboxId} base={base} attachments={previewable} start={viewing} onClose={closeViewer} />}
@@ -279,12 +309,61 @@ export function Reader(p: Props) {
 
   // Templates move between template categories; other mail between ordinary folders.
   const ro = Boolean(p.readOnly);
-  const deleteForever = async () => {
-    if (await askConfirm("Permanently delete this message? This can't be undone.", { title: "Delete forever", ok: "Delete forever", danger: true })) p.onAction([primary.id], { op: "delete_forever" }, "Deleted permanently");
+  const deleteForever = async (id = primary.id) => {
+    if (await askConfirm("Permanently delete this message? This can't be undone.", { title: "Delete forever", ok: "Delete forever", danger: true })) p.onAction([id], { op: "delete_forever" }, "Deleted permanently");
   };
-  const moveItems = (copy: boolean): MenuItem[] => (isTemplate ? p.folders.filter((f) => tplFolders.has(f.id) && f.id !== primary.folderId) : mailMoveTargets(p.folders)).map((f) => ({
-    label: f.name, onClick: () => p.onAction([primary.id], copy ? { op: "copy", folderId: f.id } : { op: "move", folderId: f.id }, copy ? `Copied to ${f.name}` : `Moved to ${f.name}`),
+  const moveItems = (copy: boolean, m: MessageDetail = primary): MenuItem[] => (isTemplate ? p.folders.filter((f) => tplFolders.has(f.id) && f.id !== m.folderId) : mailMoveTargets(p.folders)).map((f) => ({
+    label: f.name, onClick: () => p.onAction([m.id], copy ? { op: "copy", folderId: f.id } : { op: "move", folderId: f.id }, copy ? `Copied to ${f.name}` : `Moved to ${f.name}`),
   }));
+
+  const msgUrl = (m: MessageDetail) => `${window.location.origin}/mail/message?mb=${encodeURIComponent(p.mailboxId)}&id=${encodeURIComponent(m.id)}`;
+  const popOutUrl = typeof window !== "undefined" && window.location.pathname === "/mail" ? msgUrl : null;
+  const copyPermalink = async (m: MessageDetail) => {
+    try { await navigator.clipboard.writeText(msgUrl(m)); toast({ text: tr("Link copied") }); }
+    catch { toast({ text: tr("Couldn't copy the link"), kind: "error" }); }
+  };
+  const printMsg = (m: MessageDetail, conversation = false) => void printPage(`/api/mailboxes/${p.mailboxId}/messages/${m.id}/printable${conversation ? "?conversation=1" : ""}`).catch((e: Error) => toast({ text: e.message, kind: "error" }));
+  const post = (m: MessageDetail, what: "to-task" | "to-note", done: string) => void api(`mailboxes/${p.mailboxId}/messages/${m.id}/${what}`, { method: "POST" }).then(() => toast({ text: done }), (e: Error) => toast({ text: e.message, kind: "error" }));
+  const addToItems = (m: MessageDetail): MenuItem[] => [
+    { label: tr("ToDo"), onClick: () => post(m, "to-task", tr("Added to ToDo")) },
+    { label: tr("Notes"), onClick: () => post(m, "to-note", tr("Saved to Notes")) },
+    { label: tr("Share to Streams…"), onClick: () => setSharing(true) },
+  ];
+  /** The ▾ menu on each message: everything that isn't a one-click action. */
+  const messageMenu = (m: MessageDetail): MenuItem[] => [
+    ...(isDraft ? [] : [{ label: tr("Add to"), items: addToItems(m) }]),
+    { label: tr("Save as HTML"), onClick: () => { window.location.href = `/api/mailboxes/${p.mailboxId}/messages/${m.id}/printable?download=1`; } },
+    { label: tr("Download (.eml)"), onClick: () => { window.location.href = `/api/mailboxes/${p.mailboxId}/messages/${m.id}/original?download=1`; } },
+    { label: tr("Print"), onClick: () => printMsg(m) },
+    ...(messages.length > 1 && m.id === primary.id ? [{ label: tr("Print conversation ({n})", { n: messages.length }), onClick: () => printMsg(m, true) }] : []),
+    { label: tr("Show original"), onClick: () => window.open(`/api/mailboxes/${p.mailboxId}/messages/${m.id}/original`, "_blank", "noopener") },
+    { label: tr(showHeaders === m.id ? "Hide headers" : "Show headers"), onClick: () => setShowHeaders(showHeaders === m.id ? null : m.id) },
+    { divider: true, label: "" },
+    { label: tr("Mark as unread"), onClick: () => p.onAction([m.id], { op: "mark_unread" }, tr("Marked as unread")) },
+    ...(ro ? [] : [{ label: tr("Flag as"), items: [
+      { label: tr("Flag as important"), onClick: () => p.onAction([m.id], { op: "flag", flag: "important" }, tr("Flagged")) },
+      { label: tr("Flag as info"), onClick: () => p.onAction([m.id], { op: "flag", flag: "info" }, tr("Flagged")) },
+      { label: tr("Flag for follow-up"), onClick: () => p.onAction([m.id], { op: "flag", flag: "followup" }, tr("Flagged")) },
+      { label: tr("Clear flag"), onClick: () => p.onAction([m.id], { op: "flag", flag: "none" }, tr("Flag cleared")) },
+    ] }]),
+    ...(isDraft ? [] : [{ label: tr("Forward as attachment"), onClick: () => p.onForwardAsAttachment([m.id]) }]),
+    ...(!isDraft && m.direction === "outbound" ? [{ label: tr(m.replyReminder?.status === "pending" ? "Change reply reminder…" : "Remind me if no reply…"), onClick: () => setReminding(m) }] : []),
+    ...(!ro && !isDraft && m.conversationId ? [{ label: tr(muted ? "Unmute conversation" : "Mute conversation"), onClick: () => void toggleMute() }] : []),
+    ...(canUnsubscribe(m) ? [{ label: tr("Unsubscribe…"), onClick: () => setUnsubscribing(m) }] : []),
+    ...(canRecall(m, folder?.kind) ? [{ label: tr("Recall message…"), onClick: () => void recall(m) }] : []),
+    ...(isDraft ? [] : [{ label: tr("Share link…"), onClick: () => setShareOpen(true) }]),
+    ...(ro ? [] : [
+      { label: tr("Move to"), items: moveItems(false, m) },
+      { label: tr("Copy to folder…"), items: moveItems(true, m) },
+      { label: tr(m.isArchived ? "Unarchive" : "Archive"), onClick: () => p.onAction([m.id], m.isArchived ? { op: "unarchive" } : { op: "archive" }, tr(m.isArchived ? "Unarchived" : "Archived")) },
+      { divider: true, label: "" },
+      inSpam ? { label: tr("Not spam"), onClick: () => p.onAction([m.id], { op: "not_spam" }, tr("Moved to Inbox")) }
+        : { label: tr("Mark as spam"), onClick: () => p.onAction([m.id], { op: "spam" }, tr("Marked as spam; sender blocked")) },
+      inTrash || inSpam
+        ? { label: tr("Delete permanently (#)"), danger: true, onClick: () => void deleteForever(m.id) }
+        : { label: tr("Delete"), danger: true, onClick: () => p.onAction([m.id], { op: "trash" }, tr("Moved to Trash")) },
+    ] as MenuItem[]),
+  ];
 
   return (
     <div className="reader">
@@ -292,53 +371,18 @@ export function Reader(p: Props) {
       {p.shared && !isDraft && <Assignment mailboxId={p.mailboxId} message={primary} onChanged={() => setMessages((list) => list && [...list])} />}
       {p.shared && !isDraft && <TeamNotes key={primary.id} mailboxId={p.mailboxId} messageId={primary.id} me={p.userId ?? null} />}
       <div className="reader-toolbar">
-        <button className="icon-btn" onClick={p.onClose} title={tr("Close (Esc)")}><X size={16} strokeWidth={1.6} /></button>
-        {isDraft ? <button className="btn btn-primary" onClick={() => p.onEditDraft(primary)}><Pencil {...I} />{tr("Edit draft")}</button> : (
-          <>
-            <button className="btn" onClick={() => p.onReply(primary.id, "reply")} title={tr("Reply (r)")}><CornerUpLeft {...I} />{tr("Reply")}</button>
-            <button className="btn" onClick={() => p.onReply(primary.id, "reply_all")} title={tr("Reply all (a)")}><ReplyAll {...I} />{tr("Reply all")}</button>
-            <button className="btn" onClick={() => p.onReply(primary.id, "forward")} title={tr("Forward (f)")}><CornerUpRight {...I} />{tr("Forward")}</button>
-          </>
-        )}
-        {!ro && !inTrash && <button className="btn" onClick={() => p.onAction(p.conversationMode ? ids : [primary.id], { op: "trash" }, tr("Moved to Trash"))} title={tr("Delete (#)")}><Trash2 {...I} />{tr("Delete")}</button>}
-        {!ro && inTrash && <button className="btn" onClick={() => p.onAction([primary.id], { op: "restore" }, tr("Restored"))}><RotateCcw {...I} />{tr("Restore")}</button>}
-        {!ro && (inTrash || inSpam) && <button className="btn btn-danger" onClick={() => void deleteForever()} title={tr("Delete permanently (#)")}>{tr("Delete forever")}</button>}
-        {!ro && (!inSpam ? <button className="btn" onClick={() => p.onAction([primary.id], { op: "spam" }, tr("Marked as spam; sender blocked"))}><OctagonAlert {...I} />{tr("Spam")}</button>
-          : <button className="btn" onClick={() => p.onAction([primary.id], { op: "not_spam" }, tr("Moved to Inbox"))}><ShieldCheck {...I} />{tr("Not spam")}</button>)}
-        {!ro && <button className="btn" onClick={() => p.onAction(ids, primary.isArchived ? { op: "unarchive" } : { op: "archive" }, tr(primary.isArchived ? "Unarchived" : "Archived"))} title={tr("Archive (e)")}>{primary.isArchived ? <><ArchiveRestore {...I} />{tr("Unarchive")}</> : <><Archive {...I} />{tr("Archive")}</>}</button>}
-        {!ro && <button className="btn" onClick={(e) => p.openMenu(e.currentTarget, moveItems(false))}><FolderInput {...I} />{tr("Move")}<ChevronDown size={15} /></button>}
-        {!ro && <button className="btn" onClick={(e) => p.openMenu(e.currentTarget, [
-          ...p.tags.map((t) => ({ label: `${primary.tagIds.includes(t.id) ? "✓ " : ""}${t.name}`, onClick: () => p.onAction([primary.id], primary.tagIds.includes(t.id) ? { op: "tag_remove", tagId: t.id } : { op: "tag_add", tagId: t.id }, tr("Tags updated")) })),
-          ...(p.tags.length ? [] : [{ label: tr("No tags yet — create one in the folder pane"), disabled: true }]),
-        ])}><TagIcon {...I} />{tr("Tag")}<ChevronDown size={15} /></button>}
-        {!ro && !p.noSnooze && <button className="btn" onClick={(e) => p.openMenu(e.currentTarget, p.snoozeItems([primary.id]))}><Clock {...I} />{tr("Snooze")}<ChevronDown size={15} /></button>}
-        <button className="btn" onClick={(e) => p.openMenu(e.currentTarget, [
-          { label: tr("Mark as unread"), onClick: () => p.onAction([primary.id], { op: "mark_unread" }, tr("Marked as unread")) },
-          ...(ro ? [] : [
-            { label: tr("Flag: Important"), onClick: () => p.onAction([primary.id], { op: "flag", flag: "important" }, tr("Flagged")) },
-            { label: tr("Flag: Info"), onClick: () => p.onAction([primary.id], { op: "flag", flag: "info" }, tr("Flagged")) },
-            { label: tr("Flag: Follow-up"), onClick: () => p.onAction([primary.id], { op: "flag", flag: "followup" }, tr("Flagged")) },
-            { label: tr("Clear flag"), onClick: () => p.onAction([primary.id], { op: "flag", flag: "none" }, tr("Flag cleared")) },
-            { divider: true, label: "" },
-          ] as MenuItem[]),
-          ...(isDraft ? [] : [{ label: tr("Forward as attachment"), onClick: () => p.onForwardAsAttachment([primary.id]) }]),
-          ...(!isDraft && primary.direction === "outbound" ? [{ label: tr(primary.replyReminder?.status === "pending" ? "Change reply reminder…" : "Remind me if no reply…"), onClick: () => setReminding(primary) }] : []),
-          ...(!ro && !isDraft && primary.conversationId ? [{ label: tr(muted ? "Unmute conversation" : "Mute conversation"), onClick: () => void toggleMute() }] : []),
-          ...(canUnsubscribe(primary) ? [{ label: tr("Unsubscribe…"), onClick: () => setUnsubscribing(primary) }] : []),
-          ...(canRecall(primary, folder?.kind) ? [{ label: tr("Recall message…"), onClick: () => void recall(primary) }] : []),
-          ...(isDraft ? [] : [{ label: tr("Share link…"), onClick: () => setShareOpen(true) }]),
-          ...(ro ? [] : [{ label: tr("Copy to folder…"), onClick: () => setTimeout(() => p.openMenu(document.querySelector(".reader-toolbar") as HTMLElement, moveItems(true)), 0) }]),
-          { label: tr("Add to ToDo"), onClick: () => void api(`mailboxes/${p.mailboxId}/messages/${primary.id}/to-task`, { method: "POST" }).then(() => toast({ text: tr("Added to ToDo") }), (e: Error) => toast({ text: e.message, kind: "error" })) },
-          { label: tr("Share to Streams…"), onClick: () => setSharing(true) },
-          { label: tr("Add as note"), onClick: () => void api(`mailboxes/${p.mailboxId}/messages/${primary.id}/to-note`, { method: "POST" }).then(() => toast({ text: tr("Saved to Notes") }), (e: Error) => toast({ text: e.message, kind: "error" })) },
-          { label: tr("Print"), onClick: () => void printPage(`/api/mailboxes/${p.mailboxId}/messages/${primary.id}/printable`).catch((e: Error) => toast({ text: e.message, kind: "error" })) },
-          ...(messages.length > 1 ? [{ label: tr("Print conversation ({n})", { n: messages.length }), onClick: () => void printPage(`/api/mailboxes/${p.mailboxId}/messages/${primary.id}/printable?conversation=1`).catch((e: Error) => toast({ text: e.message, kind: "error" })) }] : []),
-          { label: tr("Save as HTML"), onClick: () => { window.location.href = `/api/mailboxes/${p.mailboxId}/messages/${primary.id}/printable?download=1${messages.length > 1 ? "&conversation=1" : ""}`; } },
-          ...(typeof window !== "undefined" && window.location.pathname === "/mail" ? [{ label: tr("Open in new window"), onClick: () => window.open(`/mail/message?mb=${encodeURIComponent(p.mailboxId)}&id=${encodeURIComponent(primary.id)}`, "_blank", "popup,width=960,height=820") }] : []),
-          { label: tr("Show original"), onClick: () => window.open(`/api/mailboxes/${p.mailboxId}/messages/${primary.id}/original`, "_blank", "noopener") },
-          { label: tr("Download (.eml)"), onClick: () => { window.location.href = `/api/mailboxes/${p.mailboxId}/messages/${primary.id}/original?download=1`; } },
-          { label: tr(showHeaders === primary.id ? "Hide headers" : "Show headers"), onClick: () => setShowHeaders(showHeaders === primary.id ? null : primary.id) },
-        ])} title={tr("More actions")}><MoreHorizontal {...I} /></button>
+        {isDraft ? <button className="tb label" onClick={() => p.onEditDraft(primary)}><Pencil {...I} />{tr("Edit draft")}</button> : <>
+          {!ro && inTrash && <button className="tb label" onClick={() => p.onAction([primary.id], { op: "restore" }, tr("Restored"))}><RotateCcw {...I} />{tr("Restore")}</button>}
+          {!ro && inSpam && <button className="tb label" onClick={() => p.onAction([primary.id], { op: "not_spam" }, tr("Moved to Inbox"))}><ShieldCheck {...I} />{tr("Not spam")}</button>}
+          {primary.direction === "outbound" && <button className="tb label" onClick={() => setReminding(primary)} title={tr("Remind me if no reply…")}><AlarmClock {...I} />{tr("Reminder")}</button>}
+          <button className="tb label" onClick={(e) => p.openMenu(e.currentTarget, addToItems(primary))}><ListChecks {...I} />{tr("Add to")}<ChevronDown size={14} /></button>
+          <button className="tb label" onClick={() => void copyPermalink(primary)}><Link2 {...I} />{tr("Permalink")}</button>
+          {!ro && !p.noSnooze && <button className="tb label" onClick={(e) => p.openMenu(e.currentTarget, p.snoozeItems([primary.id]))}><Clock {...I} />{tr("Snooze")}</button>}
+        </>}
+        <span className="tb-spacer" />
+        <button className="tb" onClick={() => printMsg(primary, messages.length > 1)} title={tr("Print")} aria-label={tr("Print")}><Printer {...I} /></button>
+        {popOutUrl && <button className="tb" onClick={() => window.open(popOutUrl(primary), "_blank", "popup,width=960,height=820")} title={tr("Open in new window")} aria-label={tr("Open in new window")}><ExternalLink {...I} /></button>}
+        <button className="tb" onClick={p.onClose} title={tr("Close (Esc)")} aria-label={tr("Close (Esc)")}><X {...I} /></button>
       </div>
       {muted && !isDraft && <div className="banner" style={{ margin: "8px 16px 0" }}><BellOff {...I} />{tr("This conversation is muted. New replies skip your Inbox unless they are sent to you alone.")} <button className="btn" onClick={() => void toggleMute()}>{tr("Unmute")}</button></div>}
       <div className="msg" style={{ borderBottom: 0, paddingBottom: 0 }}>
@@ -366,7 +410,18 @@ export function Reader(p: Props) {
                   </div>
                 ) : <div className="collapsed-body">{m.snippet}</div>}
               </div>
-              <div className="muted" style={{ fontSize: 10, whiteSpace: "nowrap" }}>{fmtDate(m.sentAt ?? m.receivedAt)}</div>
+              <div className="hdr-side">
+                <span className="muted hdr-date">{fmtDate(m.sentAt ?? m.receivedAt)}</span>
+                {open && !isDraft && (
+                  <span className="hdr-actions" onClick={(e) => e.stopPropagation()} onKeyDown={(e) => e.stopPropagation()}>
+                    <button className="tb" onClick={() => p.onReply(m.id, "reply")} title={tr("Reply (r)")} aria-label={tr("Reply (r)")}><CornerUpLeft {...I} /></button>
+                    <button className="tb" onClick={() => p.onReply(m.id, "reply_all")} title={tr("Reply all (a)")} aria-label={tr("Reply all (a)")}><ReplyAll {...I} /></button>
+                    <button className="tb" onClick={() => p.onReply(m.id, "forward")} title={tr("Forward (f)")} aria-label={tr("Forward (f)")}><CornerUpRight {...I} /></button>
+                    <span className="tb-sep" />
+                    <button className="tb" onClick={(e) => p.openMenu(e.currentTarget, messageMenu(m))} title={tr("More actions")} aria-label={tr("More actions")}><ChevronDown {...I} /></button>
+                  </span>
+                )}
+              </div>
             </div>
             {open && (
               <>

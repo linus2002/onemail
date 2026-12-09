@@ -1,5 +1,5 @@
 "use client";
-import { useEffect, useId, useState } from "react";
+import { useCallback, useEffect, useId, useState } from "react";
 import { deviceName, TwoFactorSettings } from "./TwoFactor";
 import { ArrowDown, ArrowUp, Search, X } from "lucide-react";
 import { api, ApiError } from "../api";
@@ -23,6 +23,7 @@ import { mailMoveTargets, templateFolderIds } from "./folders";
 import { PasswordStrength } from "../PasswordStrength";
 import { askConfirm, askPassword, errText } from "../apps/dialogs";
 import { t } from "../i18n";
+import { WorkDetailsFields, type WorkDetails } from "../admin/Signatures";
 
 /** Extra words the settings search matches, so "password" finds Security. */
 const KEYWORDS: Partial<Record<string, string>> = {
@@ -276,7 +277,55 @@ function Signatures({ address, mailboxId }: { address: string; mailboxId: string
           <div className="row"><button className="btn btn-primary" disabled={saving} onClick={() => void save()}>{saving ? "Saving…" : "Save"}</button><button className="btn" onClick={() => setEdit(null)}>Cancel</button></div>
         </div>
       ) : <button className="btn" style={{ marginTop: 12 }} onClick={() => setEdit({})}>+ New signature</button>}
+      <OrgSignature address={address} mailboxId={mailboxId} />
     </>
+  );
+}
+
+const ORG_MODE_NOTE: Record<string, string> = {
+  default: "Put in new messages for you. You can change or remove it in each message.",
+  auto: "Added to every message when you send it.",
+  locked: "Shown in every message and added when you send it. It can't be changed.",
+};
+/** The organization's signature for this address, and the work details it is filled in with. */
+function OrgSignature({ address, mailboxId }: { address: string; mailboxId: string }) {
+  const toast = useToast();
+  const [sig, setSig] = useState<{ name: string; mode: string; html: string } | null>(null);
+  const [details, setDetails] = useState<WorkDetails | null>(null);
+  const [canEdit, setCanEdit] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const loadSig = useCallback(() => api<{ name: string; mode: string; html: string } | null>(`mailboxes/${mailboxId}/org-signature?from=${encodeURIComponent(address)}`).then(setSig, () => setSig(null)), [address, mailboxId]);
+  useEffect(() => { void loadSig(); }, [loadSig]);
+  useEffect(() => {
+    void api<WorkDetails & { canEdit: boolean }>("me/profile").then((r) => {
+      setDetails({ jobTitle: r.jobTitle ?? "", department: r.department ?? "", mobilePhone: r.mobilePhone ?? "", officePhone: r.officePhone ?? "" });
+      setCanEdit(r.canEdit);
+    }).catch(() => undefined);
+  }, []);
+  if (!sig && !details) return null;
+  return (
+    <section style={{ marginTop: 28 }}>
+      {sig && <>
+        <h3>{t("Organization signature")}</h3>
+        <p className="muted">{t(ORG_MODE_NOTE[sig.mode] ?? "")}</p>
+        <div className="sig-preview-mail" style={{ maxWidth: 620 }} dangerouslySetInnerHTML={{ __html: sig.html }} />
+      </>}
+      {details && <>
+        <h3 style={{ marginTop: 20 }}>{t("Your work details")}</h3>
+        <p className="muted">{t(canEdit ? "Used to fill in your organization's signature." : "Your administrator manages these details.")}</p>
+        <form className="stack" style={{ maxWidth: 420 }} onSubmit={async (e) => {
+          e.preventDefault();
+          if (saving || !canEdit) return;
+          setSaving(true);
+          try { await api("me/profile", { method: "PATCH", body: details }); toast({ text: t("Work details saved") }); await loadSig(); }
+          catch (err) { toast({ text: errText(err), kind: "error" }); }
+          finally { setSaving(false); }
+        }}>
+          <WorkDetailsFields v={details} onChange={setDetails} disabled={!canEdit} />
+          {canEdit && <div className="row"><button className="btn btn-primary" disabled={saving}>{saving ? t("Saving…") : t("Save")}</button></div>}
+        </form>
+      </>}
+    </section>
   );
 }
 

@@ -101,6 +101,11 @@ export const users = pgTable("users", {
   /** Address outside this account (personal email) used for password reset once verified. */
   recoveryEmail: citext("recovery_email"),
   recoveryEmailVerifiedAt: ts("recovery_email_verified_at"),
+  /** Work profile, filled into organization signature templates ({{job_title}} …). Migration 0092. */
+  jobTitle: text("job_title"),
+  department: text("department"),
+  mobilePhone: text("mobile_phone"),
+  officePhone: text("office_phone"),
   createdAt: createdAt(),
   updatedAt: updatedAt(),
 });
@@ -1127,6 +1132,40 @@ export const vacationLog = pgTable("vacation_log", {
   sender: citext("sender").notNull(),
   lastSentAt: ts("last_sent_at").notNull().defaultNow(),
 }, (t) => [primaryKey({ columns: [t.mailboxId, t.sender] })]);
+
+/**
+ * Organization signature templates (Admin → Signatures): one branded signature with fields filled in per person.
+ * scope: who it applies to (everyone, some domains, some groups); the most specific match wins (group, then domain,
+ * then everyone), then position. mode: "default" = offered as the person's signature, which they may change;
+ * "auto" = added to every message when it is sent (also from mail apps), not shown while writing;
+ * "locked" = shown read-only while writing and added to every message. Images are cid:sigasset-<id>@relaymail.
+ */
+export const orgSignatureTemplates = pgTable("org_signature_templates", {
+  id: id(),
+  orgId: uuid("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+  name: text("name").notNull(),
+  html: text("html").notNull(),
+  scopeKind: text("scope_kind").notNull().default("org"),
+  scopeIds: jsonb("scope_ids").$type<string[]>().notNull().default([]),
+  mode: text("mode").notNull().default("default"),
+  /** Also for replies and forwards (otherwise new messages only). */
+  inReplies: boolean("in_replies").notNull().default(true),
+  enabled: boolean("enabled").notNull().default(true),
+  position: integer("position").notNull().default(0),
+  createdAt: createdAt(),
+  updatedAt: updatedAt(),
+}, (t) => [index("org_signature_templates_org_idx").on(t.orgId)]);
+
+/** Images used by signature templates (logos, banners), sent inside each message as inline parts. */
+export const orgSignatureAssets = pgTable("org_signature_assets", {
+  id: id(),
+  orgId: uuid("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+  filename: text("filename").notNull(),
+  contentType: text("content_type").notNull(),
+  sizeBytes: integer("size_bytes").notNull(),
+  blobKey: text("blob_key").notNull(),
+  createdAt: createdAt(),
+}, (t) => [index("org_signature_assets_org_idx").on(t.orgId)]);
 
 export const signatures = pgTable("signatures", {
   id: id(),

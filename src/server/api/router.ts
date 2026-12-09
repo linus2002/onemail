@@ -3,6 +3,7 @@
  * Every handler receives an authenticated user (unless `public`), and mailbox-scoped
  * routes resolve authorization via requireMailbox before touching data.
  */
+import * as orgSignatures from "../mail/org-signatures";
 import { NextResponse, type NextRequest } from "next/server";
 import { and, desc, eq, ilike, or, sql } from "drizzle-orm";
 import { z } from "zod";
@@ -741,6 +742,41 @@ route("GET", "bimi-logos/:domain", async ({ params }) => {
   const bytes = await bimiLogos.cachedBimiLogo(z.string().min(1).max(253).parse(params.domain));
   return new NextResponse(new Uint8Array(bytes), { headers: bimiLogos.svgHeaders("private, max-age=86400") });
 }, { raw: true });
+
+// ---------------------------------------------------------------- organization signatures and work profile
+/** The organization signature for mail from this mailbox and address (Admin → Signatures), filled in for the signed-in person. */
+route("GET", "mailboxes/:mb/org-signature", async (c) => {
+  const x = await mb(c, "read");
+  const from = z.string().email().parse(c.query.get("from") ?? x.address);
+  const r = await orgSignatures.renderFor(c.user.userId, x.orgId, x.mailboxId, from, c.query.get("reply") === "1");
+  return r ? { ...r, html: orgSignatures.forDisplay(r.html) } : null;
+});
+const assetHeaders = (type: string, cache: string) => ({ "Content-Type": type, "X-Content-Type-Options": "nosniff", "Cache-Control": cache, "Content-Security-Policy": "default-src 'none'" });
+/** A signature image, for members of the organization (composer, admin editor). */
+route("GET", "signature-assets/:id", async ({ user, params }) => {
+  const m = await getDb().query.orgMembers.findFirst({ where: eq(schema.orgMembers.userId, user.userId) });
+  if (!m) throw notFound("Image");
+  const { bytes, type } = await orgSignatures.assetBytes(uuid.parse(params.id), m.orgId);
+  return new NextResponse(new Uint8Array(bytes), { headers: assetHeaders(type, "private, max-age=86400") });
+}, { raw: true });
+/** The same image for anyone: mail sent from mail apps links to it (the id is random and the picture is meant to be seen). */
+route("GET", "public/signature-assets/:id", async ({ params }) => {
+  const { bytes, type } = await orgSignatures.assetBytes(uuid.parse(params.id), null);
+  return new NextResponse(new Uint8Array(bytes), { headers: assetHeaders(type, "public, max-age=86400") });
+}, { raw: true, public: true });
+/** The signed-in person's work profile (job title, department, phones), used by signature templates. */
+route("GET", "me/profile", async ({ user }) => {
+  const u = await getDb().query.users.findFirst({ where: eq(schema.users.id, user.userId), columns: { jobTitle: true, department: true, mobilePhone: true, officePhone: true } });
+  const m = await getDb().query.orgMembers.findFirst({ where: eq(schema.orgMembers.userId, user.userId) });
+  return { ...u, canEdit: m ? await orgSignatures.selfEditAllowed(m.orgId) : true };
+});
+route("PATCH", "me/profile", async ({ user, body }) => {
+  const m = await getDb().query.orgMembers.findFirst({ where: eq(schema.orgMembers.userId, user.userId) });
+  if (m && !(await orgSignatures.selfEditAllowed(m.orgId))) throw new AppError("forbidden", "Your organization manages these details; ask an administrator to change them");
+  const values = orgSignatures.profileValues(orgSignatures.profileSchema.parse(body));
+  if (Object.keys(values).length) await getDb().update(schema.users).set(values).where(eq(schema.users.id, user.userId));
+  return { ok: true };
+});
 
 /** The organization's logo, for its signed-in members. */
 route("GET", "org/logo", async ({ user }) => {
