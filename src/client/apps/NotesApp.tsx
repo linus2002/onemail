@@ -16,7 +16,11 @@ const I = { size: 18, strokeWidth: 1.6 } as const;
 /** The default notebook is named "Notes" on the server; show it in the interface language. */
 const bookName = (b: string) => (b === "Notes" ? t("Notes") : b);
 
-export function NotesApp() {
+/**
+ * `openItemId` opens that note once the list is loaded (e.g. from a search result); `onOpenedItem` is
+ * called once handled, so the parent can clear the prop.
+ */
+export function NotesApp({ openItemId, onOpenedItem }: { openItemId?: string | null; onOpenedItem?: () => void } = {}) {
   const toast = useToast();
   const [notes, setNotes] = useState<Note[]>([]);
   const [q, setQ] = useState("");
@@ -25,8 +29,25 @@ export function NotesApp() {
   const [extraBooks, setExtraBooks] = useEmptyNames("notebooks");
   const [creating, setCreating] = useState(false);
   const [open, setOpen] = useState<Note | null>(null);
-  const load = useCallback(() => api<Note[]>(`notes${q ? `?q=${encodeURIComponent(q)}` : ""}`).then(setNotes, (e: Error) => toast({ text: e.message, kind: "error" })), [q, toast]);
+  /** The search the list was last loaded for (null until the first load succeeds). */
+  const [loadedFor, setLoadedFor] = useState<string | null>(null);
+  const version = useRef(0); // a slow answer for an earlier search is dropped
+  const load = useCallback(() => {
+    const v = ++version.current;
+    return api<Note[]>(`notes${q ? `?q=${encodeURIComponent(q)}` : ""}`).then((r) => { if (v === version.current) { setNotes(r); setLoadedFor(q); } }, (e: Error) => { if (v === version.current) toast({ text: e.message, kind: "error" }); });
+  }, [q, toast]);
   useEffect(() => { const t = setTimeout(() => void load(), 200); return () => clearTimeout(t); }, [load]);
+  // Open a given note (e.g. a search result) once the unsearched list is in.
+  const handled = useRef<string | null>(null);
+  useEffect(() => {
+    if (!openItemId || handled.current === openItemId) return;
+    if (q) { setQ(""); return; }
+    if (loadedFor !== "") return;
+    handled.current = openItemId;
+    const n = notes.find((x) => x.id === openItemId);
+    if (n) { setOpen(n); setBook(null); setOnly("all"); } else toast({ text: t("That note wasn't found. It may have been deleted.") });
+    onOpenedItem?.();
+  }, [openItemId, loadedFor, q]); // eslint-disable-line react-hooks/exhaustive-deps
   // Once a saved-empty notebook has notes on the server, it no longer needs remembering here.
   useEffect(() => { if (!q && notes.length) setExtraBooks((x) => x.filter((b) => !notes.some((n) => n.notebook === b))); }, [notes, q, setExtraBooks]);
 
@@ -112,16 +133,20 @@ function NoteEditor({ note, allBooks, onClose, onDeleted }: { note: Note; allBoo
   const timer = useRef<ReturnType<typeof setTimeout>>(undefined);
   useEffect(() => { if (ed.current) ed.current.innerHTML = note.html; }, [note.html]);
 
+  // The autosave timer runs a save made several keystrokes earlier, so it reads the fields from here, not from its closure.
+  const latest = useRef({ title, color, pinned });
+  latest.current = { title, color, pinned };
   /** True when saved (or nothing to save). */
   const save = useCallback(async (extra: Record<string, unknown> = {}): Promise<boolean> => {
     if (ro) return true;
     setStatus(t("Saving…"));
+    const { title, color, pinned } = latest.current;
     try {
       await api(`notes/${note.id}`, { method: "PATCH", body: owner ? { title, html: ed.current?.innerHTML ?? "", color, pinned, ...extra } : { title, html: ed.current?.innerHTML ?? "" } });
       setStatus(t("Saved"));
       return true;
     } catch (e) { setStatus(t("Not saved: {error}", { error: (e as Error).message })); return false; }
-  }, [note.id, title, color, pinned, owner, ro]);
+  }, [note.id, owner, ro]);
   const schedule = () => { clearTimeout(timer.current); timer.current = setTimeout(() => void save(), 800); };
   const exec = (c: string, v?: string) => { ed.current?.focus(); document.execCommand(c, false, v); schedule(); };
   // A failed save keeps the editor open (with the reason shown), unless the person chooses to lose the changes.

@@ -7,7 +7,7 @@ import type { NextRequest } from "next/server";
 import { clientInfo, errorResponse } from "@/server/api/http";
 import { listAccessibleMailboxes } from "@/server/auth/authz";
 import { subscribe, type StampedEvent } from "@/server/platform/realtime";
-import { jmapAuth, states } from "@/server/access/jmap";
+import { jmapAuth, states, statesChanged } from "@/server/access/jmap";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -30,7 +30,7 @@ export async function GET(req: NextRequest) {
   const closeAfterState = q.get("closeafter") === "state";
   const pingSeconds = Math.min(Math.max(Number(q.get("ping") ?? 0) || 0, 0), 300);
   let accounts = new Set((await listAccessibleMailboxes(user.userId)).map((m) => m.id));
-  const last = new Map<string, string>();
+  const last = new Map<string, Record<string, string>>();
   const enc = new TextEncoder();
   let cleanup = () => {};
 
@@ -51,9 +51,9 @@ export async function GET(req: NextRequest) {
           const s = await states(id).catch(() => null);
           if (!s) continue;
           const picked = Object.fromEntries(Object.entries(s).filter(([t]) => wants(t)));
-          const key = JSON.stringify(picked);
-          if (last.get(id) === key || !Object.keys(picked).length) continue;
-          last.set(id, key);
+          // Nothing changed (the mail's state may differ only in which transactions were in flight): nothing to say.
+          if (!Object.keys(picked).length || !(await statesChanged(id, last.get(id), picked).catch(() => true))) continue;
+          last.set(id, picked);
           changed[id] = picked;
         }
         if (!Object.keys(changed).length) return;
@@ -72,9 +72,9 @@ export async function GET(req: NextRequest) {
       // The first states, so a client can tell whether it missed anything while disconnected.
       for (const id of accounts) {
         const s = await states(id).catch(() => null);
-        if (s) last.set(id, JSON.stringify(Object.fromEntries(Object.entries(s).filter(([t]) => wants(t)))));
+        if (s) last.set(id, Object.fromEntries(Object.entries(s).filter(([t]) => wants(t))));
       }
-      if (!closeAfterState) send(`event: state\ndata: ${JSON.stringify({ "@type": "StateChange", changed: Object.fromEntries([...last].map(([id, s]) => [id, JSON.parse(s)])) })}\n\n`);
+      if (!closeAfterState) send(`event: state\ndata: ${JSON.stringify({ "@type": "StateChange", changed: Object.fromEntries(last) })}\n\n`);
       const ping = pingSeconds ? setInterval(() => send(`event: ping\ndata: ${JSON.stringify({ interval: pingSeconds })}\n\n`), pingSeconds * 1000) : setInterval(() => send(": keep-alive\n\n"), 25_000);
       // A stream can stay open for hours: the sign-in is checked again every few minutes (a revoked app password or
       // token, a new password or a suspended account closes it).

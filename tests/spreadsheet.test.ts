@@ -35,7 +35,7 @@ const xlsx = (store = false) => zip({
     <row r="2"><c r="A2" t="s"><v>2</v></c><c r="B2" t="s"><v>3</v></c><c r="D2"><v>10</v></c></row>
     <row r="4"><c r="A4" t="s"><v>4</v></c><c r="B4" t="inlineStr"><is><t>alan</t></is></c></row>
     <row r="5"/></sheetData></worksheet>`,
-});
+}, store);
 const asFile = (bytes: Uint8Array | string, name: string) => new File([bytes as BlobPart], name);
 
 describe("readSpreadsheet", () => {

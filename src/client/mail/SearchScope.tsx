@@ -92,7 +92,8 @@ type Section = { key: Exclude<ScopeKey, "all">; hits: Hit[] | null; error?: stri
 export interface ResultActions {
   mailboxId: string;
   openMail: (messageId: string) => void;
-  openApp: (app: "calendar" | "todo" | "notes" | "contacts" | "bookmarks" | "streams") => void;
+  /** itemId: the contact, note or task the hit is about, to open it in its app. */
+  openApp: (app: "calendar" | "todo" | "notes" | "contacts" | "bookmarks" | "streams", itemId?: string) => void;
   openEvent: (eventId: string) => void;
   openStream: (groupId: string) => void;
 }
@@ -113,11 +114,11 @@ async function searchIn(key: Exclude<ScopeKey, "all">, q: string, a: ResultActio
     }
     case "contacts": {
       const r = await api<{ id: string; displayName: string; firstName: string; lastName: string; emails: string[]; company: string | null }[]>(`contacts?q=${enc}`);
-      return r.slice(0, MAX).map((c) => ({ id: c.id, title: c.displayName || `${c.firstName} ${c.lastName}`.trim() || c.emails[0] || "", detail: [c.emails[0], c.company].filter(Boolean).join(" · "), open: () => a.openApp("contacts") }));
+      return r.slice(0, MAX).map((c) => ({ id: c.id, title: c.displayName || `${c.firstName} ${c.lastName}`.trim() || c.emails[0] || "", detail: [c.emails[0], c.company].filter(Boolean).join(" · "), open: () => a.openApp("contacts", c.id) }));
     }
     case "notes": {
       const r = await api<{ id: string; title: string; text: string; updatedAt: string }[]>(`notes?q=${enc}`);
-      return r.slice(0, MAX).map((n) => ({ id: n.id, title: n.title || tr("Untitled note"), detail: n.text.slice(0, 140), when: n.updatedAt, open: () => a.openApp("notes") }));
+      return r.slice(0, MAX).map((n) => ({ id: n.id, title: n.title || tr("Untitled note"), detail: n.text.slice(0, 140), when: n.updatedAt, open: () => a.openApp("notes", n.id) }));
     }
     case "bookmarks": {
       const r = await api<{ id: string; url: string; title: string; description: string }[]>(`bookmarks?q=${enc}`);
@@ -125,7 +126,7 @@ async function searchIn(key: Exclude<ScopeKey, "all">, q: string, a: ResultActio
     }
     case "todo": {
       const r = await api<{ id: string; title: string; notes: string; list: string; status: string; dueAt: string | null }[]>("tasks");
-      return r.filter((x) => has(lq, x.title, x.notes, x.list)).slice(0, MAX).map((x) => ({ id: x.id, title: x.title, detail: [x.list, x.status === "completed" ? tr("Completed") : ""].filter(Boolean).join(" · "), when: x.dueAt ?? undefined, open: () => a.openApp("todo") }));
+      return r.filter((x) => has(lq, x.title, x.notes, x.list)).slice(0, MAX).map((x) => ({ id: x.id, title: x.title, detail: [x.list, x.status === "completed" ? tr("Completed") : ""].filter(Boolean).join(" · "), when: x.dueAt ?? undefined, open: () => a.openApp("todo", x.id) }));
     }
     case "calendar": {
       const from = new Date(Date.now() - 180 * 86_400_000), to = new Date(Date.now() + 365 * 86_400_000);

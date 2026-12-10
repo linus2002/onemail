@@ -18,7 +18,11 @@ export function registerUnsavedWork(check: () => boolean): () => void {
   unsavedWork.add(check);
   return () => { unsavedWork.delete(check); };
 }
+/** Set once the person has agreed to lose unsaved work (e.g. "Leave anyway" before signing out). */
+let leaveConfirmed = false;
+export function confirmLeave() { leaveConfirmed = true; }
 export function hasUnsavedWork(): boolean {
+  if (leaveConfirmed) return false; // the browser's own "Leave site?" mustn't ask a second time
   for (const check of unsavedWork) { try { if (check()) return true; } catch { /* ignore a broken check */ } }
   return false;
 }

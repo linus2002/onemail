@@ -91,11 +91,17 @@ export async function appendLargeChunk(ctx: MailboxContext, id: string, offset: 
   const onDisk = await stat(filePath(id)).then((s) => s.size, () => -1);
   if (onDisk < 0) throw new AppError("invalid_input", "The upload expired. Attach the file again.");
   if (offset !== onDisk) return { receivedBytes: onDisk };
-  if (onDisk + chunk.length > r.sizeBytes) throw new AppError("invalid_input", "More data than the file size given");
-  const fh = await open(filePath(id), "a");
-  try { await fh.write(chunk); } finally { await fh.close(); }
-  await getDb().update(L).set({ receivedBytes: onDisk + chunk.length, updatedAt: new Date() }).where(eq(L.id, id));
-  return { receivedBytes: onDisk + chunk.length };
+  if (offset + chunk.length > r.sizeBytes) throw new AppError("invalid_input", "More data than the file size given");
+  // Written at its own offset, not appended: a chunk sent twice at once (a retry racing the original) can pass
+  // the check above in both requests, and appending would then store it twice; here the second write just
+  // overwrites the same bytes.
+  const fh = await open(filePath(id), "r+");
+  try {
+    for (let done = 0; done < chunk.length;) done += (await fh.write(chunk, done, chunk.length - done, offset + done)).bytesWritten;
+  } finally { await fh.close(); }
+  const end = offset + chunk.length;
+  await getDb().update(L).set({ receivedBytes: sql`greatest(${L.receivedBytes}, ${end})`, updatedAt: new Date() }).where(eq(L.id, id));
+  return { receivedBytes: end };
 }
 
 export async function finishLargeFile(ctx: MailboxContext, userId: string, id: string) {

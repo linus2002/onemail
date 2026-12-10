@@ -22,7 +22,7 @@ import { blobStore } from "../platform/storage";
 import { env } from "../env";
 import { composeMime, sendSystemMessage } from "../mail/system-send";
 import { ingestRaw } from "../mail/ingest";
-import { expand, parseRRule } from "./recurrence";
+import { expand, overrideUid, parseRRule } from "./recurrence";
 import { buildItip, parseItip, type ItipEvent, type ItipMethod, type PartStat } from "./formats";
 import { formatForUser } from "../settings/preferences";
 import { writableCalendar } from "./calendar-sharing";
@@ -41,12 +41,6 @@ export interface EventInput {
 
 const STATUS_TO_PARTSTAT: Record<Attendee["status"], PartStat> = { needs_action: "NEEDS-ACTION", accepted: "ACCEPTED", declined: "DECLINED", tentative: "TENTATIVE" };
 const PARTSTAT_TO_STATUS: Record<PartStat, Attendee["status"]> = { "NEEDS-ACTION": "needs_action", ACCEPTED: "accepted", DECLINED: "declined", TENTATIVE: "tentative" };
-
-async function ownCalendar(userId: string, id: string) {
-  const c = await getDb().query.calendars.findFirst({ where: and(eq(schema.calendars.id, id), eq(schema.calendars.userId, userId)) });
-  if (!c) throw notFound("Calendar");
-  return c;
-}
 
 /** An event the user may change: in their own calendar, or one shared with them for editing. */
 async function ownEvent(userId: string, id: string) {
@@ -165,18 +159,32 @@ export async function updateEvent(userId: string, id: string, input: EventInput)
   const prev = new Map(event.attendees.map((a) => [a.email.toLowerCase(), a]));
   const attendees = dedupeAttendees(input.attendees, me?.address).map((a) => ({ ...a, status: prev.get(a.email)?.status ?? "needs_action" }));
   const removed = event.attendees.filter((a) => !attendees.some((x) => x.email === a.email.toLowerCase())).map((a) => a.email);
+  const added = attendees.filter((a) => !prev.has(a.email)).map((a) => a.email);
+  // Guests hear only about changes that matter to them (iTIP): time, repeat rule, title, place or description.
+  // A reminder, colour, calendar or "show as" change is personal: no new SEQUENCE, no mail to everyone.
+  const changed = meaningfulChange(event, input);
   const { resourceIds, ...fields } = input;
   const row = await db.transaction(async (tx) => {
-    const [r] = await tx.update(schema.events).set({ ...fields, attendees, sequence: event.sequence + 1, updatedAt: new Date() }).where(eq(schema.events.id, id)).returning();
+    const [r] = await tx.update(schema.events).set({ ...fields, attendees, sequence: changed || removed.length ? event.sequence + 1 : event.sequence, updatedAt: new Date() }).where(eq(schema.events.id, id)).returning();
     // Bookings move with the event; a new time that clashes refuses the change.
     const keep = resourceIds ?? (await tx.select({ id: schema.resourceBookings.resourceId }).from(schema.resourceBookings).where(eq(schema.resourceBookings.eventId, id))).map((b) => b.id);
     if (keep.length || resourceIds) await bookResources(tx, await orgOf(userId), r!, keep);
     return r!;
   });
   await scheduleReminder(row!);
-  if (attendees.length) await enqueue("calendar.invite", { eventId: id, method: "REQUEST", to: attendees.map((a) => a.email) });
+  const to = changed ? attendees.map((a) => a.email) : added;
+  if (to.length) await enqueue("calendar.invite", { eventId: id, method: "REQUEST", to });
   if (removed.length) await enqueue("calendar.invite", { method: "CANCEL", to: removed, snapshot: snapshot(row!), ownerId: userId });
   return row!;
+}
+
+/** Whether an edit changes what guests were invited to (so it needs a new SEQUENCE and an updated invitation). */
+export function meaningfulChange(e: Pick<EventRow, "title" | "description" | "location" | "startsAt" | "endsAt" | "allDay" | "rrule" | "timezone">, input: Pick<EventInput, "title" | "description" | "location" | "startsAt" | "endsAt" | "allDay" | "rrule" | "timezone">): boolean {
+  return e.title !== input.title || e.description !== input.description || e.location !== input.location
+    || e.startsAt.getTime() !== input.startsAt.getTime() || e.endsAt.getTime() !== input.endsAt.getTime() || e.allDay !== input.allDay
+    || (e.rrule ?? null) !== (input.rrule ?? null)
+    // The zone decides where a repeating event's later dates fall.
+    || (Boolean(input.rrule) && e.timezone !== input.timezone);
 }
 
 const snapshot = (e: EventRow) => ({ ...e, startsAt: e.startsAt.toISOString(), endsAt: e.endsAt.toISOString(), createdAt: e.createdAt.toISOString(), updatedAt: e.updatedAt.toISOString() });
@@ -299,7 +307,50 @@ async function messageItip(mailboxId: string, messageId: string) {
   const ics = atts.find((a) => /^(text\/calendar|application\/ics)/i.test(a.contentType) || /\.ics$/i.test(a.filename));
   if (!ics) return { msg, itip: null };
   const parsed = parseItip((await blobStore().get(ics.blobKey)).toString("utf8"));
-  return { msg, itip: parsed.events[0] ? { method: parsed.method, event: parsed.events[0] } : null };
+  // A message may carry a series and changed dates of it (RECURRENCE-ID): the series (master) leads.
+  const event = parsed.events.find((e) => !e.recurrenceId) ?? parsed.events[0];
+  return { msg, itip: event ? { method: parsed.method, event, events: parsed.events.filter((e) => e.uid === event.uid) } : null };
+}
+
+/** Changed dates of a repeating event the person keeps as their own events (see saveOverride), any or one. */
+async function userOverrides(userId: string, uid: string, recurrenceId?: Date) {
+  const cals = await getDb().select({ id: schema.calendars.id }).from(schema.calendars).where(eq(schema.calendars.userId, userId));
+  if (!cals.length) return [];
+  return getDb().select().from(schema.events).where(and(inArray(schema.events.calendarId, cals.map((c) => c.id)),
+    recurrenceId ? eq(schema.events.uid, overrideUid(uid, recurrenceId)) : sql`starts_with(${schema.events.uid}, ${`${uid}#`})`));
+}
+
+/**
+ * Attendee side: the organizer changed one date of a repeating event (a VEVENT with RECURRENCE-ID and no RRULE).
+ * That date leaves the person's copy of the series (EXDATE) and the changed occurrence is kept as its own event
+ * (uid: overrideUid), the way detachOccurrence does it on the organizer's side; the rest of the series stays.
+ * Unless `force` (the person answering), an update older than what they have is ignored. Returns the saved event.
+ */
+async function saveOverride(calendarId: string, seriesId: string | null, ov: ItipEvent, attendees: Attendee[], force = false): Promise<EventRow | null> {
+  const rid = ov.recurrenceId!;
+  const ridIso = rid.toISOString();
+  const uid = overrideUid(ov.uid, rid);
+  const saved = await getDb().transaction(async (tx) => {
+    const series = seriesId ? await tx.query.events.findFirst({ where: eq(schema.events.id, seriesId) }) : undefined;
+    const existing = await tx.query.events.findFirst({ where: and(eq(schema.events.calendarId, calendarId), eq(schema.events.uid, uid)) });
+    if (!force && (existing ? ov.sequence <= existing.sequence : series && series.exdates.includes(ridIso) && ov.sequence <= series.sequence)) return null;
+    let seriesRow: EventRow | undefined;
+    if (series?.rrule && !series.exdates.includes(ridIso)) {
+      [seriesRow] = await tx.update(schema.events).set({ exdates: [...series.exdates, ridIso], updatedAt: new Date() }).where(eq(schema.events.id, series.id)).returning();
+    }
+    const fields = {
+      title: ov.title, description: ov.description, location: ov.location, startsAt: ov.startsAt, endsAt: ov.endsAt, allDay: ov.allDay, rrule: null,
+      timezone: ov.timeZone ?? series?.timezone ?? "UTC", attendees, organizer: ov.organizer!.email, sequence: ov.sequence, updatedAt: new Date(),
+    };
+    const [row] = existing
+      ? await tx.update(schema.events).set(fields).where(eq(schema.events.id, existing.id)).returning()
+      : await tx.insert(schema.events).values({ ...fields, uid, calendarId, reminderMinutes: series ? series.reminderMinutes : 15, showAs: series?.showAs ?? "busy" }).returning();
+    return { row: row!, seriesRow };
+  });
+  if (!saved) return null;
+  if (saved.seriesRow) await scheduleReminder(saved.seriesRow);
+  await scheduleReminder(saved.row);
+  return saved.row;
 }
 
 async function myAddresses(mailboxId: string) {
@@ -319,7 +370,7 @@ export async function getInvitation(userId: string, mailboxId: string, messageId
   const { itip } = await messageItip(mailboxId, messageId);
   if (!itip) return null;
   const mine = await myAddresses(mailboxId);
-  const existing = (await userEventsByUid(userId, itip.event.uid))[0];
+  const existing = itip.event.recurrenceId ? (await userOverrides(userId, itip.event.uid, itip.event.recurrenceId))[0] : (await userEventsByUid(userId, itip.event.uid))[0];
   const meInInvite = itip.event.attendees.find((a) => mine.includes(a.email));
   const myStatus = existing?.organizer ? existing.attendees.find((a) => mine.includes(a.email.toLowerCase()))?.status ?? null
     : meInInvite ? PARTSTAT_TO_STATUS[meInInvite.partstat] : null;
@@ -347,17 +398,36 @@ export async function rsvp(userId: string, mailboxId: string, messageId: string,
 
   const db = getDb();
   const existing = (await userEventsByUid(userId, ev.uid)).find((e) => e.organizer);
-  if (status === "declined") {
+  if (ev.recurrenceId) {
+    // An invitation to one changed date of a repeating event: only that date is answered; the series stays.
+    const series = existing?.rrule ? existing : null;
+    const own = (await userOverrides(userId, ev.uid, ev.recurrenceId)).filter((e) => e.organizer);
+    if (status === "declined") {
+      for (const o of own) await db.delete(schema.events).where(eq(schema.events.id, o.id));
+      if (series && !series.exdates.includes(ev.recurrenceId.toISOString())) {
+        await db.update(schema.events).set({ exdates: [...series.exdates, ev.recurrenceId.toISOString()], updatedAt: new Date() }).where(eq(schema.events.id, series.id));
+      }
+    } else {
+      await saveOverride(series?.calendarId ?? own[0]?.calendarId ?? await defaultCalendarId(userId), series?.id ?? null, ev, attendees, true);
+    }
+  } else if (status === "declined") {
     if (existing) await db.delete(schema.events).where(eq(schema.events.id, existing.id));
+    for (const o of (await userOverrides(userId, ev.uid)).filter((e) => e.organizer)) await db.delete(schema.events).where(eq(schema.events.id, o.id));
   } else {
     const fields = {
       title: ev.title, description: ev.description, location: ev.location, startsAt: ev.startsAt, endsAt: ev.endsAt, allDay: ev.allDay, rrule: ev.rrule,
-      attendees, organizer: ev.organizer.email, sequence: ev.sequence, updatedAt: new Date(),
+      timezone: ev.timeZone ?? existing?.timezone ?? "UTC", attendees, organizer: ev.organizer.email, sequence: ev.sequence, updatedAt: new Date(),
     };
     const [row] = existing
       ? await db.update(schema.events).set(fields).where(eq(schema.events.id, existing.id)).returning()
       : await db.insert(schema.events).values({ ...fields, uid: ev.uid, calendarId: (await defaultCalendarId(userId)), reminderMinutes: 15 }).returning();
     await scheduleReminder(row!);
+    // Changed dates sent along with the series (RECURRENCE-ID) are kept as their own events.
+    if (row!.rrule) {
+      for (const ov of itip.events.filter((x) => x.recurrenceId && x.organizer)) {
+        await saveOverride(row!.calendarId, row!.id, ov, ov.attendees.map((a) => ({ email: a.email, name: a.name, status: a.email === myEmail ? status : PARTSTAT_TO_STATUS[a.partstat] })), true);
+      }
+    }
   }
   const me = await db.query.mailboxes.findFirst({ where: eq(schema.mailboxes.id, mailboxId) });
   const reply = buildItip("REPLY", { ...ev, attendees: [{ email: myEmail, name: me?.displayName, partstat: STATUS_TO_PARTSTAT[status] }] });
@@ -510,26 +580,54 @@ export const itipJob: JobHandler = async (p) => {
   }
   // Attendee side: only the organizer may cancel or update their event.
   const copies = events.filter((e) => e.organizer?.toLowerCase() === sender && itip.event.organizer?.email === sender);
+  // Changed dates of a repeating event the person keeps as their own events, from this organizer only.
+  const overrides = (await userOverrides(owner.userId, itip.event.uid)).filter((e) => e.organizer?.toLowerCase() === sender);
   if (itip.method === "CANCEL") {
-    const rid = itip.event.recurrenceId;
+    // A CANCEL may name single dates (RECURRENCE-ID) or, without one, the whole event.
+    const whole = itip.events.some((x) => !x.recurrenceId);
+    const rids = itip.events.flatMap((x) => (x.recurrenceId ? [x.recurrenceId] : []));
+    const seq = Math.max(...itip.events.map((x) => x.sequence));
+    let hit = false;
     for (const e of copies) {
-      // One date of a repeating event: hide that occurrence; otherwise the whole event goes.
-      if (rid && e.rrule) await db.update(schema.events).set({ exdates: [...new Set([...e.exdates, rid.toISOString()])], sequence: Math.max(e.sequence, itip.event.sequence) }).where(eq(schema.events.id, e.id));
+      hit = true;
+      // Single dates of a repeating event: hide those occurrences; otherwise the whole event goes.
+      if (!whole && rids.length && e.rrule) await db.update(schema.events).set({ exdates: [...new Set([...e.exdates, ...rids.map((r) => r.toISOString())])], sequence: Math.max(e.sequence, seq), updatedAt: new Date() }).where(eq(schema.events.id, e.id));
       else await db.delete(schema.events).where(eq(schema.events.id, e.id));
     }
-    if (copies.length) await publish({ type: "notification", userId: owner.userId, title: rid ? `Cancelled: ${itip.event.title} on ${await formatForUser(owner.userId, rid, "date")}` : `Cancelled: ${itip.event.title}` });
+    const ridKeys = new Set(rids.map((r) => overrideUid(itip.event.uid, r)));
+    for (const o of overrides.filter((x) => whole || ridKeys.has(x.uid))) { hit = true; await db.delete(schema.events).where(eq(schema.events.id, o.id)); }
+    const rid = whole ? null : rids[0];
+    if (hit) await publish({ type: "notification", userId: owner.userId, title: rid ? `Cancelled: ${itip.event.title} on ${await formatForUser(owner.userId, rid, "date")}` : `Cancelled: ${itip.event.title}` });
     return;
   }
   if (itip.method === "REQUEST") {
-    for (const e of copies.filter((x) => itip.event.sequence > x.sequence)) {
-      const mine = await myAddresses(mailboxId);
-      const myStatus = e.attendees.find((a) => mine.includes(a.email.toLowerCase()))?.status ?? "needs_action";
-      const [row] = await db.update(schema.events).set({
-        title: itip.event.title, description: itip.event.description, location: itip.event.location, startsAt: itip.event.startsAt, endsAt: itip.event.endsAt,
-        allDay: itip.event.allDay, rrule: itip.event.rrule, sequence: itip.event.sequence, updatedAt: new Date(),
-        attendees: itip.event.attendees.map((a) => ({ email: a.email, name: a.name, status: mine.includes(a.email) ? myStatus : PARTSTAT_TO_STATUS[a.partstat] })),
-      }).where(eq(schema.events.id, e.id)).returning();
-      await scheduleReminder(row!);
+    const mine = await myAddresses(mailboxId);
+    const withMyStatus = (ev: ItipEvent, prev: Attendee[] | undefined) => {
+      const myStatus = prev?.find((a) => mine.includes(a.email.toLowerCase()))?.status ?? "needs_action";
+      return ev.attendees.map((a) => ({ email: a.email, name: a.name, status: mine.includes(a.email) ? myStatus : PARTSTAT_TO_STATUS[a.partstat] }));
+    };
+    // The series itself (no RECURRENCE-ID): replace the person's copy.
+    const master = itip.event.recurrenceId ? null : itip.event;
+    if (master) {
+      for (const e of copies.filter((x) => master.sequence > x.sequence)) {
+        const [row] = await db.update(schema.events).set({
+          title: master.title, description: master.description, location: master.location, startsAt: master.startsAt, endsAt: master.endsAt,
+          allDay: master.allDay, rrule: master.rrule, timezone: master.timeZone ?? e.timezone, sequence: master.sequence, updatedAt: new Date(),
+          attendees: withMyStatus(master, e.attendees),
+        }).where(eq(schema.events.id, e.id)).returning();
+        await scheduleReminder(row!);
+      }
+    }
+    // One changed date (RECURRENCE-ID, no RRULE): never replaces the series; that date becomes its own event.
+    for (const ov of itip.events.filter((x) => x.recurrenceId && x.organizer?.email === sender)) {
+      const own = overrides.filter((o) => o.uid === overrideUid(ov.uid, ov.recurrenceId!));
+      const series = copies.filter((e) => e.rrule);
+      if (series.length) {
+        for (const e of series) await saveOverride(e.calendarId, e.id, ov, withMyStatus(ov, own.find((o) => o.calendarId === e.calendarId)?.attendees ?? e.attendees));
+      } else {
+        // Only that date is in their calendar (they answered just it): update it.
+        for (const o of own) await saveOverride(o.calendarId, null, ov, withMyStatus(ov, o.attendees));
+      }
     }
   }
 };

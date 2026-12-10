@@ -185,7 +185,7 @@ export function MessageList(p: ListProps) {
   if (!p.loading && p.items.length === 0) return <div className="list"><EmptyState kind={p.emptyKind ?? "inbox"} text={p.emptyText} /></div>;
 
   return (
-    <div className={`list density-${p.prefs.appearance.density}`} ref={setRef} onScroll={onScroll} role="listbox" aria-multiselectable="true" aria-label="Messages"
+    <div className={`list density-${p.prefs.appearance.density}`} ref={setRef} onScroll={onScroll} role="listbox" aria-multiselectable="true" aria-label={t("Messages")}
       tabIndex={0} aria-activedescendant={cursorId ? `mrow-${cursorId}` : undefined} onKeyDown={onKeyDown}>
       <div style={{ height: total, position: "relative" }}>
         {visible.map((e) => {
@@ -207,25 +207,25 @@ export function MessageList(p: ListProps) {
               draggable
               onDragStart={(ev) => dragStart(ev, item)}
             >
-              <input className="check c-check" type="checkbox" tabIndex={-1} checked={sel} onClick={(ev) => { ev.stopPropagation(); toggle(item); }} onChange={() => {}} aria-label="Select message" />
-              <span className="c-env" title={item.isRead ? "Read" : "Unread"}>{item.isRead ? <MailOpen size={17} strokeWidth={1.6} /> : <Mail size={17} strokeWidth={1.6} />}</span>
+              <input className="check c-check" type="checkbox" tabIndex={-1} checked={sel} onClick={(ev) => { ev.stopPropagation(); toggle(item); }} onChange={() => {}} aria-label={t("Select message")} />
+              <span className="c-env" title={t(item.isRead ? "Read" : "Unread")}>{item.isRead ? <MailOpen size={17} strokeWidth={1.6} /> : <Mail size={17} strokeWidth={1.6} />}</span>
               <div className="c-from">
                 <span className="name">{highlight(displayFrom(item), p.highlight?.from)}</span>
                 {item.threadCount > 1 && <span className="count-badge">{item.threadCount}</span>}
-                {item.hasAttachments && <Paperclip size={15} strokeWidth={1.6} className="muted" aria-label="Has attachments" />}
-                {item.snoozedUntil && <span title={`Snoozed until ${fmtDate(item.snoozedUntil)}`}><Clock size={15} strokeWidth={1.6} className="muted" /></span>}
+                {item.hasAttachments && <Paperclip size={15} strokeWidth={1.6} className="muted" aria-label={t("Has attachments")} />}
+                {item.snoozedUntil && <span title={t("Snoozed until {date}", { date: fmtDate(item.snoozedUntil) })}><Clock size={15} strokeWidth={1.6} className="muted" /></span>}
               </div>
               {/* Mouse shortcuts: the same actions are on the keyboard (shortcuts, context menu), so screen readers skip them inside the option. */}
               {!p.readOnly && <div className="c-hover" aria-hidden="true" onClick={(ev) => ev.stopPropagation()}>
-                {!p.inTrash && <button className="icon-btn sm" tabIndex={-1} title="Archive" onClick={() => p.onQuickAction(item, "archive")}><Archive size={16} strokeWidth={1.6} /></button>}
-                <button className="icon-btn sm" tabIndex={-1} title={p.inTrash ? "Delete permanently" : "Delete"} onClick={() => p.onQuickAction(item, p.inTrash ? "delete_forever" : "trash")}><Trash2 size={16} strokeWidth={1.6} /></button>
+                {!p.inTrash && <button className="icon-btn sm" tabIndex={-1} title={t("Archive")} onClick={() => p.onQuickAction(item, "archive")}><Archive size={16} strokeWidth={1.6} /></button>}
+                <button className="icon-btn sm" tabIndex={-1} title={t(p.inTrash ? "Delete permanently" : "Delete")} onClick={() => p.onQuickAction(item, p.inTrash ? "delete_forever" : "trash")}><Trash2 size={16} strokeWidth={1.6} /></button>
               </div>}
               {item.flag !== "none" && <span className="sr-only">{t("Flagged")}. </span>}
-              <button tabIndex={-1} aria-hidden="true" disabled={p.readOnly} className={`flagbtn c-flag flag-${item.flag}`} title={item.flag === "none" ? "Flag" : `Flag: ${item.flag}`} onClick={(ev) => { ev.stopPropagation(); p.onToggleFlag(item, ev); }}>
+              <button tabIndex={-1} aria-hidden="true" disabled={p.readOnly} className={`flagbtn c-flag flag-${item.flag}`} title={item.flag === "none" ? t("Flag") : t("Flag: {flag}", { flag: t(({ important: "Important", info: "Info", followup: "Follow-up" } as Record<string, string>)[item.flag] ?? item.flag) })} onClick={(ev) => { ev.stopPropagation(); p.onToggleFlag(item, ev); }}>
                 <Flag size={16} strokeWidth={1.6} fill={item.flag === "none" ? "none" : "currentColor"} />
               </button>
               <div className="c-subj">
-                {item.priority === "high" && <span title="High priority" className="error">! </span>}
+                {item.priority === "high" && <span title={t("High priority")} className="error">! </span>}
                 {item.tagIds.map((t) => tagById.get(t)).filter(Boolean).map((t) => <span key={t!.id} className="chip" style={{ background: t!.color }}>{t!.name}</span>)}
                 {item.subject ? highlight(item.subject, p.highlight?.subject) : t("(no subject)")}
                 {p.prefs.appearance.showSnippet && item.snippet && <span className="snip"> — {highlight(item.snippet, p.highlight?.body)}</span>}

@@ -10,7 +10,7 @@ import { setTransport } from "@/server/mail/delivery";
 import { getDb, schema } from "@/server/db";
 
 const PW = "a-very-strong-password";
-let ann: string, ben: string, cat: string, annMb: MailboxContext, orgId: string;
+let ann: string, ben: string, annMb: MailboxContext, orgId: string;
 
 beforeAll(async () => {
   await resetDb();
@@ -20,7 +20,7 @@ beforeAll(async () => {
   const ctx = await adminContext(ann);
   const domainId = (await getDb().query.domains.findFirst({ where: eq(schema.domains.orgId, orgId) }))!.id;
   const join = async (l: string) => (await acceptInvitation((await createInvitation(ctx, { displayName: l, localPart: l, domainId, role: "user" })).url.split("/").pop()!, { password: PW })).user.id;
-  ben = await join("ben"); cat = await join("cat");
+  ben = await join("ben"); await join("cat");
   annMb = await requireMailbox(ann, (await listAccessibleMailboxes(ann))[0]!.id, "send");
 });
 

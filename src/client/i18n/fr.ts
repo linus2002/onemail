@@ -31,7 +31,7 @@ const fr: Record<string, string> = {
   "No tags yet": "Aucune étiquette", "More actions": "Plus d'actions", "Moved to {name}": "Déplacé dans {name}", "Tagged {name}": "Étiqueté {name}",
   "Marked as read": "Marqué comme lu", "Marked as unread": "Marqué comme non lu",
   "Flag as important": "Signaler comme important", "Flag as info": "Signaler comme info", "Flag for follow-up": "Signaler pour suivi", "Clear flag": "Retirer l'indicateur", "Flag cleared": "Indicateur retiré",
-  "Not spam": "Pas un spam", "Moved to Inbox": "Placé dans la Boîte de réception", "Marked as spam": "Signalé comme spam", "Restore": "Restaurer", "Restored": "Restauré",
+  "Not spam": "Pas un spam", "Moved to Inbox": "Placé dans la Boîte de réception", "Restore": "Restaurer", "Restored": "Restauré",
   // Header
   "Hide folder pane": "Masquer le volet des dossiers", "Show folder pane": "Afficher le volet des dossiers", "Hide folders": "Masquer les dossiers", "Show folders": "Afficher les dossiers", "Show navigation": "Afficher la navigation",
   "Settings": "Paramètres", "Search: {query}": "Recherche : {query}", "Close tab": "Fermer l'onglet", "Advanced search": "Recherche avancée", "Search ( / )": "Rechercher ( / )", "Search mail": "Rechercher dans le courrier",
@@ -242,7 +242,6 @@ const fr: Record<string, string> = {
   "Run": "Exécuter",
   "Next / previous message": "Message suivant / précédent",
   "Reply / reply all / forward": "Répondre / répondre à tous / transférer",
-  "Move to Trash (in Trash: delete forever)": "Placer dans la Corbeille (dans la Corbeille : supprimer définitivement)",
   "Mark unread / read": "Marquer comme non lu / lu",
   "Go to Inbox / Sent / Drafts / Trash / Unread": "Aller à Réception / Envoyés / Brouillons / Corbeille / Non lus",
   "Send (in composer)": "Envoyer (dans l'éditeur)",

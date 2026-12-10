@@ -95,6 +95,9 @@ export async function templateFor(db: Pick<Tx, "select" | "query">, orgId: strin
   if (!rows.length) return null;
   const domainName = from.split("@")[1]?.toLowerCase() ?? "";
   const domain = await db.query.domains.findFirst({ where: and(eq(schema.domains.orgId, orgId), eq(schema.domains.name, domainName)), columns: { id: true } });
+  // Mail sent as an outside address (Send mail as, e.g. a personal Gmail) isn't the organization's mail:
+  // no company signature on it, not even the one for everyone. (Alias domains are rows of their own, so they count.)
+  if (!domain) return null;
   const groups = rows.some((t) => t.scopeKind === "group")
     ? new Set((await db.select({ groupId: schema.mailGroupMembers.groupId }).from(schema.mailGroupMembers).where(eq(schema.mailGroupMembers.mailboxId, mailboxId))).map((g) => g.groupId))
     : new Set<string>();

@@ -2,7 +2,7 @@
 import { clearOfflineMail } from "../pwa";
 import { useState } from "react";
 import { clearAllHistory } from "./search-history";
-import { CheckCircle2, Fingerprint, KeyRound, LogOut, Mail, ShieldCheck, Smartphone } from "lucide-react";
+import { CheckCircle2, Fingerprint, KeyRound, LogOut, ShieldCheck, Smartphone } from "lucide-react";
 import { browserSupportsWebAuthn } from "@simplewebauthn/browser";
 import { addPasskey, deviceName, errText as mfaErrText, RecoveryCodes } from "./TwoFactor";
 import { api, ApiError } from "../api";

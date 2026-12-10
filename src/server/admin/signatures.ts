@@ -7,6 +7,7 @@ import { audit } from "../platform/audit";
 import { readFormLimited } from "../api/http";
 import type { RouteRegistrar } from "../api/router";
 import { adminContext, type AdminCtx } from "./admin";
+import { scopedUserIds } from "./roles";
 import { addAsset, cleanTemplateHtml, deleteTemplate, FIELDS, fillTemplate, forDisplay, listTemplates, profileFor, saveTemplate, selfEditAllowed } from "../mail/org-signatures";
 
 const uuid = z.string().uuid();
@@ -31,6 +32,17 @@ export function registerSignatureRoutes(route: RouteRegistrar) {
     const row = await saveTemplate(ctx.orgId, null, body);
     await audit({ orgId: ctx.orgId, actorUserId: ctx.userId, action: "admin.signature.create", targetType: "signature_template", targetId: row.id, meta: { name: row.name, mode: row.mode, scope: row.scopeKind } });
     return { ...row, html: forDisplay(row.html) };
+  });
+  // Registered before "admin/signatures/:id": the dispatcher takes the first route that matches.
+  route("PUT", "admin/signatures/settings", async ({ user, body }) => {
+    const ctx = await adminContext(user.userId);
+    assertUnscoped(ctx);
+    const v = z.object({ selfEdit: z.boolean() }).parse(body);
+    await getDb().update(schema.organizations)
+      .set({ policies: sql`${schema.organizations.policies} || ${JSON.stringify({ signatureProfileSelfEdit: v.selfEdit })}::jsonb` })
+      .where(eq(schema.organizations.id, ctx.orgId));
+    await audit({ orgId: ctx.orgId, actorUserId: ctx.userId, action: "admin.signature.settings", meta: v });
+    return { ok: true };
   });
   route("PUT", "admin/signatures/:id", async ({ user, params, body }) => {
     const ctx = await adminContext(user.userId);
@@ -60,19 +72,14 @@ export function registerSignatureRoutes(route: RouteRegistrar) {
     const ctx = await adminContext(user.userId);
     const v = z.object({ html: z.string().max(200_000), userId: uuid.optional() }).parse(body);
     const who = v.userId ?? ctx.userId;
+    // A scoped admin role may only preview with the details of people it covers.
+    if (who !== ctx.userId) {
+      const scoped = await scopedUserIds(ctx);
+      if (scoped && !scoped.has(who)) throw new AppError("forbidden", "This person is outside your admin role's scope");
+    }
     const member = await getDb().query.orgMembers.findFirst({ where: eq(schema.orgMembers.userId, who) });
     if (!member || member.orgId !== ctx.orgId) throw new AppError("invalid_input", "Unknown person");
     const u = await getDb().query.users.findFirst({ where: eq(schema.users.id, who), columns: { email: true } });
     return { html: forDisplay(fillTemplate(cleanTemplateHtml(v.html), await profileFor(who, ctx.orgId, u?.email ?? ""))) };
-  });
-  route("PUT", "admin/signatures/settings", async ({ user, body }) => {
-    const ctx = await adminContext(user.userId);
-    assertUnscoped(ctx);
-    const v = z.object({ selfEdit: z.boolean() }).parse(body);
-    await getDb().update(schema.organizations)
-      .set({ policies: sql`${schema.organizations.policies} || ${JSON.stringify({ signatureProfileSelfEdit: v.selfEdit })}::jsonb` })
-      .where(eq(schema.organizations.id, ctx.orgId));
-    await audit({ orgId: ctx.orgId, actorUserId: ctx.userId, action: "admin.signature.settings", meta: v });
-    return { ok: true };
   });
 }

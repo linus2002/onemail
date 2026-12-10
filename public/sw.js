@@ -6,12 +6,22 @@
  * requests (your account, folders, message lists, messages and conversations) are fetched fresh whenever
  * possible and the last copy is used without a connection, marked so the app can say it's offline. Nothing
  * else is kept (no attachments, no settings, nothing sent). Signing out or switching accounts clears the saved
- * mail (the page posts "clear-mail").
+ * mail and pages (the page posts "clear-mail"); so does a request answered 401 (the session ran out or was
+ * revoked) and /api/me naming someone else than the person the saved mail belongs to.
+ * The app's code is kept up to MAX_CODE_ENTRIES files, least recently used first out (old builds' files go).
  */
 const OFFLINE = "/offline.html";
-const SHELL = "relaymail-shell-v2";
+const SHELL = "relaymail-shell-v3";
 const MAIL = "relaymail-mail-v1";
 const MAX_MAIL_ENTRIES = 600;
+const MAX_CODE_ENTRIES = 400;
+// In MAIL: whose mail it is (their user id, learned from /api/me).
+const OWNER = "/__relaymail/owner";
+// Copies of pages kept in SHELL for offline use (they're the signed-in person's).
+const PAGES = ["/mail", "/admin"];
+// Registered as /sw.js?dev by `next dev` (src/client/pwa.ts): there chunks change under the same URL, so
+// the app's code is never kept and any copy kept before is dropped.
+const DEV = new URL(self.location.href).searchParams.has("dev");
 
 // Only these GET requests are kept for offline reading.
 const OFFLINE_API = [
@@ -31,13 +41,37 @@ self.addEventListener("install", (event) => {
 self.addEventListener("activate", (event) => {
   event.waitUntil((async () => {
     for (const key of await caches.keys()) if (key !== SHELL && key !== MAIL) await caches.delete(key);
+    if (DEV) {
+      const shell = await caches.open(SHELL);
+      for (const req of await shell.keys()) if (new URL(req.url).pathname.startsWith("/_next/")) await shell.delete(req);
+    }
     await self.clients.claim();
   })());
 });
 
 self.addEventListener("message", (event) => {
-  if (event.data === "clear-mail") event.waitUntil(caches.delete(MAIL));
+  if (event.data === "clear-mail") event.waitUntil(forgetMail());
 });
+
+/** Removes everything kept of the signed-in person: saved mail and the page copies. */
+async function forgetMail() {
+  await caches.delete(MAIL);
+  const shell = await caches.open(SHELL);
+  for (const p of PAGES) await shell.delete(p);
+}
+
+/** /api/me answered: saved mail of someone else (or of no one known) is removed before this person's is kept. */
+async function checkOwner(res) {
+  let id = null;
+  try { const body = await res.clone().json(); id = (body && body.user && body.user.id) || null; } catch { return; }
+  if (!id) return;
+  const cache = await caches.open(MAIL);
+  const prev = await cache.match(OWNER);
+  const owner = prev ? await prev.text() : null;
+  if (owner === id) return;
+  if (owner !== null || (await cache.keys()).length) await forgetMail();
+  await (await caches.open(MAIL)).put(OWNER, new Response(id));
+}
 
 /** A copy of a cached response marked as coming from this device (the app shows it's offline). */
 async function fromDevice(cached) {
@@ -47,9 +81,17 @@ async function fromDevice(cached) {
 }
 
 async function trim(cache) {
-  const keys = await cache.keys();
+  const keys = (await cache.keys()).filter((k) => new URL(k.url).pathname !== OWNER);
   for (let i = 0; i < keys.length - MAX_MAIL_ENTRIES; i++) await cache.delete(keys[i]);
 }
+
+/** Keeps the newest MAX_CODE_ENTRIES code files (entries are in the order last put; a file in use is put again). */
+async function trimCode(cache) {
+  const keys = (await cache.keys()).filter((k) => new URL(k.url).pathname.startsWith("/_next/static/"));
+  for (let i = 0; i < keys.length - MAX_CODE_ENTRIES; i++) await cache.delete(keys[i]);
+}
+// Code files moved to the end of the cache's order by this worker (once each while it runs).
+const refreshed = new Set();
 
 self.addEventListener("fetch", (event) => {
   const req = event.request;
@@ -58,8 +100,23 @@ self.addEventListener("fetch", (event) => {
   if (url.origin !== self.location.origin) return;
 
   // The app's built code: kept, never changes.
+  if (DEV && url.pathname.startsWith("/_next/")) return;
   if (url.pathname.startsWith("/_next/static/")) {
-    event.respondWith(caches.open(SHELL).then(async (c) => (await c.match(req)) || fetch(req).then((res) => { if (res.ok) c.put(req, res.clone()); return res; })));
+    event.respondWith((async () => {
+      const c = await caches.open(SHELL);
+      const hit = await c.match(req);
+      if (hit) {
+        // Used again: put back at the end, so trimming takes files no page has asked for longest.
+        if (!refreshed.has(req.url)) { refreshed.add(req.url); event.waitUntil(c.put(req, hit.clone()).catch(() => undefined)); }
+        return hit;
+      }
+      const res = await fetch(req);
+      if (res.ok) {
+        refreshed.add(req.url);
+        event.waitUntil(c.put(req, res.clone()).then(() => (Math.random() < 0.1 ? trimCode(c) : undefined)).catch(() => undefined));
+      }
+      return res;
+    })());
     return;
   }
 
@@ -80,19 +137,22 @@ self.addEventListener("fetch", (event) => {
   // Mail for offline reading: fresh when possible, the last copy without a connection.
   if (OFFLINE_API.some((re) => re.test(url.pathname))) {
     event.respondWith((async () => {
-      const cache = await caches.open(MAIL);
-      try {
-        const res = await fetch(req);
-        if (res.ok && (res.headers.get("content-type") || "").includes("application/json")) {
-          await cache.put(req, res.clone());
-          if (Math.random() < 0.05) await trim(cache);
-        }
-        return res;
-      } catch {
-        const cached = await cache.match(req);
+      let res;
+      try { res = await fetch(req); }
+      catch {
+        const cached = await (await caches.open(MAIL)).match(req);
         // Machine-readable only: the page shows the text in the person's language (src/client/api.ts).
         return cached ? fromDevice(cached) : new Response(JSON.stringify({ error: { code: "offline", message: "offline" } }), { status: 503, headers: { "Content-Type": "application/json", "X-Relaymail-Offline": "1" } });
       }
+      // Signed out on the server (expired or revoked): nothing of that person stays readable on this device.
+      if (res.status === 401) await forgetMail().catch(() => undefined);
+      else if (res.ok && (res.headers.get("content-type") || "").includes("application/json")) {
+        if (url.pathname === "/api/me") await checkOwner(res).catch(() => undefined);
+        const cache = await caches.open(MAIL);
+        await cache.put(req, res.clone());
+        if (Math.random() < 0.05) await trim(cache);
+      }
+      return res;
     })());
   }
 });

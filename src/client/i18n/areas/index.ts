@@ -12,7 +12,8 @@ import fixesMail from "./fixes-mail";
 import fixesUi from "./fixes-ui";
 import toolbar from "./toolbar";
 import signatures from "./signatures";
+import auditDec2026 from "./audit-dec-2026";
 
 export type AreaCatalog = { es: Record<string, string>; fr: Record<string, string>; de: Record<string, string>; pt: Record<string, string>; fil: Record<string, string> };
 
-export const AREAS: AreaCatalog[] = [calendarStreams, appsSmall, adminShell, adminMigrationReports, adminPoliciesSecurity, adminDirectory, features, fixesCalendar, fixesSync, fixesMail, fixesUi, toolbar, signatures];
+export const AREAS: AreaCatalog[] = [calendarStreams, appsSmall, adminShell, adminMigrationReports, adminPoliciesSecurity, adminDirectory, features, fixesCalendar, fixesSync, fixesMail, fixesUi, toolbar, signatures, auditDec2026];

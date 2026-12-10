@@ -15,6 +15,7 @@
  */
 import { sql } from "drizzle-orm";
 import { getDb, schema } from "../db";
+import { AppError } from "../platform/errors";
 
 export type SignInChannel = "web" | "mail";
 
@@ -68,6 +69,20 @@ export async function beginSignInAttempt(a: { email: string; ip: string | null; 
       await db.update(le).set({ success: o.success, reason: o.reason ?? null, userId: o.userId ?? null }).where(sql`${le.id} = ${id}`);
     },
   };
+}
+
+/**
+ * A signed-in person re-entering their current password (to change it, or to confirm a sensitive change). Counted
+ * with web sign-in failures, so a stolen session can't be used to guess the password without limit. A correct
+ * password isn't logged (it isn't a sign-in); a wrong one shows in the login history as a wrong password.
+ */
+export async function checkCurrentPassword(user: { id: string; email: string }, check: () => Promise<boolean>): Promise<boolean> {
+  const attempt = await beginSignInAttempt({ email: user.email, ip: null, channel: "web", userAgent: "Password confirmation (signed in)" });
+  if (!attempt.allowed) throw new AppError("rate_limited", TOO_MANY_SIGNIN_ATTEMPTS);
+  let ok: boolean;
+  try { ok = await check(); } catch (e) { await attempt.finish({ success: false, reason: "directory_unavailable", userId: user.id }); throw e; }
+  await attempt.finish(ok ? { success: true, keep: false } : { success: false, reason: "bad_credentials", userId: user.id });
+  return ok;
 }
 
 /** Sign-in history older than this is removed by purgeLoginEvents (for the maintenance job). */

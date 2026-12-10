@@ -31,7 +31,7 @@ const pt: Record<string, string> = {
   "No tags yet": "Nenhum marcador ainda", "More actions": "Mais ações", "Moved to {name}": "Movido para {name}", "Tagged {name}": "Marcado com {name}",
   "Marked as read": "Marcado como lido", "Marked as unread": "Marcado como não lido",
   "Flag as important": "Sinalizar como importante", "Flag as info": "Sinalizar como informação", "Flag for follow-up": "Sinalizar para acompanhamento", "Clear flag": "Remover sinalização", "Flag cleared": "Sinalização removida",
-  "Not spam": "Não é spam", "Moved to Inbox": "Movido para a Caixa de entrada", "Marked as spam": "Marcado como spam", "Restore": "Restaurar", "Restored": "Restaurado",
+  "Not spam": "Não é spam", "Moved to Inbox": "Movido para a Caixa de entrada", "Restore": "Restaurar", "Restored": "Restaurado",
   // Header
   "Hide folder pane": "Ocultar painel de pastas", "Show folder pane": "Mostrar painel de pastas", "Hide folders": "Ocultar pastas", "Show folders": "Mostrar pastas", "Show navigation": "Mostrar navegação",
   "Settings": "Configurações", "Search: {query}": "Pesquisa: {query}", "Close tab": "Fechar aba", "Advanced search": "Pesquisa avançada", "Search ( / )": "Pesquisar ( / )", "Search mail": "Pesquisar e-mail",
@@ -242,7 +242,6 @@ const pt: Record<string, string> = {
   "Run": "Executar",
   "Next / previous message": "Mensagem seguinte / anterior",
   "Reply / reply all / forward": "Responder / responder a todos / encaminhar",
-  "Move to Trash (in Trash: delete forever)": "Mover para a Lixeira (na Lixeira: excluir permanentemente)",
   "Mark unread / read": "Marcar como não lido / lido",
   "Go to Inbox / Sent / Drafts / Trash / Unread": "Ir para Entrada / Enviados / Rascunhos / Lixeira / Não lidos",
   "Send (in composer)": "Enviar (ao escrever)",

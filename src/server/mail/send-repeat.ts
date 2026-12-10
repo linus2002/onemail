@@ -61,15 +61,20 @@ export function nextOccurrence(prev: Date, r: SendRepeat): Date | null {
 export async function queueNextOccurrence(tx: Tx, msg: typeof schema.messages.$inferSelect, payload: Record<string, unknown>): Promise<string | null> {
   const rule = msg.sendRepeat;
   if (!rule || !msg.scheduledSendAt) return null;
-  // Never schedule into the past (e.g. after the worker was down for days): skip missed ones.
-  let next = nextOccurrence(msg.scheduledSendAt, rule);
+  // Never schedule into the past (e.g. after the worker was down for days): skip missed ones. Each missed
+  // occurrence uses up one of "send N times", so the series still ends when it would have.
+  let r = rule;
+  let next = nextOccurrence(msg.scheduledSendAt, r);
   let guard = 0;
-  while (next && next.getTime() <= Date.now() && guard++ < 1000) next = nextOccurrence(next, rule);
+  while (next && next.getTime() <= Date.now() && guard++ < 1000) {
+    if (r.remaining !== undefined) r = { ...r, remaining: r.remaining - 1 };
+    next = nextOccurrence(next, r);
+  }
   if (!next) return null;
   const { id: _id, createdAt: _c, messageIdHeader: _h, rawBlobKey: _r, sentAt: _s, conversationId: _cv, ...rest } = msg;
   const [copy] = await tx.insert(schema.messages).values({
     ...rest, scheduledSendAt: next,
-    sendRepeat: { ...rule, ...(rule.remaining !== undefined ? { remaining: rule.remaining - 1 } : {}) },
+    sendRepeat: { ...r, ...(r.remaining !== undefined ? { remaining: r.remaining - 1 } : {}) },
   }).returning({ id: schema.messages.id });
   const atts = await tx.select().from(schema.attachments).where(eq(schema.attachments.messageId, msg.id));
   if (atts.length) await tx.insert(schema.attachments).values(atts.map(({ id: _i, createdAt: _ca, ...a }) => ({ ...a, messageId: copy!.id })));

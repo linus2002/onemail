@@ -22,12 +22,22 @@ import { daneFor, daneTlsOptions } from "./dane";
 import { lookup } from "node:dns/promises";
 import { isInternalAddress } from "../migration/source";
 
-async function isPublicHost(host: string): Promise<boolean> {
-  if (process.env.ALLOW_PRIVATE_MX === "1") return true;
+/**
+ * Where to connect for an MX host: refused (null) when ANY address it resolves to is internal (an MX record can
+ * point anywhere, and a name with one public and one private address would let the connection land inside).
+ * The connection then goes to the vetted address itself, so a second DNS answer can't swap in another one.
+ * `address` is undefined when the name doesn't resolve (the connection attempt reports it) or for lab setups.
+ */
+async function vetMxHost(host: string): Promise<{ address?: string } | null> {
+  if (process.env.ALLOW_PRIVATE_MX === "1") return {};
+  let addrs: { address: string; family: number }[];
   try {
-    const addrs = await lookup(host.replace(/\.$/, ""), { all: true });
-    return addrs.some((a) => !isInternalAddress(a.address));
-  } catch { return true; } // unresolvable: the connection attempt reports it
+    addrs = await lookup(host.replace(/\.$/, ""), { all: true });
+  } catch { return {}; }
+  if (!addrs.length) return {};
+  if (addrs.some((a) => isInternalAddress(a.address))) return null;
+  // IPv4 first: many senders have no IPv6 route.
+  return { address: (addrs.find((a) => a.family === 4) ?? addrs[0]!).address };
 }
 import { recordTlsSession, resultType, systemReportTransport, sendTlsReports, type TlsPolicy } from "./tls-report";
 
@@ -121,7 +131,8 @@ export class NodemailerTransport implements Transport {
       for (const host of hosts) {
         // DANE (RFC 7672) takes precedence over MTA-STS for a host with DNSSEC-signed TLSA records.
         // Never to an internal address (an MX record can point anywhere); ALLOW_PRIVATE_MX=1 for lab setups.
-        if (!(await isPublicHost(host.exchange))) { last = { response: `451 4.4.4 ${host.exchange} has no public address`, permanent: false }; continue; }
+        const vetted = await vetMxHost(host.exchange);
+        if (!vetted) { last = { response: `451 4.4.4 ${host.exchange} resolves to an internal address`, permanent: false }; continue; }
         let dane: Awaited<ReturnType<typeof daneFor>>;
         try { dane = await daneFor(domain, host.exchange); } catch (err) {
           last = { response: `451 4.7.5 ${(err as Error).message}`, permanent: false };
@@ -135,7 +146,12 @@ export class NodemailerTransport implements Transport {
             : sts.enforce
               ? { requireTLS: true, opportunisticTLS: false, tls: { servername: host.exchange.replace(/\.$/, ""), rejectUnauthorized: true, minVersion: "TLSv1.2" as const } }
               : { opportunisticTLS: true };
-          const t = nodemailer.createTransport({ host: host.exchange, port: 25, secure: false, ...tls, name: e.SMTP_HOSTNAME, dkim, ...timeouts() });
+          // Connected by the vetted address; the certificate is still checked against (and SNI sent for) the MX name.
+          const servername = host.exchange.replace(/\.$/, "");
+          const t = nodemailer.createTransport({
+            host: vetted.address ?? host.exchange, port: 25, secure: false, ...tls,
+            tls: { servername, ...("tls" in tls ? tls.tls : {}) }, name: e.SMTP_HOSTNAME, dkim, ...timeouts(),
+          });
           const r = await this.sendVia(t, raw, { from: envelope.from, to: rcpts });
           if (report) await recordTlsSession(domain, report, host.exchange, true);
           result.accepted.push(...r.accepted);

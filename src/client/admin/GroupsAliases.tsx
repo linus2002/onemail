@@ -114,11 +114,11 @@ export function AliasesSection() {
 
 // ================================================================ groups
 export function GroupsSection() {
-  const toast = useToast();
   const [groups, setGroups] = useState<Group[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
   const [openId, setOpenId] = useState<string | null>(null);
-  const load = useCallback(() => { void api<Group[]>("admin/groups").then(setGroups, (e) => toast({ text: errText(e), kind: "error" })); }, [toast]);
+  const load = useCallback(() => { setError(null); void api<Group[]>("admin/groups").then(setGroups, (e) => setError(errText(e))); }, []);
   useEffect(load, [load]);
 
   if (openId) return <GroupDetail id={openId} onBack={() => { setOpenId(null); load(); }} />;
@@ -126,7 +126,7 @@ export function GroupsSection() {
     <div className="admin-page">
       <div className="row" style={{ justifyContent: "space-between" }}><h2>{t("Groups")}</h2><button className="btn btn-primary" onClick={() => setCreating(true)}><Plus {...I} />{t("Create group")}</button></div>
       <div className="muted">{t("A group has one email address, such as team@, that delivers each message to every member.")}</div>
-      {!groups ? <LoadingMail /> : groups.length === 0 ? <div className="empty">{t("No groups yet.")}</div> : (
+      {error ? <LoadError error={error} onRetry={load} what="the groups" /> : !groups ? <LoadingMail /> : groups.length === 0 ? <div className="empty">{t("No groups yet.")}</div> : (
         <table className="table">
           <thead><tr><th>{t("Group")}</th><th>{t("Who can send")}</th><th>{t("Members")}</th><th /></tr></thead>
           <tbody>

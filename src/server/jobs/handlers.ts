@@ -8,7 +8,6 @@ import { TRAIN_QUEUE, trainJob } from "../mail/spam-learning";
 import { pruneVanished } from "../access/imap-store";
 import { pruneJmapDestroyed } from "../access/jmap";
 import { and, eq, inArray, isNotNull, sql } from "drizzle-orm";
-import MailComposer from "nodemailer/lib/mail-composer";
 import { getDb, schema } from "../db";
 import type { JobHandler } from "../platform/jobs";
 import { enqueue, PermanentJobError } from "../platform/jobs";
@@ -18,7 +17,7 @@ import { publish } from "../platform/realtime";
 import { folderByKind } from "../org/provisioning";
 import { domainOf } from "../mail/address";
 import { normalizeSubject } from "../mail/threading";
-import { buildMime, bumpRecipientStats } from "../mail/compose-service";
+import { buildMime, bumpRecipientStats, withoutSendInserts } from "../mail/compose-service";
 import { composeMime, sendSystemMessage } from "../mail/system-send";
 import { inviteJob, itipJob, reminderJob } from "../apps/calendar-service";
 import { taskReminderJob, noteReminderJob } from "../apps/task-service";
@@ -166,7 +165,8 @@ async function returnToDrafts(mailboxId: string, messageId: string, reason: stri
     const msg = await tx.query.messages.findFirst({ where: and(eq(m.id, messageId), eq(m.mailboxId, mailboxId), eq(m.folderId, outbox.id)) });
     if (!msg) return null;
     const drafts = await folderByKind(tx, mailboxId, "drafts");
-    await tx.update(m).set({ folderId: drafts.id, direction: "local", scheduledSendAt: null, sendRepeat: null }).where(eq(m.id, messageId));
+    // Without the signature / disclaimer added at send time, so sending it again doesn't add them twice.
+    await tx.update(m).set({ folderId: drafts.id, direction: "local", scheduledSendAt: null, sendRepeat: null, ...withoutSendInserts(msg.htmlBody, msg.textBody) }).where(eq(m.id, messageId));
     await tx.delete(schema.replyReminders).where(eq(schema.replyReminders.messageId, messageId));
     const owner = msg.sentByUserId ? { userId: msg.sentByUserId }
       : await tx.query.mailboxAccess.findFirst({ where: and(eq(schema.mailboxAccess.mailboxId, mailboxId), eq(schema.mailboxAccess.permission, "owner")) });
@@ -299,20 +299,26 @@ const vacation: JobHandler = async (p) => {
     if (!v.replyToExternal) return;
     if (v.externalScope !== "all") {
       const owner = await db.query.mailboxAccess.findFirst({ where: and(eq(schema.mailboxAccess.mailboxId, mailboxId), eq(schema.mailboxAccess.permission, "owner")) });
-      const known = owner ? await db.execute(sql`select 1 from contacts where owner_user_id = ${owner.userId} and deleted_at is null and emails ? ${sender} limit 1`) : { rows: [] };
+      // Addresses are compared without case: a contact saved as "Ann@Example.com" is the same person as ann@example.com.
+      const known = owner ? await db.execute(sql`select 1 from contacts where owner_user_id = ${owner.userId} and deleted_at is null
+        and exists (select 1 from jsonb_array_elements_text(emails) e where lower(e) = ${sender.toLowerCase()}) limit 1`) : { rows: [] };
       const inContacts = known.rows.length > 0;
       if (v.externalScope === "contacts" && !inContacts) return;
       if (v.externalScope === "non_contacts" && inContacts) return;
     }
   }
-  const last = await db.query.vacationLog.findFirst({ where: and(eq(schema.vacationLog.mailboxId, mailboxId), eq(schema.vacationLog.sender, sender)) });
-  if (last) {
-    const sinceStart = !periodStart || last.lastSentAt >= periodStart;
-    if (v.intervalDays === 0 && sinceStart) return; // once per vacation period
-    if (v.intervalDays > 0 && now.getTime() - last.lastSentAt.getTime() < v.intervalDays * 86400_000) return;
-  }
-  await db.insert(schema.vacationLog).values({ mailboxId, sender, lastSentAt: now })
-    .onConflictDoUpdate({ target: [schema.vacationLog.mailboxId, schema.vacationLog.sender], set: { lastSentAt: now } });
+  // Claimed first, atomically (as the filter auto-reply does): the row is only written when a reply is due,
+  // so two workers handling mail from the same sender at once can't both reply.
+  //   interval N days: due when the last reply is older than N days;
+  //   once per period: due when the last reply was before this vacation period (or out-of-office event) began.
+  const lastAt = schema.vacationLog.lastSentAt;
+  const due = v.intervalDays > 0
+    ? sql`${lastAt} < ${new Date(now.getTime() - v.intervalDays * 86400_000).toISOString()}::timestamptz`
+    : periodStart ? sql`${lastAt} < ${periodStart.toISOString()}::timestamptz` : sql`false`;
+  const claimed = await db.insert(schema.vacationLog).values({ mailboxId, sender, lastSentAt: now })
+    .onConflictDoUpdate({ target: [schema.vacationLog.mailboxId, schema.vacationLog.sender], set: { lastSentAt: now }, setWhere: due })
+    .returning({ at: schema.vacationLog.lastSentAt });
+  if (!claimed.length) return;
   const body = !isInternal && v.externalBody ? v.externalBody : v.body;
   const raw = await compose({
     from: mailbox.address, to: sender, subject: v.subject || `Out of office: ${msg.subject}`, html: body,

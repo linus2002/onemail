@@ -357,7 +357,7 @@ export const actionSchema = z.discriminatedUnion("op", [
   z.object({ op: z.literal("unsnooze") }),
   z.object({ op: z.literal("tag_add"), tagId: z.string().uuid() }),
   z.object({ op: z.literal("tag_remove"), tagId: z.string().uuid() }),
-  z.object({ op: z.literal("restore_folders"), folders: z.array(z.object({ id: z.string().uuid(), folderId: z.string().uuid() })).max(1000) }),
+  z.object({ op: z.literal("restore_folders"), folders: z.array(z.object({ id: z.string().uuid(), folderId: z.string().uuid() })).max(1000), /** Undoing "spam": the sender blocks it added. */ unblock: z.array(z.string().max(320)).max(1000).optional() }),
   /** Undo of "flag": each message gets back the flag it had. */
   z.object({ op: z.literal("restore_flags"), flags: z.array(z.object({ id: z.string().uuid(), flag: z.enum(["none", "info", "important", "followup"]) })).max(1000) }),
 ]);
@@ -447,9 +447,10 @@ export async function applyAction(mailboxId: string, ids: string[], action: Mess
         await tx.update(m).set({ folderId: spam.id }).where(where);
         // Marking spam blocklists the sender (reference behaviour), so future mail is filtered too.
         const senders = [...new Set(owned.map((o) => o.fromAddress).filter((a): a is string => Boolean(a)))];
-        if (senders.length) await tx.insert(schema.senderLists).values(senders.map((value) => ({ mailboxId, listType: "block" as const, value }))).onConflictDoNothing();
+        // Only blocks added here are undone; a sender that was already blocked stays blocked.
+        const added = senders.length ? (await tx.insert(schema.senderLists).values(senders.map((value) => ({ mailboxId, listType: "block" as const, value }))).onConflictDoNothing().returning({ value: schema.senderLists.value })).map((r) => r.value) : [];
         await queueTraining(mailboxId, ownedIds, "spam", tx); // the organization's filter learns from it
-        return { affected: n, undo: { op: "restore_folders", folders: previous, ids: ownedIds } };
+        return { affected: n, undo: { op: "restore_folders", folders: previous, ids: ownedIds, ...(added.length ? { unblock: added } : {}) } };
       }
       case "not_spam": {
         const inbox = await folderByKind(tx, mailboxId, "inbox");
@@ -487,6 +488,7 @@ export async function applyAction(mailboxId: string, ids: string[], action: Mess
       case "restore_folders": {
         const valid = new Set((await tx.select({ id: schema.folders.id }).from(schema.folders).where(eq(schema.folders.mailboxId, mailboxId))).map((f) => f.id));
         for (const p of action.folders) if (valid.has(p.folderId) && ownedIds.includes(p.id)) await tx.update(m).set({ folderId: p.folderId, trashedAt: null }).where(eq(m.id, p.id));
+        if (action.unblock?.length) await tx.delete(schema.senderLists).where(and(eq(schema.senderLists.mailboxId, mailboxId), eq(schema.senderLists.listType, "block"), inArray(schema.senderLists.value, action.unblock)));
         return { affected: n };
       }
     }

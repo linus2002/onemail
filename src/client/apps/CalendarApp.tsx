@@ -83,9 +83,12 @@ export function CalendarApp({ openEventId, openAt, onOpenedEvent }: { openEventI
   const { from, to, days } = useMemo(() => range(view, cursor), [view, cursor, zoneTick]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const loadCalendars = useCallback(() => api<Calendar[]>("calendars").then(setCalendars, (e: Error) => toast({ text: e.message, kind: "error" })), [toast]);
+  // Only the latest range may fill the view: a slow answer for a range already left is dropped.
+  const loadVersion = useRef(0);
   const load = useCallback(() => {
+    const v = ++loadVersion.current;
     api<Occ[]>(`calendar/events?from=${fromWallDate(from).toISOString()}&to=${fromWallDate(to).toISOString()}`)
-      .then((list) => setEvents(list.map((e) => ({ ...e, ws: toWallDate(e.startsAt), we: toWallDate(e.endsAt) }))), (e: Error) => toast({ text: e.message, kind: "error" }));
+      .then((list) => { if (v === loadVersion.current) setEvents(list.map((e) => ({ ...e, ws: toWallDate(e.startsAt), we: toWallDate(e.endsAt) }))); }, (e: Error) => { if (v === loadVersion.current) toast({ text: e.message, kind: "error" }); });
   }, [from, to, toast]);
   useEffect(() => { void loadCalendars(); }, [loadCalendars]);
   useEffect(() => { load(); }, [load, calendars]);
@@ -617,7 +620,7 @@ function BookingPages({ calendars, onClose }: { calendars: Calendar[]; onClose: 
         <div key={p.id} className="row" style={{ justifyContent: "space-between", gap: 8 }}>
           <div style={{ minWidth: 0 }}><strong>{p.title}</strong>{!p.active && <span className="muted"> · {tr("off")}</span>}<div className="muted ellipsis" style={{ fontSize: 11.5 }}>{link(p)}</div></div>
           <div className="row" style={{ gap: 4 }}>
-            <button className="btn" onClick={() => void navigator.clipboard.writeText(link(p)).then(() => toast({ text: tr("Link copied") }))}>{tr("Copy link")}</button>
+            <button className="btn" onClick={() => void navigator.clipboard.writeText(link(p)).then(() => toast({ text: tr("Link copied") }), () => toast({ text: tr("Couldn't copy the link. Select it and copy it yourself."), kind: "error" }))}>{tr("Copy link")}</button>
             <button className="btn" onClick={() => startEdit(p)}>{tr("Edit")}</button>
             <button className="btn btn-ghost btn-danger" onClick={async () => { if (await askConfirm(tr("Delete the booking page \"{name}\"? Its link stops working; booked events stay.", { name: p.title }), { ok: tr("Delete"), danger: true })) { await api(`calendar/booking-pages/${p.id}`, { method: "DELETE" }).catch((e) => toast({ text: errText(e), kind: "error" })); load(); } }}>{tr("Delete")}</button>
           </div>

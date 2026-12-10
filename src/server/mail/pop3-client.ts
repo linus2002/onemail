@@ -18,11 +18,23 @@ import { SourceAuthError, vetHost } from "../migration/source";
 export type Pop3Config = { host: string; port: number; secure: boolean; username: string; password: string };
 const TIMEOUT_MS = 60_000;
 const MAX_LINE = 64 * 1024;
+/** Largest multi-line reply other than a message (UIDL / LIST of a big mailbox fit easily). */
+const MAX_LISTING = 8 * 1024 * 1024;
+/** Largest message RETR accepts by default (as importers' MAX_MESSAGE_BYTES). */
+export const MAX_RETR_BYTES = 50 * 1024 * 1024;
+
+/** A reply bigger than allowed: the connection is closed (the rest of the reply can't be skipped). */
+export class Pop3TooLargeError extends Error {}
 
 export class Pop3Client {
   private socket!: net.Socket;
-  private buf = Buffer.alloc(0);
-  private waiters: { multi: boolean; resolve: (r: { ok: boolean; line: string; body?: Buffer }) => void; reject: (e: Error) => void }[] = [];
+  // Received bytes not yet consumed: store[0..len). Grows by doubling, so appending is linear overall
+  // (concatenating on every packet copied a 50 MB message thousands of times).
+  private store = Buffer.alloc(0);
+  private len = 0;
+  /** How far the pending multi-line reply has been searched for its end, so each packet is searched once. */
+  private scanned = 0;
+  private waiters: { multi: boolean; limit: number; resolve: (r: { ok: boolean; line: string; body?: Buffer }) => void; reject: (e: Error) => void }[] = [];
   private closed: Error | null = null;
 
   private constructor(private readonly cfg: Pop3Config) {}
@@ -60,7 +72,7 @@ export class Pop3Client {
   private attach(sock: net.Socket) {
     this.socket = sock;
     sock.setTimeout(TIMEOUT_MS, () => sock.destroy(new Error("the server stopped answering")));
-    sock.on("data", (d: Buffer) => { this.buf = Buffer.concat([this.buf, d]); this.pump(); });
+    sock.on("data", (d: Buffer) => { this.append(d); this.pump(); });
     sock.on("error", (e) => this.fail(e));
     sock.on("close", () => this.fail(new Error("the connection closed")));
   }
@@ -72,7 +84,7 @@ export class Pop3Client {
       plain.setTimeout(0);
       const secure = tls.connect({ socket: plain, host, servername }, () => resolve());
       secure.once("error", reject);
-      this.buf = Buffer.alloc(0);
+      this.len = 0; this.scanned = 0;
       this.attach(secure);
     });
   }
@@ -83,40 +95,65 @@ export class Pop3Client {
     for (const w of this.waiters.splice(0)) w.reject(e);
   }
 
+  private append(d: Buffer) {
+    if (this.len + d.length > this.store.length) {
+      const next = Buffer.alloc(Math.max(this.len + d.length, this.store.length * 2, 64 * 1024));
+      this.store.copy(next, 0, 0, this.len);
+      this.store = next;
+    }
+    d.copy(this.store, this.len);
+    this.len += d.length;
+  }
+
+  private consume(n: number) {
+    this.store.copy(this.store, 0, n, this.len);
+    this.len -= n;
+    this.scanned = 0;
+  }
+
   private pump() {
     while (this.waiters.length) {
       const w = this.waiters[0]!;
-      const eol = this.buf.indexOf("\r\n");
-      if (eol < 0) { if (this.buf.length > MAX_LINE && !w.multi) this.socket.destroy(new Error("response line too long")); return; }
-      const line = this.buf.subarray(0, eol).toString("utf8");
+      const buf = this.store.subarray(0, this.len);
+      const eol = buf.indexOf("\r\n");
+      if (eol < 0) { if (this.len > MAX_LINE) this.socket.destroy(new Error("response line too long")); return; }
+      const line = buf.subarray(0, eol).toString("utf8");
       const ok = line.startsWith("+OK");
       if (!w.multi || !ok) {
-        this.buf = this.buf.subarray(eol + 2);
+        this.consume(eol + 2);
         this.waiters.shift(); w.resolve({ ok, line });
         continue;
       }
       // Multi-line: the body ends with CRLF "." CRLF (or "." right after the status line).
       const start = eol + 2;
-      const end = this.buf.subarray(start, start + 3).toString("latin1") === ".\r\n" ? start : this.buf.indexOf("\r\n.\r\n", start - 2);
-      if (end < 0) return;
-      const raw = end === start ? Buffer.alloc(0) : this.buf.subarray(start, end + 2);
-      this.buf = this.buf.subarray(end === start ? start + 3 : end + 5);
-      // Undo dot-stuffing.
+      let end = buf.subarray(start, start + 3).toString("latin1") === ".\r\n" ? start : -1;
+      if (end < 0) {
+        // Only the part not searched yet (plus 4 bytes, in case the terminator straddles two packets).
+        end = buf.indexOf("\r\n.\r\n", Math.max(start - 2, this.scanned - 4));
+        if (end < 0) {
+          this.scanned = this.len;
+          if (this.len - start > w.limit) this.socket.destroy(new Pop3TooLargeError(`the server's reply is larger than ${Math.round(w.limit / 1024 / 1024)} MB`));
+          return;
+        }
+      }
+      const raw = end === start ? Buffer.alloc(0) : buf.subarray(start, end + 2);
+      // Undo dot-stuffing (a copy, made before consume() reuses the space).
       const body = Buffer.from(raw.toString("latin1").replace(/^\.\./gm, "."), "latin1");
+      this.consume(end === start ? start + 3 : end + 5);
       this.waiters.shift(); w.resolve({ ok, line, body });
     }
   }
 
-  private command(cmd: string | null, multi = false) {
+  private command(cmd: string | null, multi = false, limit = MAX_LISTING) {
     if (this.closed) return Promise.reject(this.closed);
-    const p = new Promise<{ ok: boolean; line: string; body?: Buffer }>((resolve, reject) => this.waiters.push({ multi, resolve, reject }));
+    const p = new Promise<{ ok: boolean; line: string; body?: Buffer }>((resolve, reject) => this.waiters.push({ multi, limit, resolve, reject }));
     if (cmd !== null) this.socket.write(`${cmd}\r\n`);
     this.pump();
     return p;
   }
 
-  private async expect(multi: boolean, message: string, cmd: string | null = null) {
-    const r = await this.command(cmd, multi);
+  private async expect(multi: boolean, message: string, cmd: string | null = null, limit?: number) {
+    const r = await this.command(cmd, multi, limit);
     if (!r.ok) throw new Error(`${message}: ${r.line}`);
     return r;
   }
@@ -139,8 +176,12 @@ export class Pop3Client {
     return r.ok ? r.body! : null;
   }
 
-  async retrieve(n: number): Promise<Buffer> {
-    return (await this.expect(true, `Couldn't download message ${n}`, `RETR ${n}`)).body!;
+  /**
+   * The message's bytes. A reply over maxBytes (on the wire: dot-stuffing can add a byte per line, hence the
+   * margin) fails with Pop3TooLargeError and closes the connection.
+   */
+  async retrieve(n: number, maxBytes = MAX_RETR_BYTES): Promise<Buffer> {
+    return (await this.expect(true, `Couldn't download message ${n}`, `RETR ${n}`, Math.ceil(maxBytes * 1.05) + MAX_LINE)).body!;
   }
 
   async count(): Promise<number> {

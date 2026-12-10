@@ -40,12 +40,12 @@ export function StatusSection() {
       {s && <>
         <div className={`banner${s.overall === "ok" ? "" : " error"}`} role="status" style={{ display: "block" }}>
           {s.overall === "ok" ? <><CheckCircle2 {...I} style={{ verticalAlign: -3 }} /> {tr("Everything is working.")}</>
-            : s.problems.map((p, i) => <div key={i}>{p.level === "critical" ? <CircleAlert {...I} style={{ verticalAlign: -3 }} /> : <AlertTriangle {...I} style={{ verticalAlign: -3 }} />} {p.text}</div>)}
+            : s.problems.map((p, i) => <div key={i}>{p.level === "critical" ? <CircleAlert {...I} style={{ verticalAlign: -3 }} /> : <AlertTriangle {...I} style={{ verticalAlign: -3 }} />} {tr(p.text)}</div>)}
           <div className="muted" style={{ fontSize: 11 }}>{tr("Checked {time}", { time: fmtDate(s.checkedAt) })}</div>
         </div>
         <div style={{ display: "grid", gap: 14, gridTemplateColumns: "repeat(auto-fit, minmax(300px, 1fr))", marginTop: 14 }}>
           {card(tr("Services"), <table className="table" style={{ fontSize: 12.5 }}><tbody>{s.services.map((x) => (
-            <tr key={x.kind}><td>{x.label}</td><td>{x.running ? <span className="att-status accepted">{x.running > 1 ? tr("Running ×{n}", { n: x.running }) : tr("Running")}</span> : x.lastSeenAt ? <span className="att-status declined">{tr("Stopped")}</span> : <span className="muted">{tr("Not started")}</span>}</td>
+            <tr key={x.kind}><td>{tr(x.label)}</td><td>{x.running ? <span className="att-status accepted">{x.running > 1 ? tr("Running ×{n}", { n: x.running }) : tr("Running")}</span> : x.lastSeenAt ? <span className="att-status declined">{tr("Stopped")}</span> : <span className="muted">{tr("Not started")}</span>}</td>
               <td className="muted" style={{ fontSize: 11 }}>{x.running ? x.hosts.join(", ") : x.lastSeenAt ? tr("last seen {time}", { time: fmtDate(x.lastSeenAt) }) : ""}</td></tr>
           ))}</tbody></table>)}
           {card(tr("Outgoing mail, last 24 hours"), <>
@@ -67,7 +67,7 @@ export function StatusSection() {
             <div className="muted">{tr("Database: {size}", { size: formatSize(s.storage.databaseBytes) })}</div>
           </>)}
           {card(tr("Backups"), <div className={s.backups.enabled ? "" : "error"}>{!s.backups.enabled ? tr("Turned off") : s.backups.lastSnapshotAt ? tr("Last backup {time}", { time: fmtDate(s.backups.lastSnapshotAt) }) : tr("No backup yet")}{s.backups.freeBytes !== null ? <span className="muted"> · {tr("{size} free", { size: formatSize(s.backups.freeBytes) })}</span> : null}</div>)}
-          {card(tr("Domains"), s.domains.length ? s.domains.map((d) => <div key={d.name}><strong>{d.name}</strong>: <span className="muted">{d.issue}</span></div>) : <div className="muted">{tr("All set up.")}</div>)}
+          {card(tr("Domains"), s.domains.length ? s.domains.map((d) => <div key={d.name}><strong>{d.name}</strong>: <span className="muted">{tr(d.issue)}</span></div>) : <div className="muted">{tr("All set up.")}</div>)}
         </div>
       </>}
     </div>

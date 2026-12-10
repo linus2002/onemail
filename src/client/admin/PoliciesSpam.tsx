@@ -57,11 +57,11 @@ function summary(r: Rules): string[] {
 
 // ================================================================ mail policies
 export function MailPoliciesSection() {
-  const toast = useToast();
   const [policies, setPolicies] = useState<Policy[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
   const [openId, setOpenId] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
-  const load = useCallback(() => { void api<Policy[]>("admin/mail-policies").then(setPolicies, (e) => toast({ text: errText(e), kind: "error" })); }, [toast]);
+  const load = useCallback(() => { setError(null); void api<Policy[]>("admin/mail-policies").then(setPolicies, (e) => setError(errText(e))); }, []);
   useEffect(load, [load]);
   const defaultId = policies?.find((p) => p.isDefault)?.id ?? "";
 
@@ -70,7 +70,7 @@ export function MailPoliciesSection() {
     <div className="admin-page">
       <div className="row" style={{ justifyContent: "space-between" }}><h2>{t("Mail policies")}</h2><button className="btn btn-primary" onClick={() => setCreating(true)}><Plus {...I} />{t("Create policy")}</button></div>
       <div className="muted">{t("A mail policy controls who people can send mail to and receive it from, how much they can send, and which attachments are allowed. Everyone follows the default policy unless you assign them another one.")}</div>
-      {!policies ? <LoadingMail /> : (
+      {error ? <LoadError error={error} onRetry={load} what="the mail policies" /> : !policies ? <LoadingMail /> : (
         <table className="table">
           <thead><tr><th>{t("Policy")}</th><th>{t("Rules")}</th><th>{t("Users")}</th><th /></tr></thead>
           <tbody>
@@ -473,8 +473,9 @@ function QuarantineList({ onChanged }: { onChanged: () => void }) {
   const toast = useToast();
   const menu = useMenu();
   const [rows, setRows] = useState<Quarantined[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
   const [open, setOpen] = useState<Quarantined | null>(null);
-  const load = useCallback(() => { void api<Quarantined[]>("admin/quarantine").then(setRows, (e) => toast({ text: errText(e), kind: "error" })); }, [toast]);
+  const load = useCallback(() => { setError(null); void api<Quarantined[]>("admin/quarantine").then(setRows, (e) => setError(errText(e))); }, []);
   useEffect(load, [load]);
   const act = async (q: Quarantined, kind: "release" | "allow" | "delete") => {
     try {
@@ -498,7 +499,7 @@ function QuarantineList({ onChanged }: { onChanged: () => void }) {
         <div className="muted" style={{ fontSize: 11.5 }}>{t("Messages held by spam control wait here and are not shown to the recipient. Release a message to deliver it, or delete it.")}</div>
         <button className="btn" onClick={load}><RefreshCw {...I} />{t("Refresh")}</button>
       </div>
-      {!rows ? <LoadingMail /> : rows.length === 0 ? <div className="empty"><Inbox size={28} strokeWidth={1.3} /><div>{t("No messages in quarantine.")}</div></div> : (
+      {error ? <LoadError error={error} onRetry={load} what="the quarantine" /> : !rows ? <LoadingMail /> : rows.length === 0 ? <div className="empty"><Inbox size={28} strokeWidth={1.3} /><div>{t("No messages in quarantine.")}</div></div> : (
         <table className="table">
           <thead><tr><th>{t("From")}</th><th>{t("To")}</th><th>{t("Subject")}</th><th>{t("Reason")}</th><th>{t("Received")}</th><th /></tr></thead>
           <tbody>

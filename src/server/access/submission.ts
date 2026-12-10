@@ -14,7 +14,7 @@
 import { simpleParser } from "mailparser";
 import { SMTPServer, type SMTPServerOptions } from "smtp-server";
 import addressparser from "nodemailer/lib/addressparser";
-import { and, eq, sql } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { getDb, schema } from "../db";
 import { AppError } from "../platform/errors";
 import { blobStore } from "../platform/storage";
@@ -25,7 +25,7 @@ import { listAccessibleMailboxes } from "../auth/authz";
 import { allowedFromAddresses, bumpRecipientStats, domainDisclaimer, onBehalfSender } from "../mail/compose-service";
 import { addDisclaimerToMime, addFooterToMime } from "../mail/disclaimer-mime";
 import { forMailApps, renderFor, signatureBlock } from "../mail/org-signatures";
-import { ingestRaw, resolveRecipient } from "../mail/ingest";
+import { resolveRecipient } from "../mail/ingest";
 import { checkOutbound } from "../mail/policy";
 import { assertWarmup } from "../mail/reputation";
 import { attachmentText } from "../mail/attachment-text";

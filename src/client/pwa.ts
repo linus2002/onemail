@@ -12,7 +12,9 @@ let registration: Promise<ServiceWorkerRegistration | null> | null = null;
 /** Registers the service worker once per page (makes the app installable; needed for push). */
 export function registerServiceWorker(): Promise<ServiceWorkerRegistration | null> {
   if (typeof window === "undefined" || !("serviceWorker" in navigator)) return Promise.resolve(null);
-  registration ??= navigator.serviceWorker.register("/sw.js", { scope: "/" }).catch(() => null);
+  // In development the worker must not keep the app's code: `next dev` rewrites chunks under the same URLs.
+  const script = process.env.NODE_ENV === "production" ? "/sw.js" : "/sw.js?dev";
+  registration ??= navigator.serviceWorker.register(script, { scope: "/" }).catch(() => null);
   return registration;
 }
 
@@ -55,7 +57,8 @@ export async function disablePush(): Promise<void> {
 // ---------------------------------------------------------------- offline (public/sw.js)
 
 /**
- * Signing out or switching accounts: mail saved for offline reading is removed from this device.
+ * Signing out or switching accounts: mail saved for offline reading (and the saved page copies) is removed from
+ * this device. The worker also does that by itself when a request is answered 401 or /api/me names someone else.
  * Mail waiting to be sent (the offline outbox below) belongs to one person: switching accounts keeps it for
  * when they're back (it never goes out as someone else); signing out (`signedOut`: that person's id, or "all")
  * removes it together with the saved mail.
@@ -69,7 +72,14 @@ export async function clearOfflineMail(signedOut?: string | null) {
   if (typeof navigator === "undefined" || !("serviceWorker" in navigator)) return;
   const regs = await navigator.serviceWorker.getRegistrations().catch(() => []);
   for (const r of regs) r.active?.postMessage("clear-mail");
-  await caches?.delete("relaymail-mail-v1").catch(() => undefined);
+  if (typeof caches === "undefined") return;
+  await caches.delete("relaymail-mail-v1").catch(() => undefined);
+  // The worker's copies of pages for offline use are the signed-in person's too (also without a worker running).
+  for (const key of await caches.keys().catch(() => [] as string[])) {
+    if (!key.startsWith("relaymail-shell")) continue;
+    const shell = await caches.open(key).catch(() => null);
+    for (const page of ["/mail", "/admin"]) await shell?.delete(page).catch(() => undefined);
+  }
 }
 
 /**

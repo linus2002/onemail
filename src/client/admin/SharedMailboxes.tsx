@@ -7,6 +7,7 @@ import { formatSize } from "../mail/types";
 import { AddressInput, PeoplePicker, toggleIn, useDomains, usePeople } from "./GroupsAliases";
 import { askConfirm, askPrompt } from "../apps/dialogs";
 import { LoadError } from "./LoadError";
+import { useUrlParam } from "./urlParam";
 import { t } from "../i18n";
 
 const I = { size: 16, strokeWidth: 1.6 } as const;
@@ -27,19 +28,22 @@ function AccessSelect({ value, onChange }: { value: Access; onChange: (a: Access
   return <select className="input" style={{ width: "auto" }} value={value} onChange={(e) => onChange(e.target.value as Access)}>{(Object.keys(ACCESS_LABEL) as Access[]).map((a) => <option key={a} value={a}>{t(ACCESS_LABEL[a])}</option>)}</select>;
 }
 
+const USER_STATUS: Record<string, string> = { active: "Active", suspended: "Suspended", deleted: "Deleted" };
+
 export function SharedMailboxesSection() {
-  const toast = useToast();
   const [rows, setRows] = useState<Row[] | null>(null);
-  const [open, setOpen] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  // The open mailbox is in the URL (&id=…), so a refresh or Back keeps the place.
+  const [open, setOpen] = useUrlParam("id");
   const [creating, setCreating] = useState(false);
-  const load = useCallback(() => { void api<Row[]>("admin/shared-mailboxes").then(setRows, (e) => toast({ text: errText(e), kind: "error" })); }, [toast]);
+  const load = useCallback(() => { setError(null); void api<Row[]>("admin/shared-mailboxes").then(setRows, (e) => setError(errText(e))); }, []);
   useEffect(() => { if (!open) load(); }, [open, load]);
-  if (open) return <SharedDetail id={open} onBack={() => setOpen(null)} />;
+  if (open) return <SharedDetail key={open} id={open} onBack={() => setOpen(null)} />;
   return (
     <div className="admin-page">
       <div className="row" style={{ justifyContent: "space-between" }}><h2>{t("Shared mailboxes")}</h2><button className="btn btn-primary" onClick={() => setCreating(true)}><Plus {...I} />{t("Create shared mailbox")}</button></div>
       <div className="muted">{t("A shared mailbox, such as support@ or sales@, has its own address, folders and storage. No one signs in to it; members open it from their own Mail, under Mailboxes. Unlike a group, which sends a copy to each member, everyone works on the same messages.")}</div>
-      {!rows ? <LoadingMail /> : rows.length === 0 ? <div className="muted">{t("No shared mailboxes yet.")}</div> : (
+      {error ? <LoadError error={error} onRetry={load} what="the shared mailboxes" /> : !rows ? <LoadingMail /> : rows.length === 0 ? <div className="muted">{t("No shared mailboxes yet.")}</div> : (
         <table className="table">
           <thead><tr><th>{t("Mailbox")}</th><th className="num">{t("Members")}</th><th>{t("Storage")}</th><th>{t("Status")}</th></tr></thead>
           <tbody>{rows.map((r) => (
@@ -95,7 +99,8 @@ function SharedDetail({ id, onBack }: { id: string; onBack: () => void }) {
   const [loadErr, setLoadErr] = useState<string | null>(null);
   const load = useCallback(() => { void api<Detail>(base).then(setD, (e) => setLoadErr(errText(e))); }, [base, toast]);
   useEffect(load, [load]);
-  const run = async (fn: () => Promise<unknown>, ok: string) => { try { await fn(); toast({ text: ok }); load(); } catch (e) { toast({ text: errText(e), kind: "error" }); } };
+  /** Resolves true when the change was made (errors are shown as a toast). */
+  const run = async (fn: () => Promise<unknown>, ok: string): Promise<boolean> => { try { await fn(); toast({ text: ok }); load(); return true; } catch (e) { toast({ text: errText(e), kind: "error" }); return false; } };
   const memberIds = useMemo(() => new Set(d?.members.map((m) => m.userId) ?? []), [d]);
   if (loadErr && (!d)) return <LoadError error={loadErr} onRetry={() => { setLoadErr(null); load(); }} />;
   if (!d) return <LoadingMail />;
@@ -127,7 +132,7 @@ function SharedDetail({ id, onBack }: { id: string; onBack: () => void }) {
           <thead><tr><th>{t("Person")}</th><th>{t("Access")}</th><th /></tr></thead>
           <tbody>{d.members.map((m) => (
             <tr key={m.userId} style={m.status !== "active" ? { opacity: 0.55 } : undefined}>
-              <td><div>{m.displayName}</div><div className="muted" style={{ fontSize: 11.5 }}>{m.email}{m.status !== "active" && ` · ${m.status}`}</div></td>
+              <td><div>{m.displayName}</div><div className="muted" style={{ fontSize: 11.5 }}>{m.email}{m.status !== "active" && ` · ${t(USER_STATUS[m.status] ?? m.status)}`}</div></td>
               <td><AccessSelect value={m.access} onChange={(access) => void run(() => api(`${base}/members/${m.userId}`, { method: "PATCH", body: { access } }), `${m.displayName}: ${t(ACCESS_LABEL[access])}`)} /></td>
               <td style={{ width: 1 }}><button className="icon-btn sm" title={t("Remove")} onClick={async () => { if (await askConfirm(t("Remove {name}? They lose access right away.", { name: m.displayName }))) void run(() => api(`${base}/members/${m.userId}`, { method: "DELETE" }), t("Member removed")); }}><X size={15} /></button></td>
             </tr>
@@ -136,7 +141,7 @@ function SharedDetail({ id, onBack }: { id: string; onBack: () => void }) {
       )}
       <div className="muted" style={{ fontSize: 11.5 }}>{(Object.keys(ACCESS_LABEL) as Access[]).map((a) => <div key={a}><strong>{t(ACCESS_LABEL[a])}:</strong> {t(ACCESS_HELP[a])}</div>)}</div>
       {adding && <AddMembers people={people.filter((p) => !memberIds.has(p.id))} onClose={() => setAdding(false)}
-        onAdd={(userIds, access) => void run(() => api(`${base}/members`, { body: { userIds, access } }), t(userIds.length === 1 ? "Added {n} member" : "Added {n} members", { n: userIds.length })).then(() => setAdding(false))} />}
+        onAdd={(userIds, access) => void run(() => api(`${base}/members`, { body: { userIds, access } }), t(userIds.length === 1 ? "Added {n} member" : "Added {n} members", { n: userIds.length })).then((ok) => { if (ok) setAdding(false); })} />}
     </div>
   );
 }

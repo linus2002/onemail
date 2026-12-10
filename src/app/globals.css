@@ -256,7 +256,9 @@ mark.hit { background: var(--hit-bg); color: inherit; border-radius: 2px; }
 .mrow .c-size { grid-row: 2; grid-column: 4; color: var(--fg-muted); font-size: 11px; padding-left: 16px; align-self: center; white-space: nowrap; }
 .mrow .c-date { grid-row: 2; grid-column: 5; color: var(--fg-muted); font-size: 11px; text-align: right; min-width: 120px; align-self: center; white-space: nowrap; text-transform: none; }
 .mrow .c-hover { grid-row: 1; grid-column: 5; justify-self: end; display: none; gap: 2px; }
-.mrow:hover .c-hover { display: flex; }
+.mrow:hover .c-hover, .mrow:focus-within .c-hover, .list:focus-visible .mrow.kbd .c-hover { display: flex; }
+/* Touch screens have no hover: the row's quick actions stay visible. */
+@media (hover: none) { .mrow .c-hover { display: flex; } }
 .mrow.unread .c-from, .mrow.unread .c-subj { font-weight: 600; color: var(--unread); }
 .density-compact .mrow .c-subj .snip { display: none; }
 .density-super_compact .mrow { grid-template-columns: 26px 30px 220px 1fr auto auto; grid-template-rows: auto; }
@@ -297,6 +299,8 @@ mark.hit { background: var(--hit-bg); color: inherit; border-radius: 2px; }
 .att-card:hover { box-shadow: 0 4px 14px rgba(15, 23, 42, .09); border-color: color-mix(in srgb, var(--border) 60%, var(--fg-soft)); }
 .att-card-top { display: flex; gap: 12px; align-items: center; padding: 12px 14px; min-width: 0; }
 .att-badge { flex: none; width: 38px; height: 44px; border-radius: 4px 12px 4px 4px; color: #fff; font-size: 10px; font-weight: 700; letter-spacing: .3px; display: grid; place-items: end center; padding-bottom: 7px; position: relative; }
+/* The type colours come inline (Reader); a dark wash over them keeps the 10px white label at 4.5:1 or more. */
+.att-badge { box-shadow: inset 0 0 0 60px rgba(0, 0, 0, .25); }
 .att-badge::before { content: ""; position: absolute; top: 0; right: 0; width: 12px; height: 12px; background: rgba(255, 255, 255, .35); border-bottom-left-radius: 4px; }
 .att-card-info { min-width: 0; flex: 1; }
 .att-card-name { font-size: 12.5px; font-weight: 600; color: var(--fg); line-height: 1.35; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; word-break: break-word; }
@@ -403,6 +407,8 @@ textarea.editor { border: 0; resize: none; font-family: ui-monospace, Consolas, 
   .head-tools { flex: 1; min-width: 0; gap: 2px; }
   .search { width: auto; flex: 1; min-width: 0; }
   .search .scope { display: none; }
+  /* Searching somewhere other than Mail (picked from the account menu): say where. */
+  .search .scope.set { display: flex; max-width: 34%; white-space: nowrap; overflow: hidden; }
   .ws-head .tabs { order: 3; flex: 0 0 100%; align-self: auto; margin-bottom: -6px; overflow-x: auto; }
   .ws-head .tabs.single { display: none; }
   .ws-head .tab { padding: 6px 10px; max-width: 170px; flex: none; }
@@ -540,6 +546,13 @@ textarea.editor { border: 0; resize: none; font-family: ui-monospace, Consolas, 
 /* admin console */
 .admin-shell { display: grid; grid-template-rows: 60px 1fr; height: 100vh; }
 .admin-head { display: flex; align-items: center; gap: 12px; padding: 0 20px; border-bottom: 1px solid var(--border); }
+/* Phones: the header wraps onto a second line instead of pushing Back to Mail / Sign out off screen; the organization name and role go. */
+@media (max-width: 700px) {
+  .admin-shell { grid-template-rows: auto 1fr; }
+  .admin-head { flex-wrap: wrap; gap: 8px; padding: 8px 12px; min-height: 60px; }
+  .admin-head > .muted, .admin-head > .tag-pill { display: none; }
+  .admin-head .btn { padding-inline: 10px; }
+}
 .admin-page { padding: 20px 28px; display: grid; gap: 14px; align-content: start; max-width: 1100px; }
 .admin-page h2 { margin: 0; font-size: 16.5px; } .admin-page h3 { margin: 10px 0 0; font-size: 14px; }
 .tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 12px; }
@@ -707,7 +720,9 @@ button.notif-item, .notif-open { display: grid; grid-template-columns: 12px 1fr 
 .sticky textarea { width: 100%; border: 0; background: transparent; resize: vertical; font: inherit; color: inherit; outline: none; min-height: 64px; }
 .sticky-foot { display: flex; align-items: center; gap: 6px; }
 .sticky-foot .tb { color: #4b5563; }
-.sticky-dot { width: 14px; height: 14px; border-radius: 50%; border: 1px solid rgba(0,0,0,.18); padding: 0; cursor: pointer; }
+.sticky-dot { width: 14px; height: 14px; border-radius: 50%; border: 1px solid rgba(0,0,0,.18); padding: 0; cursor: pointer; position: relative; margin: 0 2px; }
+/* A 24px target around the 14px dot. */
+.sticky-dot::after { content: ""; position: absolute; inset: -6px; border-radius: 50%; }
 .sticky-dot.on { outline: 2px solid #4b5563; outline-offset: 1px; }
 @media (max-width: 760px) { .sticky-panel { right: 8px; left: 8px; width: auto; } }
 .rrail .icon-btn.active { background: var(--hover, rgba(0,0,0,.06)); color: var(--accent); }

@@ -31,7 +31,7 @@ const fil: Record<string, string> = {
   "No tags yet": "Wala pang tag", "More actions": "Iba pang aksyon", "Moved to {name}": "Inilipat sa {name}", "Tagged {name}": "Na-tag ng {name}",
   "Marked as read": "Minarkahang nabasa", "Marked as unread": "Minarkahang hindi pa nababasa",
   "Flag as important": "I-flag bilang mahalaga", "Flag as info": "I-flag bilang impormasyon", "Flag for follow-up": "I-flag para sa follow-up", "Clear flag": "Alisin ang flag", "Flag cleared": "Naalis ang flag",
-  "Not spam": "Hindi spam", "Moved to Inbox": "Inilipat sa Inbox", "Marked as spam": "Minarkahang spam", "Restore": "Ibalik", "Restored": "Naibalik",
+  "Not spam": "Hindi spam", "Moved to Inbox": "Inilipat sa Inbox", "Restore": "Ibalik", "Restored": "Naibalik",
   // Header
   "Hide folder pane": "Itago ang panel ng folder", "Show folder pane": "Ipakita ang panel ng folder", "Hide folders": "Itago ang mga folder", "Show folders": "Ipakita ang mga folder", "Show navigation": "Ipakita ang navigation",
   "Settings": "Mga Setting", "Search: {query}": "Paghahanap: {query}", "Close tab": "Isara ang tab", "Advanced search": "Advanced na paghahanap", "Search ( / )": "Maghanap ( / )", "Search mail": "Maghanap sa mail",
@@ -242,7 +242,6 @@ const fil: Record<string, string> = {
   "Run": "Patakbuhin",
   "Next / previous message": "Susunod / nakaraang mensahe",
   "Reply / reply all / forward": "Sumagot / sagutin lahat / i-forward",
-  "Move to Trash (in Trash: delete forever)": "Ilipat sa Basurahan (sa Basurahan: permanenteng burahin)",
   "Mark unread / read": "Markahan bilang hindi pa nababasa / nabasa",
   "Go to Inbox / Sent / Drafts / Trash / Unread": "Pumunta sa Inbox / Naipadala / Mga Draft / Basurahan / Hindi pa nababasa",
   "Send (in composer)": "Ipadala (sa pagsulat)",

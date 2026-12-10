@@ -83,7 +83,9 @@ export async function saveDraft(ctx: MailboxContext, raw: ComposeInput): Promise
     const { to, cc, bcc } = recipients(input);
     // Sending as an outside address uses the name and Reply-To set up for it.
     const sendAs = await sendAsFor(ctx.mailboxId, input.from);
-    const html = input.plainText ? null : sanitizeEmailHtml(input.html, { allowRemoteImages: true }).html;
+    // cid: images (pasted, from templates, organization signature logos) stay as cid: references: the
+    // MIME carries them as inline parts and the reader maps them to attachment URLs for display.
+    const html = input.plainText ? null : sanitizeEmailHtml(input.html, { allowRemoteImages: true, resolveCid: (cid) => `cid:${cid}` }).html;
     const text = input.plainText ? input.html : htmlToText(input.html);
     const values = {
       mailboxId: ctx.mailboxId, folderId: folder.id, direction: "local" as const, subject: assertHeaderSafe(input.subject, "subject"),
@@ -221,7 +223,9 @@ export async function sendMessage(ctx: MailboxContext, raw: ComposeInput, opts: 
     }
     // Organization signature set to "auto" or "locked" (Admin → Signatures): always added here, after the person's own text.
     const signer = opts.actorUserId ?? (await smimeUserIds(ctx.mailboxId, null))[0];
-    const orgSig = signer ? await renderFor(signer, ctx.orgId, ctx.mailboxId, input.from, Boolean(input.replyMode), tx) : null;
+    // "Also in replies" is about answering someone; a forward is a new message to new people and gets the signature.
+    const isReply = input.replyMode === "reply" || input.replyMode === "reply_all";
+    const orgSig = signer ? await renderFor(signer, ctx.orgId, ctx.mailboxId, input.from, isReply, tx) : null;
     const appended = [
       ...await filterAppendix(tx, ctx.mailboxId, plan.appendTemplateIds, plan.appendSignatureIds),
       ...(orgSig && orgSig.mode !== "default" && orgSig.html.trim() ? [signatureBlock(orgSig.html)] : []),
@@ -229,10 +233,14 @@ export async function sendMessage(ctx: MailboxContext, raw: ComposeInput, opts: 
     ];
     if (appended.length) {
       const cur = (await tx.query.messages.findFirst({ where: eq(m.id, id), columns: { htmlBody: true, textBody: true } }))!;
-      const html = appended.map((a) => `<div data-filter-insert="1">${a}</div>`).join("");
-      await tx.update(m).set(input.plainText || cur.htmlBody === null
-        ? { textBody: `${cur.textBody ?? ""}\n\n${appended.map((a) => htmlToText(a)).join("\n\n")}` }
-        : { htmlBody: `${cur.htmlBody}${html}`, textBody: `${cur.textBody ?? ""}\n\n${htmlToText(html)}` }).where(eq(m.id, id));
+      const html = appended.map((a) => `${SEND_INSERT_MARK}${a}</div>`).join("");
+      if (input.plainText || cur.htmlBody === null) {
+        // Plain text has no marker to strip on undo; a message sent again unchanged already ends with these lines.
+        const tail = `\n\n${appended.map((a) => htmlToText(a)).join("\n\n")}`;
+        if (!(cur.textBody ?? "").endsWith(tail)) await tx.update(m).set({ textBody: `${cur.textBody ?? ""}${tail}` }).where(eq(m.id, id));
+      } else {
+        await tx.update(m).set({ htmlBody: `${cur.htmlBody}${html}`, textBody: `${cur.textBody ?? ""}\n\n${htmlToText(html)}` }).where(eq(m.id, id));
+      }
     }
     // Signature images (organization templates) travel inside the message as inline parts.
     const sent = await tx.query.messages.findFirst({ where: eq(m.id, id), columns: { htmlBody: true } });
@@ -307,6 +315,25 @@ export function disclaimerHtml(text: string): string {
   return `<div style="color:#666;font-size:11px;border-top:1px solid #ddd;margin-top:16px;padding-top:8px">${text.split(/\r?\n/).map(esc).join("<br>")}</div>`;
 }
 
+/**
+ * Start of what sendMessage appends (filter templates and signatures, the organization signature, the domain
+ * disclaimer). The person's own HTML went through the sanitizer, which drops data- attributes, so the first
+ * marker is where their text ends and everything from it on was added at send time.
+ */
+const SEND_INSERT_MARK = '<div data-filter-insert="1">';
+
+/**
+ * A message going back to Drafts (undo, stopped schedule, failed send) without what sendMessage appended,
+ * so sending it again doesn't add the signature and disclaimer a second time. Null when nothing was appended.
+ */
+export function withoutSendInserts(htmlBody: string | null, textBody: string | null): { htmlBody: string; textBody: string } | null {
+  const at = htmlBody?.indexOf(SEND_INSERT_MARK) ?? -1;
+  if (!htmlBody || at < 0) return null;
+  const inserted = htmlBody.slice(at), own = htmlBody.slice(0, at);
+  const tail = `\n\n${htmlToText(inserted)}`;
+  return { htmlBody: own, textBody: textBody?.endsWith(tail) ? textBody.slice(0, -tail.length) : htmlToText(own) };
+}
+
 /** Undo send / stop schedule: pulls a not-yet-dispatched message back into Drafts. */
 export async function cancelSend(ctx: MailboxContext, messageId: string) {
   const db = getDb();
@@ -323,7 +350,7 @@ export async function cancelSend(ctx: MailboxContext, messageId: string) {
       if (running) throw new AppError("conflict", "This message is already being sent");
     }
     const drafts = await folderByKind(tx, ctx.mailboxId, "drafts");
-    await tx.update(m).set({ folderId: drafts.id, direction: "local", scheduledSendAt: null, sendRepeat: null }).where(eq(m.id, messageId));
+    await tx.update(m).set({ folderId: drafts.id, direction: "local", scheduledSendAt: null, sendRepeat: null, ...withoutSendInserts(msg.htmlBody, msg.textBody) }).where(eq(m.id, messageId));
     await tx.delete(schema.replyReminders).where(eq(schema.replyReminders.messageId, messageId));
   });
   await publish({ type: "mail.changed", mailboxId: ctx.mailboxId, messageIds: [messageId] });

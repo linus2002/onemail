@@ -1,5 +1,5 @@
 "use client";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { CheckCircle2, Plus, RefreshCw, Trash2 } from "lucide-react";
 import { api, ApiError } from "../api";
 import { useToast, LoadingMail } from "../mail/ui";
@@ -234,11 +234,13 @@ export function SecuritySection() {
 const SOURCE: Record<string, string> = { inbound: "Incoming mail (refused)", import: "Imported mail (blocked)", upload: "Upload in the web app (blocked)", mail_app: "Sent from a mail app (blocked)" };
 function VirusDetections() {
   const [rows, setRows] = useState<{ id: string; source: string; signature: string; filename: string | null; sender: string | null; subject: string | null; createdAt: string; mailbox: string | null }[] | null>(null);
-  useEffect(() => { void api<NonNullable<typeof rows>>("admin/security/virus-detections").then(setRows, () => setRows([])); }, []);
+  const [error, setError] = useState<string | null>(null);
+  const load = useCallback(() => { setError(null); void api<NonNullable<typeof rows>>("admin/security/virus-detections").then(setRows, (e) => setError(errText(e))); }, []);
+  useEffect(load, [load]);
   return (
     <>
       <h3 style={{ marginTop: 24 }}>{tr("Virus detections")}</h3>
-      {!rows ? <LoadingMail /> : rows.length === 0 ? <div className="muted">{tr("No viruses found. (Scanning runs when the ClamAV scanner is configured.)")}</div> : (
+      {error ? <LoadError error={error} onRetry={load} what="the virus detections" /> : !rows ? <LoadingMail /> : rows.length === 0 ? <div className="muted">{tr("No viruses found. (Scanning runs when the ClamAV scanner is configured.)")}</div> : (
         <table className="table" style={{ fontSize: 12 }}>
           <thead><tr><th>{tr("When")}</th><th>{tr("Where")}</th><th>{tr("Virus")}</th><th>{tr("File")}</th><th>{tr("Mailbox")}</th><th>{tr("Sender / subject")}</th></tr></thead>
           <tbody>
@@ -256,10 +258,15 @@ function VirusDetections() {
 }
 
 function SignInActivity() {
-  const toast = useToast();
   const [failed, setFailed] = useState(false);
   const [rows, setRows] = useState<SignIn[] | null>(null);
-  const load = useCallback(() => { void api<SignIn[]>(`admin/security/sign-ins${failed ? "?failed=1" : ""}`).then(setRows, (e) => toast({ text: errText(e), kind: "error" })); }, [failed, toast]);
+  const [error, setError] = useState<string | null>(null);
+  const version = useRef(0); // a slow answer for the other filter is dropped
+  const load = useCallback(() => {
+    const v = ++version.current;
+    setError(null);
+    void api<SignIn[]>(`admin/security/sign-ins${failed ? "?failed=1" : ""}`).then((r) => { if (v === version.current) setRows(r); }, (e) => { if (v === version.current) setError(errText(e)); });
+  }, [failed]);
   useEffect(load, [load]);
   return (
     <>
@@ -270,7 +277,7 @@ function SignInActivity() {
           <button className="btn" onClick={load}><RefreshCw {...I} />{tr("Refresh")}</button>
         </div>
       </div>
-      {!rows ? <LoadingMail /> : rows.length === 0 ? <div className="muted">{tr("No sign-ins to show.")}</div> : (
+      {error ? <LoadError error={error} onRetry={load} what="the sign-in activity" /> : !rows ? <LoadingMail /> : rows.length === 0 ? <div className="muted">{tr("No sign-ins to show.")}</div> : (
         <table className="table">
           <thead><tr><th>{tr("When")}</th><th>{tr("Person")}</th><th>{tr("IP address")}</th><th>{tr("Result")}</th></tr></thead>
           <tbody>

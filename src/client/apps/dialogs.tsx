@@ -51,7 +51,7 @@ export function askPrompt(label: string, initial = "", opts: { title?: string; o
 
 /** Ask for the user's password in a masked field; resolves null when cancelled. */
 export function askPassword(label: string, opts: { title?: string; ok?: string; autoComplete?: "current-password" | "new-password" | "off" } = {}): Promise<string | null> {
-  return new Promise((resolve) => open({ kind: "prompt", title: opts.title ?? "Enter password", label, initial: "", ok: opts.ok ?? "Continue", password: true, autoComplete: opts.autoComplete ?? "current-password", required: true, resolve }));
+  return new Promise((resolve) => open({ kind: "prompt", title: t(opts.title ?? "Enter password"), label, initial: "", ok: t(opts.ok ?? "Continue"), password: true, autoComplete: opts.autoComplete ?? "current-password", required: true, resolve }));
 }
 
 /** Pick one of several explicit buttons; resolves null when cancelled (Esc, backdrop or Cancel). */
@@ -102,7 +102,7 @@ function Dialog({ req, done }: { req: Req; done: () => void }) {
         {msg(req.message)}
         <div className="row" style={{ justifyContent: "flex-end" }}>
           {req.kind === "confirm" && <button type="button" className="btn" onClick={cancel}>{t("Cancel")}</button>}
-          <button type="button" autoFocus className={req.kind === "confirm" && req.danger ? "btn btn-danger" : "btn btn-primary"} onClick={() => finish(req.kind === "confirm" ? true : undefined)}>{req.kind === "confirm" ? req.ok : "OK"}</button>
+          <button type="button" autoFocus className={req.kind === "confirm" && req.danger ? "btn btn-danger" : "btn btn-primary"} onClick={() => finish(req.kind === "confirm" ? true : undefined)}>{req.kind === "confirm" ? req.ok : t("OK")}</button>
         </div>
       </div>
     </Modal>

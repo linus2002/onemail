@@ -19,7 +19,7 @@ import { publish } from "../platform/realtime";
 import { audit } from "../platform/audit";
 import { decryptSecret } from "../security/crypto";
 import { folderByKind } from "../org/provisioning";
-import { ingestRaw } from "../mail/ingest";
+import { ingestRaw, isTransientIngestError } from "../mail/ingest";
 import { SourceAuthError, sourceFactory, type MailSource, type SourceFolder } from "./source";
 
 export const MIGRATION_QUEUE = "migration.account";
@@ -164,12 +164,24 @@ export const migrationJob: JobHandler = async (payload, { attempt }) => {
         const sizes = await source.sizes(chunk);
         const wanted = chunk.filter((u) => (sizes.get(u) ?? 0) <= MAX_MESSAGE_BYTES);
         const tooBig = chunk.length - wanted.length;
+        // Counters as they were before this chunk, put back when the chunk is retried (below).
+        const before = { fsImported: fs.imported, fsSkipped: fs.skipped, imported, skipped, bytes };
         fs.skipped += tooBig; skipped += tooBig;
         for await (const msg of source.fetch(wanted)) {
           const r = await ingestRaw(msg.source, { mailFrom: "", rcptTo: [] }, {
             importToFolderId: fs.localFolderId, importMailboxId: acct.mailboxId,
             importMeta: { receivedAt: msg.internalDate, isRead: msg.flags.has("\\Seen"), flagged: msg.flags.has("\\Flagged"), answered: msg.flags.has("\\Answered"), direction: plan.direction, silent: true },
-          }).catch((e: unknown) => [{ status: "rejected" as const, reason: (e as Error).message }]);
+          }).catch((e: unknown) => {
+            // Our side failed (scanner down, database timeout): stop here without moving lastUid past this chunk,
+            // so the retry copies it again (already-copied messages are recognised as duplicates). Only a message
+            // that can't be stored at all is skipped.
+            if (isTransientIngestError(e)) {
+              fs.imported = before.fsImported; fs.skipped = before.fsSkipped;
+              imported = before.imported; skipped = before.skipped; bytes = before.bytes;
+              throw e;
+            }
+            return [{ status: "rejected" as const, reason: (e as Error).message }];
+          });
           const status = r[0]?.status;
           if (status === "over_quota") {
             await saveProgress(accountId, { folderState: state, messagesImported: imported, messagesSkipped: skipped, bytesImported: bytes });

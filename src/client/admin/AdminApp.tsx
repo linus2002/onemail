@@ -1,6 +1,6 @@
 "use client";
 import { clearOfflineMail } from "../pwa";
-import { Suspense, useCallback, useEffect, useState } from "react";
+import { Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { useSearchParams } from "next/navigation";
 import { SideToggle } from "../SideDrawer";
 import { Activity, DoorOpen, DatabaseBackup, FolderSync, LogIn, LogOut, Download, Upload, Archive, ArrowLeft, PenLine, Inbox, ArrowLeftRight, FileSearch, AtSign, BarChart3, Building2, FileLock2, LockKeyhole, ShieldAlert, Check, Copy, Globe, KeyRound, LayoutDashboard, MailPlus, RefreshCw, ScrollText, ShieldCheck, Trash2, UserPlus, Users, UsersRound, X } from "lucide-react";
@@ -89,6 +89,27 @@ const ACTION: Record<string, string> = {
   "admin.ediscovery.search_update": "Edited an eDiscovery search", "admin.ediscovery.search_delete": "Deleted an eDiscovery search", "admin.ediscovery.search_run": "Ran an eDiscovery search",
   "admin.ediscovery.message_view": "Opened a message in eDiscovery", "admin.ediscovery.message_download": "Downloaded a message in eDiscovery", "admin.ediscovery.attachment_download": "Downloaded an attachment in eDiscovery",
   "admin.ediscovery.export_create": "Started an eDiscovery export", "admin.ediscovery.export_download": "Downloaded an eDiscovery export", "admin.ediscovery.export_delete": "Deleted an eDiscovery export", "admin.quarantine.delete": "Deleted a quarantined message", "mail.empty_folder": "Emptied a folder",
+  "admin.signature.create": "Created an organization signature", "admin.signature.update": "Updated an organization signature", "admin.signature.delete": "Deleted an organization signature", "admin.signature.settings": "Changed signature settings",
+  "admin.user.mfa_reset": "Reset someone's two-factor", "admin.shared.delete": "Deleted a shared mailbox", "admin.scim.token_create": "Created a SCIM token", "admin.scim.token_revoke": "Revoked a SCIM token",
+  "admin.resource.create": "Added a room or equipment", "admin.resource.archive": "Removed a room or equipment", "admin.domain.disclaimer": "Set a domain disclaimer", "admin.domain.disclaimer_remove": "Removed a domain disclaimer",
+  "admin.ai.update": "Changed AI settings", "admin.journal.update": "Changed journaling settings", "admin.group.policies": "Changed a group's policies", "admin.report_schedule_update": "Changed the scheduled report", "admin.report_send_now": "Sent a report now",
+  "admin.smime.trust_add": "Added a trusted S/MIME certificate", "admin.smime.trust_remove": "Removed a trusted S/MIME certificate", "admin.spam.learning_reset": "Reset spam learning",
+  "admin.ediscovery.review_tag": "Tagged a message in eDiscovery", "admin.ediscovery.preserved_download": "Downloaded a preserved message in eDiscovery",
+  "mail.journal_failed": "Journaling a message failed", "mail.recall": "Recalled a message", "mail.send_as_code": "Sent a Send mail as verification code",
+  "scim.user_create": "Identity provider created a user", "scim.user_suspend": "Identity provider suspended a user", "scim.user_restore": "Identity provider restored a user",
+  "scim.group_create": "Identity provider created a group", "scim.group_delete": "Identity provider deleted a group", "directory.group_create": "Directory sync created a group", "directory.group_delete": "Directory sync deleted a group",
+  "group.held_approved": "Approved a held group message", "group.held_rejected": "Rejected a held group message", "sso.single_logout": "Signed out through single sign-on",
+  "user.external_account_add": "Added an external mail account", "user.external_account_update": "Changed an external mail account", "user.external_account_remove": "Removed an external mail account",
+  "user.folder_share_add": "Shared a folder", "user.folder_share_update": "Changed a folder share", "user.folder_share_remove": "Stopped sharing a folder", "user.folder_share_trash": "Deleted mail in a shared folder",
+  "user.large_file_create": "Shared a large file", "user.large_file_revoke": "Stopped sharing a large file", "user.mail_import": "Imported mail",
+  "user.mfa_recovery_codes": "Created new two-factor recovery codes", "user.mfa_recovery_code_used": "Signed in with a recovery code", "user.sessions_sign_out_others": "Signed out of other devices",
+};
+/** An action's label; codes without one (added later) read as words instead of the raw code. */
+const actionLabel = (code: string) => {
+  const known = ACTION[code];
+  if (known) return tr(known);
+  const words = code.replace(/^admin\./, "").replace(/[._]+/g, " ").trim();
+  return words ? words[0]!.toUpperCase() + words.slice(1) : code;
 };
 
 export default function AdminApp() {
@@ -105,7 +126,7 @@ export default function AdminApp() {
   return <ToastProvider><Suspense fallback={<LoadingMail />}><Console /></Suspense></ToastProvider>;
 }
 
-const SECTIONS: Section[] = ["signatures", "status", "backups", "directory", "sso", "roles", "dashboard", "users", "groups", "shared", "aliases", "policies", "spam", "security", "reports", "retention", "ediscovery", "migration", "domains", "audit", "org"];
+const SECTIONS: Section[] = ["signatures", "resources", "status", "backups", "directory", "sso", "roles", "dashboard", "users", "groups", "shared", "aliases", "policies", "spam", "security", "reports", "retention", "ediscovery", "migration", "domains", "audit", "org"];
 
 function Console() {
   // The open section lives in the URL (?section=users), so a refresh keeps it and Back/Forward move between sections.
@@ -114,6 +135,7 @@ function Console() {
   const section: Section = SECTIONS.includes(fromUrl as Section) ? (fromUrl as Section) : "dashboard";
   const setSection = useCallback((s: Section) => {
     const q = new URLSearchParams(window.location.search);
+    q.delete("id"); // a section's open item (urlParam.ts) belongs to that section
     if (s === "dashboard") q.delete("section"); else q.set("section", s);
     if (q.toString() === new URLSearchParams(window.location.search).toString()) return;
     window.history.pushState(null, "", `${window.location.pathname}${q.size ? `?${q}` : ""}`);
@@ -228,7 +250,7 @@ function DashboardTraffic({ go }: { go: (s: Section) => void }) {
 function UsersSection() {
   const toast = useToast();
   const menu = useMenu();
-  const [users, setUsers] = useState<UserRow[]>([]);
+  const [users, setUsers] = useState<UserRow[] | null>(null);
   const [invites, setInvites] = useState<Invite[]>([]);
   const [inviting, setInviting] = useState(false);
   const [link, setLink] = useState<{ address: string; url: string; emailed: boolean } | null>(null);
@@ -256,7 +278,8 @@ function UsersSection() {
       <table className="table">
         <thead><tr><th>{tr("Name")}</th><th>{tr("Role")}</th><th>{tr("Status")}</th><th>{tr("Storage")}</th><th>{tr("Last sign-in")}</th><th /></tr></thead>
         <tbody>
-          {users.map((u) => (
+          {!users && !error && <tr><td colSpan={6} className="muted">{tr("Loading…")}</td></tr>}
+          {(users ?? []).map((u) => (
             <tr key={u.id} style={u.status === "deleted" ? { opacity: 0.55 } : undefined}>
               <td><div>{u.displayName}{u.isSelf && <span className="muted"> {tr("(you)")}</span>}</div><div className="muted" style={{ fontSize: 11.5 }}>{u.email}{u.mfa && ` · ${tr("2FA on")}`}{u.aliases.length > 0 && ` · ${tr(u.aliases.length === 1 ? "{n} alias" : "{n} aliases", { n: u.aliases.length })}`}{u.status === "active" && !u.recovery && ` · ${tr("no recovery email")}`}{u.forwarding && ` · ${tr("forwarding mail")}`}{u.directory && ` · ${tr("from directory")}`}</div></td>
               <td>{tr(ROLE[u.role] ?? u.role)}{u.role === "user" && u.customRoleName && <div className="muted" style={{ fontSize: 11.5 }}>{tr("Admin role: {name}", { name: u.customRoleName })}</div>}</td>
@@ -265,16 +288,16 @@ function UsersSection() {
               <td className="muted">{u.lastLogin ? fmtDate(u.lastLogin) : tr("Never")}</td>
               <td>{!u.isSelf && u.status !== "deleted" && u.role !== "super_admin" && can("users") && (accessNow().full || (u.role === "user" && !u.customRoleId)) && <button className="btn" onClick={(e) => menu.openAt(e.currentTarget, [
                 ...(accessNow().full ? [
-                  u.role === "user" ? { label: tr("Make admin"), onClick: () => void run(() => api(`admin/users/${u.id}`, { method: "PATCH", body: { role: "admin" } }), tr("Role updated")) }
-                    : { label: tr("Make regular user"), onClick: () => void run(() => api(`admin/users/${u.id}`, { method: "PATCH", body: { role: "user" } }), tr("Role updated")) },
+                  u.role === "user" ? { label: tr("Make admin"), onClick: async () => { if (await askConfirm(tr("Make {name} an admin? They get full access to the admin console.", { name: u.displayName }), { ok: "Make admin" })) void run(() => api(`admin/users/${u.id}`, { method: "PATCH", body: { role: "admin" } }), tr("Role updated")); } }
+                    : { label: tr("Make regular user"), onClick: async () => { if (await askConfirm(tr("Make {name} a regular user? They lose access to the admin console.", { name: u.displayName }), { ok: "Make regular user" })) void run(() => api(`admin/users/${u.id}`, { method: "PATCH", body: { role: "user" } }), tr("Role updated")); } },
                   ...(u.role === "user" ? [{ label: tr("Admin role…"), onClick: () => setRoleUser(u) }] : []),
                 ] : []),
-                u.status === "active" ? { label: tr("Suspend (signs them out)"), onClick: () => void run(() => api(`admin/users/${u.id}`, { method: "PATCH", body: { status: "suspended" } }), tr("User suspended")) }
+                u.status === "active" ? { label: tr("Suspend (signs them out)"), onClick: async () => { if (await askConfirm(tr("Suspend {name}? They are signed out everywhere and can't sign in until you restore access.", { name: u.displayName }))) void run(() => api(`admin/users/${u.id}`, { method: "PATCH", body: { status: "suspended" } }), tr("User suspended")); } }
                   : { label: tr("Restore access"), onClick: () => void run(() => api(`admin/users/${u.id}`, { method: "PATCH", body: { status: "active" } }), tr("Access restored")) },
                 ...(u.mailboxId ? [{ label: tr("Email aliases…"), onClick: () => setAliasUser(u) }] : []),
                 { label: tr("Create password reset link…"), onClick: () => void api<{ url: string; emailedTo: string | null }>(`admin/users/${u.id}/password-reset`, { method: "POST" }).then((r) => setResetLink({ address: u.email, ...r }), (e: Error) => toast({ text: e.message, kind: "error" })) },
                 { label: tr("Require password change"), onClick: () => void run(() => api(`admin/users/${u.id}/require-password-change`, { method: "POST" }), tr("They will choose a new password next time they open Mail")) },
-                { label: tr("Sign out of all devices"), onClick: () => void run(() => api(`admin/users/${u.id}/sign-out`, { method: "POST" }), tr("Signed out everywhere")) },
+                { label: tr("Sign out of all devices"), onClick: async () => { if (await askConfirm(tr("Sign {name} out of all devices? They will have to sign in again everywhere.", { name: u.displayName }), { ok: "Sign out" })) void run(() => api(`admin/users/${u.id}/sign-out`, { method: "POST" }), tr("Signed out everywhere")); } },
                 { label: tr("Reset two-factor…"), onClick: async () => { if (await askConfirm(tr("Reset two-factor for {name}? Their authenticator app, passkeys and recovery codes are removed and they are signed out everywhere. Only do this after confirming who is asking (for example by phone): anyone with their password could then sign in with it alone.", { name: u.displayName }))) void run(() => api(`admin/users/${u.id}/reset-mfa`, { method: "POST" }), tr("Two-factor reset. They were emailed and can set it up again.")); } },
                 { label: tr("Edit work details…"), onClick: () => setWorkUser(u) },
                 { label: tr("Change storage quota…"), onClick: async () => { const gb = await askPrompt(tr("Mailbox quota in GB"), String(Math.round(u.quotaBytes / 1024 ** 3)), { title: tr("Storage quota for {name}", { name: u.displayName }) }); if (gb && !(Number(gb) > 0)) { toast({ text: tr("Enter a number of GB greater than 0") }); return; } if (gb && Number(gb) > 0) void run(() => api(`admin/users/${u.id}`, { method: "PATCH", body: { quotaBytes: Math.round(Number(gb) * 1024 ** 3) } }), tr("Quota updated")); } },
@@ -625,9 +648,10 @@ function DomainsSection() {
   const [reportsFor, setReportsFor] = useState<Domain | null>(null);
   const load = useCallback(() => api<Domain[]>("admin/domains").then((d) => { setDomains(d); setError(null); }, (e) => setError(errText(e))), []);
   useEffect(() => { void load(); void api<MailboxTarget[]>("admin/domains/catch-all-targets").then(setTargets).catch(() => undefined); }, [load]);
-  const run = async (id: string, fn: () => Promise<unknown>, ok?: (r: unknown) => string) => {
+  /** Resolves true when the change was made (errors are shown as a toast). */
+  const run = async (id: string, fn: () => Promise<unknown>, ok?: (r: unknown) => string): Promise<boolean> => {
     setBusy(id);
-    try { const r = await fn(); if (ok) toast({ text: ok(r) }); await load(); } catch (e) { toast({ text: (e as Error).message, kind: "error" }); } finally { setBusy(null); }
+    try { const r = await fn(); if (ok) toast({ text: ok(r) }); await load(); return true; } catch (e) { toast({ text: (e as Error).message, kind: "error" }); return false; } finally { setBusy(null); }
   };
   const checked = (r: unknown) => {
     if (resolverDown(r as DnsCheck)) return tr("DNS couldn't be checked: the server can't reach its DNS resolver");
@@ -637,7 +661,7 @@ function DomainsSection() {
   return (
     <div className="admin-page">
       <h2>{tr("Domains")}</h2>
-      <form className="row" onSubmit={(e) => { e.preventDefault(); if (busy === "new") return; void run("new", () => api("admin/domains", { body: { name } }), () => tr("Domain added — publish the records below, then check DNS")).then(() => setName("")); }}>
+      <form className="row" onSubmit={(e) => { e.preventDefault(); if (busy === "new") return; void run("new", () => api("admin/domains", { body: { name } }), () => tr("Domain added — publish the records below, then check DNS")).then((ok) => { if (ok) setName(""); }); }}>
         <input className="input" style={{ maxWidth: 320 }} placeholder="example.com" aria-label={tr("Domain name")} value={name} onChange={(e) => setName(e.target.value)} />
         <button className="btn btn-primary" disabled={!name.trim() || busy === "new"}>{busy === "new" ? tr("Adding…") : tr("Add domain")}</button>
       </form>
@@ -682,7 +706,7 @@ function DomainsSection() {
                   const [label, cls] = s ? RECORD_STATUS[s.status] : [r.optional ? "Optional" : "Not checked", ""];
                   return (
                     <tr key={r.key}>
-                      <td>{r.purpose}</td><td>{r.type}</td><td style={{ wordBreak: "break-all" }}>{r.name}</td>
+                      <td>{tr(r.purpose)}</td><td>{r.type}</td><td style={{ wordBreak: "break-all" }}>{r.name}</td>
                       <td style={{ wordBreak: "break-all", maxWidth: 360 }}><code style={{ fontSize: 11 }}>{r.value}</code> <button className="icon-btn sm" title={tr("Copy")} onClick={() => void navigator.clipboard.writeText(r.value).then(() => toast({ text: tr("Copied") }), () => toast({ text: tr("Couldn't copy; select the value and copy it") }))}><Copy size={14} /></button></td>
                       <td style={{ minWidth: 150 }}><span className={`att-status ${cls}`}>{tr(label)}</span>{s?.note && <div className="muted" style={{ fontSize: 11, marginTop: 3 }}>{s.note}</div>}</td>
                     </tr>
@@ -712,7 +736,7 @@ function AuditTable({ rows }: { rows: AuditRow[] }) {
         <tr key={r.id}>
           <td className="muted" style={{ whiteSpace: "nowrap" }}>{fmtDate(r.createdAt)}</td>
           <td>{r.actor ?? tr("System")}</td>
-          <td>{tr(ACTION[r.action] ?? r.action)}{r.meta && typeof r.meta.address === "string" ? <span className="muted"> · {r.meta.address}</span> : typeof r.meta?.name === "string" ? <span className="muted"> · {r.meta.name}</span> : null}</td>
+          <td>{actionLabel(r.action)}{r.meta && typeof r.meta.address === "string" ? <span className="muted"> · {r.meta.address}</span> : typeof r.meta?.name === "string" ? <span className="muted"> · {r.meta.name}</span> : null}</td>
         </tr>
       ))}
     </tbody></table>
@@ -720,13 +744,19 @@ function AuditTable({ rows }: { rows: AuditRow[] }) {
 }
 
 function AuditSection() {
-  const [rows, setRows] = useState<AuditRow[]>([]);
+  const [rows, setRows] = useState<AuditRow[] | null>(null);
   const [filter, setFilter] = useState("");
   const toast = useToast();
   const [settings, setSettings] = useState<{ retentionDays: number | null; canChange: boolean } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loadingMore, setLoadingMore] = useState(false);
-  const load = useCallback(() => { setError(null); void api<AuditRow[]>(`admin/audit${filter ? `?action=${filter}` : ""}`).then(setRows, (e) => setError(errText(e))); }, [filter]);
+  // Only the latest request may fill the table: a slow answer for an earlier filter is dropped.
+  const version = useRef(0);
+  const load = useCallback(() => {
+    const v = ++version.current;
+    setError(null); setRows(null);
+    void api<AuditRow[]>(`admin/audit${filter ? `?action=${encodeURIComponent(filter)}` : ""}`).then((r) => { if (v === version.current) setRows(r); }, (e) => { if (v === version.current) setError(errText(e)); });
+  }, [filter]);
   useEffect(load, [load]);
   useEffect(() => { void api<{ retentionDays: number | null; canChange: boolean }>("admin/audit/settings").then(setSettings).catch(() => undefined); }, []);
   const setRetention = async (v: string) => {
@@ -741,6 +771,7 @@ function AuditSection() {
         <div className="row" style={{ flexWrap: "wrap" }}>
           <select className="input" style={{ width: 220 }} value={filter} onChange={(e) => setFilter(e.target.value)}>
             <option value="">{tr("All activity")}</option><option value="admin.user">{tr("User administration")}</option><option value="admin.domain">{tr("Domains")}</option><option value="user.">{tr("Account security")}</option><option value="mail.">{tr("Mail deletions")}</option><option value="admin.ediscovery">{tr("eDiscovery")}</option><option value="admin.migration">{tr("Migration")}</option><option value="admin.audit">{tr("Audit log")}</option>
+            <option value="admin.signature">{tr("Signatures")}</option><option value="admin.group">{tr("Groups")}</option><option value="admin.shared">{tr("Shared mailboxes")}</option><option value="admin.alias">{tr("Email aliases")}</option><option value="admin.policy">{tr("Mail policies")}</option><option value="admin.spam">{tr("Spam control")}</option><option value="admin.security">{tr("Security policies")}</option><option value="admin.retention">{tr("Retention")}</option><option value="admin.backup">{tr("Backups")}</option><option value="admin.resource">{tr("Rooms and equipment")}</option><option value="admin.role">{tr("Admin roles")}</option><option value="admin.directory">{tr("Directory sync")}</option><option value="admin.sso">{tr("Single sign-on")}</option><option value="admin.org">{tr("Organization")}</option>
           </select>
           <a className="btn" href={`/api/admin/audit/export${filter ? `?action=${encodeURIComponent(filter)}` : ""}`}>{tr("Export CSV")}</a>
         </div>
@@ -754,8 +785,8 @@ function AuditSection() {
           {!settings.canChange && <span>{tr("Only the super admin can change this.")}</span>}
         </div>
       )}
-      {error ? <LoadError error={error} onRetry={load} what="the audit log" /> : <AuditTable rows={rows} />}
-      {rows.length >= 100 && rows.length % 100 === 0 && <button className="btn" disabled={loadingMore} onClick={() => { setLoadingMore(true); void api<AuditRow[]>(`admin/audit?before=${encodeURIComponent(rows[rows.length - 1]!.createdAt)}${filter ? `&action=${filter}` : ""}`).then((more) => setRows([...rows, ...more]), (e) => toast({ text: errText(e), kind: "error" })).finally(() => setLoadingMore(false)); }}>{loadingMore ? tr("Loading…") : tr("Load older")}</button>}
+      {error ? <LoadError error={error} onRetry={load} what="the audit log" /> : rows ? <AuditTable rows={rows} /> : <div className="muted">{tr("Loading…")}</div>}
+      {rows && rows.length >= 100 && rows.length % 100 === 0 && <button className="btn" disabled={loadingMore} onClick={() => { setLoadingMore(true); const v = version.current; void api<AuditRow[]>(`admin/audit?before=${encodeURIComponent(rows[rows.length - 1]!.createdAt)}${filter ? `&action=${encodeURIComponent(filter)}` : ""}`).then((more) => { if (v === version.current) setRows([...rows, ...more]); }, (e) => toast({ text: errText(e), kind: "error" })).finally(() => setLoadingMore(false)); }}>{loadingMore ? tr("Loading…") : tr("Load older")}</button>}
     </div>
   );
 }

@@ -23,23 +23,51 @@ const I = { size: 18, strokeWidth: 1.6 } as const;
 const blank = (): Omit<Contact, "id"> => ({ firstName: "", lastName: "", displayName: "", emails: [""], phones: [""], company: "", jobTitle: "", address: "", birthday: "", notes: "", groups: [], favorite: false });
 const initials = (c: { displayName: string }) => c.displayName.split(/\s+/).map((w) => w[0]).join("").slice(0, 2).toUpperCase() || "?";
 
-export function ContactsApp({ onCompose }: { onCompose: (to: string) => void }) {
+/**
+ * `openItemId` opens that contact's editor once loaded (e.g. from a search result); `onOpenedItem` is
+ * called once handled, so the parent can clear the prop.
+ */
+export function ContactsApp({ onCompose, openItemId, onOpenedItem }: { onCompose: (to: string) => void; openItemId?: string | null; onOpenedItem?: () => void }) {
   const toast = useToast();
   const menu = useMenu();
   const [all, setAll] = useState<Contact[]>([]);
-  const [filter, setFilter] = useState<Filter>({ kind: "all" });
+  const [filter, setFilterRaw] = useState<Filter>({ kind: "all" });
   const [q, setQ] = useState("");
   const [selected, setSelected] = useState<Set<string>>(new Set());
+  // A selection belongs to the list it was made in.
+  const setFilter = (f: Filter) => { setFilterRaw(f); setSelected(new Set()); };
   const [edit, setEdit] = useState<(Omit<Contact, "id"> & { id?: string }) | null>(null);
   const [dupes, setDupes] = useState<Contact[][] | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const [trash, setTrash] = useState<Contact[]>([]);
-  const load = useCallback(() => Promise.all([
-    api<Contact[]>(`contacts${q ? `?q=${encodeURIComponent(q)}` : ""}`).then(setAll),
-    api<Contact[]>(`contacts?trash=1${q ? `&q=${encodeURIComponent(q)}` : ""}`).then(setTrash),
-  ]).catch((e: Error) => toast({ text: e.message, kind: "error" })), [q, toast]);
+  /** The search the list was last loaded for (null until the first load succeeds). */
+  const [loadedFor, setLoadedFor] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  // Only the latest search may fill the list: a slow answer for an earlier search is dropped.
+  const version = useRef(0);
+  const load = useCallback(() => {
+    const v = ++version.current;
+    return Promise.all([
+      api<Contact[]>(`contacts${q ? `?q=${encodeURIComponent(q)}` : ""}`),
+      api<Contact[]>(`contacts?trash=1${q ? `&q=${encodeURIComponent(q)}` : ""}`),
+    ]).then(([a, tr]) => { if (v !== version.current) return; setAll(a); setTrash(tr); setLoadedFor(q); setLoadError(null); },
+      (e: Error) => { if (v !== version.current) return; setLoadError(e.message); toast({ text: e.message, kind: "error" }); });
+  }, [q, toast]);
   const inTrash = filter.kind === "trash";
   useEffect(() => { const t = setTimeout(() => void load(), 200); return () => clearTimeout(t); }, [load]);
+
+  // Open a given contact (e.g. a search result): show the full list, then open it once that list is in.
+  const handled = useRef<string | null>(null);
+  useEffect(() => {
+    if (!openItemId || handled.current === openItemId) return;
+    if (q || filter.kind !== "all") { setQ(""); setFilter({ kind: "all" }); return; }
+    if (loadedFor !== "") return;
+    handled.current = openItemId;
+    const c = all.find((x) => x.id === openItemId);
+    if (c) setEdit({ ...c, emails: c.emails.length ? c.emails : [""], phones: c.phones.length ? c.phones : [""] });
+    else toast({ text: t("That contact wasn't found. It may have been deleted.") });
+    onOpenedItem?.();
+  }, [openItemId, loadedFor, q, filter.kind]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const groups = [...new Set(all.flatMap((c) => c.groups))].sort();
   const shown = inTrash ? trash : all.filter((c) => filter.kind === "all" || (filter.kind === "favorite" ? c.favorite : filter.kind === "group" && c.groups.includes(filter.group)));
@@ -134,7 +162,9 @@ export function ContactsApp({ onCompose }: { onCompose: (to: string) => void }) 
                 </button>}
               </div>
             ))}
-            {shown.length === 0 && <div className="empty"><Users size={34} strokeWidth={1.4} /><div>{inTrash ? t("Trash is empty. Deleted contacts stay here for 30 days.") : q ? t("No contacts match your search.") : t("No contacts yet. Create one or import a vCard/CSV file.")}</div></div>}
+            {shown.length === 0 && loadError && <div className="empty"><Users size={34} strokeWidth={1.4} /><div>{t("Couldn't load your contacts: {error}", { error: loadError })}</div><button className="btn" onClick={() => void load()}>{t("Try again")}</button></div>}
+            {shown.length === 0 && !loadError && loadedFor === null && <LoadingMail compact />}
+            {shown.length === 0 && !loadError && loadedFor !== null && <div className="empty"><Users size={34} strokeWidth={1.4} /><div>{inTrash ? t("Trash is empty. Deleted contacts stay here for 30 days.") : q ? t("No contacts match your search.") : t("No contacts yet. Create one or import a vCard/CSV file.")}</div></div>}
           </div>
           {edit && (
             <form className="detail" onSubmit={(e) => { e.preventDefault(); void save(); }}>
@@ -209,7 +239,10 @@ export function ContactsApp({ onCompose }: { onCompose: (to: string) => void }) 
 /** Everyone in the organization: people, groups and shared mailboxes (read-only). */
 function Directory({ q, onCompose, onAdd }: { q: string; onCompose: (to: string) => void; onAdd: (e: DirEntry) => Promise<void> }) {
   const [d, setD] = useState<{ people: DirEntry[]; groups: DirEntry[]; shared: DirEntry[] } | null>(null);
-  useEffect(() => { void api<NonNullable<typeof d>>("contacts/directory").then(setD).catch(() => setD({ people: [], groups: [], shared: [] })); }, []);
+  const [error, setError] = useState<string | null>(null);
+  const load = useCallback(() => { setError(null); void api<NonNullable<typeof d>>("contacts/directory").then(setD, (e) => setError(errText(e))); }, []);
+  useEffect(load, [load]);
+  if (error) return <div className="app-body"><div className="empty"><Users size={34} strokeWidth={1.4} /><div>{t("Couldn't load the directory: {error}", { error })}</div><button className="btn" onClick={load}>{t("Try again")}</button></div></div>;
   if (!d) return <div className="app-body"><LoadingMail compact /></div>;
   const match = (e: DirEntry) => !q || `${e.name} ${e.email}`.toLowerCase().includes(q.toLowerCase());
   const section = (title: string, list: DirEntry[], canAdd: boolean) => list.filter(match).length > 0 && (

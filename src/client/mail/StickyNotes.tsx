@@ -2,7 +2,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Plus, Trash2, X } from "lucide-react";
 import { api } from "../api";
-import { useToast } from "./ui";
+import { isModalOpen, useToast } from "./ui";
 import { errText } from "../apps/dialogs";
 import { t } from "../i18n";
 
@@ -19,24 +19,57 @@ const escape = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").rep
 const toHtml = (text: string) => text.split("\n").map((l) => `<p>${escape(l) || "<br>"}</p>`).join("");
 const colorOf = (c: string): Color => ((COLORS as readonly string[]).includes(c) ? (c as Color) : "yellow");
 
+/** How long a deleted sticky note can be brought back before it is deleted for good. */
+const UNDO_MS = 6000;
+
 export function StickyNotes({ onClose }: { onClose: () => void }) {
   const toast = useToast();
   const [notes, setNotes] = useState<Note[] | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const panel = useRef<HTMLDivElement>(null);
 
   const load = useCallback(async () => {
     try {
       const all = await api<Note[]>("notes");
+      setLoadError(null);
       setNotes(all.filter((n) => n.notebook === BOOK && (n.role ?? "owner") === "owner"));
-    } catch (e) { toast({ text: errText(e), kind: "error" }); setNotes([]); }
-  }, [toast]);
+    } catch (e) { setLoadError(errText(e)); setNotes(null); }
+  }, []);
   useEffect(() => { void load(); }, [load]);
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") onClose(); };
+    // Esc closes the panel only when it is what Esc is meant for: not handled already, no dialog open,
+    // and focus inside the panel (or nowhere in particular).
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.defaultPrevented || isModalOpen()) return;
+      const active = document.activeElement;
+      if (active && active !== document.body && !panel.current?.contains(active)) return;
+      onClose();
+    };
     document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);
   }, [onClose]);
+
+  /**
+   * Takes the note out of the list at once but deletes it (also from the Notes app) only after the Undo
+   * toast has gone, so Undo brings it back as it was. Closing the panel doesn't cancel the deletion.
+   */
+  const remove = (n: Note) => {
+    let undone = false;
+    setNotes((x) => (x ?? []).filter((o) => o.id !== n.id));
+    const timer = setTimeout(() => {
+      if (undone) return;
+      api(`notes/${n.id}`, { method: "DELETE" }).catch((e: unknown) => {
+        toast({ text: errText(e), kind: "error" });
+        setNotes((x) => (x && !x.some((o) => o.id === n.id) ? [n, ...x] : x));
+      });
+    }, UNDO_MS);
+    toast({ text: t("Sticky note deleted"), ttl: UNDO_MS, action: { label: t("Undo"), run: () => {
+      undone = true;
+      clearTimeout(timer);
+      setNotes((x) => (x && !x.some((o) => o.id === n.id) ? [n, ...x] : x));
+    } } });
+  };
 
   const add = async () => {
     if (busy) return;
@@ -57,7 +90,12 @@ export function StickyNotes({ onClose }: { onClose: () => void }) {
         <button className="tb" title={t("Close")} onClick={onClose}><X size={17} /></button>
       </div>
       <div className="sticky-list">
-        {notes === null ? <p className="muted sticky-empty">{t("Loading…")}</p>
+        {loadError ? (
+            <div className="sticky-empty" role="alert">
+              <p className="error">{t("Couldn't load your sticky notes: {error}", { error: loadError })}</p>
+              <button className="btn" onClick={() => { setLoadError(null); void load(); }}>{t("Retry")}</button>
+            </div>
+          ) : notes === null ? <p className="muted sticky-empty">{t("Loading…")}</p>
           : notes.length === 0 ? (
             <div className="sticky-empty">
               <p className="muted">{t("Jot down quick reminders here. They're saved to your Notes.")}</p>
@@ -65,7 +103,7 @@ export function StickyNotes({ onClose }: { onClose: () => void }) {
             </div>
           ) : notes.map((n) => (
             <Sticky key={n.id} note={n}
-              onDeleted={() => setNotes((x) => (x ?? []).filter((o) => o.id !== n.id))}
+              onDelete={(text, color) => remove({ ...n, text, color })}
               onError={(e) => toast({ text: errText(e), kind: "error" })} />
           ))}
       </div>
@@ -73,7 +111,7 @@ export function StickyNotes({ onClose }: { onClose: () => void }) {
   );
 }
 
-function Sticky({ note, onDeleted, onError }: { note: Note; onDeleted: () => void; onError: (e: unknown) => void }) {
+function Sticky({ note, onDelete, onError }: { note: Note; onDelete: (text: string, color: Color) => void; onError: (e: unknown) => void }) {
   const [text, setText] = useState(note.text);
   const [color, setColor] = useState<Color>(colorOf(note.color));
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
@@ -99,10 +137,10 @@ function Sticky({ note, onDeleted, onError }: { note: Note; onDeleted: () => voi
     setColor(c);
     api(`notes/${note.id}`, { method: "PATCH", body: { color: c } }).catch(onError);
   };
-  const remove = async () => {
-    clearTimeout(timer.current);
-    pending.current = null;
-    try { await api(`notes/${note.id}`, { method: "DELETE" }); onDeleted(); } catch (e) { onError(e); }
+  /** Saves what was typed first, so Undo brings the note back with it. */
+  const remove = () => {
+    flush();
+    onDelete(text, color);
   };
 
   return (
@@ -114,7 +152,7 @@ function Sticky({ note, onDeleted, onError }: { note: Note; onDeleted: () => voi
             title={t(COLOR_NAME[c])} aria-label={t(COLOR_NAME[c])} aria-pressed={c === color} onClick={() => recolor(c)} />
         ))}
         <span className="tb-spacer" />
-        <button type="button" className="tb" title={t("Delete")} onClick={() => void remove()}><Trash2 size={15} /></button>
+        <button type="button" className="tb" title={t("Delete")} aria-label={t("Delete")} onClick={remove}><Trash2 size={15} /></button>
       </div>
     </div>
   );

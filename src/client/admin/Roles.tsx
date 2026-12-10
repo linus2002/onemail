@@ -29,7 +29,7 @@ export function RolesSection() {
   useEffect(load, [load]);
   if (loadErr && (!d)) return <LoadError error={loadErr} onRetry={() => { setLoadErr(null); load(); }} />;
   if (!d) return <LoadingMail />;
-  const label = (k: string) => d.catalog.find((p) => p.key === k)?.label ?? k;
+  const label = (k: string) => { const l = d.catalog.find((p) => p.key === k)?.label; return l ? t(l) : k; };
 
   return (
     <div className="admin-page">
@@ -93,9 +93,9 @@ function RoleModal({ catalog, role, onClose, onSaved }: { catalog: Perm[]; role:
             return (
               <label key={p.key} className="row" style={{ display: "flex", alignItems: "flex-start", opacity: locked ? 0.55 : 1 }}>
                 <input type="checkbox" className="check" disabled={locked} checked={perms.has(p.key)} onChange={() => setPerms((s) => { const n = new Set(s); if (n.has(p.key)) n.delete(p.key); else n.add(p.key); return n; })} />
-                <span style={{ flex: 1 }}><span>{p.label}</span>{p.sensitive && <ShieldAlert size={13} style={{ marginLeft: 6, color: "var(--danger)" }} aria-label={t("Sensitive")} />}<div className="muted" style={{ fontSize: 11.5 }}>{p.help}</div></span>
+                <span style={{ flex: 1 }}><span>{t(p.label)}</span>{p.sensitive && <ShieldAlert size={13} style={{ marginLeft: 6, color: "var(--danger)" }} aria-label={t("Sensitive")} />}<div className="muted" style={{ fontSize: 11.5 }}>{t(p.help)}</div></span>
                 {perms.has(p.key) && (
-                  <select className="input" style={{ width: "auto" }} aria-label={t("{permission}: what they can do", { permission: p.label })} value={readOnly.has(p.key) ? "view" : "change"}
+                  <select className="input" style={{ width: "auto" }} aria-label={t("{permission}: what they can do", { permission: t(p.label) })} value={readOnly.has(p.key) ? "view" : "change"}
                     onClick={(e) => e.preventDefault()} onChange={(e) => setReadOnly((s) => { const n = new Set(s); if (e.target.value === "view") n.add(p.key); else n.delete(p.key); return n; })}>
                     <option value="change">{t("View and change")}</option><option value="view">{t("View only")}</option>
                   </select>
@@ -123,7 +123,14 @@ export function AssignRoleModal({ user, onClose, onSaved }: { user: { id: string
   const [roles, setRoles] = useState<Role[] | null>(null);
   const [roleId, setRoleId] = useState(user.customRoleId ?? "");
   const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
   useEffect(() => { void api<{ roles: Role[] }>("admin/roles").then((r) => setRoles(r.roles), (e) => setError(errText(e))); }, []);
+  const save = async () => {
+    if (busy) return;
+    setBusy(true); setError(null);
+    try { await api(`admin/users/${user.id}/admin-role`, { method: "PUT", body: { roleId: roleId || null } }); onSaved(); }
+    catch (e) { setError(errText(e)); } finally { setBusy(false); }
+  };
   return (
     <Modal title={t("Admin role for {name}", { name: user.displayName })} onClose={onClose}>
       {!roles ? <LoadingMail compact /> : roles.length === 0 ? <div className="muted">{t("There are no custom roles yet. Create one under Admin roles.")}</div> : (
@@ -135,7 +142,7 @@ export function AssignRoleModal({ user, onClose, onSaved }: { user: { id: string
       {error && <div className="error">{error}</div>}
       <div className="row" style={{ justifyContent: "flex-end" }}>
         <button className="btn" onClick={onClose}>{t("Cancel")}</button>
-        <button className="btn btn-primary" disabled={!roles} onClick={() => void api(`admin/users/${user.id}/admin-role`, { method: "PUT", body: { roleId: roleId || null } }).then(onSaved, (e) => setError(errText(e)))}>{t("Save")}</button>
+        <button className="btn btn-primary" disabled={!roles || busy} onClick={() => void save()}>{busy ? t("Saving…") : t("Save")}</button>
       </div>
     </Modal>
   );

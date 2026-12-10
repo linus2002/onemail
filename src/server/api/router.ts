@@ -32,7 +32,7 @@ import * as ai from "../mail/ai";
 import * as jmap from "../access/jmap";
 import * as bookingPagesApi from "../apps/booking-pages";
 import { membershipOf, securityForOrg } from "../auth/security-policy";
-import { assertSameOrigin, clearSessionCookie, clientInfo, readBodyLimited, readFormLimited, sessionUser, setSessionCookie, SESSION_COOKIE } from "./http";
+import { assertSameOrigin, clientInfo, readBodyLimited, readFormLimited, sessionUser, setSessionCookie, SESSION_COOKIE } from "./http";
 import type { SessionUser } from "../auth/service";
 import { registerAppRoutes } from "../apps/routes";
 import { registerStreamRoutes } from "../apps/streams";
@@ -461,11 +461,18 @@ const scimRoute = (method: string, path: string, fn: (orgId: string, c: Ctx, bod
   route(method, `scim/v2/${path}`, async (c) => {
     try {
       const orgId = await scim.scimOrg(c.req.headers.get("authorization"));
-      const body = ["POST", "PUT", "PATCH"].includes(method) ? await c.req.json().catch(() => { throw new scim.ScimError(400, "Malformed JSON", "invalidSyntax"); }) : undefined;
+      // rawBody: the dispatcher leaves the body unread, so application/json and application/scim+json both arrive
+      // here; read only after the token checks out, with a cap.
+      let body: unknown;
+      if (["POST", "PUT", "PATCH"].includes(method)) {
+        const text = (await readBodyLimited(c.req, SCIM_MAX_BYTES, "This request is too large")).toString("utf8");
+        try { body = JSON.parse(text); } catch { throw new scim.ScimError(400, "Malformed JSON", "invalidSyntax"); }
+      }
       const out = await fn(orgId, c, body);
       return scim.scimResponse(out, status);
     } catch (e) { return scim.scimErrorResponse(e); }
-  }, { public: true, crossSite: true, raw: true });
+  }, { public: true, crossSite: true, raw: true, rawBody: true });
+const SCIM_MAX_BYTES = 5 * 1024 * 1024;
 scimRoute("GET", "ServiceProviderConfig", async () => scim.serviceProviderConfig());
 scimRoute("GET", "ResourceTypes", async () => scim.resourceTypes());
 scimRoute("GET", "Schemas", async () => ({ schemas: ["urn:ietf:params:scim:api:messages:2.0:ListResponse"], totalResults: 0, Resources: [] }));

@@ -37,12 +37,18 @@ interface Report {
 type Schedule = { frequency: "off" | "weekly" | "monthly"; recipients: string[]; lastSentAt: string | null; nextAt: string | null };
 
 export function ReportsSection() {
-  const toast = useToast();
   const [days, setDays] = useState(30);
   const [r, setR] = useState<Report | null>(null);
+  const [error, setError] = useState<string | null>(null);
   const [sort, setSort] = useState<"received" | "sent" | "usedBytes" | "name">("received");
   const [scheduling, setScheduling] = useState(false);
-  const load = useCallback(() => { setR(null); void api<Report>(`admin/reports?days=${days}`).then(setR, (e) => toast({ text: errText(e), kind: "error" })); }, [days, toast]);
+  // Only the latest request may fill the page: a slow answer for an earlier period is dropped.
+  const version = useRef(0);
+  const load = useCallback(() => {
+    const v = ++version.current;
+    setR(null); setError(null);
+    void api<Report>(`admin/reports?days=${days}`).then((x) => { if (v === version.current) setR(x); }, (e) => { if (v === version.current) setError(errText(e)); });
+  }, [days]);
   useEffect(load, [load]);
 
   const users = useMemo(() => {
@@ -64,7 +70,7 @@ export function ReportsSection() {
         </div>
       </div>
       {scheduling && <ScheduleModal days={days} onClose={() => setScheduling(false)} />}
-      {!r ? <LoadingMail /> : (
+      {error ? <LoadError error={error} onRetry={load} what="the reports" /> : !r ? <LoadingMail /> : (
         <>
           <div className="tiles">
             {([["Mail received", r.totals.received], ["Mail sent", r.totals.sent], ["Moved to spam", r.totals.spam], ["Held in quarantine", r.totals.quarantined], ["Refused", r.totals.rejected], ["Bounced", r.totals.bounced]] as const).map(([l, v]) => (

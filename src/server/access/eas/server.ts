@@ -20,11 +20,11 @@ import { authenticateClient, ClientAuthError, clientCredentialStamp, clientReque
 import { submitRaw } from "../submission";
 import { composeMime } from "../../mail/system-send";
 import { applyAction, createFolder, deleteFolder, emptyFolder, searchConditions, updateFolder } from "../../mail/mailbox-service";
-import { createEvent, deleteEvent, respondFromEvent, rsvp, updateEvent } from "../../apps/calendar-service";
+import { createEvent, deleteEvent, detachOccurrence, respondFromEvent, rsvp, updateEvent } from "../../apps/calendar-service";
 import { decode, encode, el, opt, child, kids, textOf, bytesOf, type WNode } from "./wbxml";
 import {
   CONTACTS_ID, contactChangeFromData, contactFromData, currentItemsSql, eventFromData, folderList, folderVersion, itemData, loadItems, mailChange, parseEasDate,
-  type BodyPref, type EasFolder, type EasUser, type ItemOptions,
+  type BodyPref, type EasFolder, type EasUser, type EventException, type ItemOptions,
 } from "./items";
 
 /**
@@ -402,7 +402,43 @@ function untruncated(saved: string, sent: string | undefined): string {
 
 type Round = { collectionId: string; newKey: number };
 
-async function applyClientCommand(ctx: Ctx, f: EasFolder, cmd: WNode, deletesAsMoves: boolean, round: Round): Promise<{ id?: string; response?: WNode; removed?: boolean }> {
+/**
+ * A device's Calendar:Exceptions for a repeating event: a deleted date leaves the series; a changed one becomes its
+ * own event (detachOccurrence, as on the web). Dates already out of the series (deleted or detached before; the
+ * device sends them again with every change) are skipped. True when a date was detached (or refused): the device
+ * still holds it as a changed date of the series, so the series must go back to it (with that date deleted)
+ * beside the new event.
+ */
+async function applyExceptions(userId: string, f: EasFolder, id: string, exceptions: EventException[]): Promise<boolean> {
+  let resend = false;
+  for (const x of exceptions) {
+    const ev = await getDb().query.events.findFirst({ where: and(eq(schema.events.id, id), eq(schema.events.calendarId, f.id!)) });
+    if (!ev?.rrule) break;
+    if (ev.exdates.some((d) => new Date(d).getTime() === x.occurrence.getTime())) continue;
+    const c = x.changes;
+    if (!x.deleted && !Object.keys(c).length) continue;
+    try {
+      if (x.deleted) await deleteEvent(userId, id, x.occurrence.toISOString());
+      else {
+        const start = c.startsAt ?? x.occurrence;
+        await detachOccurrence(userId, id, x.occurrence.toISOString(), {
+          calendarId: ev.calendarId, title: c.title ?? ev.title, description: untruncated(ev.description, c.description), location: c.location ?? ev.location,
+          startsAt: start, endsAt: c.endsAt ?? new Date(start.getTime() + (ev.endsAt.getTime() - ev.startsAt.getTime())), allDay: c.allDay ?? ev.allDay,
+          timezone: ev.timezone, rrule: null, reminderMinutes: c.reminderMinutes !== undefined ? c.reminderMinutes : ev.reminderMinutes,
+          attendees: ev.attendees, showAs: (c.showAs ?? ev.showAs) as "free" | "busy" | "out_of_office",
+        });
+        resend = true;
+      }
+    } catch (e) {
+      // Refused (e.g. an invitation's dates are the organizer's): the device gets the series back as it is.
+      if (!(e instanceof AppError)) console.error("[eas] calendar exception failed", e);
+      resend = true;
+    }
+  }
+  return resend;
+}
+
+async function applyClientCommand(ctx: Ctx, f: EasFolder, cmd: WNode, deletesAsMoves: boolean, round: Round): Promise<{ id?: string; response?: WNode; removed?: boolean; resend?: boolean }> {
   const u = ctx.user;
   const serverId = textOf(cmd, "AirSync:ServerId");
   const data = child(cmd, "AirSync:ApplicationData");
@@ -424,12 +460,13 @@ async function applyClientCommand(ctx: Ctx, f: EasFolder, cmd: WNode, deletesAsM
       } else {
         const existing = /^[0-9a-f-]{36}$/i.test(serverId) ? await getDb().query.events.findFirst({ where: and(eq(schema.events.id, serverId), eq(schema.events.calendarId, f.id!)) }) : undefined;
         if (!existing) return { response: status("AirSync:Change", 8, [el("AirSync:ServerId", serverId)]) };
-        const v = eventFromData(data);
+        const v = eventFromData(data, existing.timezone);
         await updateEvent(u.userId, serverId, {
           calendarId: f.id!, title: v.title, description: untruncated(existing.description, v.description), location: child(data, "Calendar:Location") ? v.location : existing.location,
           startsAt: v.startsAt ?? existing.startsAt, endsAt: v.endsAt ?? existing.endsAt,
-          allDay: v.allDay, timezone: existing.timezone, rrule: v.rrule, reminderMinutes: v.reminderMinutes, attendees: existing.attendees, showAs: v.showAs,
+          allDay: v.allDay, timezone: v.timezone, rrule: v.rrule, reminderMinutes: v.reminderMinutes, attendees: existing.attendees, showAs: v.showAs,
         });
+        if (await applyExceptions(u.userId, f, serverId, v.exceptions)) return { id: serverId, resend: true };
       }
       return { id: serverId };
     }
@@ -453,7 +490,7 @@ async function applyClientCommand(ctx: Ctx, f: EasFolder, cmd: WNode, deletesAsM
         const done = await getDb().query.easClientIds.findFirst({ where: and(eq(K.userId, u.userId), eq(K.deviceId, ctx.deviceId), eq(K.collectionId, round.collectionId), eq(K.clientId, clientId), eq(K.syncKey, round.newKey)) });
         if (done && (await loadItems(u, f, [done.serverId])).has(done.serverId)) return added(done.serverId);
       }
-      let id: string;
+      let id: string, resend = false;
       if (f.kind === "contacts") {
         const [row] = await getDb().insert(schema.contacts).values({ ...contactFromData(data), orgId: u.orgId, ownerUserId: u.userId }).returning({ id: schema.contacts.id });
         id = row!.id;
@@ -462,15 +499,16 @@ async function applyClientCommand(ctx: Ctx, f: EasFolder, cmd: WNode, deletesAsM
         if (!v.startsAt || !v.endsAt) return { response: status("AirSync:Add", 6, [el("AirSync:ClientId", clientId)]) };
         const e = await createEvent(u.userId, {
           calendarId: f.id!, title: v.title, description: v.description ?? "", location: v.location, startsAt: v.startsAt, endsAt: v.endsAt,
-          allDay: v.allDay, timezone: "UTC", rrule: v.rrule, reminderMinutes: v.reminderMinutes, attendees: v.attendees, showAs: v.showAs,
+          allDay: v.allDay, timezone: v.timezone, rrule: v.rrule, reminderMinutes: v.reminderMinutes, attendees: v.attendees, showAs: v.showAs,
         });
         id = e.id;
+        resend = await applyExceptions(u.userId, f, id, v.exceptions);
       }
       if (clientId) {
         await getDb().insert(K).values({ userId: u.userId, deviceId: ctx.deviceId, collectionId: round.collectionId, clientId, serverId: id, syncKey: round.newKey })
           .onConflictDoUpdate({ target: [K.userId, K.deviceId, K.collectionId, K.clientId], set: { serverId: id, syncKey: round.newKey, createdAt: new Date() } });
       }
-      return added(id);
+      return { ...added(id), resend };
     }
   } catch (e) {
     if (!(e instanceof AppError)) console.error("[eas] client change failed", e);
@@ -498,12 +536,13 @@ async function syncCollection(ctx: Ctx, col: WNode, folders: EasFolder[], defaul
   const newKey = key + 1;
   const deletesAsMoves = textOf(col, "AirSync:DeletesAsMoves") !== "0";
   const responses: WNode[] = [];
-  const touched = new Set<string>(), removed = new Set<string>();
+  const touched = new Set<string>(), removed = new Set<string>(), resend = new Set<string>();
   const commands = child(col, "AirSync:Commands")?.children ?? [];
   for (const c of commands) {
     const r = await applyClientCommand(ctx, f, c, deletesAsMoves, { collectionId, newKey });
     if (r.response) responses.push(r.response);
     if (r.id) (r.removed ? removed : touched).add(r.id);
+    if (r.id && r.resend) resend.add(r.id);
   }
   // Fetch: full items the device asks for.
   const fetchIds = commands.filter((c) => c.tag === "AirSync:Fetch").map((c) => textOf(c, "AirSync:ServerId")!).filter(Boolean);
@@ -546,6 +585,10 @@ async function syncCollection(ctx: Ctx, col: WNode, folders: EasFolder[], defaul
     }
     await writeItems(ctx, collectionId, newKey, sent);
   }
+  // Items the device changed that it must get back (a date it changed became its own event): marked out of date
+  // once this round's changes were picked (the device learns a new ServerId only from this answer), so the next
+  // round sends them.
+  await writeItems(ctx, collectionId, newKey, [...resend].filter((id) => !removed.has(id)).map((id) => ({ id, v: "0" })));
   const changed = out.length > 0 || touched.size > 0 || removed.size > 0 || filterType !== meta.filterType;
   if (changed) await commitCollection(ctx, collectionId, key, newKey, filterType);
   return el("AirSync:Collection", [
@@ -728,10 +771,26 @@ async function moveItems(ctx: Ctx, doc: WNode | null) {
     const res = (s: number) => el("Move:Response", [el("Move:SrcMsgId", src), el("Move:Status", s), s === 3 ? el("Move:DstMsgId", src) : null]);
     if (!dst) { out.push(res(2)); continue; }
     if (textOf(m, "Move:SrcFldId") === dst.serverId) { out.push(res(4)); continue; }
-    try { await applyAction(ctx.user.mailboxId, [src], { op: "move", folderId: dst.id! }, ctx.user); out.push(res(3)); }
-    catch { out.push(res(1)); }
+    try { await applyAction(ctx.user.mailboxId, [src], { op: "move", folderId: dst.id! }, ctx.user); }
+    catch { out.push(res(1)); continue; }
+    await recordMove(ctx, textOf(m, "Move:SrcFldId"), dst, src).catch((e) => console.error("[eas] move state", e));
+    out.push(res(3));
   }
   return el("Move:MoveItems", out);
+}
+
+/**
+ * The device moved the message itself (same ServerId, now in the destination): the device's sync states say so at
+ * their current keys, so its next Sync neither adds it to the destination again nor deletes it from the source.
+ */
+async function recordMove(ctx: Ctx, srcCollection: string | undefined, dst: EasFolder, id: string) {
+  if (!/^[0-9a-f-]{36}$/i.test(id)) return;
+  const { rows } = await getDb().execute(sql`select imap_modseq::text as v from messages where id = ${id} and mailbox_id = ${ctx.user.mailboxId} and folder_id = ${dst.id}`);
+  const v = (rows[0] as { v: string } | undefined)?.v;
+  const to = await stateRow(ctx, dst.serverId);
+  if (to && v) await writeItems(ctx, dst.serverId, to.syncKey, [{ id, v }]);
+  const from = srcCollection && srcCollection !== dst.serverId ? await stateRow(ctx, srcCollection) : undefined;
+  if (from && srcCollection) await writeItems(ctx, srcCollection, from.syncKey, [{ id, v: null }]);
 }
 
 async function attachment(ctx: Ctx, id: string) {

@@ -25,13 +25,13 @@ import { enqueue, type JobHandler } from "../platform/jobs";
 import { publish } from "../platform/realtime";
 import { decryptSecret, encryptSecret } from "../security/crypto";
 import { folderByKind } from "../org/provisioning";
-import { ingestRaw } from "./ingest";
+import { ingestRaw, isTransientIngestError } from "./ingest";
 import { policyForMailbox } from "./policy";
 import { normalizeEmail } from "./address";
 import { HOST_RE, SourceAuthError, sourceFactory, vetHost, type MailSource } from "../migration/source";
 import { ensureFolderPath, planFolders } from "../migration/engine";
 import type { MailboxContext } from "../auth/authz";
-import { Pop3Client } from "./pop3-client";
+import { Pop3Client, Pop3TooLargeError } from "./pop3-client";
 
 export const SYNC_QUEUE = "external.sync";
 export const MAX_ACCOUNTS = 5;
@@ -245,7 +245,9 @@ export const syncJob: JobHandler = async (payload) => {
       } else if (prev || a.initialSync === "recent") {
         uids = (await source.openFolder(t.path, 0, new Date(Date.now() - RECENT_DAYS * 86400_000))).uids;
       } else uids = all.uids;
-      if (fresh) state[t.path] = { uidValidity: all.uidValidity, lastUid: 0 };
+      // Just below the first message picked, so a run cut short (time budget, a failure) continues from the
+      // "last 30 days" selection instead of from UID 0, which would copy the whole folder.
+      if (fresh) state[t.path] = { uidValidity: all.uidValidity, lastUid: Math.max(0, (uids[0] ?? 1) - 1) };
       const fs = state[t.path]!;
       if (!uids.length) { fs.lastUid = Math.max(fs.lastUid, all.uids[all.uids.length - 1] ?? 0); continue; }
       const folderId = await t.folderId();
@@ -261,7 +263,14 @@ export const syncJob: JobHandler = async (payload) => {
             // Received mail gets spam scoring, sender lists and filters like mail delivered here; sent mail doesn't.
             importRules: t.direction === "inbound",
             importMeta: { receivedAt: m.internalDate, isRead: m.flags.has("\\Seen"), flagged: m.flags.has("\\Flagged"), answered: m.flags.has("\\Answered"), direction: t.direction, silent: fresh },
-          }).catch(() => []);
+          }).catch((e: unknown) => {
+            // Our side failed (scanner down, database timeout): stop without moving lastUid past this chunk, so the
+            // next run fetches it again (what was already copied is recognised as a duplicate). A message that
+            // can't be stored at all is skipped, so it can't hold up the rest.
+            if (isTransientIngestError(e)) throw e;
+            console.error(`[external.sync] ${a.id}: skipped a message that couldn't be imported`, e);
+            return [];
+          });
           const status = r[0]?.status;
           if (status === "over_quota") {
             await save({ lastError: "Your mailbox is full, so new mail from this account can't be copied. Free up space and it will continue." });
@@ -309,18 +318,25 @@ async function syncPop3(
   const db = getDb();
   const pop = await Pop3Client.connect({ host: a.host, port: a.port, secure: a.secure, username: a.username, password: decryptSecret(a.passwordEnc) });
   try {
-    const prev = state.pop3;
-    const fresh = !prev;
+    // While the first pass is still running (it can take several runs) the state carries `initial` and the
+    // "last 30 days" cutoff, so a continuation applies the same cutoff and stays silent; both go once it is done.
+    type Pop3State = NonNullable<typeof state.pop3> & { initial?: boolean; since?: number | null };
+    const prev = state.pop3 as Pop3State | undefined;
+    const initial = !prev || prev.initial === true;
+    const since = !prev ? (a.initialSync === "recent" ? Date.now() - RECENT_DAYS * 86400_000 : null) : initial ? prev.since ?? null : null;
     const list = await pop.uidl();
     const onServer = new Set(list.map((m) => m.uid));
     const seen = new Set((prev?.uidls ?? []).filter((u) => onServer.has(u)));
-    const keep = () => { state.pop3 = { uidValidity: "pop3", lastUid: 0, uidls: [...seen] }; };
-    if (fresh && a.initialSync === "new") { list.forEach((m) => seen.add(m.uid)); keep(); return "done"; }
+    const keep = (done = false) => {
+      const next: Pop3State = { uidValidity: "pop3", lastUid: 0, uidls: [...seen], ...(initial && !done ? { initial: true, since } : {}) };
+      state.pop3 = next;
+    };
+    if (!prev && a.initialSync === "new") { list.forEach((m) => seen.add(m.uid)); keep(true); return "done"; }
     keep();
     const todo = list.filter((m) => !seen.has(m.uid));
-    if (!todo.length) return "done";
+    if (!todo.length) { keep(true); return "done"; }
     const sizes = await pop.list();
-    const since = fresh && a.initialSync === "recent" ? Date.now() - RECENT_DAYS * 86400_000 : null;
+    const fresh = initial;
     const folderId = a.targetFolderId && (await db.query.folders.findFirst({ where: and(eq(schema.folders.id, a.targetFolderId), eq(schema.folders.mailboxId, a.mailboxId)) }))
       ? a.targetFolderId : (await folderByKind(db, a.mailboxId, "inbox")).id;
     for (const [i, m] of todo.entries()) {
@@ -331,16 +347,28 @@ async function syncPop3(
         const date = head && headerDate(head);
         if (date && date.getTime() < since) { seen.add(m.uid); keep(); continue; }
       }
-      const raw = await pop.retrieve(m.n);
+      const raw = await pop.retrieve(m.n, MAX_MESSAGE_BYTES).catch((e: unknown) => {
+        if (!(e instanceof Pop3TooLargeError)) throw e;
+        return null;
+      });
+      // Bigger than LIST said and over the limit: skipped like other oversized mail. The client closed the
+      // connection (the rest of the reply can't be skipped), so this run stops and the next one carries on.
+      if (!raw) { seen.add(m.uid); keep(); return "more"; }
       const r = await ingestRaw(raw, { mailFrom: "", rcptTo: [] }, {
         importToFolderId: folderId, importMailboxId: a.mailboxId, importRules: true,
         importMeta: { receivedAt: headerDate(raw) ?? undefined, isRead: false, direction: "inbound", silent: fresh },
-      }).catch(() => []);
+      }).catch((e: unknown) => {
+        // Our side failed: stop before marking this UIDL as seen, so the next run fetches it again.
+        if (isTransientIngestError(e)) throw e;
+        console.error(`[external.sync] ${a.id}: skipped a message that couldn't be imported`, e);
+        return [];
+      });
       const status = r[0]?.status;
       if (status === "over_quota") return "over_quota";
       if (status === "delivered" || status === "spam") counted(fresh);
       seen.add(m.uid); keep();
     }
+    keep(true);
     return "done";
   } finally {
     await pop.quit();

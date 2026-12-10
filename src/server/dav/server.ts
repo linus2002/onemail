@@ -21,7 +21,7 @@ import { createHash } from "node:crypto";
 import { and, eq, isNull, or, sql } from "drizzle-orm";
 import { getDb, schema } from "../db";
 import type { Attendee } from "../db/schema";
-import { authenticateClient, ClientAuthError, type ClientUser } from "../access/auth";
+import { authenticateClient, ClientAuthError, clientCredentialStamp, type ClientUser } from "../access/auth";
 import { calendarAccess, sharedWithMe, type CalendarLevel } from "../apps/calendar-sharing";
 import { deleteEvent, primaryMailbox, respondFromEvent, scheduleReminder } from "../apps/calendar-service";
 import { ensureDefaultCalendar } from "../apps/routes";
@@ -51,22 +51,31 @@ const ALLOW = "OPTIONS, GET, HEAD, PUT, DELETE, PROPFIND, PROPPATCH, REPORT, MKC
 
 // ---------------------------------------------------------------- authentication
 
-const authCache = new Map<string, { user: ClientUser; until: number }>();
-/** Devices send credentials with every request: a successful sign-in is remembered for 5 minutes. */
+const authCache = new Map<string, { user: ClientUser; until: number; stamp: string }>();
+/**
+ * Devices send credentials with every request: a successful sign-in is remembered for 5 minutes, but every request
+ * still compares the account's credential stamp (access/auth.ts), so a revoked app password, a new password or a
+ * suspension takes effect at once.
+ */
 async function authenticate(req: DavRequest): Promise<ClientUser> {
   const h = req.headers.authorization ?? "";
   const m = /^Basic\s+([A-Za-z0-9+/=]+)\s*$/i.exec(h);
   if (!m) throw new DavError(401, "Sign in with your email address and an app password");
   const key = createHash("sha256").update(`${req.ip ?? ""}\0${m[1]}`).digest("hex");
-  const hit = authCache.get(key);
-  if (hit && hit.until > Date.now()) return hit.user;
   const decoded = Buffer.from(m[1]!, "base64").toString("utf8");
   const i = decoded.indexOf(":");
   if (i < 0) throw new DavError(401, "Sign in with your email address and an app password");
+  const password = decoded.slice(i + 1);
+  const hit = authCache.get(key);
+  if (hit && hit.until > Date.now() && (await clientCredentialStamp(hit.user.userId, password)) === hit.stamp) return hit.user;
+  authCache.delete(key);
   try {
-    const user = await authenticateClient(decoded.slice(0, i), decoded.slice(i + 1), "dav", req.ip);
-    if (authCache.size > 5000) authCache.clear();
-    authCache.set(key, { user, until: Date.now() + 5 * 60_000 });
+    const user = await authenticateClient(decoded.slice(0, i), password, "dav", req.ip);
+    const stamp = await clientCredentialStamp(user.userId, password);
+    if (stamp) {
+      if (authCache.size > 5000) authCache.clear();
+      authCache.set(key, { user, until: Date.now() + 5 * 60_000, stamp });
+    }
     return user;
   } catch (e) {
     if (e instanceof ClientAuthError) throw new DavError(401, e.message);
@@ -221,7 +230,6 @@ async function eventText(e: EventRow, cal: typeof schema.calendars.$inferSelect)
 // ---------------------------------------------------------------- address books
 
 type ContactRow = typeof schema.contacts.$inferSelect;
-type ResourceRow = typeof schema.davResources.$inferSelect;
 const cardName = (c: Pick<ContactRow, "id" | "davName">) => c.davName ?? `${c.id}.vcf`;
 const bookCollection = (userId: string) => `ab:${userId}`;
 const toCard = (c: ContactRow): CardContact => ({ firstName: c.firstName, lastName: c.lastName, displayName: c.displayName, emails: c.emails, phones: c.phones,

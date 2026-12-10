@@ -25,7 +25,7 @@ import { HeuristicClassifier, type Classifier } from "./spam";
 import { recordStat } from "../reports/stats";
 import { addressInScope, blockedFile, listMatch, orgDomainNames, orgSpam, policyForMailbox, type OrgSpam } from "./policy";
 import { forwardPlan, REDIRECT_QUEUE } from "./forwarding";
-import { recordDetection, scanFile, type ScanStatus, type ScanVerdict } from "../security/virus-scan";
+import { recordDetection, ScannerUnavailableError, scanFile, type ScanStatus, type ScanVerdict } from "../security/virus-scan";
 import { arcFromMailauth, type ArcInfo } from "./arc";
 import { addressedOnlyTo } from "./mute";
 import { mailboxAddressSet } from "./domain-alias";
@@ -303,6 +303,23 @@ async function smimeRecipients(envelope: Envelope, opts: IngestOptions): Promise
   // Only one person's keys may open a message: with several owners (a group address) nobody's are used, so one
   // recipient can never read what was encrypted for another.
   return { userIds: userIds.length === 1 ? userIds : [], orgIds: [...new Set(rows.map((r) => r.orgId))] };
+}
+
+/**
+ * Whether an ingest failure is about our side (scanner down, database or storage unreachable, timeouts)
+ * rather than the message itself. Importers (account sync, migration) retry such a message later instead
+ * of skipping it for good; anything else (a message we can't store) is skipped so it can't block the rest.
+ */
+export function isTransientIngestError(e: unknown): boolean {
+  if (e instanceof ScannerUnavailableError) return true;
+  const err = e as { code?: unknown; message?: unknown } | null;
+  const code = typeof err?.code === "string" ? err.code : "";
+  // Postgres: connection (08), transaction rollback / deadlock (40), resources (53), operator intervention
+  // incl. statement timeout (57), system error (58).
+  if (/^(08|40|53|57|58)[0-9A-Z]{3}$/.test(code)) return true;
+  if (/^(ECONNRESET|ECONNREFUSED|ETIMEDOUT|EPIPE|EAI_AGAIN|EHOSTUNREACH|ENETUNREACH|ENOSPC|EMFILE|EBUSY)$/.test(code)) return true;
+  const message = typeof err?.message === "string" ? err.message : "";
+  return /timeout|timed out|Connection terminated|connection.*(closed|ended|refused)/i.test(message);
 }
 
 export async function ingestRaw(raw: Buffer, envelope: Envelope, opts: IngestOptions = {}): Promise<RecipientResult[]> {

@@ -15,7 +15,7 @@ import { createOrganizationWithOwner } from "../org/provisioning";
 import { checkDirectoryPassword } from "../directory/sync";
 import { passwordSignInBlocked } from "../sso/saml";
 import { allowPublicSignup } from "../env";
-import { beginSignInAttempt, TOO_MANY_SIGNIN_ATTEMPTS } from "./throttle";
+import { beginSignInAttempt, checkCurrentPassword, TOO_MANY_SIGNIN_ATTEMPTS } from "./throttle";
 import {
   assertPasswordAllowed, DEFAULT_SECURITY, enforceSessionCap, ipAllowed, ipBlockedError, membershipOf, parseSecurity, requiredActions,
   securityForOrg, type RequiredAction, type SecuritySettings,
@@ -205,7 +205,7 @@ export async function changePassword(userId: string, current: string, next: stri
   const db = getDb();
   const user = await db.query.users.findFirst({ where: eq(schema.users.id, userId) });
   if (user?.directoryManaged) throw new AppError("invalid_input", "Your password is managed by your organization's directory. Change it there.");
-  if (!user || !(await verifyPassword(current, user.passwordHash))) throw new AppError("invalid_input", "Current password is incorrect");
+  if (!user || !(await checkCurrentPassword(user, () => verifyPassword(current, user.passwordHash)))) throw new AppError("invalid_input", "Current password is incorrect");
   passwordSchema.parse(next);
   const security = await securityForOrg((await membershipOf(userId))?.orgId);
   await assertPasswordAllowed(security, next, [user.passwordHash, ...user.passwordHistory]);

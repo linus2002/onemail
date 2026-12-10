@@ -1,5 +1,5 @@
 "use client";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Bell, BellOff, CalendarDays, CheckCircle2, Circle, CircleDot, Flag, ListPlus, ListTodo, Plus, Trash2, X } from "lucide-react";
 import { api } from "../api";
 import { AppFiles } from "./AppFiles";
@@ -29,7 +29,11 @@ const listName = (l: string) => (l === "Personal" ? tr("Personal") : l);
 const lowerFirst = (s: string) => s.charAt(0).toLowerCase() + s.slice(1);
 const I = { size: 19, strokeWidth: 1.6 } as const;
 
-export function TodoApp() {
+/**
+ * `openItemId` opens that task's details once the tasks are loaded (e.g. from a search result);
+ * `onOpenedItem` is called once handled, so the parent can clear the prop.
+ */
+export function TodoApp({ openItemId, onOpenedItem }: { openItemId?: string | null; onOpenedItem?: () => void } = {}) {
   const toast = useToast();
   const [tasks, setTasks] = useState<Task[]>([]);
   const [filter, setFilter] = useState<Filter>({ kind: "all" });
@@ -37,8 +41,19 @@ export function TodoApp() {
   const [quick, setQuick] = useState("");
   const [extraLists, setExtraLists] = useEmptyNames("todo-lists");
   const [adding, setAdding] = useState(false);
-  const load = useCallback(() => api<Task[]>("tasks").then(setTasks, (e: Error) => toast({ text: e.message, kind: "error" })), [toast]);
+  const [loaded, setLoaded] = useState(false);
+  const load = useCallback(() => api<Task[]>("tasks").then((r) => { setTasks(r); setLoaded(true); }, (e: Error) => toast({ text: e.message, kind: "error" })), [toast]);
   useEffect(() => { void load(); }, [load]);
+  // Open a given task (e.g. a search result), in a view that lists it.
+  const handled = useRef<string | null>(null);
+  useEffect(() => {
+    if (!openItemId || !loaded || handled.current === openItemId) return;
+    handled.current = openItemId;
+    const task = tasks.find((x) => x.id === openItemId);
+    if (task) { setFilter(task.status === "completed" ? { kind: "completed" } : { kind: "list", list: task.list }); setOpenId(task.id); }
+    else toast({ text: tr("That task wasn't found. It may have been deleted.") });
+    onOpenedItem?.();
+  }, [openItemId, loaded]); // eslint-disable-line react-hooks/exhaustive-deps
   // A remembered empty list that now has tasks on the server doesn't need remembering any more.
   useEffect(() => { if (tasks.length) setExtraLists((x) => x.filter((l) => !tasks.some((t) => t.list === l))); }, [tasks, setExtraLists]);
 
@@ -221,7 +236,6 @@ function TaskDetail({ task, subs, lists, onPatch, onAddSub, onToggle, onDelete, 
 }
 
 const pad = (n: number) => String(n).padStart(2, "0");
-const toLocalInput = (d: Date) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
 
 function ReminderField({ task, onPatch }: { task: Task; onPatch: (id: string, b: Partial<Task>) => Promise<void> }) {
   const set = (d: Date | null) => void onPatch(task.id, { reminderAt: d ? d.toISOString() : null });

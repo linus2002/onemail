@@ -143,8 +143,11 @@ const setError = (e: unknown) => {
 // ================================================================ state
 
 /**
- * Highest change of the account's mail (messages and deletions) and the database clock, as one string
- * "<modseq>.<ms>[.<xid>]".
+ * Highest change of the account's mail (messages and deletions) and the time of its newest message or deletion,
+ * as one string "<modseq>.<ms>[.<xid>]". Both parts only move when the account's mail changes, so the state stays
+ * the same while nothing does (ifInState, and push sending nothing then). The time tells changes after this state
+ * that are new messages (made after it) from ones that changed (Email/changes), and how old the state is (the
+ * deletion log is kept 30 days); no message or deletion of the account was made after it while it was current.
  *
  * Mod-sequences come from one global sequence and are taken when a transaction writes, not when it commits:
  * a slow transaction can hold modseq 100 and commit after this state already says 105, so "changes after 105"
@@ -155,10 +158,11 @@ const setError = (e: unknown) => {
  * ids again as updated, which JMAP allows; it never misses one.
  */
 async function emailState(accountId: string) {
-  const { rows } = await getDb().execute(sql`select greatest(
-      coalesce((select max(imap_modseq) from messages where mailbox_id = ${accountId}), 0),
-      coalesce((select max(modseq) from jmap_destroyed where mailbox_id = ${accountId}), 0))::bigint as m,
-    (extract(epoch from now()) * 1000)::bigint as t,
+  // t: when the newest message came into view (see enteredView), never later than now (an imported message can carry a future date).
+  const { rows } = await getDb().execute(sql`with msg as (select max(imap_modseq) as m, least(max(${enteredView(accountId)}), now()) as t from messages where mailbox_id = ${accountId}),
+      gone as (select max(modseq) as m, max(created_at) as t from jmap_destroyed where mailbox_id = ${accountId})
+    select greatest(coalesce((select m from msg), 0), coalesce((select m from gone), 0))::bigint as m,
+    coalesce((extract(epoch from greatest((select t from msg), (select t from gone))) * 1000)::bigint, 0) as t,
     case when exists (select 1 from pg_snapshot_xip(pg_current_snapshot())) then pg_snapshot_xmin(pg_current_snapshot())::text end as x`);
   const r = rows[0] as { m: string | number; t: string | number; x: string | null };
   return { modseq: Number(r.m), at: Number(r.t), state: r.x ? `${r.m}.${r.t}.${r.x}` : `${r.m}.${r.t}` };
@@ -170,8 +174,32 @@ const parseEmailState = (s: unknown) => {
 /** Rows (of `table`) last written by a transaction with id >= xid (an xid8 as text): see emailState. */
 const writtenSince = (table: typeof M | typeof schema.jmapDestroyed, xid: string) =>
   sql`age(${table}.xmin) <= (pg_snapshot_xmax(pg_current_snapshot())::text::bigint - ${xid}::bigint + 16)`;
+/**
+ * When a message came into view: made, delivered (also a snoozed message waking up) or sent (out of the Outbox).
+ * A draft's received time moves on every save, which isn't coming into view.
+ */
+const enteredView = (accountId: string) => sql`greatest(${M.createdAt},
+  case when ${M.folderId} not in (select id from folders where mailbox_id = ${accountId} and kind = 'drafts') then ${M.receivedAt} end,
+  case when ${M.direction} = 'outbound' then ${M.sentAt} end)`;
 /** How long before a state a late-committing transaction's new message may have been made (to call it created). */
 const LATE_CREATE_MS = 15 * 60_000;
+
+/**
+ * Whether nothing in the account's mail changed since `since` (a state given back by a client): the same changes
+ * and, when transactions were in flight then (its xid), none of them wrote the account's mail since. Only the xid
+ * part may differ between two states of unchanged mail (it records other transactions, of any account).
+ */
+export async function emailUnchangedSince(accountId: string, since: unknown, now?: { modseq: number; at: number }): Promise<boolean> {
+  const s = parseEmailState(since);
+  if (!s) return false;
+  const cur = now ?? await emailState(accountId);
+  if (s.modseq !== cur.modseq || s.at !== cur.at) return false;
+  if (!s.xid) return true;
+  const D = schema.jmapDestroyed;
+  const late = await getDb().select({ one: sql`1` }).from(M).where(and(eq(M.mailboxId, accountId), writtenSince(M, s.xid))).limit(1);
+  if (late.length) return false;
+  return !(await getDb().select({ one: sql`1` }).from(D).where(and(eq(D.mailboxId, accountId), writtenSince(D, s.xid))).limit(1)).length;
+}
 
 async function folderRows(accountId: string) {
   return getDb().select().from(F).where(and(eq(F.mailboxId, accountId), notInArray(F.kind, [...HIDDEN]))).orderBy(asc(F.position), asc(F.name));
@@ -185,6 +213,21 @@ async function mailboxState(accountId: string) {
 export async function states(accountId: string) {
   const e = await emailState(accountId);
   return { Email: e.state, Thread: e.state, Mailbox: `${folderHash(await folderRows(accountId))}.${e.modseq}` };
+}
+
+/** Whether push has anything to say: states `next` differ from `prev` beyond the xid part of unchanged mail (emailUnchangedSince). */
+export async function statesChanged(accountId: string, prev: Record<string, string> | undefined, next: Record<string, string>): Promise<boolean> {
+  if (!prev) return true;
+  const keys = new Set([...Object.keys(prev), ...Object.keys(next)]);
+  for (const k of keys) {
+    if (prev[k] === next[k]) continue;
+    if ((k === "Email" || k === "Thread") && prev[k] && next[k]) {
+      const n = parseEmailState(next[k]);
+      if (n && await emailUnchangedSince(accountId, prev[k], n)) continue;
+    }
+    return true;
+  }
+  return false;
 }
 
 // ================================================================ request
@@ -555,37 +598,51 @@ async function emailQuery(acc: Account, args: Record<string, unknown>) {
     if (!col) throw new MethodError("unsupportedSort", `Can't sort by ${s.property}`);
     return s.isAscending ? asc(col) : desc(col);
   });
-  const rows = await getDb().select({ id: M.id, thread: sql<string>`coalesce(${M.conversationId}, ${M.id})` }).from(M).where(where).orderBy(...order, desc(M.id)).limit(20_000);
-  let list = rows;
-  if (args.collapseThreads) { const seen = new Set<string>(); list = rows.filter((r) => (seen.has(r.thread) ? false : (seen.add(r.thread), true))); }
+  // The results, numbered in order (pos from 1), all in the database: with collapseThreads, each thread's first message only.
+  const by = sql.join([...order, desc(M.id)], sql`, `);
+  const ranked = args.collapseThreads
+    ? sql`select id, row_number() over (order by p) as pos from (
+        select ${M.id} as id, row_number() over (order by ${by}) as p, row_number() over (partition by coalesce(${M.conversationId}, ${M.id}) order by ${by}) as tp
+        from ${M} where ${where}) r where tp = 1`
+    : sql`select ${M.id} as id, row_number() over (order by ${by}) as pos from ${M} where ${where}`;
+  const count = async () => Number(((await getDb().execute(sql`select count(*)::int as n from (${ranked}) q`)).rows[0] as { n: number }).n);
   let position = Number(args.position ?? 0) || 0;
+  let total: number | null = null;
   if (typeof args.anchor === "string") {
-    const i = list.findIndex((r) => r.id === args.anchor);
-    if (i < 0) throw new MethodError("anchorNotFound");
-    position = Math.max(0, i + (Number(args.anchorOffset ?? 0) || 0));
-  } else if (position < 0) position = Math.max(0, list.length + position);
+    const hit = /^[0-9a-f-]{36}$/i.test(args.anchor) ? (await getDb().execute(sql`select pos from (${ranked}) q where id = ${args.anchor}`)).rows[0] as { pos: string | number } | undefined : undefined;
+    if (!hit) throw new MethodError("anchorNotFound");
+    position = Math.max(0, Number(hit.pos) - 1 + (Number(args.anchorOffset ?? 0) || 0));
+  } else if (position < 0) position = Math.max(0, (total = await count()) + position);
   const limit = Math.min(args.limit == null ? 256 : Math.max(0, Number(args.limit) || 0), 1000);
+  const page = limit ? (await getDb().execute(sql`select id from (${ranked}) q where pos > ${position} order by pos limit ${limit}`)).rows as { id: string }[] : [];
+  if (args.calculateTotal && total === null) total = await count();
   return {
-    accountId: acc.id, queryState: (await emailState(acc.id)).state, canCalculateChanges: false, position, ids: list.slice(position, position + limit).map((r) => r.id),
-    ...(args.calculateTotal ? { total: list.length } : {}), ...(args.limit != null && Number(args.limit) > 1000 ? { limit: 1000 } : {}),
+    accountId: acc.id, queryState: (await emailState(acc.id)).state, canCalculateChanges: false, position, ids: page.map((r) => r.id),
+    ...(args.calculateTotal ? { total } : {}), ...(args.limit != null && Number(args.limit) > 1000 ? { limit: 1000 } : {}),
   };
 }
 
 async function changedSince(acc: Account, sinceState: unknown) {
   const since = parseEmailState(sinceState);
   if (!since) throw new MethodError("invalidArguments", "Not a state from this server");
-  if (Date.now() - since.at > KEEP_DESTROYED_DAYS * 86_400_000) throw new MethodError("cannotCalculateChanges");
   const now = await emailState(acc.id);
+  if (await emailUnchangedSince(acc.id, sinceState, now)) return { since, now, created: [], updated: [], destroyed: [] };
   const D = schema.jmapDestroyed;
-  const changed = await getDb().select({ id: M.id, createdAt: M.createdAt, modseq: M.imapModseq, hidden: sql<boolean>`not (${visibleFolders(acc.id)})`, thread: sql<string>`coalesce(${M.conversationId}, ${M.id})` })
+  // The deletion log is kept 30 days (and each mailbox's newest entry for good). Entries after a state can only
+  // have been pruned when its newest change is older than that and the mailbox has had deletions since.
+  if (Date.now() - since.at > KEEP_DESTROYED_DAYS * 86_400_000
+    && (await getDb().select({ one: sql`1` }).from(D).where(and(eq(D.mailboxId, acc.id), gt(D.modseq, since.modseq))).limit(1)).length) throw new MethodError("cannotCalculateChanges");
+  const entered = sql<Date>`${enteredView(acc.id)}`;
+  const changed = await getDb().select({ id: M.id, createdAt: entered, modseq: M.imapModseq, hidden: sql<boolean>`not (${visibleFolders(acc.id)})`, thread: sql<string>`coalesce(${M.conversationId}, ${M.id})` })
     .from(M).where(and(eq(M.mailboxId, acc.id), since.xid ? or(gt(M.imapModseq, since.modseq), writtenSince(M, since.xid)) : gt(M.imapModseq, since.modseq))).limit(10_001);
   const gone = await getDb().select({ id: D.messageId, thread: sql<string>`coalesce(${D.conversationId}, ${D.messageId})` })
     .from(D).where(and(eq(D.mailboxId, acc.id), since.xid ? or(gt(D.modseq, since.modseq), writtenSince(D, since.xid)) : gt(D.modseq, since.modseq))).limit(10_001);
   if (changed.length > 10_000 || gone.length > 10_000) throw new MethodError("cannotCalculateChanges");
-  // A late commit (modseq at or below the state's) was invisible then. If the message was made shortly before, it
-  // may be new to the client: reported as created (a client that has it already just updates it; one that ignored
-  // an unknown id in "updated" would miss it).
-  const isNew = (r: { createdAt: Date; modseq: number }) => r.createdAt.getTime() > (r.modseq > since.modseq ? since.at : since.at - LATE_CREATE_MS);
+  // New to the client: made or back in view (out of Snoozed or the Outbox, reported destroyed when it left) after
+  // the state. A late commit (modseq at or below the state's, or any change while transactions were in flight then)
+  // was invisible then: if the message was made shortly before, it may be new too. Reported as created (a client
+  // that has it already just updates it; one that ignored an unknown id in "updated" would miss it).
+  const isNew = (r: { createdAt: Date; modseq: number }) => new Date(r.createdAt).getTime() > (r.modseq > since.modseq ? since.at : since.at - LATE_CREATE_MS);
   return {
     since, now,
     created: changed.filter((r) => !r.hidden && isNew(r)),
@@ -631,8 +688,9 @@ function patched(current: Record<string, true>, patch: EmailPatch, prop: "keywor
 }
 
 async function emailSet(ctx: Ctx, acc: Account, args: Record<string, unknown>) {
-  const oldState = (await emailState(acc.id)).state;
-  if (args.ifInState != null && args.ifInState !== oldState) throw new MethodError("stateMismatch");
+  const cur = await emailState(acc.id);
+  const oldState = cur.state;
+  if (args.ifInState != null && args.ifInState !== oldState && !(await emailUnchangedSince(acc.id, args.ifInState, cur))) throw new MethodError("stateMismatch");
   const created: Record<string, unknown> = {}, notCreated: Record<string, unknown> = {}, updated: Record<string, unknown> = {}, notUpdated: Record<string, unknown> = {};
   const destroyed: string[] = [], notDestroyed: Record<string, unknown> = {};
   const create = (args.create ?? {}) as Record<string, Record<string, unknown>>, update = (args.update ?? {}) as Record<string, EmailPatch>;
@@ -726,8 +784,9 @@ async function createDraft(ctx: Ctx, acc: Account, e: Record<string, unknown>) {
 }
 
 async function emailImport(ctx: Ctx, acc: Account, args: Record<string, unknown>) {
-  const oldState = (await emailState(acc.id)).state;
-  if (args.ifInState != null && args.ifInState !== oldState) throw new MethodError("stateMismatch");
+  const cur = await emailState(acc.id);
+  const oldState = cur.state;
+  if (args.ifInState != null && args.ifInState !== oldState && !(await emailUnchangedSince(acc.id, args.ifInState, cur))) throw new MethodError("stateMismatch");
   const created: Record<string, unknown> = {}, notCreated: Record<string, unknown> = {};
   for (const [cid, e] of Object.entries((args.emails ?? {}) as Record<string, { blobId?: string; mailboxIds?: Record<string, boolean>; keywords?: Record<string, boolean>; receivedAt?: string }>)) {
     try {
@@ -738,10 +797,10 @@ async function emailImport(ctx: Ctx, acc: Account, args: Record<string, unknown>
       if (!raw) throw new MethodError("blobNotFound");
       const flags = Object.keys(e.keywords ?? {}).filter((k) => e.keywords![k]).map((k) => IMAP_FLAG[k.toLowerCase()] ?? k);
       const uid = await appendMessage(box, raw.body, flags, e.receivedAt ? new Date(e.receivedAt) : null);
-      const row = uid != null ? await getDb().query.messages.findFirst({ where: and(eq(M.folderId, box.folderId!), eq(M.imapUid, uid)), columns: { id: true, conversationId: true, sizeBytes: true } }) : undefined;
+      const row = uid != null ? await getDb().query.messages.findFirst({ where: and(eq(M.folderId, box.folderId!), eq(M.imapUid, uid)), columns: { id: true, conversationId: true, sizeBytes: true, imapModseq: true } }) : undefined;
       if (!row) throw new MethodError("invalidEmail", "The message couldn't be read");
       ctx.createdIds.set(cid, row.id);
-      created[cid] = { id: row.id, blobId: `m${row.id}`, threadId: row.conversationId ?? row.id, size: row.sizeBytes };
+      created[cid] = { id: row.id, blobId: `m${row.id}${blobVersion({ folderKind: box.kind ?? "", imapModseq: row.imapModseq })}`, threadId: row.conversationId ?? row.id, size: row.sizeBytes };
     } catch (err) { notCreated[cid] = setError(err); }
   }
   return { accountId: acc.id, oldState, newState: (await emailState(acc.id)).state, created, notCreated };
@@ -889,7 +948,13 @@ export async function upload(user: JmapUser, accountId: string, body: Buffer, co
   return { accountId: acc.id, blobId: `a${row!.id}`, type, size: body.length };
 }
 
-/** Daily: the deletion log older than 30 days (states that old start over with a full sync). */
+/**
+ * Daily: the deletion log older than 30 days (states that old start over with a full sync). Each mailbox's newest
+ * entry stays: with it, Email/changes can tell an old state of a quiet mailbox (nothing deleted since: still valid)
+ * from one whose deletions were pruned.
+ */
 export async function pruneJmapDestroyed() {
-  await getDb().delete(schema.jmapDestroyed).where(sql`${schema.jmapDestroyed.createdAt} < now() - make_interval(days => ${KEEP_DESTROYED_DAYS})`);
+  const D = schema.jmapDestroyed;
+  await getDb().delete(D).where(sql`${D.createdAt} < now() - make_interval(days => ${KEEP_DESTROYED_DAYS})
+    and ${D.modseq} < (select max(x.modseq) from jmap_destroyed x where x.mailbox_id = jmap_destroyed.mailbox_id)`);
 }

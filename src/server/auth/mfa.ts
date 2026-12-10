@@ -27,6 +27,7 @@ import { audit } from "../platform/audit";
 import { decryptSecret, hashToken, keyedHash, matchTotpStep, verifyPassword, verifyTotp } from "../security/crypto";
 import { checkDirectoryPassword } from "../directory/sync";
 import { enforceSessionCap, membershipOf, mfaRequired, securityForOrg } from "./security-policy";
+import { checkCurrentPassword } from "./throttle";
 import type { AdminCtx } from "../admin/admin";
 
 export const RECOVERY_CODE_COUNT = 10;
@@ -86,7 +87,8 @@ const hasPassword = (u: { passwordHash: string; directoryManaged: boolean }) => 
 
 export async function assertPassword(user: typeof U.$inferSelect, password: string | undefined) {
   if (!hasPassword(user)) return;
-  const ok = password ? (user.directoryManaged ? await checkDirectoryPassword(user, password) : await verifyPassword(password, user.passwordHash)) : false;
+  // Counted with sign-in failures (throttle.ts), so a signed-in session can't guess the password without limit.
+  const ok = password ? await checkCurrentPassword(user, () => user.directoryManaged ? checkDirectoryPassword(user, password) : verifyPassword(password, user.passwordHash)) : false;
   if (!ok) throw new AppError("invalid_input", "Password is incorrect");
 }
 

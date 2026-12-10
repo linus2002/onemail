@@ -202,7 +202,7 @@ function readToken(token: string, now = Date.now()) {
   let parsed: z.infer<typeof tokenBody>;
   try { parsed = tokenBody.parse(JSON.parse(Buffer.from(body, "base64url").toString("utf8"))); } catch { throw badLink(); }
   if (parsed.x < now) throw new AppError("invalid_input", "This confirmation link has expired. Book the time again from the booking page.");
-  return { pageId: parsed.p, startsAt: new Date(parsed.s), name: parsed.n, email: parsed.e, note: parsed.t };
+  return { pageId: parsed.p, startsAt: new Date(parsed.s), name: parsed.n, email: parsed.e, note: parsed.t, expiresAt: new Date(parsed.x), usedKey: `booking:${sign(`used:${body}`)}` };
 }
 
 // ---------------------------------------------------------------- daily caps
@@ -273,7 +273,9 @@ export async function previewBooking(slug: string, token: string) {
  * Step 2: the visitor confirms. Free time is checked again and the event saved under one lock, all on the
  * transaction's own connection (other connections are never needed while the lock is held, so many visitors
  * at once can't exhaust the pool). The invitation and the owner's notice follow once it's saved.
- * Confirming the same link twice is harmless: the second time finds the booking already made.
+ * Confirming the same link twice is harmless: the second time finds the booking already made. A link books
+ * once only: its use is recorded (a keyed hash, kept until the link expires, in the short-lived replay table
+ * saml_cache), so after the owner deletes the booked event the link can't recreate it.
  */
 export async function confirmBooking(slug: string, token: string) {
   const { req, page } = await pageForToken(slug, token);
@@ -291,6 +293,7 @@ export async function confirmBooking(slug: string, token: string) {
   const ev = await db.transaction(async (tx) => {
     // One booking at a time per person, so the free-time check below can't race another visitor.
     await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`booking:${page.userId}`}))`);
+    if (await tx.query.samlCache.findFirst({ where: eq(schema.samlCache.key, req.usedKey), columns: { key: true } })) return null; // link already used
     const same = await tx.select({ id: schema.events.id, attendees: schema.events.attendees }).from(schema.events)
       .where(and(eq(schema.events.calendarId, calendarId), eq(schema.events.startsAt, req.startsAt)));
     if (same.some((e) => e.attendees.some((a) => a.email.toLowerCase() === req.email))) return null; // already confirmed
@@ -300,6 +303,8 @@ export async function confirmBooking(slug: string, token: string) {
     const free = await freeSlots(page, new Date(req.startsAt.getTime() - 1), new Date(endsAt.getTime() + 1), new Date(), { db: tx });
     if (!free.some((d) => d.getTime() === req.startsAt.getTime())) throw new AppError("conflict", "That time was just taken or isn't available any more. Choose another.");
     const row = await insertEvent(tx, prepared);
+    // Rolled back with the booking if anything below fails, so a failed confirm leaves the link usable.
+    await tx.insert(schema.samlCache).values({ key: req.usedKey, value: page.id, expiresAt: req.expiresAt }).onConflictDoNothing();
     await tx.insert(schema.notifications).values({ userId: page.userId, kind: "calendar.booking", title: `${shortName(name)} booked "${page.title}"`, body: req.email, link: `calendar:${row.id}` });
     return row;
   });

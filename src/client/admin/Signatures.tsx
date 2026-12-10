@@ -6,6 +6,8 @@ import { api, ApiError } from "../api";
 import { Modal, useMenu, useToast, LoadingMail } from "../mail/ui";
 import { askConfirm } from "../apps/dialogs";
 import { t } from "../i18n";
+import { LoadError } from "./LoadError";
+import { useUrlParam } from "./urlParam";
 
 const I = { size: 16, strokeWidth: 1.6 } as const;
 const errText = (e: unknown) => (e instanceof ApiError ? e.message : String(e));
@@ -46,17 +48,26 @@ function toStored(html: string): string {
 export function SignaturesSection() {
   const toast = useToast();
   const [data, setData] = useState<{ templates: Template[]; selfEdit: boolean } | null>(null);
-  const [open, setOpen] = useState<Draft | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  // The open template is in the URL (&id=<template id> or &id=new), so a refresh or Back keeps the place.
+  const [openId, setOpenId] = useUrlParam("id");
   const [domains, setDomains] = useState<{ id: string; name: string }[]>([]);
   const [groups, setGroups] = useState<{ id: string; name: string; address: string }[]>([]);
-  const load = useCallback(() => { void api<{ templates: Template[]; selfEdit: boolean }>("admin/signatures").then(setData, (e) => toast({ text: errText(e), kind: "error" })); }, [toast]);
+  const load = useCallback(() => { setError(null); void api<{ templates: Template[]; selfEdit: boolean }>("admin/signatures").then(setData, (e) => setError(errText(e))); }, []);
   useEffect(() => {
     load();
     void api<{ id: string; name: string }[]>("admin/domains").then(setDomains, () => undefined);
     void api<{ id: string; name: string; address: string }[]>("admin/groups").then(setGroups, () => undefined); // needs the Groups permission; without it, group targets aren't offered
   }, [load]);
 
-  if (open) return <TemplateEditor draft={open} domains={domains} groups={groups} onBack={() => { setOpen(null); load(); }} />;
+  const open: Draft | null = openId === "new" ? { id: null, name: "", html: STARTER, scopeKind: "org", scopeIds: [], mode: "default", inReplies: true, enabled: true, position: 0 }
+    : openId ? data?.templates.find((x) => x.id === openId) ?? null : null;
+  const saved = (tpl: Template) => {
+    setData((x) => x && { ...x, templates: x.templates.some((y) => y.id === tpl.id) ? x.templates.map((y) => (y.id === tpl.id ? tpl : y)) : [...x.templates, tpl] });
+    setOpenId(tpl.id, { replace: true });
+  };
+  if (open) return <TemplateEditor draft={open} domains={domains} groups={groups} onSaved={saved} onBack={() => { setOpenId(null); load(); }} />;
+  if (error) return <div className="admin-page"><h2>{t("Signatures")}</h2><LoadError error={error} onRetry={load} what="the signature templates" /></div>;
   const who = (tpl: Template) => tpl.scopeKind === "org" ? t("Everyone")
     : tpl.scopeKind === "domain" ? tpl.scopeIds.map((id) => domains.find((d) => d.id === id)?.name ?? "?").join(", ")
       : tpl.scopeIds.map((id) => groups.find((g) => g.id === id)?.name ?? t("a group")).join(", ");
@@ -64,7 +75,7 @@ export function SignaturesSection() {
     <div className="admin-page">
       <div className="row" style={{ justifyContent: "space-between" }}>
         <h2>{t("Signatures")}</h2>
-        <button className="btn btn-primary" onClick={() => setOpen({ id: null, name: "", html: STARTER, scopeKind: "org", scopeIds: [], mode: "default", inReplies: true, enabled: true, position: 0 })}><Plus {...I} />{t("Create template")}</button>
+        <button className="btn btn-primary" onClick={() => setOpenId("new")}><Plus {...I} />{t("Create template")}</button>
       </div>
       <div className="muted">{t("Design one signature for your organization: logo, company details, banner. Fields like {a} and {b} are filled in for each person from their work details. When several templates match someone, a group's template comes first, then a domain's, then the one for everyone.", { a: "{{name}}", b: "{{job_title}}" })}</div>
       {!data ? <LoadingMail /> : (
@@ -77,7 +88,7 @@ export function SignaturesSection() {
                   <td>{tpl.name}{!tpl.enabled && <span className="tag-pill" style={{ marginLeft: 8 }}>{t("Off")}</span>}</td>
                   <td>{who(tpl)}</td>
                   <td>{t(MODE_TEXT[tpl.mode][0])}{!tpl.inReplies && <span className="muted"> · {t("new messages only")}</span>}</td>
-                  <td style={{ width: 1 }}><button className="btn" onClick={() => setOpen(tpl)}>{t("Edit")}</button></td>
+                  <td style={{ width: 1 }}><button className="btn" onClick={() => setOpenId(tpl.id)}>{t("Edit")}</button></td>
                 </tr>
               ))}
               {data.templates.length === 0 && <tr><td colSpan={4} className="muted">{t("No signature templates yet.")}</td></tr>}
@@ -94,7 +105,7 @@ export function SignaturesSection() {
   );
 }
 
-function TemplateEditor({ draft, domains, groups, onBack }: { draft: Draft; domains: { id: string; name: string }[]; groups: { id: string; name: string; address: string }[]; onBack: () => void }) {
+function TemplateEditor({ draft, domains, groups, onSaved, onBack }: { draft: Draft; domains: { id: string; name: string }[]; groups: { id: string; name: string; address: string }[]; onSaved: (tpl: Template) => void; onBack: () => void }) {
   const toast = useToast();
   const menu = useMenu();
   const [d, setD] = useState<Draft>(draft);
@@ -108,7 +119,8 @@ function TemplateEditor({ draft, domains, groups, onBack }: { draft: Draft; doma
   const file = useRef<HTMLInputElement>(null);
   const [version, setVersion] = useState(0); // bumps on every edit, to refresh the preview
 
-  useEffect(() => { if (editor.current) editor.current.innerHTML = toDisplay(draft.html); }, [draft.html]);
+  // Filled once: the editor div stays mounted (hidden in HTML mode), so switching modes never loses the text.
+  useEffect(() => { if (editor.current) editor.current.innerHTML = toDisplay(draft.html); }, []); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => { void api<{ id: string; displayName: string; email: string; status: string }[]>("admin/users").then((u) => setPeople(u.filter((x) => x.status !== "deleted")), () => undefined); }, []);
   const current = useCallback(() => (htmlMode ? source : toStored(editor.current?.innerHTML ?? "")), [htmlMode, source]);
   useEffect(() => {
@@ -127,20 +139,36 @@ function TemplateEditor({ draft, domains, groups, onBack }: { draft: Draft; doma
   const upload = async (f: File) => {
     const form = new FormData(); form.append("file", f);
     try {
-      const r = await api<{ cid: string; url: string; filename: string }>("admin/signatures/assets", { method: "POST", body: form });
+      const r = await api<{ cid: string; url: string; filename: string }>("admin/signatures/assets", { method: "POST", form });
       const tag = `<img src="${r.url}" data-cid="${r.cid}" alt="${r.filename.replace(/"/g, "")}" style="max-width:100%">`;
       if (htmlMode) setSource((s) => `${s}\n<img src="cid:${r.cid}" alt="${r.filename.replace(/"/g, "")}" style="max-width:100%">`);
       else exec("insertHTML", tag);
       setVersion((v) => v + 1);
     } catch (e) { toast({ text: errText(e), kind: "error" }); }
   };
+  const bodyOf = (x: Draft) => ({ name: x.name, html: current(), scopeKind: x.scopeKind, scopeIds: x.scopeKind === "org" ? [] : x.scopeIds, mode: x.mode, inReplies: x.inReplies, enabled: x.enabled, position: x.position });
+  // What was last saved (or opened), to tell whether leaving would throw edits away.
+  const baseline = useRef<string | null>(null);
+  useEffect(() => { if (baseline.current === null) baseline.current = JSON.stringify(bodyOf(d)); });
+  const isDirty = () => baseline.current !== null && JSON.stringify(bodyOf(d)) !== baseline.current;
+  useEffect(() => {
+    const warn = (e: BeforeUnloadEvent) => { if (isDirty()) e.preventDefault(); };
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  });
+  const back = async () => {
+    if (isDirty() && !await askConfirm(t("You have unsaved changes. Close without saving them?"), { title: "Discard changes?", ok: "Discard changes", danger: true })) return;
+    onBack();
+  };
   const save = async () => {
     if (!d.name.trim()) { toast({ text: t("Give the template a name"), kind: "error" }); return; }
     setBusy(true);
     try {
-      const body = { name: d.name, html: current(), scopeKind: d.scopeKind, scopeIds: d.scopeKind === "org" ? [] : d.scopeIds, mode: d.mode, inReplies: d.inReplies, enabled: d.enabled, position: d.position };
+      const body = bodyOf(d);
       const saved = await api<Template>(d.id ? `admin/signatures/${d.id}` : "admin/signatures", { method: d.id ? "PUT" : "POST", body });
       setD({ ...saved });
+      baseline.current = JSON.stringify(body);
+      onSaved(saved);
       toast({ text: t("Signature template saved") });
     } catch (e) { toast({ text: errText(e), kind: "error" }); } finally { setBusy(false); }
   };
@@ -152,7 +180,7 @@ function TemplateEditor({ draft, domains, groups, onBack }: { draft: Draft; doma
 
   return (
     <div className="admin-page sig-admin">
-      <div className="row"><button className="btn" onClick={onBack}><ArrowLeft {...I} />{t("Signatures")}</button></div>
+      <div className="row"><button className="btn" onClick={() => void back()}><ArrowLeft {...I} />{t("Signatures")}</button></div>
       <h2>{d.id ? d.name || t("Signature template") : t("New signature template")}</h2>
       <div className="sig-grid">
         <div className="sig-form">
@@ -174,9 +202,9 @@ function TemplateEditor({ draft, domains, groups, onBack }: { draft: Draft; doma
               <span className="tb-spacer" />
               <button type="button" className={`tb label${htmlMode ? " on" : ""}`} onClick={switchMode} title={t("Edit or paste the HTML")}><Code2 {...I} />{t("HTML")}</button>
             </div>
-            {htmlMode
-              ? <textarea className="sig-source" value={source} spellCheck={false} onChange={(e) => { setSource(e.target.value); setVersion((v) => v + 1); }} aria-label={t("Signature HTML")} />
-              : <div ref={editor} className="sig-editor" contentEditable suppressContentEditableWarning onInput={() => setVersion((v) => v + 1)} aria-label={t("Signature")} role="textbox" aria-multiline="true" />}
+            {htmlMode && <textarea className="sig-source" value={source} spellCheck={false} onChange={(e) => { setSource(e.target.value); setVersion((v) => v + 1); }} aria-label={t("Signature HTML")} />}
+            {/* Kept mounted while editing the HTML, so switching back can fill it in. */}
+            <div ref={editor} className="sig-editor" style={htmlMode ? { display: "none" } : undefined} contentEditable suppressContentEditableWarning onInput={() => setVersion((v) => v + 1)} aria-label={t("Signature")} role="textbox" aria-multiline="true" />
             <div className="muted" style={{ fontSize: 12 }}>{t("Lines whose fields are all empty for someone are left out (for example “{example}” for a person without a mobile number). Images are sent inside each message, so they show without “display images”.", { example: "Mobile: {{mobile}}" })}</div>
           </div>
 

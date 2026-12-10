@@ -6,7 +6,7 @@
  * download or print, and discourages copying (it can't stop a screenshot, and says so).
  */
 import { createHash, randomInt, timingSafeEqual } from "node:crypto";
-import { and, eq, lt, sql } from "drizzle-orm";
+import { and, eq, isNull, lt, sql } from "drizzle-orm";
 import { z } from "zod";
 import { getDb, schema, type Tx } from "../db";
 import { AppError, notFound } from "../platform/errors";
@@ -27,6 +27,23 @@ export type ConfidentialSetting = { expiresDays: number; passcode: boolean; expi
 const S = schema.secureLinks;
 const hash = (s: string) => createHash("sha256").update(s).digest("hex");
 const CODE_TTL_MS = 10 * 60_000, MAX_CODE_TRIES = 5, ACCESS_TTL_MS = 60 * 60_000;
+/**
+ * Over the link's whole life: wrong guesses before it locks (a new code doesn't give five fresh guesses
+ * forever), and codes sent per day (so the recipient can't be flooded with code emails).
+ */
+export const MAX_LINK_TRIES = 20, MAX_CODES_PER_DAY = 10;
+
+/**
+ * code_hash carries the code's bookkeeping with it, so no extra columns are needed:
+ * "<sha256 of the code, or - once used>|<code_tries when it was sent>|<UTC day>|<codes sent that day>".
+ * code_tries counts guesses across codes (reset only by a correct code); a code allows MAX_CODE_TRIES of them.
+ */
+type CodeState = { hash: string | null; base: number; day: string; sent: number };
+function codeState(v: string | null): CodeState {
+  const [h, b, d, n] = (v ?? "").split("|");
+  return { hash: h && h !== "-" ? h : null, base: Number(b) || 0, day: d ?? "", sent: Number(n) || 0 };
+}
+const codeValue = (c: CodeState) => `${c.hash ?? "-"}|${c.base}|${c.day}|${c.sent}`;
 /** Notice delivery attempts: with the job engine's backoff (capped at 6 hours) about a day and a half. */
 export const NOTICE_ATTEMPTS = 16;
 
@@ -93,13 +110,23 @@ export async function viewSecure(token: string, proof: string | null) {
   return { state: "ok" as const, ...head, html: msg.htmlBody, text: msg.htmlBody ? null : msg.textBody, attachments: atts };
 }
 
-/** Emails a one-time code to the recipient's address (at most one a minute). */
+/** Emails a one-time code to the recipient's address (at most one a minute, MAX_CODES_PER_DAY a day). */
 export async function sendCode(token: string) {
   const { link, msg } = await linkFor(token);
   if (stateOf(msg) !== "ok" || !msg.confidential?.passcode) throw new AppError("invalid_input", "No code is needed for this message");
   if (link.codeExpiresAt && link.codeExpiresAt.getTime() - CODE_TTL_MS > Date.now() - 60_000) throw new AppError("rate_limited", "A code was just sent. Check your email, or wait a minute.");
+  if (link.codeTries >= MAX_LINK_TRIES) throw new AppError("rate_limited", "Too many wrong codes were tried for this link, so it's locked. Ask the sender to send the message again.");
+  const prev = codeState(link.codeHash);
+  const today = new Date().toISOString().slice(0, 10);
+  const sentToday = prev.day === today ? prev.sent : 0;
+  if (sentToday >= MAX_CODES_PER_DAY) throw new AppError("rate_limited", "Too many codes were sent for this message today. Try again tomorrow.");
   const code = String(randomInt(0, 1_000_000)).padStart(6, "0");
-  await getDb().update(S).set({ codeHash: hash(`${link.id}:${code}`), codeExpiresAt: new Date(Date.now() + CODE_TTL_MS), codeTries: 0 }).where(eq(S.id, link.id));
+  // Tries aren't reset: this code allows MAX_CODE_TRIES more guesses from where the count stands now.
+  // Conditional on the row being as read, so two requests at once send one code.
+  const [issued] = await getDb().update(S)
+    .set({ codeHash: codeValue({ hash: hash(`${link.id}:${code}`), base: link.codeTries, day: today, sent: sentToday + 1 }), codeExpiresAt: new Date(Date.now() + CODE_TTL_MS) })
+    .where(and(eq(S.id, link.id), link.codeHash === null ? isNull(S.codeHash) : eq(S.codeHash, link.codeHash), eq(S.codeTries, link.codeTries))).returning({ id: S.id });
+  if (!issued) throw new AppError("rate_limited", "A code was just sent. Check your email, or wait a minute.");
   const from = (await getDb().query.mailboxes.findFirst({ where: eq(schema.mailboxes.id, msg.mailboxId), columns: { address: true, orgId: true } }))!;
   const raw = await composeMime({ from: { name: "Relaymail", address: from.address }, to: link.recipient, subject: `Your code: ${code}`,
     text: `Your one-time code to read "${msg.subject || "(no subject)"}" is ${code}. It works for 10 minutes.\n\nIf you didn't ask for it, ignore this email.`, headers: { "Auto-Submitted": "auto-generated" } });
@@ -111,14 +138,18 @@ export async function sendCode(token: string) {
 export async function verifyCode(token: string, code: string) {
   const { link } = await linkFor(token);
   if (!link.codeHash || !link.codeExpiresAt || link.codeExpiresAt.getTime() < Date.now()) throw new AppError("invalid_input", "The code expired. Ask for a new one.");
-  // Every guess takes one try atomically before it is compared, so parallel guesses can't get past the limit.
+  const st = codeState(link.codeHash);
+  if (!st.hash) throw new AppError("invalid_input", "The code expired. Ask for a new one.");
+  // Every guess takes one try atomically before it is compared, so parallel guesses can't get past the limit:
+  // five for this code, and never past the link's overall limit.
+  const limit = Math.min(st.base + MAX_CODE_TRIES, MAX_LINK_TRIES);
   const [claimed] = await getDb().update(S).set({ codeTries: sql`${S.codeTries} + 1` })
-    .where(and(eq(S.id, link.id), lt(S.codeTries, MAX_CODE_TRIES), eq(S.codeHash, link.codeHash))).returning({ codeHash: S.codeHash });
+    .where(and(eq(S.id, link.id), lt(S.codeTries, limit), eq(S.codeHash, link.codeHash))).returning({ codeHash: S.codeHash });
   if (!claimed) throw new AppError("rate_limited", "Too many wrong codes. Ask for a new one.");
-  const ok = hash(`${link.id}:${code.trim()}`) === claimed.codeHash;
+  const ok = hash(`${link.id}:${code.trim()}`) === st.hash;
   if (!ok) throw new AppError("invalid_input", "That code isn't right");
-  // Single use: only the request that clears this code gets the proof.
-  const [used] = await getDb().update(S).set({ codeHash: null, codeExpiresAt: null, codeTries: 0 })
+  // Single use: only the request that clears this code gets the proof. The day's code count stays.
+  const [used] = await getDb().update(S).set({ codeHash: codeValue({ ...st, hash: null, base: 0 }), codeExpiresAt: null, codeTries: 0 })
     .where(and(eq(S.id, link.id), eq(S.codeHash, claimed.codeHash!))).returning({ id: S.id });
   if (!used) throw new AppError("invalid_input", "The code expired. Ask for a new one.");
   return { access: accessProof(link.id, Date.now() + ACCESS_TTL_MS) };

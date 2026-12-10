@@ -9,6 +9,7 @@ import { fmt as fmtDate, num } from "../time";
 import { readSpreadsheet } from "../spreadsheet";
 import { askConfirm, askPassword, showAlert } from "../apps/dialogs";
 import { LoadError } from "./LoadError";
+import { useUrlParam } from "./urlParam";
 import { t as tr } from "../i18n";
 
 const I = { size: 16, strokeWidth: 1.6 } as const;
@@ -40,24 +41,27 @@ function Progress({ done, total }: { done: number; total: number }) {
 }
 
 export function MigrationSection() {
-  const toast = useToast();
   const [rows, setRows] = useState<MigrationRow[] | null>(null);
-  const [open, setOpen] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  // The open migration is in the URL (&id=…), so a refresh or Back keeps the place.
+  const [open, setOpen] = useUrlParam("id");
   const [creating, setCreating] = useState(false);
-  const load = useCallback(() => { void api<MigrationRow[]>("admin/migrations").then(setRows, (e) => toast({ text: errText(e), kind: "error" })); }, [toast]);
+  const load = useCallback(() => { void api<MigrationRow[]>("admin/migrations").then((r) => { setRows(r); setError(null); }, (e) => setError(errText(e))); }, []);
   useEffect(() => { if (!open) load(); }, [open, load]);
+  // Refreshes while accounts are copying; a failed refresh shows once and pauses until Try again succeeds.
   useEffect(() => {
-    if (open || !rows?.some((r) => r.active)) return;
+    if (open || error || !rows?.some((r) => r.active)) return;
     const t = setInterval(load, 5000);
     return () => clearInterval(t);
-  }, [open, rows, load]);
+  }, [open, rows, load, error]);
 
-  if (open) return <MigrationDetailView id={open} onBack={() => setOpen(null)} />;
+  if (open) return <MigrationDetailView key={open} id={open} onBack={() => setOpen(null)} />;
   return (
     <div className="admin-page">
       <div className="row" style={{ justifyContent: "space-between" }}><h2>{tr("Migration")}</h2><button className="btn btn-primary" onClick={() => setCreating(true)}><Plus {...I} />{tr("New migration")}</button></div>
       <div className="muted">{tr("Copy existing mail into people's mailboxes from another provider over IMAP (Gmail, Microsoft 365, Yahoo, another Relaymail or any IMAP server). Folders, read and flagged state, and original dates are kept. You can run it again before switching over; it only copies mail that arrived since.")}</div>
-      {!rows ? <LoadingMail /> : rows.length === 0 ? (
+      {error && <LoadError error={error} onRetry={load} what="the migrations" />}
+      {!rows ? (error ? null : <LoadingMail />) : rows.length === 0 ? (
         <div className="admin-card"><strong>{tr("No migrations yet")}</strong><div className="muted">{tr("Create a migration for the server you're moving from, add each person's sign-in for that server, then start it. Mail is copied in the background; people can keep working.")}</div></div>
       ) : (
         <table className="table">
@@ -333,7 +337,13 @@ export function EdiscoverySection() {
 function PreservedMail() {
   const [q, setQ] = useState("");
   const [rows, setRows] = useState<{ id: string; mailbox: string; subject: string; from: string | null; receivedAt: string; deletedAt: string; expiresAt: string; sizeBytes: number }[] | null>(null);
-  useEffect(() => { const t = setTimeout(() => void api<NonNullable<typeof rows>>(`admin/ediscovery/preserved${q ? `?q=${encodeURIComponent(q)}` : ""}`).then(setRows, () => setRows([])), 250); return () => clearTimeout(t); }, [q]);
+  const [error, setError] = useState<string | null>(null);
+  const [attempt, setAttempt] = useState(0);
+  useEffect(() => {
+    let live = true; // an answer for an older search is dropped
+    const t = setTimeout(() => void api<NonNullable<typeof rows>>(`admin/ediscovery/preserved${q ? `?q=${encodeURIComponent(q)}` : ""}`).then((r) => { if (live) { setRows(r); setError(null); } }, (e) => { if (live) setError(errText(e)); }), 250);
+    return () => { live = false; clearTimeout(t); };
+  }, [q, attempt]);
   return (
     <div className="admin-card" style={{ marginTop: 16 }}>
       <div className="row" style={{ justifyContent: "space-between", flexWrap: "wrap" }}>
@@ -341,7 +351,7 @@ function PreservedMail() {
         <input className="input" style={{ maxWidth: 280 }} placeholder={tr("Subject, sender or mailbox")} value={q} onChange={(e) => setQ(e.target.value)} />
       </div>
       <div className="muted" style={{ fontSize: 11.5 }}>{tr("Copies of mail people deleted for good, kept while Retention → \"Keep copies of deleted mail\" is on. Every download is recorded in the audit log.")}</div>
-      {!rows ? <LoadingMail /> : rows.length === 0 ? <div className="muted">{q ? tr("Nothing preserved matches.") : tr("Nothing preserved yet.")}</div> : (
+      {error ? <LoadError error={error} onRetry={() => { setError(null); setAttempt((n) => n + 1); }} what="the preserved mail" /> : !rows ? <LoadingMail /> : rows.length === 0 ? <div className="muted">{q ? tr("Nothing preserved matches.") : tr("Nothing preserved yet.")}</div> : (
         <table className="table" style={{ fontSize: 12 }}>
           <thead><tr><th>{tr("Mailbox")}</th><th>{tr("Message")}</th><th>{tr("Received")}</th><th>{tr("Deleted")}</th><th>{tr("Kept until")}</th><th /></tr></thead>
           <tbody>{rows.map((r) => (

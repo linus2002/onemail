@@ -172,6 +172,9 @@ export async function updateUser(ctx: AdminCtx, targetId: string, patch: { role?
   if (targetId === ctx.userId && (patch.role || patch.status)) throw new AppError("invalid_input", "You cannot change your own role or status");
   if (member.role === "super_admin" && ctx.role !== "super_admin") throw new AppError("forbidden", "Only the super administrator can change this account");
   if (member.role === "super_admin" && patch.role) throw new AppError("invalid_input", "The super administrator's role cannot be changed here");
+  // A demoted or suspended administrator could then have their password or two-factor reset by any admin, so
+  // only the super admin changes another administrator's role or status.
+  if (member.role === "admin" && ctx.role !== "super_admin" && (patch.role || patch.status)) throw new AppError("forbidden", "Only the super administrator can change another administrator's role or status");
   await db.transaction(async (tx) => {
     if (patch.role) await tx.update(schema.orgMembers).set({ role: patch.role, ...(patch.role === "admin" ? { customRoleId: null } : {}) }).where(and(eq(schema.orgMembers.orgId, ctx.orgId), eq(schema.orgMembers.userId, targetId)));
     if (patch.status) {
@@ -196,6 +199,7 @@ export async function deleteUser(ctx: AdminCtx, targetId: string) {
   const member = await memberOf(ctx, targetId);
   if (targetId === ctx.userId) throw new AppError("invalid_input", "You cannot delete your own account");
   if (member.role === "super_admin") throw new AppError("invalid_input", "The super administrator cannot be deleted");
+  if (member.role === "admin" && ctx.role !== "super_admin") throw new AppError("forbidden", "Only the super administrator can delete another administrator");
   await db.transaction(async (tx) => {
     await tx.update(schema.users).set({ status: "deleted" }).where(eq(schema.users.id, targetId));
     await tx.update(schema.orgMembers).set({ status: "suspended" }).where(and(eq(schema.orgMembers.orgId, ctx.orgId), eq(schema.orgMembers.userId, targetId)));

@@ -25,6 +25,7 @@ import { normalizeEmail } from "../mail/address";
 import { assertPasswordAllowed, membershipOf, passwordRules, securityForOrg } from "./security-policy";
 import { passwordSchema, type ClientInfo } from "./service";
 import { hasSecondFactor } from "./mfa";
+import { checkCurrentPassword } from "./throttle";
 import type { AdminCtx } from "../admin/admin";
 import { formatForUser } from "../settings/preferences";
 
@@ -122,7 +123,7 @@ export async function setRecoveryEmail(userId: string, rawEmail: string, passwor
   const email = normalizeEmail(emailSchema.parse(rawEmail));
   const db = getDb();
   const user = await db.query.users.findFirst({ where: eq(U.id, userId) });
-  if (!user || !(await verifyPassword(password, user.passwordHash))) throw new AppError("invalid_input", "Current password is incorrect");
+  if (!user || !(await checkCurrentPassword(user, () => verifyPassword(password, user.passwordHash)))) throw new AppError("invalid_input", "Current password is incorrect");
   if (email === user.email || (await ownsAddress(userId, email))) throw new AppError("invalid_input", "Use an address outside this account, such as a personal email, so you can still get the link when you can't sign in");
   const previous = user.recoveryEmailVerifiedAt ? user.recoveryEmail : null;
   await db.update(U).set({ recoveryEmail: email, recoveryEmailVerifiedAt: null, updatedAt: new Date() }).where(eq(U.id, userId));
@@ -147,7 +148,7 @@ export async function resendVerification(userId: string) {
 export async function removeRecoveryEmail(userId: string, password: string) {
   const db = getDb();
   const user = await db.query.users.findFirst({ where: eq(U.id, userId) });
-  if (!user || !(await verifyPassword(password, user.passwordHash))) throw new AppError("invalid_input", "Current password is incorrect");
+  if (!user || !(await checkCurrentPassword(user, () => verifyPassword(password, user.passwordHash)))) throw new AppError("invalid_input", "Current password is incorrect");
   await db.update(U).set({ recoveryEmail: null, recoveryEmailVerifiedAt: null, updatedAt: new Date() }).where(eq(U.id, userId));
   await db.update(T).set({ usedAt: new Date() }).where(and(eq(T.kind, "email_verify"), eq(T.userId, userId), isNull(T.usedAt)));
   await audit({ orgId: (await membershipOf(userId))?.orgId, actorUserId: userId, action: "user.recovery_email_remove", targetType: "user", targetId: userId });

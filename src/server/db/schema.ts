@@ -1204,7 +1204,7 @@ export const externalAccounts = pgTable("external_accounts", {
   username: text("username").notNull(),
   passwordEnc: text("password_enc").notNull(),
   targetFolderId: uuid("target_folder_id").references(() => folders.id, { onDelete: "set null" }),
-  syncState: jsonb("sync_state").$type<Record<string, { uidValidity: string; lastUid: number; /** POP3: unique ids already fetched (or skipped) that are still on the server. */ uidls?: string[] }>>().notNull().default({}),
+  syncState: jsonb("sync_state").$type<Record<string, { uidValidity: string; lastUid: number; /** POP3: unique ids already fetched (or skipped) that are still on the server. */ uidls?: string[]; /** POP3: the first pass ("last 30 days") hasn't finished; `since` is its cutoff (ms). */ initial?: boolean; since?: number | null }>>().notNull().default({}),
   /** active | paused | error (needs the person's attention, e.g. a changed password) */
   status: text("status").notNull().default("active"),
   /** inbox: only the source Inbox; all: every folder, as subfolders of the target folder. */

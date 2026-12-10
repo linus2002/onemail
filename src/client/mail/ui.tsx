@@ -1,6 +1,6 @@
 "use client";
-import { t } from "../i18n";
-import { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
+import { t, useT } from "../i18n";
+import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { X } from "lucide-react";
 import { api, loginUrl, onSessionExpired } from "../api";
 
@@ -18,16 +18,19 @@ export function Menu({ x, y, items, onClose }: { x: number; y: number; items: Me
   onCloseRef.current = onClose;
   // Where focus was when the menu opened (taken at first render, so a re-run effect doesn't see the menu itself).
   const [opener] = useState(() => (typeof document === "undefined" ? null : document.activeElement as HTMLElement | null));
-  useEffect(() => {
+  // Kept on screen: measured again whenever a submenu replaces the items (it can be wider or taller), before painting.
+  useLayoutEffect(() => {
     const el = ref.current;
     if (el) setPos({ x: Math.max(8, Math.min(x, window.innerWidth - el.offsetWidth - 8)), y: Math.max(8, Math.min(y, window.innerHeight - el.offsetHeight - 8)) });
+  }, [x, y, stack]);
+  useEffect(() => {
     const close = (e: MouseEvent | KeyboardEvent) => {
       if (e instanceof KeyboardEvent ? e.key === "Escape" : !ref.current?.contains(e.target as Node)) onCloseRef.current();
     };
     window.addEventListener("mousedown", close);
     window.addEventListener("keydown", close);
     return () => { window.removeEventListener("mousedown", close); window.removeEventListener("keydown", close); };
-  }, [x, y]);
+  }, []);
   // Focus the first item; give focus back to the opener when the menu goes away (unless focus moved elsewhere meanwhile).
   useEffect(() => {
     ref.current?.querySelector<HTMLElement>('[role="menuitem"]:not(:disabled)')?.focus({ preventScroll: true });
@@ -50,7 +53,7 @@ export function Menu({ x, y, items, onClose }: { x: number; y: number; items: Me
     else if (e.key === "End") next = list.length - 1;
     else if (e.key === "Tab") { e.preventDefault(); onClose(); return; }
     else if (e.key === "ArrowLeft" && stack.length) { e.preventDefault(); e.stopPropagation(); setStack((st) => st.slice(0, -1)); return; }
-    else if (e.key === "ArrowRight" && i >= 0) { list[i]!.dataset.sub === "1" && list[i]!.click(); e.preventDefault(); e.stopPropagation(); return; }
+    else if (e.key === "ArrowRight" && i >= 0) { if (list[i]!.dataset.sub === "1") list[i]!.click(); e.preventDefault(); e.stopPropagation(); return; }
     if (next === null) return;
     e.preventDefault();
     e.stopPropagation(); // not the mail list's j/k / arrow shortcuts
@@ -188,7 +191,7 @@ export function ConfirmModal({ title, message, confirmLabel = t("OK"), cancelLab
  * Simple prompt dialog returning the entered text. `onSubmit` may be async: the dialog stays open (button
  * disabled, repeated Enter ignored) until it settles, closes on success and shows the error otherwise.
  */
-export function PromptModal({ title, label, initial = "", confirm = "Save", onSubmit, onClose }: { title: string; label: string; initial?: string; confirm?: string; onSubmit: (v: string) => Promise<void> | void; onClose: () => void }) {
+export function PromptModal({ title, label, initial = "", confirm = t("Save"), onSubmit, onClose }: { title: string; label: string; initial?: string; confirm?: string; onSubmit: (v: string) => Promise<void> | void; onClose: () => void }) {
   const [value, setValue] = useState(initial);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -206,7 +209,7 @@ export function PromptModal({ title, label, initial = "", confirm = "Save", onSu
         {error && <div className="error" role="alert">{error}</div>}
         <div className="row" style={{ justifyContent: "flex-end" }}>
           <button type="button" className="btn" onClick={onClose} disabled={busy}>{t("Cancel")}</button>
-          <button className="btn btn-primary" type="submit" disabled={busy}>{busy ? "Saving…" : confirm}</button>
+          <button className="btn btn-primary" type="submit" disabled={busy}>{busy ? t("Saving…") : confirm}</button>
         </div>
       </form>
     </Modal>
@@ -236,11 +239,11 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
     <ToastCtx.Provider value={push}>
       {children}
       <div className="toasts" aria-live="polite">
-        {toasts.map((t) => (
-          <div className={`toast${t.kind === "error" ? " toast-error" : ""}`} key={t.id} role={t.kind === "error" ? "alert" : undefined}>
-            <span>{t.text}</span>
-            {t.action && <button onClick={() => { t.action!.run(); dismiss(t.id); }}>{t.action.label}</button>}
-            <button className="toast-x" aria-label="Dismiss" title="Dismiss" onClick={() => dismiss(t.id)}><X size={14} /></button>
+        {toasts.map((x) => (
+          <div className={`toast${x.kind === "error" ? " toast-error" : ""}`} key={x.id} role={x.kind === "error" ? "alert" : undefined}>
+            <span>{x.text}</span>
+            {x.action && <button onClick={() => { x.action!.run(); dismiss(x.id); }}>{x.action.label}</button>}
+            <button className="toast-x" aria-label={t("Dismiss")} title={t("Dismiss")} onClick={() => dismiss(x.id)}><X size={14} /></button>
           </div>
         ))}
       </div>
@@ -309,8 +312,9 @@ export function EmptyState({ kind, text }: { kind: "inbox" | "reader" | "search"
 
 /** Placeholder rows that shimmer while a list loads (shaped like message rows). */
 export function LoadingList({ rows = 8, rowHeight = 74 }: { rows?: number; rowHeight?: number }) {
+  const tt = useT(); // may render on the server: English until hydrated
   return (
-    <div className="skeleton-list" role="status" aria-live="polite" aria-label="Loading messages">
+    <div className="skeleton-list" role="status" aria-live="polite" aria-label={tt("Loading messages")}>
       {Array.from({ length: rows }, (_, i) => (
         <div key={i} className="skeleton-row" style={{ height: rowHeight, animationDelay: `${i * 60}ms` }}>
           <span className="sk sk-dot" />
@@ -326,7 +330,9 @@ export function LoadingList({ rows = 8, rowHeight = 74 }: { rows?: number; rowHe
 }
 
 /** The logo's envelope in flight: for loads that fill a pane (opening Mail, a message, a settings page). */
-export function LoadingMail({ text = "Loading…", compact = false }: { text?: string; compact?: boolean }) {
+export function LoadingMail({ text, compact = false }: { text?: string; compact?: boolean }) {
+  const tt = useT(); // rendered on the server too (opening Mail): English until hydrated
+  const label = text ?? tt("Loading…");
   return (
     <div className={`loading-mail${compact ? " compact" : ""}`} role="status" aria-live="polite">
       <svg viewBox="0 0 120 64" aria-hidden="true">
@@ -343,7 +349,7 @@ export function LoadingMail({ text = "Loading…", compact = false }: { text?: s
           <path d="M40 15 L74 37 L108 15" fill="none" stroke="#5cc4ff" strokeOpacity=".6" strokeWidth="3" strokeLinejoin="round" strokeLinecap="round" />
         </g>
       </svg>
-      {text && <div>{text}</div>}
+      {label && <div>{label}</div>}
     </div>
   );
 }

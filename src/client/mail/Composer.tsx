@@ -8,7 +8,7 @@ import {
 } from "lucide-react";
 
 const I = { size: 18, strokeWidth: 1.6 } as const;
-import { api, ApiError, registerUnsavedWork } from "../api";
+import { api, ApiError, hasUnsavedWork, registerUnsavedWork } from "../api";
 import { MailMergeDialog } from "./MailMerge";
 import { askConfirm, askPrompt } from "../apps/dialogs";
 import { formatSize, type Folder, type Preferences } from "./types";
@@ -123,7 +123,8 @@ export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTit
   const [showCc, setShowCc] = useState(prefs.compose.showCcBcc || Boolean(init.cc || init.bcc));
   const [subject, setSubject] = useState(init.subject ?? "");
   const [plain, setPlain] = useState(init.plainText ?? prefs.compose.editor === "plain");
-  const [plainBody, setPlainBody] = useState("");
+  // Set here rather than after mounting, so opening a plain-text message doesn't count as an edit.
+  const [plainBody, setPlainBody] = useState(() => ((init.plainText ?? prefs.compose.editor === "plain") && init.html && typeof document !== "undefined" ? htmlToPlain(init.html) : ""));
   const [priority, setPriority] = useState<"high" | "normal" | "low">("normal");
   const [receipt, setReceipt] = useState(false);
   const [mergeOpen, setMergeOpen] = useState(false);
@@ -165,7 +166,7 @@ export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTit
   /** "Remind me if no reply": days after it goes out (0 = off). */
   const [remindDays, setRemindDays] = useState(0);
   const [uploads, setUploads] = useState<Upload[]>(init.attachments?.map((a) => ({ ...a, progress: 1 })) ?? []);
-  const [draftId, setDraftIdState] = useState<string | undefined>(init.draftId);
+  const [, setDraftIdState] = useState<string | undefined>(init.draftId);
   // Read through a ref when saving or sending: a save started while another was finishing must use the id
   // that one got back, not the one from an earlier render (that made duplicate and orphan drafts).
   const draftIdRef = useRef(init.draftId);
@@ -204,8 +205,44 @@ export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTit
     items[(i + (e.key === "ArrowDown" ? 1 : -1) + items.length) % items.length]!.focus();
   };
   const savedRange = useRef<Range | null>(null);
+  /** Replies only: a forward gets the organization signature like a new message (as the server decides when sending). */
+  const isReply = init.replyMode === "reply" || init.replyMode === "reply_all";
 
-  useEffect(() => { onTitle(subject || "New message"); }, [subject, onTitle]);
+  useEffect(() => { onTitle(subject || tr("New message")); }, [subject, onTitle]);
+
+  /** A new automatic signature element (its original HTML is kept, to tell later whether it was edited). */
+  const signatureEl = (html: string) => {
+    const el = document.createElement("div");
+    el.dataset.signature = "1"; el.dataset.auto = "1";
+    el.innerHTML = `<br>-- <br>${html}`;
+    el.dataset.html = el.innerHTML;
+    return el;
+  };
+  /**
+   * Puts a signature in the editor without rewriting it: above the quoted message for replies and forwards
+   * (after anything already typed), otherwise at the end. Text typed meanwhile, the caret and undo stay as they are.
+   */
+  const placeSignature = (root: HTMLElement, el: HTMLElement) => {
+    let at: ChildNode | null = null;
+    if (init.replyMode && prefs.compose.signaturePlacement !== "below_quote") {
+      const kids = Array.from(root.childNodes);
+      let i = kids.findIndex((n) => n instanceof Element && (n.matches("blockquote") || n.querySelector("blockquote") !== null));
+      if (i >= 0) {
+        // Step back over the "On …, … wrote:" / forwarded-message header and the blank lines before it.
+        while (i > 0) {
+          const prev = kids[i - 1]!, text = prev.textContent ?? "";
+          const blank = /^\s*$/.test(text) && !(prev instanceof Element && prev.querySelector("img,table,hr"));
+          if (blank || /wrote:\s*$|-{5,} Forwarded message/.test(text)) i--; else break;
+        }
+        // Nothing written yet: a leading empty line stays above the signature to write on.
+        if (i === 0 && kids[0]!.nodeName === "BR" && kids.length > 1) i = 1;
+        at = kids[i]!;
+      }
+    }
+    root.insertBefore(el, at);
+    // A line above the signature to write on, when nothing is there yet.
+    if (at && !el.previousSibling) root.insertBefore(document.createElement("br"), el);
+  };
 
   useEffect(() => {
     if (editor.current && !plain) {
@@ -213,20 +250,14 @@ export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTit
       editor.current.innerHTML = showSigAssets((init.html ?? "").replace(/src="cid:([^"]+)"/gi, (m, cid: string) =>
         byCid.has(cid) ? `src="/api/mailboxes/${mailboxId}/attachments/${byCid.get(cid)}" data-cid="${cid}"` : m));
     }
-    if (plain) setPlainBody(init.html ? htmlToPlain(init.html) : "");
-    void Promise.all([api<typeof signatures>("signatures").catch(() => [] as typeof signatures), fetchOrgSig(mailboxId, init.from, Boolean(init.replyMode))]).then(([list, org]) => {
+    void Promise.all([api<typeof signatures>("signatures").catch(() => [] as typeof signatures), fetchOrgSig(mailboxId, init.from, isReply)]).then(([list, org]) => {
       setSignatures(list);
       setOrgSig(org);
       // A personal default wins; otherwise the organization's changeable signature is put in.
       const def = list.find((s) => (init.replyMode ? s.defaultForReply : s.defaultForNew).includes(init.from)) ?? (org?.mode === "default" ? { html: org.html } : undefined);
-      if (def && !init.draftId && editor.current && !plain) {
-        // Signature goes above quoted text for replies, at the end for new messages.
-        const sig = `<div data-signature="1" data-auto="1"><br>-- <br>${def.html}</div>`;
-        if (init.replyMode && editor.current.innerHTML && prefs.compose.signaturePlacement !== "below_quote") editor.current.innerHTML = `<br>${sig}${editor.current.innerHTML}`;
-        else editor.current.innerHTML += sig;
-        const auto = editor.current.querySelector<HTMLElement>('[data-auto="1"]');
-        if (auto) auto.dataset.html = auto.innerHTML; // to tell later whether it was edited
-      }
+      const root = editor.current;
+      // Not if one is there already (From was changed meanwhile and put its own in).
+      if (def && !init.draftId && root && !plain && !root.querySelector('[data-signature][data-auto="1"]')) placeSignature(root, signatureEl(def.html));
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -234,7 +265,7 @@ export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTit
   /** Changing From swaps the automatic signature for that address's default (unless it was edited). */
   function changeFrom(next: string) {
     setFrom(next);
-    void fetchOrgSig(mailboxId, next, Boolean(init.replyMode)).then((org) => { setOrgSig(org); swapSignature(next, org); });
+    void fetchOrgSig(mailboxId, next, isReply).then((org) => { setOrgSig(org); swapSignature(next, org); });
   }
   function swapSignature(next: string, org: OrgSig) {
     const root = editor.current;
@@ -244,12 +275,7 @@ export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTit
     const def = signatures.find((s) => (init.replyMode ? s.defaultForReply : s.defaultForNew).map((a) => a.toLowerCase()).includes(next.toLowerCase())) ?? (org?.mode === "default" ? { html: org.html } : undefined);
     if (current) current.remove();
     if (!def) return;
-    const el = document.createElement("div");
-    el.dataset.signature = "1"; el.dataset.auto = "1";
-    el.innerHTML = `<br>-- <br>${def.html}`;
-    el.dataset.html = el.innerHTML;
-    const quote = root.querySelector("blockquote");
-    if (init.replyMode && quote && prefs.compose.signaturePlacement !== "below_quote") root.insertBefore(el, quote.closest("div,blockquote") ?? quote); else root.appendChild(el);
+    placeSignature(root, signatureEl(def.html));
     dirty.current = true;
   }
 
@@ -348,24 +374,31 @@ export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTit
       const r = await p;
       setDraftId(r.id);
       dirty.current = false;
-      setStatus(`Draft saved ${fmtDate(new Date(), "time")}`);
-      if (manual) toast({ text: "Draft saved" });
+      setStatus(tr("Draft saved {time}", { time: fmtDate(new Date(), "time") }));
+      if (manual) toast({ text: tr("Draft saved") });
       return r.id;
     } catch (e) {
-      setStatus(`Draft not saved: ${(e as Error).message}`);
-      if (manual) toast({ text: `Couldn't save the draft: ${(e as Error).message}`, kind: "error" });
+      setStatus(tr("Draft not saved: {error}", { error: (e as Error).message }));
+      if (manual) toast({ text: tr("Couldn't save the draft: {error}", { error: (e as Error).message }), kind: "error" });
       return undefined;
     } finally {
       saving.current = null;
     }
   }, [mailboxId, payload, toast]);
 
-  // Autosave every 5s while there are unsaved changes.
+  // Autosave every 5s while there are unsaved changes; not while sending (that would leave a stray draft behind).
   useEffect(() => {
-    const t = setInterval(() => { if (dirty.current) void saveDraft(); }, 5000);
+    const t = setInterval(() => { if (dirty.current && !sending.current) void saveDraft(); }, 5000);
     return () => clearInterval(t);
   }, [saveDraft]);
-  useEffect(() => { dirty.current = true; }, [to, cc, bcc, subject, priority, receipt, plainBody, from]);
+  // A field changed since the last render (not just mounted, also when effects run twice): there is something to save.
+  // The rich editor marks itself through its input event.
+  const fieldsSeen = useRef<string | null>(null);
+  useEffect(() => {
+    const now = JSON.stringify([to, cc, bcc, subject, priority, receipt, plainBody, from]);
+    if (fieldsSeen.current !== null && fieldsSeen.current !== now) dirty.current = true;
+    fieldsSeen.current = now;
+  }, [to, cc, bcc, subject, priority, receipt, plainBody, from]);
 
   /** Something worth keeping that isn't saved yet. */
   const unsaved = useRef<() => boolean>(() => false);
@@ -373,7 +406,7 @@ export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTit
   // An expired session doesn't navigate away from unsaved edits (api.ts), and leaving the page asks first.
   useEffect(() => {
     const off = registerUnsavedWork(() => unsaved.current());
-    const warn = (e: BeforeUnloadEvent) => { if (unsaved.current()) { e.preventDefault(); e.returnValue = ""; } };
+    const warn = (e: BeforeUnloadEvent) => { if (hasUnsavedWork()) { e.preventDefault(); e.returnValue = ""; } };
     window.addEventListener("beforeunload", warn);
     return () => { off(); window.removeEventListener("beforeunload", warn); };
   }, []);
@@ -386,10 +419,19 @@ export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTit
       return;
     }
     sending.current = true;
+    // Attachments that failed to upload aren't sent: say so first.
+    const failed = uploads.filter((u) => u.error);
+    if (failed.length && !(await askConfirm(tr("Send without {names}? They couldn't be uploaded.", { names: failed.map((u) => `“${u.filename}”`).join(", ") }), { title: "Some attachments failed", ok: "Send anyway" }))) {
+      sending.current = false;
+      return;
+    }
     setBusy(true);
     let sendBody: Record<string, unknown> | null = null;
+    // Nothing left to autosave once it is on its way; put back if the send fails.
+    const wasDirty = dirty.current;
     try {
       if (saving.current) await saving.current.catch(() => undefined); // its draft id is the one to send
+      dirty.current = false;
       sendBody = {
         message: payload(), scheduledAt: scheduledAt ? fromInput(scheduledAt)?.toISOString() : undefined,
         remindIfNoReplyAt: remindDays ? new Date((scheduledAt ? fromInput(scheduledAt)?.getTime() ?? Date.now() : Date.now()) + remindDays * 86400_000).toISOString() : undefined,
@@ -411,6 +453,7 @@ export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTit
         toast({ text: tr("You're offline. It will be sent when you're back online.") });
         return;
       }
+      if (wasDirty) dirty.current = true;
       toast({ text: e instanceof ApiError ? e.message : tr("Could not send"), kind: "error" });
     } finally {
       sending.current = false;
@@ -420,9 +463,9 @@ export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTit
 
   /** Over the attachment limit: upload in chunks and put a download link in the message instead. */
   async function uploadLarge(file: File): Promise<Upload | undefined> {
-    if (!(await askConfirm(`“${file.name}” (${formatSize(file.size)}) is larger than 25 MB, so it can't be attached.
+    if (!(await askConfirm(`${tr("“{name}” ({size}) is larger than 25 MB, so it can't be attached.", { name: file.name, size: formatSize(file.size) })}
 
-Send it as a download link instead? Anyone with the link can download it for ${LINK_DAYS} days.`, { title: "File too large to attach", ok: "Send as a link" }))) return undefined;
+${tr("Send it as a download link instead? Anyone with the link can download it for {n} days.", { n: LINK_DAYS })}`, { title: "File too large to attach", ok: "Send as a link" }))) return undefined;
     const entry: Upload = { filename: file.name, sizeBytes: file.size, progress: 0, linkId: "pending" };
     setUploads((u) => [...u, entry]);
     try {
@@ -434,7 +477,7 @@ Send it as a download link instead? Anyone with the link can download it for ${L
         const data = res ? await res.json().catch(() => null) as { receivedBytes?: number; error?: { message: string } } | null : null;
         if (res?.ok && typeof data?.receivedBytes === "number") { offset = data.receivedBytes; tries = 0; entry.progress = offset / file.size; setUploads((u) => [...u]); continue; }
         if ((!res || res.status >= 500) && ++tries <= 5) { await new Promise((r) => setTimeout(r, 2000 * tries)); continue; }
-        throw new Error(data?.error?.message ?? "Upload failed");
+        throw new Error(data?.error?.message ?? tr("Upload failed"));
       }
       await api(`mailboxes/${mailboxId}/large-files/${lf.id}/finish`, { method: "POST" });
       entry.progress = 1;
@@ -449,7 +492,7 @@ Download link, available until ${until}.
       dirty.current = true;
       return entry;
     } catch (e) {
-      entry.error = e instanceof Error ? e.message : "Upload failed";
+      entry.error = e instanceof Error ? e.message : tr("Upload failed");
       setUploads((u) => [...u]);
       return undefined;
     }
@@ -470,19 +513,19 @@ Download link, available until ${until}.
         // A proxy in between can answer with an HTML page (413, 502): that is an error, not a crash that leaves the upload hanging.
         let data: { id?: string; error?: { message?: string } } | null = null;
         try { data = JSON.parse(xhr.responseText || "{}"); } catch { data = null; }
-        if (xhr.status >= 300 || !data) entry.error = data?.error?.message ?? (xhr.status === 413 ? "The file is too large" : "Upload failed");
+        if (xhr.status >= 300 || !data) entry.error = data?.error?.message ?? tr(xhr.status === 413 ? "The file is too large" : "Upload failed");
         else { entry.id = data.id; entry.progress = 1; dirty.current = true; }
         setUploads((u) => [...u]);
         resolve(xhr.status < 300 && data ? ({ ...entry, ...(data as object) } as Upload) : undefined);
       };
-      xhr.onerror = () => { entry.error = "Network error"; setUploads((u) => [...u]); resolve(undefined); };
+      xhr.onerror = () => { entry.error = tr("Network error"); setUploads((u) => [...u]); resolve(undefined); };
       xhr.send(form);
     });
   }
 
   async function insertImage(file: File) {
     const r = (await uploadFile(file, true)) as (Upload & { contentId?: string }) | undefined;
-    if (!r?.id || !r.contentId) return toast({ text: "Image upload failed", kind: "error" });
+    if (!r?.id || !r.contentId) return toast({ text: tr("Image upload failed"), kind: "error" });
     setUploads((u) => [...u, { ...r, progress: 1, filename: `${r.filename} (inline)` }]);
     editor.current?.focus();
     document.execCommand("insertHTML", false, `<img src="/api/mailboxes/${mailboxId}/attachments/${r.id}" data-cid="${r.contentId}" alt="${r.filename.replace(/"/g, "")}" style="max-width:100%">`);
@@ -505,7 +548,7 @@ Download link, available until ${until}.
         out.push(...r.items.map((i) => ({ ...i, category: f.kind === "templates" ? "" : f.name })));
       }
       setTemplates(out);
-    } catch (e) { toast({ text: e instanceof ApiError ? e.message : "Could not load templates", kind: "error" }); }
+    } catch (e) { toast({ text: e instanceof ApiError ? e.message : tr("Could not load templates"), kind: "error" }); }
   }
 
   async function insertTemplate(id: string) {
@@ -513,7 +556,7 @@ Download link, available until ${until}.
     let t: { subject: string; html: string | null; text: string | null; to: { name?: string; address: string }[]; cc: { name?: string; address: string }[]; bcc: { name?: string; address: string }[];
       attachments: { id: string; filename: string; sizeBytes: number; contentId: string | null; isInline: boolean }[] };
     try { t = await api(`mailboxes/${mailboxId}/templates/${id}/use`, { method: "POST" }); }
-    catch (e) { toast({ text: e instanceof ApiError ? e.message : "Could not insert the template", kind: "error" }); return; }
+    catch (e) { toast({ text: e instanceof ApiError ? e.message : tr("Could not insert the template"), kind: "error" }); return; }
     const fmtList = (l: { name?: string; address: string }[]) => l.map((a) => (a.name ? `"${a.name.replace(/"/g, "")}" <${a.address}>` : a.address)).join(", ");
     if (!subject.trim() && t.subject) setSubject(t.subject);
     if (!to.trim() && t.to.length) setTo(fmtList(t.to));
@@ -536,7 +579,7 @@ Download link, available until ${until}.
     const keep = t.attachments.filter((a) => !(plain && a.isInline));
     setUploads((u) => [...u, ...keep.map((a) => ({ id: a.id, filename: a.isInline ? `${a.filename} (inline)` : a.filename, sizeBytes: a.sizeBytes, progress: 1 }))]);
     dirty.current = true;
-    toast({ text: "Template inserted" });
+    toast({ text: tr("Template inserted") });
   }
 
   /** Applies a change to the block element(s) (paragraph, div, list item…) the selection is in. */
@@ -607,7 +650,7 @@ Download link, available until ${until}.
 
   async function togglePlain() {
     if (!plain) {
-      if (!(await askConfirm("Switching to plain text removes all formatting and inline images.", { title: "Switch to plain text?", ok: "Switch to plain text", danger: true }))) return;
+      if (!(await askConfirm(tr("Switching to plain text removes all formatting and inline images."), { title: "Switch to plain text?", ok: "Switch to plain text", danger: true }))) return;
       setPlainBody(htmlToPlain(editor.current?.innerHTML ?? ""));
       setPlain(true);
     } else {
@@ -624,7 +667,7 @@ Download link, available until ${until}.
       if (unsaved.current()) {
         const id = await saveDraft();
         // Keep the composer open rather than lose the message.
-        if (!id) { toast({ text: "Couldn't save your draft — try again or copy your text", kind: "error" }); return; }
+        if (!id) { toast({ text: tr("Couldn't save your draft — try again or copy your text"), kind: "error" }); return; }
       }
       dirty.current = false;
       onClose();
@@ -640,7 +683,7 @@ Download link, available until ${until}.
     // Opened right away (inside the click) so pop-up blockers allow it; pointed at the draft once saved.
     const win = window.open("", "_blank", "popup,width=920,height=780");
     const id = await saveDraft();
-    if (!id) { win?.close(); toast({ text: "Couldn't save the draft, so it stays here", kind: "error" }); return; }
+    if (!id) { win?.close(); toast({ text: tr("Couldn't save the draft, so it stays here"), kind: "error" }); return; }
     const url = `/mail/compose?mb=${encodeURIComponent(mailboxId)}&draft=${encodeURIComponent(id)}`;
     if (win) win.location.href = url; else window.open(url, "_blank");
     dirty.current = false;
@@ -655,10 +698,10 @@ Download link, available until ${until}.
   }
 
   async function discard() {
-    if ((draftIdRef.current || unsaved.current()) && !(await askConfirm("Discard this message? The draft will be deleted.", { title: "Discard draft", ok: "Discard", danger: true }))) return;
+    if ((draftIdRef.current || unsaved.current()) && !(await askConfirm(tr("Discard this message? The draft will be deleted."), { title: "Discard draft", ok: "Discard", danger: true }))) return;
     if (draftIdRef.current) {
       try { await api(`mailboxes/${mailboxId}/drafts/${draftIdRef.current}`, { method: "DELETE" }); }
-      catch (e) { if (!(e instanceof ApiError && e.status === 404)) { toast({ text: `Couldn't delete the draft: ${(e as Error).message}`, kind: "error" }); return; } }
+      catch (e) { if (!(e instanceof ApiError && e.status === 404)) { toast({ text: tr("Couldn't delete the draft: {error}", { error: (e as Error).message }), kind: "error" }); return; } }
     }
     dirty.current = false;
     onClose();
@@ -687,14 +730,14 @@ Download link, available until ${until}.
         <div className="field"><label>{tr("Subject")}</label><input value={subject} onChange={(e) => setSubject(e.target.value)} aria-label={tr("Subject")} maxLength={998} /><span /></div>
       </div>
       {!plain && (
-        <div className="fmtbar" role="toolbar" aria-label="Formatting">
+        <div className="fmtbar" role="toolbar" aria-label={tr("Formatting")}>
           <button title={tr("Bold (Ctrl+B)")} onClick={() => exec("bold")}><Bold {...I} /></button>
           <button title={tr("Italic (Ctrl+I)")} onClick={() => exec("italic")}><Italic {...I} /></button>
           <button title={tr("Underline (Ctrl+U)")} onClick={() => exec("underline")}><Underline {...I} /></button>
           <button title={tr("Strikethrough")} onClick={() => exec("strikeThrough")}><Strikethrough {...I} /></button>
           <button title={tr("Subscript")} onClick={() => exec("subscript")}><Subscript {...I} /></button>
           <button title={tr("Superscript")} onClick={() => exec("superscript")}><Superscript {...I} /></button>
-          <button title={painter ? "Format painter: select the text to format (Esc to cancel)" : "Format painter: copy this formatting to other text"} aria-pressed={Boolean(painter)} className={painter ? "active" : undefined} onClick={pickFormat}><Paintbrush {...I} /></button>
+          <button title={tr(painter ? "Format painter: select the text to format (Esc to cancel)" : "Format painter: copy this formatting to other text")} aria-pressed={Boolean(painter)} className={painter ? "active" : undefined} onClick={pickFormat}><Paintbrush {...I} /></button>
           <span className="sep" />
           <select title={tr("Font")} onChange={(e) => exec("fontName", e.target.value)} defaultValue={prefs.compose.fontFamily}>
             {["Arial", "Verdana", "Georgia", "Times New Roman", "Courier New", "Tahoma", "Trebuchet MS"].map((f) => <option key={f}>{f}</option>)}
@@ -721,19 +764,19 @@ Download link, available until ${until}.
           <span className="sep" />
           <button title={tr("Insert link")} onClick={async () => {
             const range = saveSelection();
-            const url = (await askPrompt("Link address (https://… or mailto:…)", "https://", { title: "Insert link", ok: "Insert" }))?.trim();
+            const url = (await askPrompt(tr("Link address (https://… or mailto:…)"), "https://", { title: tr("Insert link"), ok: "Insert" }))?.trim();
             if (!url) return;
-            if (!/^(https?:|mailto:)/i.test(url)) { toast({ text: "Links must start with https://, http:// or mailto:", kind: "error" }); return; }
+            if (!/^(https?:|mailto:)/i.test(url)) { toast({ text: tr("Links must start with https://, http:// or mailto:"), kind: "error" }); return; }
             restoreSelection(range);
             exec("createLink", url);
           }}><Link2 {...I} /></button>
           <button title={tr("Insert image")} onClick={() => imageInput.current?.click()}><ImageIcon {...I} /></button>
           <button title={tr("Insert table")} onClick={async () => {
             const range = saveSelection();
-            const size = await askPrompt("Rows \u00d7 columns, for example 3x2 (up to 50 rows and 20 columns)", "2x2", { title: "Insert table", ok: "Insert" });
+            const size = await askPrompt(tr("Rows × columns, for example 3x2 (up to 50 rows and 20 columns)"), "2x2", { title: tr("Insert table"), ok: "Insert" });
             if (!size) return;
             const [r, c] = size.toLowerCase().split(/\s*[x\u00d7,]\s*/).map(Number) as [number, number];
-            if (!(r > 0 && c > 0 && r <= 50 && c <= 20)) { toast({ text: "Enter rows and columns like 3x2 (at most 50 rows and 20 columns)", kind: "error" }); return; }
+            if (!(r > 0 && c > 0 && r <= 50 && c <= 20)) { toast({ text: tr("Enter rows and columns like 3x2 (at most 50 rows and 20 columns)"), kind: "error" }); return; }
             restoreSelection(range);
             if (r > 0 && c > 0 && r <= 50 && c <= 20) exec("insertHTML", `<table border="1" cellpadding="4" style="border-collapse:collapse">${Array.from({ length: r }, () => `<tr>${"<td>&nbsp;</td>".repeat(c)}</tr>`).join("")}</table><br>`);
           }}><Table {...I} /></button>
@@ -751,8 +794,8 @@ Download link, available until ${until}.
         </div>
       )}
       {plain
-        ? <textarea className="editor" value={plainBody} onChange={(e) => setPlainBody(e.target.value)} aria-label="Message body" />
-        : <div className="editor" ref={editor} contentEditable suppressContentEditableWarning role="textbox" aria-multiline="true" aria-label="Message body"
+        ? <textarea className="editor" value={plainBody} onChange={(e) => setPlainBody(e.target.value)} aria-label={tr("Message body")} />
+        : <div className="editor" ref={editor} contentEditable suppressContentEditableWarning role="textbox" aria-multiline="true" aria-label={tr("Message body")}
             style={{ fontFamily: prefs.compose.fontFamily, fontSize: prefs.compose.fontSize }} onInput={() => { dirty.current = true; }}
             onPaste={(e) => {
               // Paste images as inline attachments; other content goes through the browser (sanitized server-side on save).
@@ -770,13 +813,13 @@ Download link, available until ${until}.
         <div className="atts" style={{ padding: "0 24px 10px" }}>
           {uploads.map((u, i) => (
             <span className="att" key={i}>
-              {u.linkId ? <Link2 size={16} strokeWidth={1.6} /> : <Paperclip size={16} strokeWidth={1.6} />} {u.filename} <span className="muted">{formatSize(u.sizeBytes)}{u.linkId ? " · link" : ""}</span>
+              {u.linkId ? <Link2 size={16} strokeWidth={1.6} /> : <Paperclip size={16} strokeWidth={1.6} />} {u.filename} <span className="muted">{formatSize(u.sizeBytes)}{u.linkId ? ` · ${tr("link")}` : ""}</span>
               {u.error ? <span className="error">{u.error}</span> : u.progress < 1 ? <span className="muted">{Math.round(u.progress * 100)}%</span> : null}
               <button className="btn btn-ghost" style={{ padding: 0 }} onClick={() => {
                 setUploads((list) => list.filter((x) => x !== u)); dirty.current = true;
                 // A link: revoke it and take its card out of the message.
                 if (u.linkId && u.linkId !== "pending") { void api(`mailboxes/${mailboxId}/large-files/${u.linkId}`, { method: "DELETE" }).catch(() => undefined); editor.current?.querySelector(`[data-large-file="${u.linkId}"]`)?.remove(); }
-              }} aria-label={`Remove ${u.filename}`}><X size={15} /></button>
+              }} aria-label={tr("Remove {name}", { name: u.filename })} title={tr("Remove {name}", { name: u.filename })}><X size={15} /></button>
             </span>
           ))}
         </div>
@@ -789,19 +832,19 @@ Download link, available until ${until}.
             <input type="datetime-local" className="input" style={{ width: "auto" }} value={scheduleAt} min={toInput(new Date(Date.now() + 60_000))} onChange={(e) => setScheduleAt(e.target.value)} />
             <button className="btn" disabled={!scheduleAt || busy} onClick={() => void send(scheduleAt)}>{tr("Schedule")}</button>
             {sendLaterPresets().map(([label, at]) => (
-              <button key={label} className="btn btn-ghost" disabled={busy} title={fmtDate(at)} onClick={() => void send(toInput(at))}>{label}</button>
+              <button key={label} className="btn btn-ghost" disabled={busy} title={fmtDate(at)} onClick={() => void send(toInput(at))}>{tr(label)}</button>
             ))}
             <span className="muted" style={{ fontSize: 11 }}>{zone()}</span>
-            <select className="input" style={{ width: "auto" }} aria-label="Repeat" value={repeat.freq} onChange={(e) => setRepeat({ ...repeat, freq: e.target.value as typeof repeat.freq })}>
+            <select className="input" style={{ width: "auto" }} aria-label={tr("Repeat")} value={repeat.freq} onChange={(e) => setRepeat({ ...repeat, freq: e.target.value as typeof repeat.freq })}>
               <option value="">{tr("Doesn't repeat")}</option><option value="daily">{tr("Every day")}</option><option value="weekdays">{tr("Every weekday")}</option><option value="weekly">{tr("Every week")}</option><option value="monthly">{tr("Every month")}</option>
             </select>
             {repeat.freq && (
               <>
-                <select className="input" style={{ width: "auto" }} aria-label="Ends" value={repeat.end} onChange={(e) => setRepeat({ ...repeat, end: e.target.value as typeof repeat.end })}>
-                  <option value="never">No end</option><option value="on">Until</option><option value="after">Number of times</option>
+                <select className="input" style={{ width: "auto" }} aria-label={tr("Ends")} value={repeat.end} onChange={(e) => setRepeat({ ...repeat, end: e.target.value as typeof repeat.end })}>
+                  <option value="never">{tr("No end")}</option><option value="on">{tr("Until")}</option><option value="after">{tr("Number of times")}</option>
                 </select>
-                {repeat.end === "on" && <input type="date" className="input" style={{ width: "auto" }} aria-label="Last day" value={repeat.endsOn} onChange={(e) => setRepeat({ ...repeat, endsOn: e.target.value })} />}
-                {repeat.end === "after" && <input type="number" className="input" style={{ width: 70 }} min={2} max={500} aria-label="Number of sends" value={repeat.count} onChange={(e) => setRepeat({ ...repeat, count: Number(e.target.value) })} />}
+                {repeat.end === "on" && <input type="date" className="input" style={{ width: "auto" }} aria-label={tr("Last day")} value={repeat.endsOn} onChange={(e) => setRepeat({ ...repeat, endsOn: e.target.value })} />}
+                {repeat.end === "after" && <input type="number" className="input" style={{ width: 70 }} min={2} max={500} aria-label={tr("Number of sends")} value={repeat.count} onChange={(e) => setRepeat({ ...repeat, count: Number(e.target.value) })} />}
               </>
             )}
           </span>
@@ -812,19 +855,19 @@ Download link, available until ${until}.
             const r = await api<{ id: string; filename: string; sizeBytes: number }>(`mailboxes/${mailboxId}/attachments/vcard`, { body: { from } });
             setUploads((u) => [...u, { id: r.id, filename: r.filename, sizeBytes: r.sizeBytes, progress: 1 }]);
             dirty.current = true;
-          } catch (e) { toast({ text: e instanceof ApiError ? e.message : "Couldn't attach the vCard", kind: "error" }); }
-        }}>vCard</button>
+          } catch (e) { toast({ text: e instanceof ApiError ? e.message : tr("Couldn't attach the vCard"), kind: "error" }); }
+        }}>{tr("vCard")}</button>
         <span ref={tplBox} style={{ position: "relative" }} onKeyDown={menuKeys}>
           <button className="btn" onMouseDown={(e) => e.preventDefault()} onClick={() => void openTemplates()} aria-expanded={Boolean(templates)} title={tr("Insert a template at the cursor")}><FileText {...I} />{tr("Template")}</button>
           {templates && (
             <div className="menu" role="menu" style={{ position: "absolute", bottom: "100%", left: 0, zIndex: 20, minWidth: 260, maxHeight: 320, overflowY: "auto" }}>
               {templates.length === 0
-                ? <div className="muted" style={{ padding: "8px 12px", fontSize: 12.5 }}>No templates yet. Use Save as template to make one.</div>
+                ? <div className="muted" style={{ padding: "8px 12px", fontSize: 12.5 }}>{tr("No templates yet. Use Save as template to make one.")}</div>
                 : templates.map((t, i) => (
                   <div key={t.id}>
                   {t.category && t.category !== templates[i - 1]?.category && <div className="muted" style={{ padding: "6px 14px 2px", fontSize: 11, textTransform: "uppercase", letterSpacing: ".04em" }}>{t.category}</div>}
                   <button role="menuitem" style={{ display: "block" }} onMouseDown={(e) => e.preventDefault()} onClick={() => void insertTemplate(t.id)}>
-                    <div>{t.subject || "(no subject)"}</div>
+                    <div>{t.subject || tr("(no subject)")}</div>
                     {t.snippet && <div className="muted" style={{ fontSize: 11.5, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", maxWidth: 320 }}>{t.snippet}</div>}
                   </button>
                   </div>
@@ -864,7 +907,7 @@ Download link, available until ${until}.
         <button className="btn" title={tr("Send this message to everyone in a spreadsheet, personalized")} onClick={() => setMergeOpen(true)}>{tr("Mail merge…")}</button>
         {mergeOpen && <MailMergeDialog mailboxId={mailboxId} from={from} subject={subject} html={body()} attachmentIds={uploads.filter((u) => u.id && !u.linkId).map((u) => u.id!)}
           onClose={() => setMergeOpen(false)} onStarted={() => { setMergeOpen(false); void closeAfterMerge(); }} />}
-        <button className="btn" onClick={() => void api(`mailboxes/${mailboxId}/drafts`, { body: { ...payload(), draftId: undefined, saveAsTemplate: true } }).then(() => toast({ text: tr("Saved to Templates") }), (e: Error) => toast({ text: `Couldn't save the template: ${e.message}`, kind: "error" }))}>{tr("Save as template")}</button>
+        <button className="btn" onClick={() => void api(`mailboxes/${mailboxId}/drafts`, { body: { ...payload(), draftId: undefined, saveAsTemplate: true } }).then(() => toast({ text: tr("Saved to Templates") }), (e: Error) => toast({ text: tr("Couldn't save the template: {error}", { error: e.message }), kind: "error" }))}>{tr("Save as template")}</button>
         <span className="muted" style={{ marginLeft: "auto" }}>{status}</span>
         {canPopOut && <button className="btn btn-ghost" onClick={() => void popOut()} title={tr("Continue in a separate window")}>{tr("Pop out")}</button>}
         <button className="btn btn-ghost" onClick={() => void close()} title={tr("Close (saves draft)")}>{tr("Close")}</button>

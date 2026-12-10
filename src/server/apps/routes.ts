@@ -14,8 +14,9 @@ import { blobStore } from "../platform/storage";
 import { sniffImage } from "../admin/branding";
 import { requireMailbox } from "../auth/authz";
 import { sanitizeEmailHtml, htmlToText } from "../mail/sanitize";
-import { expand, parseRRule } from "./recurrence";
-import { parseCsv, parseIcs, parseVcf, toCsv, toIcs, toVcf, type CardContact, parseLdif } from "./formats";
+import { expand, overrideUid, parseRRule } from "./recurrence";
+import { regionFor } from "../settings/preferences";
+import { parseCsv, parseIcs, parseVcf, toCsv, toIcs, toVcf, type CardContact, type IcsEvent, parseLdif } from "./formats";
 import type { RouteRegistrar } from "../api/router";
 import { readFormLimited } from "../api/http";
 import { scheduleTaskReminder, scheduleNoteReminder } from "./task-service";
@@ -31,6 +32,22 @@ import { TASK_REPEATS, assigneeFor, notifyAssignee, spawnNext, taskFor, visibleT
 
 const uuid = z.string().uuid();
 const MAX_IMPORT = 5 * 1024 * 1024;
+/** Rows per INSERT when importing (Postgres allows at most 65,535 parameters in one statement). */
+const IMPORT_BATCH = 500;
+
+/**
+ * Imported events as rows: a changed occurrence (RECURRENCE-ID) leaves its series (an EXDATE on the series
+ * in the same file) and is kept as its own event, instead of colliding with the series' UID.
+ */
+function importRows(events: IcsEvent[]): IcsEvent[] {
+  const masters = new Map(events.filter((e) => !e.recurrenceId).map((e) => [e.uid, e]));
+  return events.map((e) => {
+    if (!e.recurrenceId) return e;
+    const master = masters.get(e.uid);
+    if (master?.rrule) master.exdates = [...new Set([...(master.exdates ?? []), e.recurrenceId.toISOString()])];
+    return { ...e, uid: overrideUid(e.uid, e.recurrenceId), rrule: null };
+  });
+}
 const like = (q: string) => `%${q.replace(/[\\%_]/g, (c) => "\\" + c)}%`;
 const download = (body: string, type: string, name: string) =>
   new NextResponse(body, { headers: { "Content-Type": `${type}; charset=utf-8`, "Content-Disposition": `attachment; filename="${name}"`, "Cache-Control": "private, no-store" } });
@@ -262,9 +279,14 @@ export function registerAppRoutes(route: RouteRegistrar) {
   route("POST", "calendars/:id/import", async ({ user, params, body }) => {
     const c = await ownCalendar(user.userId, uuid.parse(params.id));
     const { text } = z.object({ text: z.string().max(MAX_IMPORT) }).parse(body);
-    const parsed = parseIcs(text).filter((e) => { if (!e.rrule) return true; try { parseRRule(e.rrule); return true; } catch { return false; } });
+    // Floating times (no zone in the file) are the importing person's local time.
+    const parsed = parseIcs(text, (await regionFor(user.userId)).timeZone).filter((e) => { if (!e.rrule) return true; try { parseRRule(e.rrule); return true; } catch { return false; } });
     if (!parsed.length) throw new AppError("invalid_input", "No events found in this file");
-    await db().insert(schema.events).values(parsed.map((e) => ({ ...e, calendarId: c.id }))).onConflictDoNothing();
+    const rows = importRows(parsed).map(({ recurrenceId: _r, timeZone, ...e }) => ({ ...e, exdates: e.exdates ?? [], timezone: timeZone ?? "UTC", calendarId: c.id }));
+    // In batches: one INSERT of thousands of rows would pass Postgres's 65,535-parameter limit.
+    await db().transaction(async (tx) => {
+      for (let i = 0; i < rows.length; i += IMPORT_BATCH) await tx.insert(schema.events).values(rows.slice(i, i + IMPORT_BATCH)).onConflictDoNothing();
+    });
     return { imported: parsed.length };
   });
 
@@ -504,7 +526,11 @@ export function registerAppRoutes(route: RouteRegistrar) {
     const valid = parsed.map((c) => contactSchema.safeParse({ ...c, emails: c.emails.filter((e) => z.string().email().safeParse(e).success) })).filter((r) => r.success).map((r) => r.data);
     if (!valid.length) throw new AppError("invalid_input", "No contacts found in this file");
     const orgId = await orgOf(user.userId);
-    await db().insert(schema.contacts).values(valid.map((c) => ({ ...c, orgId, ownerUserId: user.userId })));
+    const rows = valid.map((c) => ({ ...c, orgId, ownerUserId: user.userId }));
+    // In batches, in one transaction: thousands of contacts in one INSERT pass Postgres's 65,535-parameter limit.
+    await db().transaction(async (tx) => {
+      for (let i = 0; i < rows.length; i += IMPORT_BATCH) await tx.insert(schema.contacts).values(rows.slice(i, i + IMPORT_BATCH));
+    });
     return { imported: valid.length, skipped: parsed.length - valid.length };
   });
   route("GET", "contacts/duplicates", async ({ user }) => findDuplicates(await myContacts(user.userId)));

@@ -2,7 +2,7 @@
  * Interchange formats (pure): iCalendar (RFC 5545) VEVENT import/export,
  * vCard 3.0 (RFC 2426) and CSV for contacts.
  */
-import { formatIcsDate, parseIcsDate } from "./recurrence";
+import { formatIcsDate, parseIcsDateTime } from "./recurrence";
 
 // ---------------------------------------------------------------- shared line folding
 function unfold(text: string): string[] {
@@ -35,6 +35,8 @@ export interface IcsEvent {
   exdates?: string[];
   /** "free" events don't block time in other calendar apps (TRANSP:TRANSPARENT). */
   showAs?: string;
+  /** IANA zone DTSTART was written in (TZID; "UTC" for Z times), so repeats keep their local time; null for all-day. */
+  timeZone?: string | null;
 }
 
 export function toIcs(events: IcsEvent[], calName = "Relaymail"): string {
@@ -55,7 +57,8 @@ export function toIcs(events: IcsEvent[], calName = "Relaymail"): string {
   return lines.map(fold).join("\r\n") + "\r\n";
 }
 
-export function parseIcs(text: string): IcsEvent[] {
+/** Events of an iCalendar file. Times with a TZID are read in that zone; floating times in `floatingZone`. */
+export function parseIcs(text: string, floatingZone = "UTC"): IcsEvent[] {
   const out: IcsEvent[] = [];
   let cur: Partial<IcsEvent> | null = null;
   for (const raw of unfold(text)) {
@@ -64,7 +67,7 @@ export function parseIcs(text: string): IcsEvent[] {
     if (name === "END" && value.toUpperCase() === "VEVENT") {
       if (cur?.startsAt && cur.title !== undefined) {
         const end = cur.endsAt ?? new Date(cur.startsAt.getTime() + (cur.allDay ? 86400_000 : 3600_000));
-        out.push({ uid: cur.uid ?? crypto.randomUUID(), title: cur.title || "(no title)", description: cur.description ?? "", location: cur.location ?? "", startsAt: cur.startsAt, endsAt: end, allDay: Boolean(cur.allDay), rrule: cur.rrule ?? null, recurrenceId: cur.recurrenceId ?? null });
+        out.push({ uid: cur.uid ?? crypto.randomUUID(), title: cur.title || "(no title)", description: cur.description ?? "", location: cur.location ?? "", startsAt: cur.startsAt, endsAt: end, allDay: Boolean(cur.allDay), rrule: cur.rrule ?? null, recurrenceId: cur.recurrenceId ?? null, exdates: cur.exdates ?? [], timeZone: cur.timeZone ?? null });
       }
       cur = null;
       continue;
@@ -76,9 +79,10 @@ export function parseIcs(text: string): IcsEvent[] {
       else if (name === "DESCRIPTION") cur.description = unesc(value).slice(0, 20000);
       else if (name === "LOCATION") cur.location = unesc(value).slice(0, 500);
       else if (name === "RRULE") cur.rrule = value.slice(0, 500);
-      else if (name === "DTSTART") { cur.startsAt = parseIcsDate(value); cur.allDay = params.VALUE === "DATE" || /^\d{8}$/.test(value); }
-      else if (name === "DTEND") cur.endsAt = parseIcsDate(value);
-      else if (name === "RECURRENCE-ID") cur.recurrenceId = parseIcsDate(value);
+      else if (name === "DTSTART") { const d = parseIcsDateTime(value, params, floatingZone); cur.startsAt = d.date; cur.allDay = d.allDay; cur.timeZone = d.zone; }
+      else if (name === "DTEND") cur.endsAt = parseIcsDateTime(value, params, floatingZone).date;
+      else if (name === "RECURRENCE-ID") cur.recurrenceId = parseIcsDateTime(value, params, floatingZone).date;
+      else if (name === "EXDATE") cur.exdates = [...(cur.exdates ?? []), ...value.split(",").filter(Boolean).map((v) => parseIcsDateTime(v, params, floatingZone).date.toISOString())].slice(0, 1000);
     } catch { /* skip malformed property */ }
   }
   return out;

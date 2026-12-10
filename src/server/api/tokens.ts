@@ -59,7 +59,17 @@ const TOKEN_DENIED = [
   // Filters can forward and auto-reply: changing them is as sensitive as forwarding.
   /^mailboxes\/:mb\/filters/, /^mailboxes\/:mb\/sieve/,
 ];
-export const tokenAllowedRoute = (pattern: string) => !TOKEN_DENIED.some((re) => re.test(pattern));
+/**
+ * Changes a token may not make (reading stays allowed): public message links, folder shares, webhooks and the
+ * vacation reply all keep sending mail or data out after the token itself is revoked. Removing one (DELETE) is fine.
+ */
+const TOKEN_DENIED_WRITES = [
+  /^mailboxes\/:mb\/messages\/:id\/share$/, /^mailboxes\/:mb\/folders\/:id\/shares$/, /^mailboxes\/:mb\/folder-shares\/:id$/,
+  /^webhooks(\/|$)/, /^mailboxes\/:mb\/vacation$/,
+];
+export const tokenAllowedRoute = (pattern: string, method = "GET") =>
+  !TOKEN_DENIED.some((re) => re.test(pattern))
+  && (method === "GET" || method === "DELETE" || !TOKEN_DENIED_WRITES.some((re) => re.test(pattern)));
 
 const hits = new Map<string, number[]>();
 const RATE_PER_MINUTE = Number(process.env.API_TOKEN_RATE_PER_MINUTE ?? 600);
@@ -80,7 +90,7 @@ export async function tokenUser(authorization: string, ip: string | null, route:
     .where(and(eq(t.tokenHash, hash(token)), or(isNull(t.expiresAt), gt(t.expiresAt, new Date())))).limit(1);
   const r = rows[0];
   if (!r || r.status !== "active" || r.memberStatus === "suspended") throw new AppError("unauthenticated", "Invalid or expired API token");
-  if (!tokenAllowedRoute(route.pattern)) throw new AppError("forbidden", "API tokens can't be used for this; sign in on the web instead");
+  if (!tokenAllowedRoute(route.pattern, route.method)) throw new AppError("forbidden", "API tokens can't be used for this; sign in on the web instead");
   if (route.method !== "GET" && r.access !== "write") throw new AppError("forbidden", "This API token is read-only");
   const security = parseSecurity((r.policies as { security?: unknown } | null)?.security);
   if (!security.integrations.apiTokens) throw new AppError("forbidden", "API tokens are turned off for your organization");

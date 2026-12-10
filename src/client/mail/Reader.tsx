@@ -1,11 +1,11 @@
 "use client";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { CalendarDays, Check, CircleHelp, MapPin, UserRound, Users } from "lucide-react";
-import { AlarmClock, AlertTriangle, ChevronDown, Clock, CornerUpLeft, CornerUpRight, ExternalLink, Link2, ListChecks, OctagonAlert, Pencil, Printer, ReplyAll, RotateCcw, ShieldCheck, X } from "lucide-react";
+import { AlarmClock, AlertTriangle, Archive, ArchiveRestore, ChevronDown, Clock, CornerUpLeft, CornerUpRight, ExternalLink, FolderInput, Link2, ListChecks, OctagonAlert, Pencil, Printer, ReplyAll, RotateCcw, ShieldCheck, Tag as TagIcon, Trash2, X } from "lucide-react";
 import { api } from "../api";
 import { askChoice, askConfirm } from "../apps/dialogs";
 import { LoadingMail, useToast } from "./ui";
-import { t as tr } from "../i18n";
+import { folderLabel, t as tr } from "../i18n";
 import { ShareToStreams } from "../apps/StreamsApp";
 import { AttachmentViewer, canPreview } from "./AttachmentViewer";
 
@@ -91,7 +91,7 @@ export function InvitationCard({ mailboxId, messageId }: { mailboxId: string; me
     : `${fmtDate(start, "weekday")}, ${fmtDate(start, "dateTimeLong")} – ${fmtDate(end, "time")}`;
   const answer = async (status: "accepted" | "tentative" | "declined") => {
     setBusy(true);
-    try { await api(`mailboxes/${mailboxId}/messages/${messageId}/rsvp`, { body: { status } }); toast({ text: status === "declined" ? "Declined — the organizer has been notified" : "Response sent and saved to your calendar" }); await load(); }
+    try { await api(`mailboxes/${mailboxId}/messages/${messageId}/rsvp`, { body: { status } }); toast({ text: tr(status === "declined" ? "Declined — the organizer has been notified" : "Response sent and saved to your calendar") }); await load(); }
     catch (e) { toast({ text: (e as Error).message, kind: "error" }); } finally { setBusy(false); }
   };
   const STATUS: Record<string, string> = { accepted: "Going", tentative: "Maybe", declined: "Not going", needs_action: "Not responded" };
@@ -99,12 +99,12 @@ export function InvitationCard({ mailboxId, messageId }: { mailboxId: string; me
   return (
     <div className="invite-card">
       <div className="invite-head"><CalendarDays size={17} strokeWidth={1.6} /><div>
-        <div className="invite-kind">{inv.method === "CANCEL" ? "Event cancelled" : inv.method === "REPLY" ? "Invitation response" : inv.method === "COUNTER" ? "New time proposed (see the event in your calendar)" : inv.method === "DECLINECOUNTER" ? "The organizer kept the original time" : "Invitation"}</div>
+        <div className="invite-kind">{tr(inv.method === "CANCEL" ? "Event cancelled" : inv.method === "REPLY" ? "Invitation response" : inv.method === "COUNTER" ? "New time proposed (see the event in your calendar)" : inv.method === "DECLINECOUNTER" ? "The organizer kept the original time" : "Invitation")}</div>
         <div className="invite-title" style={inv.method === "CANCEL" ? { textDecoration: "line-through" } : undefined}>{inv.title}</div></div></div>
-      <div className="invite-row"><Clock size={17} strokeWidth={1.6} />{when}{inv.rrule && <span className="muted"> · repeats</span>}</div>
+      <div className="invite-row"><Clock size={17} strokeWidth={1.6} />{when}{inv.rrule && <span className="muted"> · {tr("repeats")}</span>}</div>
       {inv.location && <div className="invite-row"><MapPin size={17} strokeWidth={1.6} />{inv.location}</div>}
-      {inv.organizer && <div className="invite-row"><UserRound size={17} strokeWidth={1.6} />Organizer: {inv.organizer.name ? `${inv.organizer.name} <${inv.organizer.email}>` : inv.organizer.email}</div>}
-      {inv.attendees.length > 0 && <div className="invite-row"><Users size={17} strokeWidth={1.6} /><span>{inv.attendees.map((a) => `${a.name ?? a.email} (${PS[a.partstat]})`).join(", ")}</span></div>}
+      {inv.organizer && <div className="invite-row"><UserRound size={17} strokeWidth={1.6} />{tr("Organizer: {who}", { who: inv.organizer.name ? `${inv.organizer.name} <${inv.organizer.email}>` : inv.organizer.email })}</div>}
+      {inv.attendees.length > 0 && <div className="invite-row"><Users size={17} strokeWidth={1.6} /><span>{inv.attendees.map((a) => `${a.name ?? a.email} (${tr(PS[a.partstat] ?? a.partstat)})`).join(", ")}</span></div>}
       {inv.method === "REQUEST" && !inv.isOrganizer && (inv.outdated
         ? <div className="muted">{tr("A newer version of this invitation has been received.")}</div>
         : <div className="row" style={{ marginTop: 6 }}>
@@ -118,15 +118,15 @@ export function InvitationCard({ mailboxId, messageId }: { mailboxId: string; me
         <form className="row" style={{ marginTop: 6, flexWrap: "wrap" }} onSubmit={async (e) => {
           e.preventDefault();
           const s = fromInput(proposing.start), en = fromInput(proposing.end);
-          if (!s || !en || en <= s) { toast({ text: "The end must be after the start" }); return; }
+          if (!s || !en || en <= s) { toast({ text: tr("The end must be after the start") }); return; }
           setBusy(true);
-          try { await api(`mailboxes/${mailboxId}/messages/${messageId}/propose`, { body: { startsAt: s.toISOString(), endsAt: en.toISOString(), comment: proposing.comment || undefined } }); toast({ text: "Your proposal was sent to the organizer" }); setProposing(null); }
+          try { await api(`mailboxes/${mailboxId}/messages/${messageId}/propose`, { body: { startsAt: s.toISOString(), endsAt: en.toISOString(), comment: proposing.comment || undefined } }); toast({ text: tr("Your proposal was sent to the organizer") }); setProposing(null); }
           catch (err) { toast({ text: (err as Error).message, kind: "error" }); } finally { setBusy(false); }
         }}>
           <input className="input" style={{ width: "auto" }} type="datetime-local" value={proposing.start} onChange={(e) => setProposing({ ...proposing, start: e.target.value })} />
-          <span className="muted">to</span>
+          <span className="muted">{tr("to")}</span>
           <input className="input" style={{ width: "auto" }} type="datetime-local" value={proposing.end} onChange={(e) => setProposing({ ...proposing, end: e.target.value })} />
-          <input className="input" style={{ flex: 1, minWidth: 160 }} placeholder="Note for the organizer (optional)" maxLength={1000} value={proposing.comment} onChange={(e) => setProposing({ ...proposing, comment: e.target.value })} />
+          <input className="input" style={{ flex: 1, minWidth: 160 }} placeholder={tr("Note for the organizer (optional)")} maxLength={1000} value={proposing.comment} onChange={(e) => setProposing({ ...proposing, comment: e.target.value })} />
           <button className="btn btn-primary" disabled={busy}>{tr("Send proposal")}</button>
           <button type="button" className="btn btn-ghost" onClick={() => setProposing(null)}>{tr("Cancel")}</button>
         </form>
@@ -172,7 +172,7 @@ export function MessageBody({ mailboxId, m, prefs, hl, attachmentBase }: { mailb
       <iframe
         ref={frame}
         className="bodyframe"
-        title="Message content"
+        title={tr("Message content")}
         // No allow-scripts: email HTML can never execute. allow-same-origin only lets the parent measure height.
         sandbox="allow-same-origin allow-popups allow-popups-to-escape-sandbox allow-modals"
         srcDoc={buildSrcDoc(html, allowRemote)}
@@ -225,10 +225,10 @@ function RecallBanner({ at, r }: { at: string; r: RecallResult }) {
   const list = (a: string[]) => a.join(", ");
   return (
     <div className="banner" style={{ display: "block" }}>
-      <div><strong>Recalled {fmtDate(at)}.</strong> {r.recalled.length ? `Removed for ${list(r.recalled)}.` : "No copies could be removed."}</div>
-      {r.alreadyRead.length > 0 && <div>Already read, so not recalled: {list(r.alreadyRead)}</div>}
-      {r.kept.length > 0 && <div>Kept by your organization’s retention rules or a legal hold: {list(r.kept)}</div>}
-      {r.outside.length > 0 && <div>Outside your organization, can’t be recalled: {list(r.outside)}</div>}
+      <div><strong>{tr("Recalled {time}.", { time: fmtDate(at) })}</strong> {r.recalled.length ? tr("Removed for {who}.", { who: list(r.recalled) }) : tr("No copies could be removed.")}</div>
+      {r.alreadyRead.length > 0 && <div>{tr("Already read, so not recalled: {who}", { who: list(r.alreadyRead) })}</div>}
+      {r.kept.length > 0 && <div>{tr("Kept by your organization’s retention rules or a legal hold: {who}", { who: list(r.kept) })}</div>}
+      {r.outside.length > 0 && <div>{tr("Outside your organization, can’t be recalled: {who}", { who: list(r.outside) })}</div>}
     </div>
   );
 }
@@ -238,6 +238,8 @@ export function Reader(p: Props) {
   const [messages, setMessages] = useState<MessageDetail[] | null>(null);
   const [shareOpen, setShareOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  /** Bumped by Retry after a failed load. */
+  const [retryKey, setRetryKey] = useState(0);
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [showHeaders, setShowHeaders] = useState<string | null>(null);
   const [sharing, setSharing] = useState(false);
@@ -263,11 +265,22 @@ export function Reader(p: Props) {
       setExpanded((prev) => (prev.size ? prev : new Set([p.messageId, ...visible.filter((x) => !x.isRead).map((x) => x.id)])));
     }, (e: Error) => !cancelled && setError(e.message));
     return () => { cancelled = true; };
-  }, [p.mailboxId, p.messageId, p.conversationId, p.conversationMode, p.reloadKey, trashId, p.prefs.conversation.latestOnTop]);
+  }, [p.mailboxId, p.messageId, p.conversationId, p.conversationMode, p.reloadKey, retryKey, trashId, p.prefs.conversation.latestOnTop]);
 
   useEffect(() => setExpanded(new Set()), [p.messageId]);
 
-  if (error) return <div className="reader"><div className="empty error">{error}</div></div>;
+  if (error) return (
+    <div className="reader">
+      <div className="reader-toolbar"><span className="tb-spacer" /><button className="tb" onClick={p.onClose} title={tr("Close (Esc)")} aria-label={tr("Close (Esc)")}><X {...I} /></button></div>
+      <div className="empty error" role="alert">
+        <p>{error}</p>
+        <div className="row" style={{ justifyContent: "center" }}>
+          <button className="btn" onClick={() => { setError(null); setRetryKey((k) => k + 1); }}><RotateCcw {...I} />{tr("Retry")}</button>
+          <button className="btn btn-ghost" onClick={p.onClose}>{tr("Close")}</button>
+        </div>
+      </div>
+    </div>
+  );
   if (!messages) return <div className="reader"><LoadingMail text={tr("Opening message…")} /></div>;
   const primary = messages.find((m) => m.id === p.messageId) ?? messages[0]!;
   const folder = p.folders.find((f) => f.id === primary.folderId);
@@ -280,8 +293,8 @@ export function Reader(p: Props) {
   const tagById = new Map(p.tags.map((t) => [t.id, t]));
 
   const recall = async (msg: MessageDetail) => {
-    const choice = await askChoice("Unread copies are removed from the mailboxes of people in your organization. "
-      + "Copies already read, and mail sent outside your organization, can't be recalled.\n\nShould the people who received it get a short notice that you recalled it?", [
+    const choice = await askChoice(tr("Unread copies are removed from the mailboxes of people in your organization. Copies already read, and mail sent outside your organization, can't be recalled.")
+      + "\n\n" + tr("Should the people who received it get a short notice that you recalled it?"), [
       { value: "notify", label: "Recall and notify them", primary: true },
       { value: "quiet", label: "Recall without a notice" },
     ], { title: "Recall this message?" }); // the dialog has its own Cancel
@@ -290,7 +303,7 @@ export function Reader(p: Props) {
     try {
       const r = await api<RecallResult>(`mailboxes/${p.mailboxId}/messages/${msg.id}/recall`, { body: { notify } });
       setMessages((list) => list && list.map((x) => (x.id === msg.id ? { ...x, recalledAt: new Date().toISOString(), recallResult: r } : x)));
-      toast({ text: r.recalled.length ? `Recalled from ${r.recalled.length} ${r.recalled.length === 1 ? "person" : "people"}` : "Nothing could be recalled — see the details on the message" });
+      toast({ text: r.recalled.length === 1 ? tr("Recalled from 1 person") : r.recalled.length ? tr("Recalled from {n} people", { n: r.recalled.length }) : tr("Nothing could be recalled — see the details on the message") });
     } catch (e) { toast({ text: (e as Error).message, kind: "error" }); }
   };
 
@@ -301,7 +314,7 @@ export function Reader(p: Props) {
     try {
       const r = await muteConversation(p.mailboxId, primary.conversationId, !muted);
       setMessages((list) => list && list.map((x) => ({ ...x, muted: r.muted })));
-      toast({ text: r.muted ? "Conversation muted. New replies will skip your Inbox" : "Conversation unmuted" });
+      toast({ text: tr(r.muted ? "Conversation muted. New replies will skip your Inbox" : "Conversation unmuted") });
       if (r.muted && r.archived) p.onClose();
     } catch (e) { toast({ text: (e as Error).message, kind: "error" }); }
   };
@@ -309,12 +322,26 @@ export function Reader(p: Props) {
 
   // Templates move between template categories; other mail between ordinary folders.
   const ro = Boolean(p.readOnly);
-  const deleteForever = async (id = primary.id) => {
-    if (await askConfirm("Permanently delete this message? This can't be undone.", { title: "Delete forever", ok: "Delete forever", danger: true })) p.onAction([id], { op: "delete_forever" }, "Deleted permanently");
+  /** What the reader toolbar acts on: the whole conversation when it is shown as one, else the open message. */
+  const target = p.conversationMode ? ids : [primary.id];
+  /** Restore, Not spam and Delete forever only touch the conversation's messages in this same folder (Trash or Spam). */
+  const sameFolder = p.conversationMode ? messages.filter((m) => m.folderId === primary.folderId).map((m) => m.id) : [primary.id];
+  const deleteForever = async (list: string[] = [primary.id]) => {
+    const message = list.length === 1 ? tr("Permanently delete this message? This can't be undone.") : tr("Permanently delete these {n} messages? This can't be undone.", { n: list.length });
+    if (await askConfirm(message, { title: "Delete forever", ok: "Delete forever", danger: true })) p.onAction(list, { op: "delete_forever" }, tr("Deleted permanently"));
   };
-  const moveItems = (copy: boolean, m: MessageDetail = primary): MenuItem[] => (isTemplate ? p.folders.filter((f) => tplFolders.has(f.id) && f.id !== m.folderId) : mailMoveTargets(p.folders)).map((f) => ({
-    label: f.name, onClick: () => p.onAction([m.id], copy ? { op: "copy", folderId: f.id } : { op: "move", folderId: f.id }, copy ? `Copied to ${f.name}` : `Moved to ${f.name}`),
-  }));
+  const moveItems = (copy: boolean, list: string[], fromFolderId: string): MenuItem[] => (isTemplate ? p.folders.filter((f) => tplFolders.has(f.id) && f.id !== fromFolderId) : mailMoveTargets(p.folders)).map((f) => {
+    const name = folderLabel(f);
+    return { label: name, onClick: () => p.onAction(list, copy ? { op: "copy", folderId: f.id } : { op: "move", folderId: f.id }, copy ? tr("Copied to {name}", { name }) : tr("Moved to {name}", { name })) };
+  });
+  const tagItems = (list: string[]): MenuItem[] => {
+    // A tag every message has is shown checked, and choosing it removes it; otherwise it is added to all.
+    const has = (tagId: string) => messages.filter((m) => list.includes(m.id)).every((m) => m.tagIds.includes(tagId));
+    return p.tags.length ? p.tags.map((tg) => ({ label: `${has(tg.id) ? "✓ " : ""}${tg.name}`, onClick: () => p.onAction(list, has(tg.id) ? { op: "tag_remove", tagId: tg.id } : { op: "tag_add", tagId: tg.id }, tr("Tags updated")) }))
+      : [{ label: tr("No tags yet — create one in the folder pane"), disabled: true }];
+  };
+  /** Saves a server file without leaving the page; an error response becomes a toast instead of a page. */
+  const download = (url: string) => void saveFile(url).catch((e: Error) => toast({ text: e.message, kind: "error" }));
 
   const msgUrl = (m: MessageDetail) => `${window.location.origin}/mail/message?mb=${encodeURIComponent(p.mailboxId)}&id=${encodeURIComponent(m.id)}`;
   const popOutUrl = typeof window !== "undefined" && window.location.pathname === "/mail" ? msgUrl : null;
@@ -332,8 +359,8 @@ export function Reader(p: Props) {
   /** The ▾ menu on each message: everything that isn't a one-click action. */
   const messageMenu = (m: MessageDetail): MenuItem[] => [
     ...(isDraft ? [] : [{ label: tr("Add to"), items: addToItems(m) }]),
-    { label: tr("Save as HTML"), onClick: () => { window.location.href = `/api/mailboxes/${p.mailboxId}/messages/${m.id}/printable?download=1`; } },
-    { label: tr("Download (.eml)"), onClick: () => { window.location.href = `/api/mailboxes/${p.mailboxId}/messages/${m.id}/original?download=1`; } },
+    { label: tr("Save as HTML"), onClick: () => download(`/api/mailboxes/${p.mailboxId}/messages/${m.id}/printable?download=1`) },
+    { label: tr("Download (.eml)"), onClick: () => download(`/api/mailboxes/${p.mailboxId}/messages/${m.id}/original?download=1`) },
     { label: tr("Print"), onClick: () => printMsg(m) },
     ...(messages.length > 1 && m.id === primary.id ? [{ label: tr("Print conversation ({n})", { n: messages.length }), onClick: () => printMsg(m, true) }] : []),
     { label: tr("Show original"), onClick: () => window.open(`/api/mailboxes/${p.mailboxId}/messages/${m.id}/original`, "_blank", "noopener") },
@@ -353,14 +380,14 @@ export function Reader(p: Props) {
     ...(canRecall(m, folder?.kind) ? [{ label: tr("Recall message…"), onClick: () => void recall(m) }] : []),
     ...(isDraft ? [] : [{ label: tr("Share link…"), onClick: () => setShareOpen(true) }]),
     ...(ro ? [] : [
-      { label: tr("Move to"), items: moveItems(false, m) },
-      { label: tr("Copy to folder…"), items: moveItems(true, m) },
+      { label: tr("Move to"), items: moveItems(false, [m.id], m.folderId) },
+      { label: tr("Copy to folder…"), items: moveItems(true, [m.id], m.folderId) },
       { label: tr(m.isArchived ? "Unarchive" : "Archive"), onClick: () => p.onAction([m.id], m.isArchived ? { op: "unarchive" } : { op: "archive" }, tr(m.isArchived ? "Unarchived" : "Archived")) },
       { divider: true, label: "" },
       inSpam ? { label: tr("Not spam"), onClick: () => p.onAction([m.id], { op: "not_spam" }, tr("Moved to Inbox")) }
         : { label: tr("Mark as spam"), onClick: () => p.onAction([m.id], { op: "spam" }, tr("Marked as spam; sender blocked")) },
       inTrash || inSpam
-        ? { label: tr("Delete permanently (#)"), danger: true, onClick: () => void deleteForever(m.id) }
+        ? { label: tr("Delete permanently (#)"), danger: true, onClick: () => void deleteForever([m.id]) }
         : { label: tr("Delete"), danger: true, onClick: () => p.onAction([m.id], { op: "trash" }, tr("Moved to Trash")) },
     ] as MenuItem[]),
   ];
@@ -372,8 +399,18 @@ export function Reader(p: Props) {
       {p.shared && !isDraft && <TeamNotes key={primary.id} mailboxId={p.mailboxId} messageId={primary.id} me={p.userId ?? null} />}
       <div className="reader-toolbar">
         {isDraft ? <button className="tb label" onClick={() => p.onEditDraft(primary)}><Pencil {...I} />{tr("Edit draft")}</button> : <>
-          {!ro && inTrash && <button className="tb label" onClick={() => p.onAction([primary.id], { op: "restore" }, tr("Restored"))}><RotateCcw {...I} />{tr("Restore")}</button>}
-          {!ro && inSpam && <button className="tb label" onClick={() => p.onAction([primary.id], { op: "not_spam" }, tr("Moved to Inbox"))}><ShieldCheck {...I} />{tr("Not spam")}</button>}
+          {!ro && inTrash && <button className="tb label" onClick={() => p.onAction(sameFolder, { op: "restore" }, tr("Restored"))}><RotateCcw {...I} />{tr("Restore")}</button>}
+          {!ro && inSpam && <button className="tb label" onClick={() => p.onAction(sameFolder, { op: "not_spam" }, tr("Moved to Inbox"))}><ShieldCheck {...I} />{tr("Not spam")}</button>}
+        </>}
+        {/* One-click actions on what is open: the whole conversation in conversation view. */}
+        {!ro && (inTrash || inSpam
+          ? <button className="tb label" onClick={() => void deleteForever(sameFolder)} title={tr("Delete permanently (#)")}><Trash2 {...I} />{tr("Delete forever")}</button>
+          : <button className="tb label" onClick={() => p.onAction(target, { op: "trash" }, tr("Moved to Trash"))} title={tr("Delete (#)")}><Trash2 {...I} />{tr("Delete")}</button>)}
+        {!ro && !isDraft && !inTrash && !inSpam && <button className="tb label" onClick={() => p.onAction(target, primary.isArchived ? { op: "unarchive" } : { op: "archive" }, tr(primary.isArchived ? "Unarchived" : "Archived"))} title={tr(primary.isArchived ? "Unarchive" : "Archive (e)")}>
+          {primary.isArchived ? <><ArchiveRestore {...I} />{tr("Unarchive")}</> : <><Archive {...I} />{tr("Archive")}</>}</button>}
+        {!ro && <button className="tb label" onClick={(e) => p.openMenu(e.currentTarget, moveItems(false, target, primary.folderId))}><FolderInput {...I} />{tr("Move")}<ChevronDown size={14} /></button>}
+        {!ro && !isDraft && <button className="tb label" onClick={(e) => p.openMenu(e.currentTarget, tagItems(target))}><TagIcon {...I} />{tr("Tag")}<ChevronDown size={14} /></button>}
+        {!isDraft && <>
           {primary.direction === "outbound" && <button className="tb label" onClick={() => setReminding(primary)} title={tr("Remind me if no reply…")}><AlarmClock {...I} />{tr("Reminder")}</button>}
           <button className="tb label" onClick={(e) => p.openMenu(e.currentTarget, addToItems(primary))}><ListChecks {...I} />{tr("Add to")}<ChevronDown size={14} /></button>
           <button className="tb label" onClick={() => void copyPermalink(primary)}><Link2 {...I} />{tr("Permalink")}</button>
@@ -400,13 +437,13 @@ export function Reader(p: Props) {
               <div style={{ flex: 1, minWidth: 0 }}>
                 <div><strong>{displayFrom(m)}</strong> {m.fromName && <span className="muted">&lt;{m.fromAddress}&gt;</span>}
                   {open && canUnsubscribe(m) && <button type="button" className="unsub-link" onClick={(e) => { e.stopPropagation(); setUnsubscribing(m); }}><MailMinus size={13} />{tr("Unsubscribe")}</button>}
-                  {open && m.unsubscribe?.doneAt && !inSpam && <span className="muted" style={{ fontSize: 11, marginLeft: 8 }} title={`Unsubscribed ${fmtDate(m.unsubscribe.doneAt)}`}>{tr("Unsubscribed")}</span>}
+                  {open && m.unsubscribe?.doneAt && !inSpam && <span className="muted" style={{ fontSize: 11, marginLeft: 8 }} title={tr("Unsubscribed {time}", { time: fmtDate(m.unsubscribe.doneAt) })}>{tr("Unsubscribed")}</span>}
                 </div>
                 {open ? (
                   <div className="muted" style={{ fontSize: 10 }}>
-                    To: {m.toList.map((a) => a.name || a.address).join(", ") || "—"}
-                    {m.ccList.length > 0 && <> · Cc: {m.ccList.map((a) => a.name || a.address).join(", ")}</>}
-                    {m.bccList.length > 0 && <> · Bcc: {m.bccList.map((a) => a.address).join(", ")}</>}
+                    {tr("To:")} {m.toList.map((a) => a.name || a.address).join(", ") || "—"}
+                    {m.ccList.length > 0 && <> · {tr("Cc:")} {m.ccList.map((a) => a.name || a.address).join(", ")}</>}
+                    {m.bccList.length > 0 && <> · {tr("Bcc:")} {m.bccList.map((a) => a.address).join(", ")}</>}
                   </div>
                 ) : <div className="collapsed-body">{m.snippet}</div>}
               </div>
@@ -437,14 +474,14 @@ export function Reader(p: Props) {
                     ))}
                   </div>
                 )}
-                {m.deliveries.some((d) => d.state === "queued" || d.state === "sending") && <div className="banner">Sending to {m.deliveries.filter((d) => d.state === "queued" || d.state === "sending").map((d) => d.recipient).join(", ")}…</div>}
-                {m.scheduledSendAt && <div className="banner">Scheduled to send {fmtDate(m.scheduledSendAt)}{m.sendRepeat && <> · repeats {REPEAT_LABEL[m.sendRepeat.freq]}{m.sendRepeat.endsOn ? ` until ${m.sendRepeat.endsOn}` : m.sendRepeat.remaining !== undefined ? ` (${m.sendRepeat.remaining} more after this)` : ""}. Cancel sending to stop the series.</>}</div>}
+                {m.deliveries.some((d) => d.state === "queued" || d.state === "sending") && <div className="banner">{tr("Sending to {recipients}…", { recipients: m.deliveries.filter((d) => d.state === "queued" || d.state === "sending").map((d) => d.recipient).join(", ") })}</div>}
+                {m.scheduledSendAt && <div className="banner">{tr("Scheduled to send {time}", { time: fmtDate(m.scheduledSendAt) })}{m.sendRepeat && <> · {tr(REPEAT_LABEL[m.sendRepeat.freq])}{m.sendRepeat.endsOn ? ` ${tr("until {date}", { date: m.sendRepeat.endsOn })}` : m.sendRepeat.remaining !== undefined ? ` ${tr("({n} more after this)", { n: m.sendRepeat.remaining })}` : ""}. {tr("Cancel sending to stop the series.")}</>}</div>}
                 {m.recalledAt && m.recallResult && <RecallBanner at={m.recalledAt} r={m.recallResult} />}
-                {m.replyReminder?.status === "pending" && <div className="banner"><BellRing {...I} />If nobody replies by {fmtDate(m.replyReminder.remindAt)}, you’ll be reminded. <button className="btn" onClick={() => setReminding(m)}>Change</button></div>}
-                {m.replyReminder?.status === "reminded" && <div className="banner"><BellRing {...I} />Nobody had replied by {fmtDate(m.replyReminder.remindAt)}, so you were reminded.</div>}
+                {m.replyReminder?.status === "pending" && <div className="banner"><BellRing {...I} />{tr("If nobody replies by {time}, you’ll be reminded.", { time: fmtDate(m.replyReminder.remindAt) })} <button className="btn" onClick={() => setReminding(m)}>{tr("Change")}</button></div>}
+                {m.replyReminder?.status === "reminded" && <div className="banner"><BellRing {...I} />{tr("Nobody had replied by {time}, so you were reminded.", { time: fmtDate(m.replyReminder.remindAt) })}</div>}
                 {showHeaders === m.id && (
                   <pre className="banner" style={{ whiteSpace: "pre-wrap", display: "block", maxHeight: 300, overflow: "auto", fontSize: 9 }}>
-                    {(m.headers ?? []).map(([, line]) => line).join("\n") || "No stored headers (message composed here)."}
+                    {(m.headers ?? []).map(([, line]) => line).join("\n") || tr("No stored headers (message composed here).")}
                   </pre>
                 )}
                 {m.attachments.some((a) => /^(text\/calendar|application\/ics)/i.test(a.contentType) || /\.ics$/i.test(a.filename)) && <InvitationCard mailboxId={p.mailboxId} messageId={m.id} />}
@@ -462,12 +499,33 @@ export function Reader(p: Props) {
   );
 }
 
-const REPEAT_LABEL = { daily: "every day", weekdays: "every weekday", weekly: "every week", monthly: "every month" } as const;
+/** Shown after "Scheduled to send …"; translated where used. */
+const REPEAT_LABEL = { daily: "repeats every day", weekdays: "repeats every weekday", weekly: "repeats every week", monthly: "repeats every month" } as const;
+
+/** Downloads a file the server serves as an attachment, staying on the page; an error response is thrown as a message. */
+async function saveFile(url: string) {
+  const res = await fetch(url, { credentials: "same-origin" }).catch(() => { throw new Error(tr("Couldn't download the file")); });
+  if (!res.ok) {
+    const body = await res.json().catch(() => null) as { error?: { message?: string } } | null;
+    throw new Error(res.status === 401 ? tr("Please sign in again") : body?.error?.message ?? tr("Couldn't download the file"));
+  }
+  const cd = res.headers.get("Content-Disposition") ?? "";
+  const star = /filename\*=UTF-8''([^;]+)/i.exec(cd)?.[1];
+  let name = /filename="?([^";]+)"?/i.exec(cd)?.[1] ?? "message";
+  if (star) { try { name = decodeURIComponent(star); } catch { /* keep the plain name */ } }
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(await res.blob());
+  a.download = name;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
 
 /** Prints server-built printable HTML from a hidden frame: same-origin (so print() can be called) but no scripts. */
 async function printPage(url: string) {
   const res = await fetch(url, { credentials: "same-origin" });
-  if (!res.ok) throw new Error(res.status === 401 ? "Please sign in again" : "Couldn't prepare the message for printing");
+  if (!res.ok) throw new Error(res.status === 401 ? tr("Please sign in again") : tr("Couldn't prepare the message for printing"));
   const frame = document.createElement("iframe");
   frame.setAttribute("sandbox", "allow-same-origin allow-modals");
   frame.style.cssText = "position:fixed;width:0;height:0;border:0;right:0;bottom:0";
@@ -524,22 +582,23 @@ function SmimeBanner({ m }: { m: MessageDetail }) {
   const s = m.smime?.status;
   const req = m.direction !== "inbound" ? m.smime?.request : undefined;
   if (!s && !req?.sign && !req?.encrypt) return null;
-  if (req && !s) return <div className="banner"><ShieldCheck {...I} />{req.encrypt ? "Sent encrypted" : ""}{req.encrypt && req.sign ? " and " : ""}{req.sign ? (req.encrypt ? "signed" : "Sent with your digital signature") : ""} (S/MIME).</div>;
+  if (req && !s) return <div className="banner"><ShieldCheck {...I} />{tr(req.encrypt && req.sign ? "Sent encrypted and signed (S/MIME)." : req.encrypt ? "Sent encrypted (S/MIME)." : "Sent with your digital signature (S/MIME).")}</div>;
   const enc = s!.encrypted, sig = s!.signed;
   const who = sig?.signer ? `${sig.signer.name}${sig.signer.emails.length ? ` <${sig.signer.emails[0]}>` : ""}` : "";
+  const issuer = sig?.signer?.issuer ?? "";
   return (
     <>
       {enc && (enc.decrypted
-        ? <div className="banner"><ShieldCheck {...I} />Encrypted with S/MIME: only the recipients could read it.</div>
-        : <div className="banner error"><AlertTriangle {...I} />This message is encrypted and couldn&apos;t be opened: {enc.reason ?? "no matching certificate"}. Import the certificate it was encrypted for in Settings → S/MIME.</div>)}
-      {sig?.revocation === "revoked" && <div className="banner error"><AlertTriangle {...I} />Signed by {who}, but that certificate was revoked by {sig.signer?.issuer}: don&apos;t trust this signature.</div>}
+        ? <div className="banner"><ShieldCheck {...I} />{tr("Encrypted with S/MIME: only the recipients could read it.")}</div>
+        : <div className="banner error"><AlertTriangle {...I} />{tr("This message is encrypted and couldn't be opened: {reason}. Import the certificate it was encrypted for in Settings → S/MIME.", { reason: enc.reason ?? tr("no matching certificate") })}</div>)}
+      {sig?.revocation === "revoked" && <div className="banner error"><AlertTriangle {...I} />{tr("Signed by {who}, but that certificate was revoked by {issuer}: don't trust this signature.", { who, issuer })}</div>}
       {sig && sig.revocation !== "revoked" && (!sig.valid
-        ? <div className="banner error"><AlertTriangle {...I} />The digital signature isn&apos;t valid: {sig.reason ?? "it doesn't match the message"}. The message may have been changed.</div>
+        ? <div className="banner error"><AlertTriangle {...I} />{tr("The digital signature isn't valid: {reason}. The message may have been changed.", { reason: sig.reason ?? tr("it doesn't match the message") })}</div>
         : !sig.fromMatches
-          ? <div className="banner error"><AlertTriangle {...I} />Signed by {who}, not by the sender shown. Be careful.</div>
+          ? <div className="banner error"><AlertTriangle {...I} />{tr("Signed by {who}, not by the sender shown. Be careful.", { who })}</div>
           : sig.trusted
-            ? <div className="banner"><ShieldCheck {...I} />Digitally signed by {who}, certified by {sig.signer?.issuer}. The message wasn&apos;t changed.</div>
-            : <div className="banner"><AlertTriangle {...I} />Signed by {who}, but the certificate is from an authority Relaymail doesn&apos;t know ({sig.signer?.issuer}). The message wasn&apos;t changed since it was signed.</div>)}
+            ? <div className="banner"><ShieldCheck {...I} />{tr("Digitally signed by {who}, certified by {issuer}. The message wasn't changed.", { who, issuer })}</div>
+            : <div className="banner"><AlertTriangle {...I} />{tr("Signed by {who}, but the certificate is from an authority Relaymail doesn't know ({issuer}). The message wasn't changed since it was signed.", { who, issuer })}</div>)}
     </>
   );
 }
@@ -548,7 +607,7 @@ function SenderAvatar({ m }: { m: MessageDetail }) {
   const [failed, setFailed] = useState(false);
   const domain = m.fromAddress?.slice(m.fromAddress.lastIndexOf("@") + 1);
   if (m.brandLogo && !failed) {
-    return <img className="avatar" src={m.brandLogo} alt="" title={`Brand logo of ${domain}, verified sender`} width={40} height={40} referrerPolicy="no-referrer" onError={() => setFailed(true)} style={{ width: 40, height: 40, padding: 0, objectFit: "cover", background: "#fff" }} />;
+    return <img className="avatar" src={m.brandLogo} alt="" title={tr("Brand logo of {domain}, verified sender", { domain: domain ?? "" })} width={40} height={40} referrerPolicy="no-referrer" onError={() => setFailed(true)} style={{ width: 40, height: 40, padding: 0, objectFit: "cover", background: "#fff" }} />;
   }
   return <div className="avatar" aria-hidden style={{ width: 40, height: 40 }}>{displayFrom(m).slice(0, 1).toUpperCase()}</div>;
 }
