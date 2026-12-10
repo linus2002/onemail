@@ -943,11 +943,15 @@ export const messages = pgTable("messages", {
   /** Confidential mail (mail/confidential.ts): recipients read it on this server, until it expires or is revoked. */
   confidential: jsonb("confidential").$type<{ expiresDays: number; passcode: boolean; expiresAt?: string; revokedAt?: string }>(),
   snoozedUntil: ts("snoozed_until"),
+  /** When the message came back into view (unsnoozed by hand): JMAP reports it as created again. */
+  returnedAt: ts("returned_at"),
   snoozeReturnFolderId: uuid("snooze_return_folder_id"),
   trashedFromFolderId: uuid("trashed_from_folder_id"),
   trashedAt: ts("trashed_at"),
   scheduledSendAt: ts("scheduled_send_at"),
   /** Recurring scheduled send: when this occurrence goes out, the next one is queued (see send-repeat.ts). */
+  /** Plain-text mail: the exact text sendMessage appended (filter signatures, organization signature, disclaimer), so undo send can take it off again. */
+  sendAppendedText: text("send_appended_text"),
   sendRepeat: jsonb("send_repeat").$type<{ freq: "daily" | "weekdays" | "weekly" | "monthly"; timeZone: string; endsOn?: string; remaining?: number; dayOfMonth?: number }>(),
   spamScore: real("spam_score"),
   authResults: jsonb("auth_results").$type<Record<string, string>>(),

@@ -22,7 +22,7 @@ import { blobStore } from "../platform/storage";
 import { env } from "../env";
 import { composeMime, sendSystemMessage } from "../mail/system-send";
 import { ingestRaw } from "../mail/ingest";
-import { expand, overrideUid, parseRRule } from "./recurrence";
+import { expand, occurrenceZone, overrideUid, parseRRule } from "./recurrence";
 import { buildItip, parseItip, type ItipEvent, type ItipMethod, type PartStat } from "./formats";
 import { formatForUser } from "../settings/preferences";
 import { writableCalendar } from "./calendar-sharing";
@@ -207,12 +207,12 @@ export async function deleteEvent(userId: string, id: string, occurrence: string
 }
 
 // ================================================================ reminders
-export function nextReminderOccurrence(e: Pick<EventRow, "startsAt" | "endsAt" | "rrule" | "exdates" | "reminderMinutes"> & { timezone?: string }, after: Date): Date | null {
+export function nextReminderOccurrence(e: Pick<EventRow, "startsAt" | "endsAt" | "rrule" | "exdates" | "reminderMinutes"> & { timezone?: string; allDay?: boolean | null }, after: Date): Date | null {
   if (e.reminderMinutes === null) return null;
   const lead = e.reminderMinutes * 60_000;
   const earliestStart = new Date(after.getTime() + lead);
   if (!e.rrule) return e.startsAt.getTime() > earliestStart.getTime() - 30_000 ? e.startsAt : null;
-  const occ = expand(e.startsAt, parseRRule(e.rrule), earliestStart, new Date(earliestStart.getTime() + 800 * 86400_000), 0, e.exdates, 1, e.timezone ?? "UTC");
+  const occ = expand(e.startsAt, parseRRule(e.rrule), earliestStart, new Date(earliestStart.getTime() + 800 * 86400_000), 0, e.exdates, 1, occurrenceZone(e));
   return occ[0] ?? null;
 }
 
@@ -649,7 +649,7 @@ export async function outOfOfficeNow(userId: string, now = new Date()): Promise<
     if (!e.rrule) start = e.startsAt;
     else {
       try {
-        const occ = expand(e.startsAt, parseRRule(e.rrule), new Date(now.getTime() - dur), new Date(now.getTime() + 1), dur, e.exdates, 50, e.timezone);
+        const occ = expand(e.startsAt, parseRRule(e.rrule), new Date(now.getTime() - dur), new Date(now.getTime() + 1), dur, e.exdates, 50, occurrenceZone(e));
         start = occ.filter((o) => o.getTime() <= now.getTime() && o.getTime() + dur > now.getTime()).at(-1) ?? null;
       } catch { start = null; }
     }

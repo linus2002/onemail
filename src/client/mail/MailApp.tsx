@@ -1,6 +1,6 @@
 "use client";
 import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
-import { api, ApiError, confirmLeave, hasUnsavedWork, isOffline, onOfflineChange } from "../api";
+import { api, ApiError, cancelLeave, confirmLeave, hasUnsavedWork, isOffline, onOfflineChange } from "../api";
 import { LoadError } from "../admin/LoadError";
 import { askConfirm } from "../apps/dialogs";
 import { toggleSideDrawer } from "../SideDrawer";
@@ -12,7 +12,7 @@ import {
   Bell, ChevronDown, Clock, Filter, FolderInput, Inbox, Keyboard, LayoutList, Mail, MessagesSquare, Moon, MoreVertical, ArrowDownUp,
   BookmarkPlus, PanelBottom, PanelRight, Paperclip, PenLine, RefreshCw, Rows3, Search, SearchCheck, Settings as SettingsIcon, SquarePlus, StickyNote, Sun, Tag as TagIcon, Trash2, X,
 } from "lucide-react";
-import { Bookmark, CalendarDays, FileText, ListTodo, Loader2, Menu as MenuIcon, MessageSquareText, NotebookPen, ShieldCheck, Sparkles, Users } from "lucide-react";
+import { Archive as ArchiveIcon, Bookmark, CalendarDays, ChevronsLeft, ChevronsRight, FileText, Folder as FolderIcon, LayoutTemplate, ListTodo, Loader2, Menu as MenuIcon, MessageSquareText, NotebookPen, Send, SendHorizontal, ShieldAlert, ShieldCheck, Sparkles, SquarePen, Users } from "lucide-react";
 import { aiSearchQuery } from "./AiHelp";
 import { BookmarksApp } from "../apps/BookmarksApp";
 import { StreamsApp } from "../apps/StreamsApp";
@@ -104,6 +104,24 @@ function buildUrl(u: UrlState): string {
 type Prefill = { from: string; to: string; cc: string; subject: string; html: string; forwardOfMessageId?: string; forwardAttachments: { id: string; filename: string; sizeBytes: number }[] };
 type Tab = { id: string; kind: "mail" } | { id: "search"; kind: "search"; query: string } | { id: string; kind: "compose"; init: ComposeInit; title: string; mailboxId: string } | { id: string; kind: "settings" } | { id: string; kind: "message"; messageId: string; conversationId: string | null; title: string; highlight?: SearchHighlight };
 
+
+/** Icon for a folder in the collapsed folder pane. */
+function folderIcon(kind: string) {
+  const props = { size: 18, strokeWidth: 1.7 };
+  switch (kind) {
+    case "inbox": return <Inbox {...props} />;
+    case "drafts": return <FileText {...props} />;
+    case "templates": return <LayoutTemplate {...props} />;
+    case "snoozed": return <Clock {...props} />;
+    case "sent": return <Send {...props} />;
+    case "spam": return <ShieldAlert {...props} />;
+    case "trash": return <Trash2 {...props} />;
+    case "outbox": return <SendHorizontal {...props} />;
+    case "archive": return <ArchiveIcon {...props} />;
+    default: return <FolderIcon {...props} />;
+  }
+}
+
 export default function MailApp() {
   const tt = useT(); // rendered on the server too: English until hydrated
   // The organization's security policy may require steps (new password, two-factor) before the app can be used.
@@ -185,6 +203,10 @@ function Workspace() {
   // The Settings section shown (kept in the address while the Settings tab is open).
   const [settingsSection, setSettingsSection] = useState("appearance");
   const [paneOpen, setPaneOpen] = useState(true);
+  // Folder pane collapsed to a narrow rail of folder icons (wide screens; remembered on this device).
+  const [paneMini, setPaneMini] = useState(false);
+  useEffect(() => { try { setPaneMini(localStorage.getItem("rm.paneMini") === "1"); } catch { /* storage unavailable */ } }, []);
+  const togglePaneMini = () => setPaneMini((v) => { try { localStorage.setItem("rm.paneMini", v ? "0" : "1"); } catch { /* storage unavailable */ } return !v; });
   /** Narrow screen (same breakpoint as globals.css): the folder pane is an off-canvas drawer. */
   const [isMobile, setIsMobile] = useState(false);
   useEffect(() => {
@@ -196,6 +218,8 @@ function Workspace() {
   }, []);
   // The drawer starts closed on narrow screens; the pane comes back when the window gets wide again.
   useEffect(() => { setPaneOpen(!isMobile); }, [isMobile]);
+  /** The rail only on wide screens; on phones the folder pane is a drawer. */
+  const mini = paneMini && !isMobile && paneOpen;
   /** Compose tabs asked to close from their tab's X (the composer saves the draft first). */
   const [closeSignals, setCloseSignals] = useState<Record<string, number>>({});
   /** "New mail from a template": the picker's list (null = closed). */
@@ -1096,7 +1120,7 @@ function Workspace() {
       <div className={`ws-brand${paneOpen ? "" : " narrow"}`}>
         <button className="icon-btn" onClick={() => setPaneOpen((v) => !v)} title={tr(paneOpen ? "Hide folder pane" : "Show folder pane")} aria-label={tr("Toggle folder pane")}><Logo size={22} /></button>
         {(paneOpen || app !== "mail") && <span>{tr(APPS.find((a) => a.key === app)!.label)}</span>}
-        {paneOpen && me?.branding?.logoVersion && <img src={`/api/org/logo?v=${me.branding.logoVersion}`} alt={tr("Organization logo")} style={{ height: 24, maxWidth: 110, objectFit: "contain", marginLeft: "auto" }} />}
+        {paneOpen && !mini && me?.branding?.logoVersion && <img src={`/api/org/logo?v=${me.branding.logoVersion}`} alt={tr("Organization logo")} style={{ height: 24, maxWidth: 110, objectFit: "contain", marginLeft: "auto" }} />}
       </div>
       {offline && (
         <div className="org-notice warning" role="status">
@@ -1137,7 +1161,7 @@ function Workspace() {
           <form className="search" role="search" onSubmit={(e) => { e.preventDefault(); submitSearch(query); }}>
             <Search size={17} strokeWidth={1.6} />
             <button type="button" className={`scope${scope !== "mail" ? " set" : ""}`} aria-haspopup="menu" aria-expanded={scopeOpen} title={tr("Search in")}
-              onClick={() => { setScopeOpen((v) => !v); setHistOpen(false); document.getElementById("rm-search")?.focus(); }}>{scopeLabel(scope)}<ChevronDown size={15} /></button>
+              onClick={() => { setScopeOpen((v) => !v); setHistOpen(false); document.getElementById("rm-search")?.focus(); }}><span className="scope-label">{scopeLabel(scope)}</span><ChevronDown size={15} /></button>
             <input id="rm-search" placeholder={tr("Search ( / )")} value={query} aria-label={scope === "mail" ? tr("Search mail") : tr("Search {scope}", { scope: scopeLabel(scope) })} autoComplete="off"
               role="combobox" aria-expanded={histOpen && dropItems.length > 0} aria-controls="rm-search-history" aria-autocomplete="list" aria-activedescendant={histOpen && histIdx >= 0 ? `rm-sh-${histIdx}` : undefined}
               onChange={(e) => {
@@ -1229,18 +1253,18 @@ function Workspace() {
             { divider: true, label: "" },
             ...accountList.filter((a) => !a.active).map((a) => ({ label: tr("Switch to {name}", { name: `${a.displayName} · ${a.email}` }), onClick: () => void leaveUnsaved().then((go) => {
               if (!go) return;
-              return clearOfflineMail(null).then(() => api("auth/accounts/switch", { body: { userId: a.userId } })).then(() => { window.location.href = "/mail"; }, (e: Error) => { toast({ text: e.message, kind: "error" }); void api<typeof accountList>("auth/accounts").then(setAccountList, () => undefined); });
+              return clearOfflineMail(null).then(() => api("auth/accounts/switch", { body: { userId: a.userId } })).then(() => { window.location.href = "/mail"; }, (e: Error) => { cancelLeave(); toast({ text: e.message, kind: "error" }); void api<typeof accountList>("auth/accounts").then(setAccountList, () => undefined); });
             }) })),
             { label: tr("Add another account"), onClick: () => void api("auth/accounts/add", { method: "POST" }).then(() => { window.location.href = "/login?add=1"; }, (e: Error) => toast({ text: e.message, kind: "error" })) },
             { label: accountList.length > 1 ? tr("Sign out of {email}", { email: me.user.email }) : tr("Sign out"), onClick: () => void leaveUnsaved().then((go) => {
               if (!go) return;
               clearAllHistory(me.user.id); void clearOfflineMail(me.user.id);
-              void api<{ next: { email: string } | null; redirect?: string | null }>("auth/logout", { method: "POST" }).then((r) => { window.location.href = r.redirect ?? (r.next ? "/mail" : "/login"); }, (e: Error) => toast({ text: tr("Couldn't sign out: {error}", { error: e.message }), kind: "error" }));
+              void api<{ next: { email: string } | null; redirect?: string | null }>("auth/logout", { method: "POST" }).then((r) => { window.location.href = r.redirect ?? (r.next ? "/mail" : "/login"); }, (e: Error) => { cancelLeave(); toast({ text: tr("Couldn't sign out: {error}", { error: e.message }), kind: "error" }); });
             }) },
             ...(accountList.length > 1 ? [{ label: tr("Sign out of all accounts"), onClick: () => void leaveUnsaved().then((go) => {
               if (!go) return;
               clearAllHistory(); void clearOfflineMail("all");
-              void api("auth/logout-all", { method: "POST" }).then(() => { window.location.href = "/login"; }, (e: Error) => toast({ text: tr("Couldn't sign out: {error}", { error: e.message }), kind: "error" }));
+              void api("auth/logout-all", { method: "POST" }).then(() => { window.location.href = "/login"; }, (e: Error) => { cancelLeave(); toast({ text: tr("Couldn't sign out: {error}", { error: e.message }), kind: "error" }); });
             }) }] : []),
           ])}>{initials}</button>
         </div>
@@ -1266,9 +1290,9 @@ function Workspace() {
       )}
 
       {app === "mail" && isMobile && paneOpen && <div className="pane-backdrop" aria-hidden="true" onClick={() => setPaneOpen(false)} />}
-      {app === "mail" && <aside className={`folderpane${paneOpen ? "" : " collapsed"}`} aria-label={tr("Folders")} {...(isMobile && !paneOpen ? { inert: true } : {})}>
+      {app === "mail" && <aside className={`folderpane${paneOpen ? "" : " collapsed"}${mini ? " mini" : ""}`} aria-label={tr("Folders")} {...(isMobile && !paneOpen ? { inert: true } : {})}>
         {canSend ? <div className="split">
-          <button className="main-part" onClick={() => { if (isMobile) setPaneOpen(false); newMessage(); }}>{tr("New Mail")}</button>
+          <button className="main-part" onClick={() => { if (isMobile) setPaneOpen(false); newMessage(); }} {...(mini ? { title: tr("New Mail"), "aria-label": tr("New Mail") } : {})}>{mini ? <SquarePen size={18} strokeWidth={1.8} /> : tr("New Mail")}</button>
           <button className="drop-part" title={tr("More compose options")} onClick={(e) => menu.openAt(e.currentTarget, [
             { label: tr("New mail"), onClick: newMessage },
             { label: tr("New mail from a template…"), onClick: () => { if (isMobile) setPaneOpen(false); void openTemplatePicker(); } },
@@ -1290,10 +1314,12 @@ function Workspace() {
           {tree.map(({ f, depth }) => {
             const n = f.kind === "drafts" || f.kind === "outbox" ? f.total : f.unread;
             return (
-              <button key={f.id} className={`navitem${isView({ kind: "folder", folderId: f.id }) ? " active" : ""}${f.unread > 0 && f.kind !== "drafts" ? " unread" : ""}${dropTarget === f.id ? " drop" : ""}`} style={{ paddingLeft: 14 + depth * 16 }}
+              <button key={f.id} className={`navitem folder-item${isView({ kind: "folder", folderId: f.id }) ? " active" : ""}${f.unread > 0 && f.kind !== "drafts" ? " unread" : ""}${dropTarget === f.id ? " drop" : ""}`} style={{ paddingLeft: 14 + depth * 16 }}
                 onClick={() => goView({ kind: "folder", folderId: f.id })} onMouseEnter={() => prefetchView({ kind: "folder", folderId: f.id })} onContextMenu={(e) => menu.open(e, folderMenu(f))}
+                {...(mini ? { title: n > 0 ? `${folderLabel(f)} (${n})` : folderLabel(f), "aria-label": n > 0 ? `${folderLabel(f)} (${n})` : folderLabel(f) } : {})}
                 {...(!canOrganize || ["drafts", "outbox", "templates", "snoozed"].includes(f.kind) || templateIdsMemo.has(f.id) ? {} : dropProps(f.id, (ids) => void act(ids, { op: "move", folderId: f.id }, tr("Moved to {name}", { name: folderLabel(f) }))))}>
-                <span className="row" style={{ gap: 6, minWidth: 0 }}>{f.color && <span aria-hidden style={{ width: 8, height: 8, borderRadius: "50%", background: f.color, flex: "none" }} />}<span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{folderLabel(f)}</span>{mySharedIds.has(f.id) && <Users size={13} strokeWidth={1.7} aria-label={tr("Shared")} style={{ flex: "none", opacity: .6 }} />}</span>
+                {mini && <span className="nav-ico" aria-hidden>{folderIcon(f.kind)}</span>}
+                <span className="row nav-label" style={{ gap: 6, minWidth: 0 }}>{f.color && <span aria-hidden style={{ width: 8, height: 8, borderRadius: "50%", background: f.color, flex: "none" }} />}<span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{folderLabel(f)}</span>{mySharedIds.has(f.id) && <Users size={13} strokeWidth={1.7} aria-label={tr("Shared")} style={{ flex: "none", opacity: .6 }} />}</span>
                 {n > 0 && <span className="count">{n}</span>}
               </button>
             );
@@ -1344,6 +1370,10 @@ function Workspace() {
             </button>
           ))}
         </nav>
+        {!isMobile && <button type="button" className="pane-mini-toggle" onClick={togglePaneMini} aria-expanded={!mini}
+          title={tr(mini ? "Expand the folder pane" : "Collapse the folder pane")} aria-label={tr(mini ? "Expand the folder pane" : "Collapse the folder pane")}>
+          {mini ? <ChevronsRight size={18} /> : <><ChevronsLeft size={18} /><span>{tr("Collapse")}</span></>}
+        </button>}
         <div className="quota">
           {tr("{used} of {total} used", { used: formatSize(mailbox.usedBytes), total: formatSize(mailbox.quotaBytes) })}
           <div className="bar"><span style={{ width: `${Math.min(100, (mailbox.usedBytes / mailbox.quotaBytes) * 100)}%` }} /></div>

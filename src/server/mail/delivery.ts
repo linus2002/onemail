@@ -142,7 +142,7 @@ export class NodemailerTransport implements Transport {
         const report: TlsPolicy | null = dane ? { type: "tlsa", strings: dane.records.map((r) => `${r.usage} ${r.selector} ${r.matching} ${r.data.toString("hex")}`) } : stsReport;
         try {
           const tls = dane
-            ? dane.unusable ? { requireTLS: true, opportunisticTLS: false, tls: { rejectUnauthorized: false } } : await daneTlsOptions(domain, host.exchange, dane.records, e.SMTP_HOSTNAME)
+            ? dane.unusable ? { requireTLS: true, opportunisticTLS: false, tls: { rejectUnauthorized: false } } : await daneTlsOptions(domain, host.exchange, dane.records, e.SMTP_HOSTNAME, 25, vetted.address)
             : sts.enforce
               ? { requireTLS: true, opportunisticTLS: false, tls: { servername: host.exchange.replace(/\.$/, ""), rejectUnauthorized: true, minVersion: "TLSv1.2" as const } }
               : { opportunisticTLS: true };

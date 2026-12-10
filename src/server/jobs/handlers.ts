@@ -166,7 +166,7 @@ async function returnToDrafts(mailboxId: string, messageId: string, reason: stri
     if (!msg) return null;
     const drafts = await folderByKind(tx, mailboxId, "drafts");
     // Without the signature / disclaimer added at send time, so sending it again doesn't add them twice.
-    await tx.update(m).set({ folderId: drafts.id, direction: "local", scheduledSendAt: null, sendRepeat: null, ...withoutSendInserts(msg.htmlBody, msg.textBody) }).where(eq(m.id, messageId));
+    await tx.update(m).set({ folderId: drafts.id, direction: "local", scheduledSendAt: null, sendRepeat: null, ...withoutSendInserts(msg.htmlBody, msg.textBody, msg.sendAppendedText) }).where(eq(m.id, messageId));
     await tx.delete(schema.replyReminders).where(eq(schema.replyReminders.messageId, messageId));
     const owner = msg.sentByUserId ? { userId: msg.sentByUserId }
       : await tx.query.mailboxAccess.findFirst({ where: and(eq(schema.mailboxAccess.mailboxId, mailboxId), eq(schema.mailboxAccess.permission, "owner")) });

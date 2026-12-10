@@ -398,9 +398,9 @@ export function Reader(p: Props) {
       {p.shared && !isDraft && <Assignment mailboxId={p.mailboxId} message={primary} onChanged={() => setMessages((list) => list && [...list])} />}
       {p.shared && !isDraft && <TeamNotes key={primary.id} mailboxId={p.mailboxId} messageId={primary.id} me={p.userId ?? null} />}
       <div className="reader-toolbar">
-        {isDraft ? <button className="tb label" onClick={() => p.onEditDraft(primary)}><Pencil {...I} />{tr("Edit draft")}</button> : <>
-          {!ro && inTrash && <button className="tb label" onClick={() => p.onAction(sameFolder, { op: "restore" }, tr("Restored"))}><RotateCcw {...I} />{tr("Restore")}</button>}
-          {!ro && inSpam && <button className="tb label" onClick={() => p.onAction(sameFolder, { op: "not_spam" }, tr("Moved to Inbox"))}><ShieldCheck {...I} />{tr("Not spam")}</button>}
+        {isDraft ? <button className="tb label" onClick={() => p.onEditDraft(primary)} title={tr("Edit draft")}><Pencil {...I} />{tr("Edit draft")}</button> : <>
+          {!ro && inTrash && <button className="tb label" onClick={() => p.onAction(sameFolder, { op: "restore" }, tr("Restored"))} title={tr("Restore")}><RotateCcw {...I} />{tr("Restore")}</button>}
+          {!ro && inSpam && <button className="tb label" onClick={() => p.onAction(sameFolder, { op: "not_spam" }, tr("Moved to Inbox"))} title={tr("Not spam")}><ShieldCheck {...I} />{tr("Not spam")}</button>}
         </>}
         {/* One-click actions on what is open: the whole conversation in conversation view. */}
         {!ro && (inTrash || inSpam
@@ -408,13 +408,13 @@ export function Reader(p: Props) {
           : <button className="tb label" onClick={() => p.onAction(target, { op: "trash" }, tr("Moved to Trash"))} title={tr("Delete (#)")}><Trash2 {...I} />{tr("Delete")}</button>)}
         {!ro && !isDraft && !inTrash && !inSpam && <button className="tb label" onClick={() => p.onAction(target, primary.isArchived ? { op: "unarchive" } : { op: "archive" }, tr(primary.isArchived ? "Unarchived" : "Archived"))} title={tr(primary.isArchived ? "Unarchive" : "Archive (e)")}>
           {primary.isArchived ? <><ArchiveRestore {...I} />{tr("Unarchive")}</> : <><Archive {...I} />{tr("Archive")}</>}</button>}
-        {!ro && <button className="tb label" onClick={(e) => p.openMenu(e.currentTarget, moveItems(false, target, primary.folderId))}><FolderInput {...I} />{tr("Move")}<ChevronDown size={14} /></button>}
-        {!ro && !isDraft && <button className="tb label" onClick={(e) => p.openMenu(e.currentTarget, tagItems(target))}><TagIcon {...I} />{tr("Tag")}<ChevronDown size={14} /></button>}
+        {!ro && <button className="tb label tb-collapse" onClick={(e) => p.openMenu(e.currentTarget, moveItems(false, target, primary.folderId))} title={tr("Move")}><FolderInput {...I} />{tr("Move")}<ChevronDown size={14} /></button>}
+        {!ro && !isDraft && <button className="tb label tb-collapse" onClick={(e) => p.openMenu(e.currentTarget, tagItems(target))} title={tr("Tag")}><TagIcon {...I} />{tr("Tag")}<ChevronDown size={14} /></button>}
         {!isDraft && <>
-          {primary.direction === "outbound" && <button className="tb label" onClick={() => setReminding(primary)} title={tr("Remind me if no reply…")}><AlarmClock {...I} />{tr("Reminder")}</button>}
-          <button className="tb label" onClick={(e) => p.openMenu(e.currentTarget, addToItems(primary))}><ListChecks {...I} />{tr("Add to")}<ChevronDown size={14} /></button>
-          <button className="tb label" onClick={() => void copyPermalink(primary)}><Link2 {...I} />{tr("Permalink")}</button>
-          {!ro && !p.noSnooze && <button className="tb label" onClick={(e) => p.openMenu(e.currentTarget, p.snoozeItems([primary.id]))}><Clock {...I} />{tr("Snooze")}</button>}
+          {primary.direction === "outbound" && <button className="tb label tb-collapse" onClick={() => setReminding(primary)} title={tr("Remind me if no reply…")}><AlarmClock {...I} />{tr("Reminder")}</button>}
+          <button className="tb label tb-collapse" onClick={(e) => p.openMenu(e.currentTarget, addToItems(primary))} title={tr("Add to")}><ListChecks {...I} />{tr("Add to")}<ChevronDown size={14} /></button>
+          <button className="tb label tb-collapse" onClick={() => void copyPermalink(primary)} title={tr("Permalink")}><Link2 {...I} />{tr("Permalink")}</button>
+          {!ro && !p.noSnooze && <button className="tb label tb-collapse" onClick={(e) => p.openMenu(e.currentTarget, p.snoozeItems([primary.id]))} title={tr("Snooze")}><Clock {...I} />{tr("Snooze")}</button>}
         </>}
         <span className="tb-spacer" />
         <button className="tb" onClick={() => printMsg(primary, messages.length > 1)} title={tr("Print")} aria-label={tr("Print")}><Printer {...I} /></button>

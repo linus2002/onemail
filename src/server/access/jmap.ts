@@ -175,10 +175,11 @@ const parseEmailState = (s: unknown) => {
 const writtenSince = (table: typeof M | typeof schema.jmapDestroyed, xid: string) =>
   sql`age(${table}.xmin) <= (pg_snapshot_xmax(pg_current_snapshot())::text::bigint - ${xid}::bigint + 16)`;
 /**
- * When a message came into view: made, delivered (also a snoozed message waking up) or sent (out of the Outbox).
+ * When a message came into view: made, delivered (also a snoozed message waking up), unsnoozed by hand, or sent
+ * (out of the Outbox).
  * A draft's received time moves on every save, which isn't coming into view.
  */
-const enteredView = (accountId: string) => sql`greatest(${M.createdAt},
+const enteredView = (accountId: string) => sql`greatest(${M.createdAt}, ${M.returnedAt},
   case when ${M.folderId} not in (select id from folders where mailbox_id = ${accountId} and kind = 'drafts') then ${M.receivedAt} end,
   case when ${M.direction} = 'outbound' then ${M.sentAt} end)`;
 /** How long before a state a late-committing transaction's new message may have been made (to call it created). */

@@ -652,6 +652,13 @@
       "when": 1796861182055,
       "tag": "0092_org_signatures",
       "breakpoints": true
+    },
+    {
+      "idx": 93,
+      "version": "7",
+      "when": 1796947582055,
+      "tag": "0093_send_appended_text",
+      "breakpoints": true
     }
   ]
 }

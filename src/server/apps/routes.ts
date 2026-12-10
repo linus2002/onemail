@@ -14,7 +14,7 @@ import { blobStore } from "../platform/storage";
 import { sniffImage } from "../admin/branding";
 import { requireMailbox } from "../auth/authz";
 import { sanitizeEmailHtml, htmlToText } from "../mail/sanitize";
-import { expand, overrideUid, parseRRule } from "./recurrence";
+import { expand, occurrenceZone, overrideUid, parseRRule } from "./recurrence";
 import { regionFor } from "../settings/preferences";
 import { parseCsv, parseIcs, parseVcf, toCsv, toIcs, toVcf, type CardContact, type IcsEvent, parseLdif } from "./formats";
 import type { RouteRegistrar } from "../api/router";
@@ -102,7 +102,7 @@ export async function listOccurrences(userId: string, from: Date, to: Date) {
   const booked = await bookingsFor(rows.map((r) => r.id));
   for (const e of rows) {
     const dur = e.endsAt.getTime() - e.startsAt.getTime();
-    const starts = e.rrule ? expand(e.startsAt, parseRRule(e.rrule), from, to, dur, e.exdates, 500, e.timezone) : [e.startsAt];
+    const starts = e.rrule ? expand(e.startsAt, parseRRule(e.rrule), from, to, dur, e.exdates, 500, occurrenceZone(e)) : [e.startsAt];
     for (const s of starts) {
       const lvl = level.get(e.calendarId) ?? "owner";
       const masked = lvl === "free_busy" ? { title: "Busy", description: "", location: "", attendees: [], organizer: null } : {};

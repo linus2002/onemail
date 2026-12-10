@@ -166,10 +166,14 @@ export function matchesTlsa(chain: X509Certificate[], records: Tlsa[], names: st
 
 // ---------------------------------------------------------------- the probe
 
-/** STARTTLS on port 25 (or `port`) and returns the certificate chain the server presented (leaf first). */
-export function probeCertificates(host: string, opts: { port?: number; helo: string; timeoutMs?: number }): Promise<{ chain: X509Certificate[]; authorized: boolean }> {
+/**
+ * STARTTLS on port 25 (or `port`) and returns the certificate chain the server presented (leaf first).
+ * `connectTo`: the address already checked not to be internal (delivery's vetMxHost), so a DNS answer that
+ * changed since can't send the probe elsewhere; `host` is still the name sent for SNI.
+ */
+export function probeCertificates(host: string, opts: { port?: number; helo: string; timeoutMs?: number; connectTo?: string }): Promise<{ chain: X509Certificate[]; authorized: boolean }> {
   return new Promise((resolve, reject) => {
-    const plain = net.connect(opts.port ?? 25, host);
+    const plain = net.connect(opts.port ?? 25, opts.connectTo ?? host);
     let buf = "", stage: "greet" | "ehlo" | "starttls" = "greet";
     const fail = (e: Error) => { plain.destroy(); reject(e); };
     plain.setTimeout(opts.timeoutMs ?? 30_000, () => fail(new Error("Timed out talking to the server")));
@@ -190,7 +194,7 @@ export function probeCertificates(host: string, opts: { port?: number; helo: str
       }
       if (code !== 220) return fail(Object.assign(new Error(`STARTTLS: ${last}`), { resultType: "starttls-not-supported" }));
       plain.removeAllListeners("data");
-      const secure = tls.connect({ socket: plain, servername: host, rejectUnauthorized: false }, () => {
+      const secure = tls.connect({ socket: plain, servername: host.replace(/\.$/, ""), rejectUnauthorized: false }, () => {
         const chain: X509Certificate[] = [];
         let c: tls.DetailedPeerCertificate | undefined = secure.getPeerCertificate(true);
         const seen = new Set<string>();
@@ -208,8 +212,8 @@ export function probeCertificates(host: string, opts: { port?: number; helo: str
  * Nodemailer TLS options for a DANE host: probe, check against TLSA, then pin the second connection.
  * Throws (a temporary failure, with an RFC 8460 result type) when the server doesn't satisfy its TLSA records.
  */
-export async function daneTlsOptions(domain: string, host: string, records: Tlsa[], helo: string, port = 25) {
-  const probe = await probeCertificates(host, { helo, port });
+export async function daneTlsOptions(domain: string, host: string, records: Tlsa[], helo: string, port = 25, connectTo?: string) {
+  const probe = await probeCertificates(host, { helo, port, connectTo });
   const names = [host.replace(/\.$/, ""), domain];
   if (!matchesTlsa(probe.chain, records, names)) throw Object.assign(new Error(`The server's certificate doesn't match its DANE (TLSA) records`), { resultType: "validation-failure" });
   const leaf = probe.chain[0]!;

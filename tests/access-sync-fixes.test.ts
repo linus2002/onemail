@@ -90,6 +90,18 @@ describe("JMAP states", () => {
     expect(ch.created).toContain(id);
     expect(ch.updated).not.toContain(id);
   });
+
+  it("reports a message unsnoozed by hand as created, without moving its received time", async () => {
+    const id = (await one("Email/query", {}))[1].ids[0];
+    const before = (await getPool().query("select received_at from messages where id = $1", [id])).rows[0].received_at;
+    await applyAction(acc, [id], { op: "snooze", until: new Date(Date.now() + 3600_000) }, { userId });
+    const state = (await one("Email/get", { ids: [] }))[1].state;
+    await applyAction(acc, [id], { op: "unsnooze" }, { userId });
+    const ch = (await one("Email/changes", { sinceState: state }))[1];
+    expect(ch.created).toContain(id);
+    expect(ch.updated).not.toContain(id);
+    expect((await getPool().query("select received_at from messages where id = $1", [id])).rows[0].received_at).toEqual(before);
+  });
 });
 
 describe("JMAP Email/query", () => {

@@ -42,7 +42,9 @@ describe("status page", () => {
     const texts = s.problems.map((p) => p.text).join("\n");
     expect(texts).toContain("The incoming mail service stopped");
     expect(texts).toMatch(/job queue is 30 minutes behind/);
-    expect(texts).toMatch(/1 outgoing message is waiting to be delivered, the oldest for 7 hours \(451 4\.7\.1 Greylisted\)/);
+    expect(texts).toMatch(/1 outgoing message is waiting to be delivered, for 7 hours \(451 4\.7\.1 Greylisted\)/);
+    // The admin console translates the template and fills in the values.
+    expect(s.problems.find((p) => p.key?.startsWith("1 outgoing message"))).toMatchObject({ key: "1 outgoing message is waiting to be delivered, for {hours} hours ({reason}).", vars: { hours: 7, reason: "451 4.7.1 Greylisted" } });
     expect(texts).not.toContain("No worker is running");
     expect(s.deliveries).toMatchObject({ waiting: 1, waitingReasons: [{ reason: "451 4.7.1 Greylisted", n: 1 }] });
   });

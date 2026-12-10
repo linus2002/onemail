@@ -235,9 +235,9 @@ export async function sendMessage(ctx: MailboxContext, raw: ComposeInput, opts: 
       const cur = (await tx.query.messages.findFirst({ where: eq(m.id, id), columns: { htmlBody: true, textBody: true } }))!;
       const html = appended.map((a) => `${SEND_INSERT_MARK}${a}</div>`).join("");
       if (input.plainText || cur.htmlBody === null) {
-        // Plain text has no marker to strip on undo; a message sent again unchanged already ends with these lines.
+        // Plain text has no marker to cut at, so the exact text added is kept for undo (withoutSendInserts).
         const tail = `\n\n${appended.map((a) => htmlToText(a)).join("\n\n")}`;
-        if (!(cur.textBody ?? "").endsWith(tail)) await tx.update(m).set({ textBody: `${cur.textBody ?? ""}${tail}` }).where(eq(m.id, id));
+        await tx.update(m).set({ textBody: `${cur.textBody ?? ""}${tail}`, sendAppendedText: tail }).where(eq(m.id, id));
       } else {
         await tx.update(m).set({ htmlBody: `${cur.htmlBody}${html}`, textBody: `${cur.textBody ?? ""}\n\n${htmlToText(html)}` }).where(eq(m.id, id));
       }
@@ -326,12 +326,17 @@ const SEND_INSERT_MARK = '<div data-filter-insert="1">';
  * A message going back to Drafts (undo, stopped schedule, failed send) without what sendMessage appended,
  * so sending it again doesn't add the signature and disclaimer a second time. Null when nothing was appended.
  */
-export function withoutSendInserts(htmlBody: string | null, textBody: string | null): { htmlBody: string; textBody: string } | null {
+export function withoutSendInserts(htmlBody: string | null, textBody: string | null, appendedText?: string | null): { htmlBody?: string; textBody: string; sendAppendedText: null } | null {
+  // Plain text: sendMessage kept exactly what it added.
+  if (htmlBody === null || htmlBody === undefined) {
+    if (!appendedText || !textBody?.endsWith(appendedText)) return null;
+    return { textBody: textBody.slice(0, -appendedText.length), sendAppendedText: null };
+  }
   const at = htmlBody?.indexOf(SEND_INSERT_MARK) ?? -1;
   if (!htmlBody || at < 0) return null;
   const inserted = htmlBody.slice(at), own = htmlBody.slice(0, at);
   const tail = `\n\n${htmlToText(inserted)}`;
-  return { htmlBody: own, textBody: textBody?.endsWith(tail) ? textBody.slice(0, -tail.length) : htmlToText(own) };
+  return { htmlBody: own, textBody: textBody?.endsWith(tail) ? textBody.slice(0, -tail.length) : htmlToText(own), sendAppendedText: null };
 }
 
 /** Undo send / stop schedule: pulls a not-yet-dispatched message back into Drafts. */
@@ -350,7 +355,7 @@ export async function cancelSend(ctx: MailboxContext, messageId: string) {
       if (running) throw new AppError("conflict", "This message is already being sent");
     }
     const drafts = await folderByKind(tx, ctx.mailboxId, "drafts");
-    await tx.update(m).set({ folderId: drafts.id, direction: "local", scheduledSendAt: null, sendRepeat: null, ...withoutSendInserts(msg.htmlBody, msg.textBody) }).where(eq(m.id, messageId));
+    await tx.update(m).set({ folderId: drafts.id, direction: "local", scheduledSendAt: null, sendRepeat: null, ...withoutSendInserts(msg.htmlBody, msg.textBody, msg.sendAppendedText) }).where(eq(m.id, messageId));
     await tx.delete(schema.replyReminders).where(eq(schema.replyReminders.messageId, messageId));
   });
   await publish({ type: "mail.changed", mailboxId: ctx.mailboxId, messageIds: [messageId] });

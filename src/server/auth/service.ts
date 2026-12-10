@@ -132,6 +132,8 @@ export interface SessionUser {
   /** Steps the organization's security policy requires before the app can be used. */
   requiredActions?: RequiredAction[];
   security?: SecuritySettings;
+  /** Browser sessions: the latest moment the session can still be good without being used again. */
+  validUntil?: Date;
 }
 
 /** touch = false: check a session without counting it as activity (account switching lists parked sessions). */
@@ -163,8 +165,11 @@ export async function resolveSession(token: string | undefined, opts: { touch?: 
   if (opts.touch !== false && now - r.lastSeenAt.getTime() > 5 * 60_000) {
     await db.update(schema.sessions).set({ lastSeenAt: new Date() }).where(eq(schema.sessions.id, r.sessionId));
   }
+  // The latest moment this session can still be good without being used again: its expiry, the organization's
+  // maximum lifetime and idle timeout. The offline copy of mail isn't shown past it (public/sw.js).
+  const validUntil = new Date(Math.min(r.expiresAt.getTime(), life ? r.sessionCreatedAt.getTime() + life * 3600_000 : Infinity, idle ? now + idle * 60_000 : Infinity));
   return {
-    sessionId: r.sessionId, userId: r.userId, email: r.email, displayName: r.displayName, orgId: r.orgId, security,
+    sessionId: r.sessionId, userId: r.userId, email: r.email, displayName: r.displayName, orgId: r.orgId, security, validUntil,
     requiredActions: requiredActions(security, {
       // The directory owns the password of directory-managed accounts: no Relaymail expiry or forced change.
       role: r.role, mfaEnabled: Boolean(r.mfaEnabled), groupMfa: Boolean(r.groupMfa), mustChangePassword: r.directoryManaged ? false : r.mustChangePassword, passwordChangedAt: r.directoryManaged ? new Date() : r.passwordChangedAt ?? r.userCreatedAt,

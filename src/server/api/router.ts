@@ -199,6 +199,8 @@ route("POST", "auth/verify-email", async ({ body }) => recovery.verifyRecoveryEm
 
 route("GET", "me", async ({ user }) => ({
   user: { id: user.userId, email: user.email, displayName: user.displayName },
+  /** Until when this sign-in can still be good unused: the offline copy of mail isn't shown after it (public/sw.js). */
+  sessionValidUntil: user.validUntil?.toISOString() ?? null,
   requiredActions: user.requiredActions ?? [],
   passwordRules: passwordRules((user.security ?? DEFAULT_SECURITY).password),
   /** Which integrations the organization allows (Admin console → Security policies). */

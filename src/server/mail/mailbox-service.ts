@@ -473,7 +473,8 @@ export async function applyAction(mailboxId: string, ids: string[], action: Mess
       }
       case "unsnooze": {
         const inbox = await folderByKind(tx, mailboxId, "inbox");
-        for (const o of owned) await tx.update(m).set({ folderId: o.snoozeReturnFolderId ?? inbox.id, snoozedUntil: null, snoozeReturnFolderId: null }).where(eq(m.id, o.id));
+        const snoozed = await folderByKind(tx, mailboxId, "snoozed");
+        for (const o of owned) await tx.update(m).set({ folderId: o.snoozeReturnFolderId ?? inbox.id, snoozedUntil: null, snoozeReturnFolderId: null, ...(o.folderId === snoozed.id ? { returnedAt: new Date() } : {}) }).where(eq(m.id, o.id));
         return { affected: n };
       }
       case "tag_add": {

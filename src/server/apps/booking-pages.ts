@@ -20,7 +20,7 @@ import { getDb, schema, type DBOrTx } from "../db";
 import { env } from "../env";
 import { AppError, notFound } from "../platform/errors";
 import { fromWall, isValidTimeZone, wallOf } from "../../lib/time";
-import { expand, parseRRule } from "./recurrence";
+import { expand, occurrenceZone, parseRRule } from "./recurrence";
 import { announceEvent, insertEvent, prepareEvent } from "./calendar-service";
 import { publish } from "../platform/realtime";
 import { keyedHash } from "../security/crypto";
@@ -94,7 +94,7 @@ async function busyTimes(userId: string, from: Date, to: Date, db: DBOrTx = getD
     if (ev.organizer && ev.attendees.find((a) => a.email.toLowerCase() === me?.email.toLowerCase())?.status === "declined") continue;
     const dur = ev.endsAt.getTime() - ev.startsAt.getTime();
     let starts: Date[];
-    try { starts = ev.rrule ? expand(ev.startsAt, parseRRule(ev.rrule), from, to, dur, ev.exdates, 1000, ev.timezone) : [ev.startsAt]; } catch { starts = [ev.startsAt]; }
+    try { starts = ev.rrule ? expand(ev.startsAt, parseRRule(ev.rrule), from, to, dur, ev.exdates, 1000, occurrenceZone(ev)) : [ev.startsAt]; } catch { starts = [ev.startsAt]; }
     for (const s of starts) if (s < to && s.getTime() + dur > from.getTime()) out.push([s.getTime(), s.getTime() + dur]);
   }
   return out;

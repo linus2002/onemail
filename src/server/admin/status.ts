@@ -15,13 +15,19 @@ import { backupHealth } from "./backups";
 import { listingsFor } from "../mail/reputation";
 import type { AdminCtx } from "./admin";
 
-export type Problem = { level: "critical" | "warning"; text: string };
+export type Problem = { level: "critical" | "warning"; text: string; /** Translatable template of `text`, filled with `vars`. */ key?: string; vars?: Record<string, string | number> };
 
 const SERVICE_LABEL: Record<string, string> = { worker: "Worker (sending, reminders, backups)", smtp: "Incoming mail (SMTP)", "mail-access": "Mail apps (IMAP, POP, SMTP submission)", dav: "Calendar and contacts sync (CalDAV / CardDAV)" };
 
 export async function systemStatus(ctx: AdminCtx, now = new Date()) {
   const db = getDb();
   const problems: Problem[] = [];
+  /**
+   * A problem with numbers or names in it: `key` is a fixed English template ({placeholders}) the admin console
+   * translates and fills with `vars`; `text` is the same in English for anything else that reads it.
+   */
+  const say = (level: "critical" | "warning", key: string, vars: Record<string, string | number> = {}) =>
+    problems.push({ level, key, vars, text: key.replace(/\{(\w+)\}/g, (_, k: string) => String(vars[k] ?? "")) });
 
   // ---------------- services
   const beats = await db.select().from(schema.serviceHeartbeats);
@@ -32,7 +38,10 @@ export async function systemStatus(ctx: AdminCtx, now = new Date()) {
     return { kind, label: SERVICE_LABEL[kind]!, running: live.length, lastSeenAt, hosts: [...new Set(live.map((b) => b.host))] };
   });
   const worker = services.find((s) => s.kind === "worker")!;
-  if (!worker.running) problems.push({ level: "critical", text: worker.lastSeenAt ? `The worker stopped (last seen ${worker.lastSeenAt.toISOString()}): outgoing mail, reminders and backups are waiting.` : "No worker is running: outgoing mail, reminders and backups wait until one is started (npm run worker)." });
+  if (!worker.running) {
+    if (worker.lastSeenAt) say("critical", "The worker stopped (last seen {when}): outgoing mail, reminders and backups are waiting.", { when: worker.lastSeenAt.toISOString() });
+    else say("critical", "No worker is running: outgoing mail, reminders and backups wait until one is started (npm run worker).");
+  }
   const smtp = services.find((s) => s.kind === "smtp")!;
   if (!smtp.running && smtp.lastSeenAt) problems.push({ level: "critical", text: "The incoming mail service stopped: senders' servers will retry for a while, then bounce." });
 
@@ -49,7 +58,7 @@ export async function systemStatus(ctx: AdminCtx, now = new Date()) {
     select queue, count(*)::int as n, null as last_error
     from jobs where status = 'failed' and finished_at > now() - interval '24 hours' group by queue order by n desc limit 6`)).rows;
   const backlogMinutes = q?.oldest ? Math.round((now.getTime() - new Date(q.oldest).getTime()) / 60_000) : 0;
-  if (worker.running && backlogMinutes >= 10) problems.push({ level: backlogMinutes >= 60 ? "critical" : "warning", text: `The job queue is ${backlogMinutes} minutes behind (${q!.due} jobs waiting). Add workers or check the worker log.` });
+  if (worker.running && backlogMinutes >= 10) say(backlogMinutes >= 60 ? "critical" : "warning", "The job queue is {minutes} minutes behind ({jobs} jobs waiting). Add workers or check the worker log.", { minutes: backlogMinutes, jobs: q!.due });
 
   // ---------------- deliveries (this organization)
   // Deliveries of this organization's mail; "waiting since" is when the message was sent.
@@ -67,9 +76,14 @@ export async function systemStatus(ctx: AdminCtx, now = new Date()) {
   const relay = relayConfigProblem();
   if (relay) problems.push({ level: "critical", text: relay });
   const stuckHours = dl?.oldest_deferred ? (now.getTime() - new Date(dl.oldest_deferred).getTime()) / 3600_000 : 0;
-  if (stuckHours >= 1) problems.push({ level: stuckHours >= 6 ? "critical" : "warning", text: `${dl!.deferred} outgoing ${dl!.deferred === 1 ? "message is" : "messages are"} waiting to be delivered, the oldest for ${Math.round(stuckHours)} hours${stuckReasons[0] ? ` (${stuckReasons[0].reason})` : ""}.` });
+  if (stuckHours >= 1) {
+    const one = dl!.deferred === 1, why = stuckReasons[0]?.reason;
+    const key = one ? (why ? "1 outgoing message is waiting to be delivered, for {hours} hours ({reason})." : "1 outgoing message is waiting to be delivered, for {hours} hours.")
+      : why ? "{n} outgoing messages are waiting to be delivered, the oldest for {hours} hours ({reason})." : "{n} outgoing messages are waiting to be delivered, the oldest for {hours} hours.";
+    say(stuckHours >= 6 ? "critical" : "warning", key, { n: dl!.deferred, hours: Math.round(stuckHours), ...(why ? { reason: why } : {}) });
+  }
   const total = (dl?.sent ?? 0) + (dl?.bounced ?? 0) + (dl?.failed ?? 0);
-  if (total >= 20 && ((dl!.bounced + dl!.failed) / total) > 0.1) problems.push({ level: "warning", text: `${Math.round(((dl!.bounced + dl!.failed) / total) * 100)}% of outgoing deliveries in the last day bounced or failed. Check Domains (SPF, DKIM) and the bounce reasons.` });
+  if (total >= 20 && ((dl!.bounced + dl!.failed) / total) > 0.1) say("warning", "{percent}% of outgoing deliveries in the last day bounced or failed. Check Domains (SPF, DKIM) and the bounce reasons.", { percent: Math.round(((dl!.bounced + dl!.failed) / total) * 100) });
 
   // ---------------- storage
   const [st] = (await db.execute<{ used: string; quota: string; full: number }>(sql`
@@ -77,15 +91,18 @@ export async function systemStatus(ctx: AdminCtx, now = new Date()) {
       count(*) filter (where used_bytes >= quota_bytes * 0.95)::int as full from mailboxes where org_id = ${ctx.orgId} and disabled_at is null`)).rows;
   let diskFree: number | null = null, diskTotal: number | null = null;
   try { const s = await statfs(path.resolve(env().STORAGE_LOCAL_DIR)); diskFree = s.bavail * s.bsize; diskTotal = s.blocks * s.bsize; } catch { /* unknown */ }
-  if (diskFree !== null && diskTotal && diskFree / diskTotal < 0.05) problems.push({ level: "critical", text: `The mail storage disk is almost full (${Math.round(diskFree / 1024 ** 3)} GB free).` });
-  else if (diskFree !== null && diskTotal && diskFree / diskTotal < 0.15) problems.push({ level: "warning", text: `The mail storage disk is getting full (${Math.round((diskFree / diskTotal) * 100)}% free).` });
-  if (st && st.full > 0) problems.push({ level: "warning", text: `${st.full} ${st.full === 1 ? "mailbox is" : "mailboxes are"} at least 95% full; new mail to ${st.full === 1 ? "it" : "them"} will soon be refused.` });
+  if (diskFree !== null && diskTotal && diskFree / diskTotal < 0.05) say("critical", "The mail storage disk is almost full ({gb} GB free).", { gb: Math.round(diskFree / 1024 ** 3) });
+  else if (diskFree !== null && diskTotal && diskFree / diskTotal < 0.15) say("warning", "The mail storage disk is getting full ({percent}% free).", { percent: Math.round((diskFree / diskTotal) * 100) });
+  if (st && st.full > 0) {
+    if (st.full === 1) say("warning", "1 mailbox is at least 95% full; new mail to it will soon be refused.");
+    else say("warning", "{n} mailboxes are at least 95% full; new mail to them will soon be refused.", { n: st.full });
+  }
 
   // ---------------- backups
   const backups = await backupHealth();
   const backupAgeH = backups.lastSnapshotAt ? (now.getTime() - new Date(backups.lastSnapshotAt).getTime()) / 3600_000 : null;
   if (!backups.enabled) problems.push({ level: "warning", text: "Mailbox backups are turned off on this server (BACKUP=off)." });
-  else if (backupAgeH !== null && backupAgeH > 36) problems.push({ level: "warning", text: `The last mailbox backup was ${Math.round(backupAgeH)} hours ago.` });
+  else if (backupAgeH !== null && backupAgeH > 36) say("warning", "The last mailbox backup was {hours} hours ago.", { hours: Math.round(backupAgeH) });
 
   // ---------------- domains
   const domains = await db.select({ name: schema.domains.name, verifiedAt: schema.domains.verifiedAt, check: schema.domains.lastDnsCheck, dkim: schema.domains.dkimVerifiedAt })
@@ -95,11 +112,18 @@ export async function systemStatus(ctx: AdminCtx, now = new Date()) {
     const bad = Object.entries(details).filter(([, v]) => v.status === "missing" || v.status === "wrong").map(([k]) => k);
     return !d.verifiedAt ? [{ name: d.name, issue: "not verified" }] : bad.length ? [{ name: d.name, issue: `DNS records need attention: ${bad.join(", ")}` }] : !d.dkim ? [{ name: d.name, issue: "outgoing mail isn't DKIM-signed" }] : [];
   });
-  for (const d of domainIssues.slice(0, 3)) problems.push({ level: "warning", text: `${d.name}: ${d.issue}.` });
+  for (const d of domainIssues.slice(0, 3)) {
+    if (d.issue === "not verified") say("warning", "{domain}: not verified.", { domain: d.name });
+    else if (d.issue.startsWith("DNS records")) say("warning", "{domain}: DNS records need attention: {records}.", { domain: d.name, records: d.issue.slice("DNS records need attention: ".length) });
+    else say("warning", "{domain}: outgoing mail isn't DKIM-signed.", { domain: d.name });
+  }
 
   // ---------------- blocklists
   const listings = await listingsFor(ctx.orgId);
-  for (const l of listings) problems.push({ level: "critical", text: `${l.target} is on the ${l.list} blocklist${l.listedSince ? ` since ${l.listedSince.toISOString().slice(0, 10)}` : ""}: some receivers will refuse or junk its mail. Find the cause (a compromised account, a bulk send), stop it, then ask ${l.list} to delist it.` });
+  for (const l of listings) {
+    if (l.listedSince) say("critical", "{target} is on the {list} blocklist since {since}: some receivers will refuse or junk its mail. Find the cause (a compromised account, a bulk send), stop it, then ask {list} to delist it.", { target: l.target, list: l.list, since: l.listedSince.toISOString().slice(0, 10) });
+    else say("critical", "{target} is on the {list} blocklist: some receivers will refuse or junk its mail. Find the cause (a compromised account, a bulk send), stop it, then ask {list} to delist it.", { target: l.target, list: l.list });
+  }
 
   const [dbSize] = (await db.execute<{ size: string }>(sql`select pg_database_size(current_database())::text as size`)).rows;
   problems.sort((a, b) => (a.level === b.level ? 0 : a.level === "critical" ? -1 : 1));

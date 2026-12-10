@@ -178,6 +178,20 @@ mark.hit { background: var(--hit-bg); color: inherit; border-radius: 2px; }
 
 .folderpane { grid-row: 2; width: 240px; background: var(--bg-pane); border-right: 1px solid var(--border); display: flex; flex-direction: column; overflow: hidden; }
 .folderpane.collapsed { width: 0; border: 0; }
+.pane-mini-toggle { display: flex; align-items: center; gap: 8px; margin: 4px 8px 0; padding: 6px 12px; border: 0; border-radius: 6px; background: transparent; color: var(--fg-muted); font-size: 12.5px; }
+.pane-mini-toggle:hover { background: var(--hover); color: var(--fg); }
+/* Collapsed: a rail of folder icons (names and counts on hover); New Mail stays one click away. */
+.folderpane.mini { width: 64px; }
+.folderpane.mini .split { margin: 12px 10px 8px; }
+.folderpane.mini .split .drop-part { display: none; }
+.folderpane.mini nav > :not(.folder-item) { display: none; }
+.folderpane.mini .navitem.folder-item { position: relative; justify-content: center; width: calc(100% - 16px); padding: 9px 0 !important; }
+.folderpane.mini .nav-label { display: none; }
+.folderpane.mini .nav-ico { display: grid; place-items: center; color: var(--fg-muted); }
+.folderpane.mini .navitem.active .nav-ico { color: var(--fg); }
+.folderpane.mini .navitem .count { position: absolute; top: 2px; right: 4px; margin: 0; min-width: 16px; padding: 0 4px; border-radius: 8px; background: var(--accent); color: #fff; font-size: 10px; line-height: 16px; text-align: center; }
+.folderpane.mini .pane-mini-toggle { justify-content: center; padding: 8px 0; }
+.folderpane.mini .quota { display: none; }
 .split { display: flex; margin: 12px 12px 8px; border-radius: 7px; overflow: hidden; }
 .split button { border: 0; background: var(--accent); color: #fff; height: 36px; font-size: 13.5px; font-weight: 500; }
 .split .main-part { flex: 1; display: flex; align-items: center; justify-content: center; gap: 8px; }
@@ -275,7 +289,9 @@ mark.hit { background: var(--hit-bg); color: inherit; border-radius: 2px; }
 .count-badge { font-size: 10.5px; border: 1px solid var(--border); border-radius: 10px; padding: 0 7px; color: var(--fg-muted); font-weight: 400; }
 .empty { padding: 56px 16px; text-align: center; color: var(--fg-muted); font-size: 13px; }
 
-.reader { overflow-y: auto; min-width: 0; display: flex; flex-direction: column; }
+.reader { overflow-y: auto; min-width: 0; display: flex; flex-direction: column; container-type: inline-size; }
+/* A scrolling column: its parts keep their natural height (a toolbar that wraps must not be squeezed over the subject). */
+.reader > * { flex-shrink: 0; }
 .reader-toolbar { display: flex; gap: 2px; padding: 8px 14px; min-height: 48px; border-bottom: 1px solid var(--border); flex-wrap: wrap; position: sticky; top: 0; background: var(--bg); z-index: 1; align-items: center; }
 .msg { border-bottom: 1px solid var(--border); padding: 16px 24px; }
 .msg h2 { font-size: 16.5px; margin: 0 0 8px; font-weight: 600; }
@@ -340,6 +356,18 @@ mark.hit { background: var(--hit-bg); color: inherit; border-radius: 2px; }
 .msg .hdr-date { font-size: 11px; white-space: nowrap; }
 .msg .hdr-actions { display: inline-flex; align-items: center; gap: 0; }
 .msg .hdr-actions .tb { height: 28px; min-width: 28px; padding: 0 5px; }
+/* Narrow reading pane (it sizes with the window, the folder pane and the list): the toolbar keeps one row by
+   showing icons (names on hover), and the message header gives the sender's name the full width. */
+@container (max-width: 760px) {
+  .reader-toolbar .tb.label.tb-collapse { font-size: 0; gap: 0; padding: 0 7px; }
+}
+@container (max-width: 520px) {
+  .reader-toolbar { padding: 6px 8px; }
+  .reader-toolbar .tb.label { font-size: 0; gap: 0; padding: 0 7px; }
+  .msg { padding-left: 14px; padding-right: 14px; }
+  .msg .hdr { flex-wrap: wrap; row-gap: 4px; }
+  .msg .hdr-side { flex-direction: row; align-items: center; justify-content: space-between; width: 100%; padding-left: 52px; }
+}
 .menu .menu-sub span { margin-left: auto; color: var(--fg-muted); }
 .menu .menu-back { color: var(--fg-muted); font-size: 12.5px; }
 
@@ -406,9 +434,10 @@ textarea.editor { border: 0; resize: none; font-family: ui-monospace, Consolas, 
   .ws-menu-btn { display: inline-grid; flex: none; }
   .head-tools { flex: 1; min-width: 0; gap: 2px; }
   .search { width: auto; flex: 1; min-width: 0; }
-  .search .scope { display: none; }
-  /* Searching somewhere other than Mail (picked from the account menu): say where. */
-  .search .scope.set { display: flex; max-width: 34%; white-space: nowrap; overflow: hidden; }
+  /* Narrow: just the arrow while searching Mail (it still opens the scope menu); elsewhere, say where. */
+  .search .scope { padding-right: 4px; }
+  .search .scope:not(.set) .scope-label { display: none; }
+  .search .scope.set { max-width: 34%; white-space: nowrap; overflow: hidden; }
   .ws-head .tabs { order: 3; flex: 0 0 100%; align-self: auto; margin-bottom: -6px; overflow-x: auto; }
   .ws-head .tabs.single { display: none; }
   .ws-head .tab { padding: 6px 10px; max-width: 170px; flex: none; }

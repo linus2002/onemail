@@ -150,6 +150,12 @@ export function parseIcsDateTime(value: string, params: Record<string, string> =
  */
 export const overrideUid = (uid: string, recurrenceId: Date) => `${uid}#${recurrenceId.toISOString()}`;
 
+/**
+ * The zone to repeat an event in: its own, except all-day events, which are stored as UTC midnight and repeat by
+ * date (in a zone with daylight saving they'd otherwise drift an hour and stop matching their cancelled dates).
+ */
+export const occurrenceZone = (e: { allDay?: boolean | null; timezone?: string | null }) => (e.allDay ? "UTC" : e.timezone ?? "UTC");
+
 export function formatIcsDate(d: Date, dateOnly = false): string {
   const iso = d.toISOString().replace(/[-:]/g, "").replace(/\.\d{3}/, "");
   return dateOnly ? iso.slice(0, 8) : iso;

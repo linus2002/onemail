@@ -12,10 +12,17 @@ describe("undo send keeps no send-time additions", () => {
     const own = "<p>Hello</p>";
     const inserted = `<div data-filter-insert="1"><div data-org-signature="1"><br>-- <br><p>Ann</p></div></div><div data-filter-insert="1"><div>Disclaimer</div></div>`;
     const text = `Hello\n\n${htmlToText(inserted)}`;
-    expect(withoutSendInserts(own + inserted, `Hello\n\n${htmlToText(inserted)}`)).toEqual({ htmlBody: own, textBody: "Hello" });
+    expect(withoutSendInserts(own + inserted, `Hello\n\n${htmlToText(inserted)}`)).toEqual({ htmlBody: own, textBody: "Hello", sendAppendedText: null });
     expect(withoutSendInserts(own + inserted, text.toUpperCase())?.textBody).toBe(htmlToText(own));
     expect(withoutSendInserts(own, "Hello")).toBeNull();
     expect(withoutSendInserts(null, "Hello")).toBeNull();
+  });
+  it("takes off exactly what was appended to a plain-text message, even after the text was edited", () => {
+    const tail = "\n\n-- \nAnn Lee\nAcme Corp\n\nThis message is confidential.";
+    expect(withoutSendInserts(null, `Hi Bob,\nsee you at 3.${tail}`, tail)).toEqual({ textBody: "Hi Bob,\nsee you at 3.", sendAppendedText: null });
+    // Nothing recorded, or the text no longer ends with it: left alone.
+    expect(withoutSendInserts(null, `Hi Bob${tail}`, null)).toBeNull();
+    expect(withoutSendInserts(null, "Hi Bob, changed", tail)).toBeNull();
   });
 });
 

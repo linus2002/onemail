@@ -62,15 +62,38 @@ async function forgetMail() {
 
 /** /api/me answered: saved mail of someone else (or of no one known) is removed before this person's is kept. */
 async function checkOwner(res) {
-  let id = null;
-  try { const body = await res.clone().json(); id = (body && body.user && body.user.id) || null; } catch { return; }
+  let id = null, until = null;
+  try {
+    const body = await res.clone().json();
+    id = (body && body.user && body.user.id) || null;
+    until = (body && body.sessionValidUntil) || null;
+  } catch { return; }
   if (!id) return;
   const cache = await caches.open(MAIL);
-  const prev = await cache.match(OWNER);
-  const owner = prev ? await prev.text() : null;
-  if (owner === id) return;
-  if (owner !== null || (await cache.keys()).length) await forgetMail();
-  await (await caches.open(MAIL)).put(OWNER, new Response(id));
+  const owner = (await readOwner()).id;
+  if (owner !== id && (owner !== null || (await cache.keys()).length)) await forgetMail();
+  // Also remembers until when the sign-in can still be good, for when the server can't be asked (offline).
+  await (await caches.open(MAIL)).put(OWNER, new Response(JSON.stringify({ id, until })));
+}
+
+/** Whose saved mail this is, and until when their sign-in can still be good ({} when nothing is saved). */
+async function readOwner() {
+  const prev = await (await caches.open(MAIL)).match(OWNER);
+  if (!prev) return { id: null, until: null };
+  const text = await prev.text();
+  try { const o = JSON.parse(text); return { id: o.id || null, until: o.until || null }; }
+  catch { return { id: text || null, until: null }; } // saved by an older version of this worker: just the id
+}
+
+/**
+ * Offline, the server can't say whether the sign-in still holds. Past the latest moment it could (its expiry,
+ * idle timeout or maximum lifetime), the saved mail and pages are removed instead of shown to whoever opens the
+ * browser next.
+ */
+async function savedMailUsable() {
+  const { until } = await readOwner();
+  if (until && Date.parse(until) < Date.now()) { await forgetMail(); return false; }
+  return true;
 }
 
 /** A copy of a cached response marked as coming from this device (the app shows it's offline). */
@@ -128,7 +151,8 @@ self.addEventListener("fetch", (event) => {
         if (res.ok && (url.pathname === "/mail" || url.pathname === "/admin")) (await caches.open(SHELL)).put(url.pathname, res.clone());
         return res;
       } catch {
-        return (await caches.match(url.pathname)) || (await caches.match(OFFLINE)) || Response.error();
+        const page = PAGES.includes(url.pathname) && (await savedMailUsable()) ? await caches.match(url.pathname) : undefined;
+        return page || (await caches.match(OFFLINE)) || Response.error();
       }
     })());
     return;
@@ -140,7 +164,7 @@ self.addEventListener("fetch", (event) => {
       let res;
       try { res = await fetch(req); }
       catch {
-        const cached = await (await caches.open(MAIL)).match(req);
+        const cached = (await savedMailUsable()) ? await (await caches.open(MAIL)).match(req) : undefined;
         // Machine-readable only: the page shows the text in the person's language (src/client/api.ts).
         return cached ? fromDevice(cached) : new Response(JSON.stringify({ error: { code: "offline", message: "offline" } }), { status: 503, headers: { "Content-Type": "application/json", "X-Relaymail-Offline": "1" } });
       }

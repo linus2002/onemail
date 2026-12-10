@@ -10,7 +10,7 @@ import { LoadError } from "./LoadError";
 
 type Status = {
   checkedAt: string; overall: "ok" | "warning" | "critical";
-  problems: { level: "critical" | "warning"; text: string }[];
+  problems: { level: "critical" | "warning"; text: string; key?: string; vars?: Record<string, string | number> }[];
   services: { kind: string; label: string; running: number; lastSeenAt: string | null; hosts: string[] }[];
   queue: { due: number; backlogMinutes: number; running: number; failed24h: number; failedByQueue: { queue: string; n: number; last_error: string | null }[] };
   deliveries: { sent24h: number; bounced24h: number; failed24h: number; waiting: number; oldestWaitingAt: string | null; waitingReasons: { reason: string; n: number }[]; outboundMode: string };
@@ -40,7 +40,7 @@ export function StatusSection() {
       {s && <>
         <div className={`banner${s.overall === "ok" ? "" : " error"}`} role="status" style={{ display: "block" }}>
           {s.overall === "ok" ? <><CheckCircle2 {...I} style={{ verticalAlign: -3 }} /> {tr("Everything is working.")}</>
-            : s.problems.map((p, i) => <div key={i}>{p.level === "critical" ? <CircleAlert {...I} style={{ verticalAlign: -3 }} /> : <AlertTriangle {...I} style={{ verticalAlign: -3 }} />} {tr(p.text)}</div>)}
+            : s.problems.map((p, i) => <div key={i}>{p.level === "critical" ? <CircleAlert {...I} style={{ verticalAlign: -3 }} /> : <AlertTriangle {...I} style={{ verticalAlign: -3 }} />} {p.key ? tr(p.key, p.vars) : tr(p.text)}</div>)}
           <div className="muted" style={{ fontSize: 11 }}>{tr("Checked {time}", { time: fmtDate(s.checkedAt) })}</div>
         </div>
         <div style={{ display: "grid", gap: 14, gridTemplateColumns: "repeat(auto-fit, minmax(300px, 1fr))", marginTop: 14 }}>

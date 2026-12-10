@@ -9,7 +9,7 @@ import { z } from "zod";
 import { getDb, schema, type DBOrTx } from "../db";
 import { AppError, notFound } from "../platform/errors";
 import { audit } from "../platform/audit";
-import { expand, parseRRule } from "./recurrence";
+import { expand, occurrenceZone, parseRRule } from "./recurrence";
 
 export const resourceInput = z.object({
   name: z.string().trim().min(1, "Give it a name").max(100),
@@ -46,7 +46,7 @@ export async function archiveResource(ctx: { orgId: string; userId: string }, id
   await audit({ orgId: ctx.orgId, actorUserId: ctx.userId, action: "admin.resource.archive", targetType: "resource", targetId: id, meta: { name: row.name } });
 }
 
-type Timing = { startsAt: Date; endsAt: Date; rrule: string | null; exdates?: string[] | null; timezone?: string | null };
+type Timing = { startsAt: Date; endsAt: Date; rrule: string | null; exdates?: string[] | null; timezone?: string | null; allDay?: boolean | null };
 const HORIZON_MS = 366 * 24 * 3600_000;
 
 /** The times an event occupies, from `from` up to a year ahead (one interval for a single event). */
@@ -55,7 +55,7 @@ export function occupiedTimes(e: Timing, from = new Date()): [number, number][] 
   if (!e.rrule) return [[e.startsAt.getTime(), e.endsAt.getTime()]];
   let rule: ReturnType<typeof parseRRule>;
   try { rule = parseRRule(e.rrule); } catch { return [[e.startsAt.getTime(), e.endsAt.getTime()]]; }
-  const starts = expand(e.startsAt, rule, new Date(from.getTime() - dur), new Date(from.getTime() + HORIZON_MS), dur, e.exdates ?? [], 1000, e.timezone ?? "UTC");
+  const starts = expand(e.startsAt, rule, new Date(from.getTime() - dur), new Date(from.getTime() + HORIZON_MS), dur, e.exdates ?? [], 1000, occurrenceZone(e));
   return starts.map((s) => [s.getTime(), s.getTime() + dur]);
 }
 

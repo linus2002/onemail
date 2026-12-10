@@ -9,7 +9,7 @@ import { and, eq, gte, inArray, lt, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { getDb, schema } from "../db";
 import { AppError, notFound } from "../platform/errors";
-import { expand, parseRRule } from "./recurrence";
+import { expand, occurrenceZone, parseRRule } from "./recurrence";
 import { groupCalendarLevel, groupCalendarsFor, setGroupCalendarHidden } from "./group-calendar";
 
 export type CalendarLevel = "owner" | "edit" | "view" | "free_busy";
@@ -109,7 +109,7 @@ export async function freeBusy(viewerId: string, emails: string[], from: Date, t
       // Invitations they declined don't make them busy.
       if (ev.organizer && ev.attendees.find((a) => a.email.toLowerCase() === p.email.toLowerCase())?.status === "declined") continue;
       const dur = ev.endsAt.getTime() - ev.startsAt.getTime();
-      const starts = ev.rrule ? expand(ev.startsAt, parseRRule(ev.rrule), from, to, dur, ev.exdates, 500, ev.timezone) : [ev.startsAt];
+      const starts = ev.rrule ? expand(ev.startsAt, parseRRule(ev.rrule), from, to, dur, ev.exdates, 500, occurrenceZone(ev)) : [ev.startsAt];
       for (const s of starts) if (s < to && s.getTime() + dur > from.getTime()) busy.push({ start: s.toISOString(), end: new Date(s.getTime() + dur).toISOString() });
     }
     out[p.email] = busy.sort((a, b) => a.start.localeCompare(b.start));

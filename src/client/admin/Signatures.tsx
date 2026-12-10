@@ -151,11 +151,31 @@ function TemplateEditor({ draft, domains, groups, onSaved, onBack }: { draft: Dr
   const baseline = useRef<string | null>(null);
   useEffect(() => { if (baseline.current === null) baseline.current = JSON.stringify(bodyOf(d)); });
   const isDirty = () => baseline.current !== null && JSON.stringify(bodyOf(d)) !== baseline.current;
+  const isDirtyNow = useRef(isDirty);
+  useEffect(() => { isDirtyNow.current = isDirty; });
   useEffect(() => {
     const warn = (e: BeforeUnloadEvent) => { if (isDirty()) e.preventDefault(); };
     window.addEventListener("beforeunload", warn);
     return () => window.removeEventListener("beforeunload", warn);
   });
+  // The browser's Back/Forward with unsaved edits: this capture listener runs before the Next.js router's own
+  // (which would close the editor and lose them), asks, and then either hands the move on or undoes it.
+  useEffect(() => {
+    let passThrough = false, swallowReturn = false;
+    const onPop = (e: PopStateEvent) => {
+      if (passThrough) { passThrough = false; return; }
+      if (swallowReturn) { swallowReturn = false; e.stopImmediatePropagation(); return; } // our own step back to the editor
+      if (!isDirtyNow.current()) return;
+      e.stopImmediatePropagation();
+      const state = e.state as unknown;
+      void askConfirm(t("You have unsaved changes. Close without saving them?"), { title: "Discard changes?", ok: "Discard changes", danger: true }).then((discard) => {
+        if (discard) { baseline.current = null; passThrough = true; window.dispatchEvent(new PopStateEvent("popstate", { state })); }
+        else { swallowReturn = true; window.history.forward(); }
+      });
+    };
+    window.addEventListener("popstate", onPop, { capture: true });
+    return () => window.removeEventListener("popstate", onPop, { capture: true });
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps -- reads the latest draft through isDirtyNow
   const back = async () => {
     if (isDirty() && !await askConfirm(t("You have unsaved changes. Close without saving them?"), { title: "Discard changes?", ok: "Discard changes", danger: true })) return;
     onBack();
