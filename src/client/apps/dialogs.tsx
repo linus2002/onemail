@@ -37,7 +37,11 @@ function open(r: Req) {
 const VERBS = ["Delete", "Move", "Make", "Remove", "Permanently delete", "Empty", "Revoke", "Disconnect", "Stop", "Turn off", "Turn the", "Suspend", "Close", "Reset", "Release", "Leave", "Cancel the", "Clear", "Sign out", "Run"];
 const DANGER = /^(Delete|Remove|Permanently|Empty|Revoke|Disconnect|Suspend|Reset|Clear)\b/;
 
-/** Ask a yes/no question. The OK button is named after the leading verb ("Delete …?" → "Delete") unless `ok` is given. */
+/**
+ * Ask a yes/no question. The OK button is named after the leading verb ("Delete …?" → "Delete") unless `ok` is given.
+ * The verb is only recognised in an English message: callers that pass a translated message should give `ok` and,
+ * for anything destructive, `danger: true` (a danger confirm is red and starts with Cancel focused).
+ */
 export function askConfirm(message: string, opts: { title?: string; ok?: string; danger?: boolean } = {}): Promise<boolean> {
   const verb = VERBS.find((v) => message.startsWith(v + " "));
   const ok = t(opts.ok ?? (verb && !verb.endsWith(" the") ? verb : "OK"));
@@ -101,8 +105,9 @@ function Dialog({ req, done }: { req: Req; done: () => void }) {
       <div style={{ display: "grid", gap: 14 }}>
         {msg(req.message)}
         <div className="row" style={{ justifyContent: "flex-end" }}>
-          {req.kind === "confirm" && <button type="button" className="btn" onClick={cancel}>{t("Cancel")}</button>}
-          <button type="button" autoFocus className={req.kind === "confirm" && req.danger ? "btn btn-danger" : "btn btn-primary"} onClick={() => finish(req.kind === "confirm" ? true : undefined)}>{req.kind === "confirm" ? req.ok : t("OK")}</button>
+          {/* A destructive confirm starts on Cancel, so a stray Enter doesn't delete anything. */}
+          {req.kind === "confirm" && <button type="button" className="btn" autoFocus={req.danger} onClick={cancel}>{t("Cancel")}</button>}
+          <button type="button" autoFocus={!(req.kind === "confirm" && req.danger)} className={req.kind === "confirm" && req.danger ? "btn btn-danger" : "btn btn-primary"} onClick={() => finish(req.kind === "confirm" ? true : undefined)}>{req.kind === "confirm" ? req.ok : t("OK")}</button>
         </div>
       </div>
     </Modal>

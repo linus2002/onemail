@@ -7,11 +7,12 @@ import { toggleSideDrawer } from "../SideDrawer";
 import { Composer, type ComposeInit } from "./Composer";
 import { MessageList } from "./MessageList";
 import { Reader } from "./Reader";
-import { isSettingsSection, Settings } from "./Settings";
+import { isSettingsSection, Settings, settingsHaveUnsavedChanges } from "./Settings";
 import {
   Bell, ChevronDown, Clock, Filter, FolderInput, Inbox, Keyboard, LayoutList, Mail, MessagesSquare, Moon, MoreVertical, ArrowDownUp,
   BookmarkPlus, PanelBottom, PanelRight, Paperclip, PenLine, RefreshCw, Rows3, Search, SearchCheck, Settings as SettingsIcon, SquarePlus, StickyNote, Sun, Tag as TagIcon, Trash2, X,
 } from "lucide-react";
+import { MoreHorizontal } from "lucide-react";
 import { Archive as ArchiveIcon, Bookmark, CalendarDays, ChevronsLeft, ChevronsRight, FileText, Folder as FolderIcon, LayoutTemplate, ListTodo, Loader2, Menu as MenuIcon, MessageSquareText, NotebookPen, Send, SendHorizontal, ShieldAlert, ShieldCheck, Sparkles, SquarePen, Users } from "lucide-react";
 import { aiSearchQuery } from "./AiHelp";
 import { BookmarksApp } from "../apps/BookmarksApp";
@@ -23,7 +24,7 @@ import { TodoApp } from "../apps/TodoApp";
 import { formatSize, type Action, type Folder, type ListItem, type Mailbox, type MessageDetail, type Preferences, type SavedSearch, type Tag, type View } from "./types";
 import SecureAccount from "./SecureAccount";
 import { mailSuggestions, SCOPES, ScopeMenu, scopeFromSlash, scopeLabel, SearchResults, useContactAddress, type ResultActions, type ScopeKey } from "./SearchScope";
-import { EmptyState, isModalOpen, LoadingBar, LoadingMail, Modal, PromptModal, ToastProvider, useMenu, useToast, type MenuItem } from "./ui";
+import { EmptyState, isModalOpen, LoadingBar, LoadingMail, Modal, PromptModal, ToastProvider, useDialogFocus, useMenu, useToast, type MenuItem } from "./ui";
 import { configureRegion, deviceTimeZone, fmt as fmtDate, fromInput, toInput } from "../time";
 import { folderLabel, t as tr, useT } from "../i18n";
 import { matchers, type SearchHighlight } from "./highlight";
@@ -35,6 +36,7 @@ import { Logo } from "../Logo";
 import { clearOfflineMail, flushOfflineOutbox, registerServiceWorker, setOfflineUser } from "../pwa";
 import { TeamStats } from "./TeamNotes";
 import { StickyNotes } from "./StickyNotes";
+import { applyAppearance } from "../appearance";
 import { ShareFolderDialog, SharedFolderView, type SharedFolder } from "./SharedFolders";
 
 const VIEWS: [View, string, boolean?][] = [
@@ -193,6 +195,8 @@ function Workspace() {
   const [histIdx, setHistIdx] = useState(-1);
   const [scope, setScope] = useState<ScopeKey>("mail");
   const [scopeOpen, setScopeOpen] = useState(false);
+  /** The scope menu was opened from the keyboard: it takes focus. */
+  const [scopeKbd, setScopeKbd] = useState(false);
   const [results, setResults] = useState<{ scope: ScopeKey; query: string } | null>(null);
   const typedAddress = useContactAddress(scope === "mail" ? query : "");
   const [selected, setSelected] = useState<Set<string>>(new Set());
@@ -203,21 +207,32 @@ function Workspace() {
   // The Settings section shown (kept in the address while the Settings tab is open).
   const [settingsSection, setSettingsSection] = useState("appearance");
   const [paneOpen, setPaneOpen] = useState(true);
-  // Folder pane collapsed to a narrow rail of folder icons (wide screens; remembered on this device).
-  const [paneMini, setPaneMini] = useState(false);
-  useEffect(() => { try { setPaneMini(localStorage.getItem("rm.paneMini") === "1"); } catch { /* storage unavailable */ } }, []);
-  const togglePaneMini = () => setPaneMini((v) => { try { localStorage.setItem("rm.paneMini", v ? "0" : "1"); } catch { /* storage unavailable */ } return !v; });
+  const paneRef = useRef<HTMLElement>(null);
+  /** Whether the folder pane is shown on wide screens, as the person last left it there (phones start with the drawer closed). */
+  const desktopPaneOpen = useRef(true);
+  useEffect(() => { try { desktopPaneOpen.current = localStorage.getItem("rm.paneOpen") !== "0"; } catch { /* storage unavailable */ } }, []);
+  const toggleDesktopPane = () => setPaneOpen((v) => { desktopPaneOpen.current = !v; try { localStorage.setItem("rm.paneOpen", v ? "0" : "1"); } catch { /* storage unavailable */ } return !v; });
+  // Folder pane collapsed to a narrow rail of folder icons (wide screens; remembered on this device). null: not chosen,
+  // so it follows the window (the rail between 901 and 1100 px, where the list and the reader need the room).
+  const [paneMiniPref, setPaneMiniPref] = useState<boolean | null>(null);
+  useEffect(() => { try { const v = localStorage.getItem("rm.paneMini"); setPaneMiniPref(v === "1" ? true : v === "0" ? false : null); } catch { /* storage unavailable */ } }, []);
   /** Narrow screen (same breakpoint as globals.css): the folder pane is an off-canvas drawer. */
   const [isMobile, setIsMobile] = useState(false);
+  /** A window too narrow for the full folder pane, the list and the reader side by side. */
+  const [isMid, setIsMid] = useState(false);
   useEffect(() => {
     const mq = window.matchMedia("(max-width: 900px)");
-    const sync = () => setIsMobile(mq.matches);
+    const mid = window.matchMedia("(min-width: 901px) and (max-width: 1100px)");
+    const sync = () => { setIsMobile(mq.matches); setIsMid(mid.matches); };
     sync();
     mq.addEventListener("change", sync);
-    return () => mq.removeEventListener("change", sync);
+    mid.addEventListener("change", sync);
+    return () => { mq.removeEventListener("change", sync); mid.removeEventListener("change", sync); };
   }, []);
-  // The drawer starts closed on narrow screens; the pane comes back when the window gets wide again.
-  useEffect(() => { setPaneOpen(!isMobile); }, [isMobile]);
+  // The drawer starts closed on narrow screens; when the window gets wide again the pane is as the person left it there.
+  useEffect(() => { setPaneOpen(isMobile ? false : desktopPaneOpen.current); }, [isMobile]);
+  const paneMini = paneMiniPref ?? isMid;
+  const togglePaneMini = () => { const next = !paneMini; setPaneMiniPref(next); try { localStorage.setItem("rm.paneMini", next ? "1" : "0"); } catch { /* storage unavailable */ } };
   /** The rail only on wide screens; on phones the folder pane is a drawer. */
   const mini = paneMini && !isMobile && paneOpen;
   /** Compose tabs asked to close from their tab's X (the composer saves the draft first). */
@@ -276,6 +291,28 @@ function Workspace() {
   useEffect(() => { void registerServiceWorker(); }, []);
   // Offline (public/sw.js): a banner while mail comes from this device, and mail queued offline goes out on reconnect.
   const [offline, setOfflineState] = useState(false);
+  /** The offline notice was closed; it comes back the next time the connection changes. */
+  const [offlineHidden, setOfflineHidden] = useState(false);
+  useEffect(() => { setOfflineHidden(false); }, [offline]);
+  // Bottom of the screen: the notices sit above the phone's app bar and the toasts above both. Their heights are
+  // shared as CSS variables (--appbar-offset, --notices-offset) on <html>, because the toasts live outside this shell.
+  const [noticesEl, setNoticesEl] = useState<HTMLDivElement | null>(null);
+  useEffect(() => {
+    if (!noticesEl) return;
+    const root = document.documentElement;
+    const appbar = noticesEl.parentElement?.querySelector<HTMLElement>(":scope > .appbar") ?? null;
+    const sync = () => {
+      const bar = appbar && getComputedStyle(appbar).gridRowStart === "3" ? appbar.offsetHeight : 0; // the app bar is at the bottom on phones only
+      root.style.setProperty("--appbar-offset", `${bar}px`);
+      root.style.setProperty("--notices-offset", noticesEl.offsetHeight ? `${noticesEl.offsetHeight + 8}px` : "0px");
+    };
+    sync();
+    const ro = new ResizeObserver(sync);
+    ro.observe(noticesEl);
+    if (appbar) ro.observe(appbar);
+    window.addEventListener("resize", sync);
+    return () => { ro.disconnect(); window.removeEventListener("resize", sync); root.style.removeProperty("--appbar-offset"); root.style.removeProperty("--notices-offset"); };
+  }, [noticesEl]);
   const outboxUser = me?.user.id ?? null;
   useEffect(() => {
     const userId = outboxUser;
@@ -368,13 +405,7 @@ function Workspace() {
     }, () => undefined);
   }, [toast]);
 
-  useEffect(() => {
-    if (!prefs) return;
-    const root = document.documentElement;
-    if (prefs.appearance.theme === "system") root.removeAttribute("data-theme"); else root.dataset.theme = prefs.appearance.theme;
-    root.dataset.accent = prefs.appearance.accent;
-    root.dataset.fs = prefs.appearance.fontSize;
-  }, [prefs]);
+  useEffect(() => { applyAppearance(prefs?.appearance); }, [prefs]);
 
   if (prefs) configureRegion(prefs as unknown as Parameters<typeof configureRegion>[0]);
   const mailbox = me?.mailboxes.find((m) => m.id === mailboxId) ?? null;
@@ -557,6 +588,7 @@ function Workspace() {
   }, [toast]);
 
   // ---------------------------------------------------------------- actions
+  const readingPane = prefs?.appearance.readingPane;
   const act = useCallback(async (ids: string[], action: Action, label: string) => {
     if (!mailboxId || ids.length === 0) return;
     // Optimistic local update for instant feedback; the server result + SSE reconciles.
@@ -566,7 +598,24 @@ function Workspace() {
         : action.op === "mark_read" ? { ...i, isRead: true } : action.op === "mark_unread" ? { ...i, isRead: false }
           : action.op === "flag" ? { ...i, flag: action.flag } : i));
     });
-    if (["trash", "spam", "move", "archive", "snooze", "delete_forever"].includes(action.op) && open && ids.includes(open.id)) setOpen(null);
+    if (["trash", "spam", "not_spam", "move", "archive", "snooze", "delete_forever", "restore"].includes(action.op) && open && ids.includes(open.id)) {
+      // The open message went away: the next one in the list (as sorted) opens in its place, or the previous one
+      // if it was the last, and the keyboard goes to the list (or the reader when the list isn't shown).
+      const list = itemsRef.current;
+      const at = list.findIndex((i) => i.id === open.id);
+      const next = list.slice(at + 1).find((i) => !ids.includes(i.id)) ?? list.slice(0, Math.max(0, at)).reverse().find((i) => !ids.includes(i.id));
+      const inTab = activeTab.startsWith("msg-");
+      if (next && at >= 0 && (inTab || readingPane !== "off")) { setSelected(new Set([next.id])); openItemRef.current(next); }
+      else {
+        setOpen(null);
+        if (inTab) { setTabs((t) => t.filter((x) => x.id !== activeTab)); setActiveTab(activeQuery ? "search" : "mail"); }
+      }
+      setTimeout(() => {
+        if (document.activeElement && document.activeElement !== document.body) return; // focus is still somewhere useful
+        const listEl = document.querySelector<HTMLElement>(".mailview .list[role='listbox']");
+        (listEl && listEl.offsetParent ? listEl : document.querySelector<HTMLElement>(".main .reader .reader-toolbar .tb"))?.focus({ preventScroll: true });
+      }, 0);
+    }
     try {
       const r = await api<{ affected: number; undo?: Action & { ids: string[] } }>(`mailboxes/${mailboxId}/messages/actions`, { body: { ids, action } });
       const undo = r.undo ? () => {
@@ -581,7 +630,7 @@ function Workspace() {
       toast({ text: e instanceof ApiError ? e.message : tr("Action failed"), kind: "error" });
       refreshRef.current();
     }
-  }, [mailboxId, open, toast, loadFolders]);
+  }, [mailboxId, open, toast, loadFolders, activeTab, activeQuery, readingPane]);
 
   const lastUndo = useRef<(() => void) | null>(null);
   /** Trash: deleting is permanent, so ask first. */
@@ -592,7 +641,26 @@ function Workspace() {
   }, [act]);
 
   // ---------------------------------------------------------------- reading pane size (per device)
-  const mailviewRef = useRef<HTMLDivElement>(null);
+  const mailviewRef = useRef<HTMLDivElement | null>(null);
+  const [mailviewEl, setMailviewEl] = useState<HTMLDivElement | null>(null);
+  const setMailviewRef = useCallback((el: HTMLDivElement | null) => { mailviewRef.current = el; setMailviewEl(el); }, []);
+  /** The list's real share of the view (the default size has a minimum width), for the handle's value and keyboard steps. */
+  const [actualFrac, setActualFrac] = useState<number | null>(null);
+  useEffect(() => {
+    if (!mailviewEl) return;
+    const sync = () => {
+      const list = mailviewEl.querySelector<HTMLElement>(":scope > .listpane");
+      const vertical = mailviewEl.classList.contains("vertical");
+      const total = vertical ? mailviewEl.clientWidth : mailviewEl.clientHeight;
+      if (list && total) setActualFrac((vertical ? list.offsetWidth : list.offsetHeight) / total);
+    };
+    sync();
+    const ro = new ResizeObserver(sync);
+    ro.observe(mailviewEl);
+    const list = mailviewEl.querySelector(":scope > .listpane");
+    if (list) ro.observe(list);
+    return () => ro.disconnect();
+  }, [mailviewEl, prefs?.appearance.readingPane]);
   const [dragging, setDragging] = useState(false);
   const [paneFrac, setPaneFrac] = useState<{ vertical?: number; horizontal?: number }>({});
   // Loaded after mount so the server-rendered markup matches the first client render.
@@ -873,7 +941,10 @@ function Workspace() {
         case "U": void act(target, { op: "mark_unread" }, tr("Marked as unread")); break;
         case "I": void act(target, { op: "mark_read" }, tr("Marked as read")); break;
         case "s": void act(target, { op: "flag", flag: "followup" }, tr("Flagged for follow-up")); break;
-        case "Escape": setOpen(null); setSelected(new Set()); break;
+        case "Escape":
+          // Like the reader's Close: in a message tab the tab closes too.
+          if (activeTab.startsWith("msg-")) { setTabs((ts) => ts.filter((x) => x.id !== activeTab)); setActiveTab(activeQuery ? "search" : "mail"); }
+          setOpen(null); setSelected(new Set()); break;
         case "g": pendingG = true; break;
         case "?": setShortcutsHelp(true); break;
       }
@@ -983,9 +1054,33 @@ function Workspace() {
       await loadFolders();
     } catch (e) { toastError(e); }
   }
+  /**
+   * Mark a whole folder read. The server can't undo it yet, so a folder with many unread messages asks first;
+   * if the server sends undo data (as the message actions do), the toast offers Undo.
+   */
+  const markAllRead = async (f: Folder) => {
+    if (f.unread >= 10 && !(await askConfirm(tr("Mark all {n} unread messages in {name} as read?", { n: f.unread, name: folderLabel(f) }), { title: tr("Mark all as read"), ok: tr("Mark all as read") }))) return;
+    try {
+      const r = await api<{ undo?: Action & { ids: string[] } }>(`mailboxes/${mailboxId}/folders/${f.id}/mark-read`, { method: "POST" });
+      refresh();
+      const u = r?.undo;
+      const undo = u?.ids.length ? () => {
+        const { ids: uids, ...ua } = u;
+        lastUndo.current = null;
+        void api(`mailboxes/${mailboxId}/messages/actions`, { body: { ids: uids, action: ua } }).then(() => { toast({ text: tr("Action undone") }); refreshRef.current(); }, (e: Error) => toast({ text: tr("Couldn't undo: {error}", { error: e.message }), kind: "error" }));
+      } : null;
+      if (undo) lastUndo.current = undo;
+      toast({ text: tr("Marked as read"), action: undo ? { label: tr("Undo"), run: undo } : undefined });
+    } catch (e) { toastError(e); }
+  };
+  const tagMenu = (t: Tag): MenuItem[] => [
+    { label: tr("Rename…"), onClick: () => setPrompt({ title: tr("Rename tag"), label: tr("Tag name"), initial: t.name, onSubmit: async (name) => { await api(`mailboxes/${mailbox.id}/tags/${t.id}`, { method: "PATCH", body: { name } }); await loadFolders(); } }) },
+    { label: tr("Change colour…"), onClick: () => setPrompt({ title: tr("Tag colour"), label: tr("Hex colour, e.g. #2563eb"), initial: t.color, onSubmit: async (color) => { await api(`mailboxes/${mailbox.id}/tags/${t.id}`, { method: "PATCH", body: { color } }); await loadFolders(); } }) },
+    { label: tr("Delete tag (messages are kept)"), danger: true, onClick: () => void askConfirm(tr("Delete tag \"{name}\"? Messages are kept.", { name: t.name }), { title: "Delete tag", ok: "Delete tag", danger: true }).then((yes) => { if (yes) return api(`mailboxes/${mailbox.id}/tags/${t.id}`, { method: "DELETE" }).then(refresh); }).catch(toastError) },
+  ];
   const folderMenu = (f: Folder): MenuItem[] => [
     ...(canOrganize ? [{ label: tr("New subfolder…"), onClick: () => setPrompt({ title: tr("New subfolder"), label: tr("Inside \"{name}\"", { name: folderLabel(f) }), onSubmit: async (name) => { await api(`mailboxes/${mailboxId}/folders`, { body: { name, parentId: f.id } }); await loadFolders(); } }) }] : []),
-    { label: tr("Mark all as read"), onClick: () => void api(`mailboxes/${mailboxId}/folders/${f.id}/mark-read`, { method: "POST" }).then(refresh, toastError) },
+    { label: tr("Mark all as read"), disabled: f.unread === 0, onClick: () => void markAllRead(f) },
     ...(f.kind === "custom" && canOrganize ? [
       { label: tr("Rename…"), onClick: () => setPrompt({ title: tr("Rename folder"), label: tr("Folder name"), initial: f.name, onSubmit: async (name: string) => { await api(`mailboxes/${mailboxId}/folders/${f.id}`, { method: "PATCH", body: { name } }); await loadFolders(); } }) },
       { label: tr("Move up"), disabled: siblingsOf(f).indexOf(f) <= 0, onClick: () => void moveFolder(f, -1) },
@@ -1040,15 +1135,15 @@ function Workspace() {
     <>
       {sel.length > 1 && <span className="sel-count">{tr("{n} selected", { n: sel.length })}</span>}
       {canOrganize && <>
-        <button className="tb label" onClick={(e) => menu.openAt(e.currentTarget, moveTargets.map((f) => ({ label: folderLabel(f), onClick: () => void act(sel, { op: "move", folderId: f.id }, tr("Moved to {name}", { name: folderLabel(f) })) })))}><FolderInput {...bi} />{tr("Move to")}</button>
-        <button className="tb label" onClick={(e) => menu.openAt(e.currentTarget, tags.length ? tags.map((t) => {
+        <button className="tb label" title={tr("Move to")} aria-label={tr("Move to")} onClick={(e) => menu.openAt(e.currentTarget, moveTargets.map((f) => ({ label: folderLabel(f), onClick: () => void act(sel, { op: "move", folderId: f.id }, tr("Moved to {name}", { name: folderLabel(f) })) })))}><FolderInput {...bi} />{tr("Move to")}</button>
+        <button className="tb label" title={tr("Tag as")} aria-label={tr("Tag as")} onClick={(e) => menu.openAt(e.currentTarget, tags.length ? tags.map((t) => {
           const on = selItems.length > 0 && selItems.every((i) => i.tagIds.includes(t.id));
-          return { label: `${on ? "✓ " : ""}${t.name}`, onClick: () => void act(sel, on ? { op: "tag_remove", tagId: t.id } : { op: "tag_add", tagId: t.id }, tr("Tags updated")) };
+          return { label: t.name, checked: on, onClick: () => void act(sel, on ? { op: "tag_remove", tagId: t.id } : { op: "tag_add", tagId: t.id }, tr("Tags updated")) };
         }) : [{ label: tr("No tags yet — create one in the folder pane"), disabled: true }])}><TagIcon {...bi} />{tr("Tag as")}</button>
         <span className="tb-sep" />
         {inTrashFolder
-          ? <button className="tb label danger" onClick={() => void deleteForever(sel)} title={tr("Delete permanently (#)")}><Trash2 {...bi} />{tr("Delete forever")}</button>
-          : <button className="tb label" onClick={() => void act(sel, { op: "trash" }, tr("Moved to Trash"))} title={tr("Delete (#)")}><Trash2 {...bi} />{tr("Delete")}</button>}
+          ? <button className="tb label danger" onClick={() => void deleteForever(sel)} title={tr("Delete permanently (#)")} aria-label={tr("Delete forever")}><Trash2 {...bi} />{tr("Delete forever")}</button>
+          : <button className="tb label" onClick={() => void act(sel, { op: "trash" }, tr("Moved to Trash"))} title={tr("Delete (#)")} aria-label={tr("Delete")}><Trash2 {...bi} />{tr("Delete")}</button>}
       </>}
       <button className="tb" title={tr("More actions")} aria-label={tr("More actions")} onClick={(e) => menu.openAt(e.currentTarget, [
         ...(canOrganize ? [
@@ -1065,7 +1160,7 @@ function Workspace() {
           { label: tr("Clear flag"), onClick: () => void act(sel, { op: "flag", flag: "none" }, tr("Flag cleared")) },
         ] }] : []),
         { label: sel.length > 1 ? tr("Forward {n} as attachments", { n: sel.length }) : tr("Forward as attachment"), onClick: () => void forwardAsAttachment(sel) },
-        ...(currentFolder ? [{ divider: true, label: "" }, { label: tr("Mark all as read"), onClick: () => void api(`mailboxes/${mailboxId}/folders/${currentFolder.id}/mark-read`, { method: "POST" }).then(refresh, toastError) }] : []),
+        ...(currentFolder ? [{ divider: true, label: "" }, { label: tr("Mark all as read"), disabled: currentFolder.unread === 0, onClick: () => void markAllRead(currentFolder) }] : []),
       ])}><MoreVertical {...bi} /></button>
     </>
   );
@@ -1079,10 +1174,21 @@ function Workspace() {
       highlight={highlight} onReply={(id, mode, text) => void reply(id, mode, text)} ai={Boolean(me?.ai)} onForwardAsAttachment={(ids) => void forwardAsAttachment(ids)} onEditDraft={openDraft} openMenu={menu.openAt} onClose={onClose} snoozeItems={snoozeItems} readOnly={!canOrganize}
     />
   );
+  /** A message tab closes the message too (the address loses ?msg=, shortcuts no longer act on it), back to the list it came from. */
+  const closeMessageTab = (t: Extract<Tab, { kind: "message" }>) => {
+    closeTab(t.id);
+    if (activeTab === t.id) setActiveTab(activeQuery ? "search" : "mail");
+    if (open?.id === t.messageId) setOpen(null);
+  };
   // A draft closes like its Close button: saved first, and kept open if that fails.
   const closeTabOf = (t: Tab) => {
     if (t.kind === "compose") { setActiveTab(t.id); setCloseSignals((c) => ({ ...c, [t.id]: (c[t.id] ?? 0) + 1 })); return; }
     if (t.kind === "search") { closeSearch(); return; }
+    if (t.kind === "message") { closeMessageTab(t); return; }
+    if (t.kind === "settings" && settingsHaveUnsavedChanges()) {
+      void askConfirm(tr("You have unsaved changes. Close without saving them?"), { title: "Discard changes?", ok: "Discard changes", danger: true }).then((yes) => { if (yes) closeTab(t.id); });
+      return;
+    }
     closeTab(t.id);
   };
   const openSettings = () => { if (!tabs.some((t) => t.kind === "settings")) setTabs((t) => [...t, { id: "settings", kind: "settings" }]); setActiveTab("settings"); };
@@ -1118,50 +1224,73 @@ function Workspace() {
   return (
     <div className="ws">
       <div className={`ws-brand${paneOpen ? "" : " narrow"}`}>
-        <button className="icon-btn" onClick={() => setPaneOpen((v) => !v)} title={tr(paneOpen ? "Hide folder pane" : "Show folder pane")} aria-label={tr("Toggle folder pane")}><Logo size={22} /></button>
+        <button className="icon-btn" onClick={toggleDesktopPane} title={tr(paneOpen ? "Hide folder pane" : "Show folder pane")} aria-label={tr("Toggle folder pane")} aria-expanded={paneOpen}><Logo size={22} /></button>
         {(paneOpen || app !== "mail") && <span>{tr(APPS.find((a) => a.key === app)!.label)}</span>}
         {paneOpen && !mini && me?.branding?.logoVersion && <img src={`/api/org/logo?v=${me.branding.logoVersion}`} alt={tr("Organization logo")} style={{ height: 24, maxWidth: 110, objectFit: "contain", marginLeft: "auto" }} />}
       </div>
-      {offline && (
-        <div className="org-notice warning" role="status">
-          <span style={{ flex: 1 }}>{tr("You're offline. You're seeing mail saved on this device; mail you send goes out when you're back online.")}</span>
-        </div>
-      )}
-      {me?.branding?.announcement && dismissedNotice !== me.branding.announcement.id && (
-        <div className={`org-notice ${me.branding.announcement.level}`} role="status">
-          <span style={{ flex: 1 }}>{me.branding.announcement.text}</span>
-          <button className="icon-btn sm" aria-label={tr("Dismiss announcement")} onClick={() => { const id = me.branding!.announcement!.id; setDismissedNotice(id); try { localStorage.setItem("rm.announcement.dismissed", id); } catch { /* storage unavailable */ } }}><X size={15} /></button>
-        </div>
-      )}
+      {/* Notices at the bottom: stacked in one place, above the phone's app bar; toasts sit above them (see globals.css). */}
+      <div className="bottom-notices" ref={setNoticesEl}>
+        {offline && !offlineHidden && (
+          <div className="org-notice warning" role="status">
+            <span style={{ flex: 1 }}>{tr("You're offline. You're seeing mail saved on this device; mail you send goes out when you're back online.")}</span>
+            <button className="icon-btn sm" aria-label={tr("Dismiss")} title={tr("Dismiss")} onClick={() => setOfflineHidden(true)}><X size={15} /></button>
+          </div>
+        )}
+        {me?.branding?.announcement && dismissedNotice !== me.branding.announcement.id && (
+          <div className={`org-notice ${me.branding.announcement.level}`} role="status">
+            <span style={{ flex: 1 }}>{me.branding.announcement.text}</span>
+            <button className="icon-btn sm" aria-label={tr("Dismiss announcement")} onClick={() => { const id = me.branding!.announcement!.id; setDismissedNotice(id); try { localStorage.setItem("rm.announcement.dismissed", id); } catch { /* storage unavailable */ } }}><X size={15} /></button>
+          </div>
+        )}
+      </div>
       <header className="ws-head">
         <button className="icon-btn ws-menu-btn" data-side-toggle aria-expanded={app === "mail" ? paneOpen : undefined}
           title={tr(app === "mail" ? (paneOpen ? "Hide folders" : "Show folders") : "Show navigation")} aria-label={tr(app === "mail" ? "Folders" : "Navigation")}
           onClick={() => { if (app === "mail") setPaneOpen((v) => !v); else toggleSideDrawer(document.querySelector<HTMLElement>(".main .app-layout")); }}>
           <MenuIcon size={20} strokeWidth={1.6} />
         </button>
-        <div className={`tabs${app === "mail" && tabs.length > 1 ? "" : " single"}`} role="tablist">
-          {app !== "mail" && (() => { const A = APPS.find((a) => a.key === app)!; return <button role="tab" aria-selected className="tab active"><span className="tab-ico"><A.Icon size={16} strokeWidth={1.6} /></span><span>{tr(A.label)}</span></button>; })()}
-          {app === "mail" && tabs.map((t) => (
-            <button key={t.id} role="tab" aria-selected={activeTab === t.id} className={`tab${activeTab === t.id ? " active" : ""}`}
-              onKeyDown={(e) => { if (e.key === "Delete" && t.kind !== "mail") { e.preventDefault(); closeTabOf(t); } }} onClick={() => {
-              // Mail shows the folder (the Search tab keeps its query); Search brings the results back.
-              if (t.kind === "mail" && activeQuery) { setActiveQuery(""); setQuery(""); }
-              if (t.kind === "search" && activeQuery !== t.query) { setQuery(t.query); setActiveQuery(t.query); }
-              setActiveTab(t.id);
-            }}>
-              <span className="tab-ico">{t.kind === "mail" ? <Inbox size={16} strokeWidth={1.6} /> : t.kind === "settings" ? <SettingsIcon size={16} strokeWidth={1.6} /> : t.kind === "compose" ? <PenLine size={16} strokeWidth={1.6} /> : t.kind === "search" ? <Search size={16} strokeWidth={1.6} /> : <Mail size={16} strokeWidth={1.6} />}</span>
-              <span>{t.kind === "mail" ? tr("Mail") : t.kind === "settings" ? tr("Settings") : t.kind === "search" ? tr("Search: {query}", { query: t.query.length > 24 ? `${t.query.slice(0, 24)}…` : t.query }) : t.title}</span>
-              {t.kind !== "mail" && <span className="x" role="button" tabIndex={0} aria-label={tr("Close tab")}
-                onClick={(e) => { e.stopPropagation(); closeTabOf(t); }}
-                onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); e.stopPropagation(); closeTabOf(t); } }}><X size={15} /></span>}
-            </button>
-          ))}
+        <div className={`tabs${app === "mail" && tabs.length > 1 ? "" : " single"}`} role="tablist" aria-label={tr("Open tabs")}
+          onKeyDown={(e) => {
+            // Arrow keys move between tabs (Enter or Space opens one); Home / End go to the first / last.
+            if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key)) return;
+            const list = [...e.currentTarget.querySelectorAll<HTMLElement>('[role="tab"]')];
+            const i = list.indexOf(document.activeElement as HTMLElement);
+            if (i < 0) return;
+            e.preventDefault();
+            const n = e.key === "Home" ? 0 : e.key === "End" ? list.length - 1 : (i + (e.key === "ArrowRight" ? 1 : -1) + list.length) % list.length;
+            list[n]!.focus();
+          }}>
+          {app !== "mail" && (() => { const A = APPS.find((a) => a.key === app)!; return <div className="tab active" role="presentation"><button type="button" role="tab" aria-selected className="tab-btn"><span className="tab-ico"><A.Icon size={16} strokeWidth={1.6} /></span><span>{tr(A.label)}</span></button></div>; })()}
+          {app === "mail" && tabs.map((t) => {
+            const label = t.kind === "mail" ? tr("Mail") : t.kind === "settings" ? tr("Settings") : t.kind === "search" ? tr("Search: {query}", { query: t.query.length > 24 ? `${t.query.slice(0, 24)}…` : t.query }) : t.title;
+            return (
+              // The close button sits beside the tab (not inside it): one control can't hold another.
+              <div key={t.id} className={`tab${activeTab === t.id ? " active" : ""}`} role="presentation">
+                <button type="button" role="tab" aria-selected={activeTab === t.id} className="tab-btn" tabIndex={activeTab === t.id ? 0 : -1}
+                  {...(t.kind !== "mail" ? { "aria-keyshortcuts": "Delete" } : {})}
+                  onKeyDown={(e) => { if (e.key === "Delete" && t.kind !== "mail") { e.preventDefault(); closeTabOf(t); } }} onClick={() => {
+                  // Mail shows the folder (the Search tab keeps its query); Search brings the results back.
+                  if (t.kind === "mail" && activeQuery) { setActiveQuery(""); setQuery(""); }
+                  if (t.kind === "search" && activeQuery !== t.query) { setQuery(t.query); setActiveQuery(t.query); }
+                  setActiveTab(t.id);
+                }}>
+                  <span className="tab-ico">{t.kind === "mail" ? <Inbox size={16} strokeWidth={1.6} /> : t.kind === "settings" ? <SettingsIcon size={16} strokeWidth={1.6} /> : t.kind === "compose" ? <PenLine size={16} strokeWidth={1.6} /> : t.kind === "search" ? <Search size={16} strokeWidth={1.6} /> : <Mail size={16} strokeWidth={1.6} />}</span>
+                  <span>{label}</span>
+                </button>
+                {t.kind !== "mail" && <button type="button" className="x" tabIndex={-1} aria-label={tr("Close {name}", { name: label })} title={tr("Close tab (Delete)")}
+                  onClick={() => closeTabOf(t)}><X size={15} /></button>}
+              </div>
+            );
+          })}
         </div>
         <div className="head-tools">
-          <form className="search" role="search" onSubmit={(e) => { e.preventDefault(); submitSearch(query); }}>
+          <form className="search" role="search" onSubmit={(e) => { e.preventDefault(); submitSearch(query); }}
+            // The suggestions and the scope menu close when the keyboard leaves the whole search box (not when it moves into the scope menu).
+            onBlur={(e) => { if (!e.currentTarget.contains(e.relatedTarget as Node | null)) { setHistOpen(false); setScopeOpen(false); } }}>
             <Search size={17} strokeWidth={1.6} />
             <button type="button" className={`scope${scope !== "mail" ? " set" : ""}`} aria-haspopup="menu" aria-expanded={scopeOpen} title={tr("Search in")}
-              onClick={() => { setScopeOpen((v) => !v); setHistOpen(false); document.getElementById("rm-search")?.focus(); }}><span className="scope-label">{scopeLabel(scope)}</span><ChevronDown size={15} /></button>
+              // From the keyboard (no pointer: detail 0) the menu takes focus for the arrow keys; a click keeps typing in the box.
+              onClick={(e) => { setScopeKbd(e.detail === 0); setScopeOpen((v) => !v); setHistOpen(false); if (e.detail !== 0) document.getElementById("rm-search")?.focus(); }}><span className="scope-label">{scopeLabel(scope)}</span><ChevronDown size={15} /></button>
             <input id="rm-search" placeholder={tr("Search ( / )")} value={query} aria-label={scope === "mail" ? tr("Search mail") : tr("Search {scope}", { scope: scopeLabel(scope) })} autoComplete="off"
               role="combobox" aria-expanded={histOpen && dropItems.length > 0} aria-controls="rm-search-history" aria-autocomplete="list" aria-activedescendant={histOpen && histIdx >= 0 ? `rm-sh-${histIdx}` : undefined}
               onChange={(e) => {
@@ -1169,16 +1298,23 @@ function Workspace() {
                 if (to) { setScope(to); setQuery(""); setScopeOpen(false); setHistOpen(true); setHistIdx(-1); return; }
                 setQuery(e.target.value); setHistOpen(true); setHistIdx(-1); setScopeOpen(false);
               }}
-              onFocus={() => { setHistOpen(true); setHistIdx(-1); }} onBlur={() => { setHistOpen(false); setScopeOpen(false); }}
+              onFocus={() => { setHistOpen(true); setHistIdx(-1); }}
               onKeyDown={(e) => {
-                if (e.key === "Escape") { setHistOpen(false); setScopeOpen(false); if (results) setResults(null); return; }
+                if (e.key === "Escape") { if (histOpen || scopeOpen || results) e.preventDefault(); setHistOpen(false); setScopeOpen(false); if (results) setResults(null); return; }
                 if ((e.ctrlKey || e.metaKey) && e.key === "/") { e.preventDefault(); setScope("all"); return; }
+                // The scope menu is open (over the suggestions): the arrows go into it.
+                if (scopeOpen && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
+                  e.preventDefault();
+                  const items = [...document.querySelectorAll<HTMLElement>(".scope-menu [role^='menuitem']")];
+                  (e.key === "ArrowDown" ? items.find((x) => x.getAttribute("aria-checked") === "true") ?? items[0] : items[items.length - 1])?.focus();
+                  return;
+                }
                 if (!dropItems.length) return;
                 if (e.key === "ArrowDown") { e.preventDefault(); setHistOpen(true); setHistIdx((i) => (i + 1) % dropItems.length); }
                 else if (e.key === "ArrowUp") { e.preventDefault(); setHistOpen(true); setHistIdx((i) => (i <= 0 ? dropItems.length - 1 : i - 1)); }
                 else if (e.key === "Enter" && histOpen && histIdx >= 0 && dropItems[histIdx]) { e.preventDefault(); dropItems[histIdx].run(); }
               }} />
-            {scopeOpen && <ScopeMenu scope={scope} onPick={(sc) => { setScope(sc); setScopeOpen(false); if (sc !== "mail" && sc !== "attachments" && query.trim()) setResults({ scope: sc, query: query.trim() }); else if (results) setResults(null); }}
+            {scopeOpen && <ScopeMenu scope={scope} focusOnOpen={scopeKbd} onClose={() => { setScopeOpen(false); document.querySelector<HTMLElement>(".search .scope")?.focus(); }} onPick={(sc) => { setScope(sc); setScopeOpen(false); if (sc !== "mail" && sc !== "attachments" && query.trim()) setResults({ scope: sc, query: query.trim() }); else if (results) setResults(null); document.getElementById("rm-search")?.focus(); }}
               onAdvanced={() => { setScopeOpen(false); setAdvanced(true); }} />}
             {!scopeOpen && histOpen && dropItems.length > 0 && (
               // preventDefault on mousedown keeps focus in the box, so a click lands before the list closes.
@@ -1243,11 +1379,11 @@ function Workspace() {
             ...(isMobile ? [
               { divider: true, label: "" },
               { label: tr("Search in: {scope}", { scope: scopeLabel(scope) }), items: [
-                ...SCOPES.map((s) => ({ label: `${scope === s.key ? "✓ " : ""}${tr(s.label)}`, onClick: () => { setScope(s.key); setResults(null); } })),
-                { label: `${scope === "all" ? "✓ " : ""}${tr("Search across apps")}`, onClick: () => { setScope("all"); setResults(null); } },
+                ...SCOPES.map((s) => ({ label: tr(s.label), checked: scope === s.key, radio: true, onClick: () => { setScope(s.key); setResults(null); } })),
+                { label: tr("Search across apps"), checked: scope === "all", radio: true, onClick: () => { setScope("all"); setResults(null); } },
               ] },
               { label: tr("Advanced search"), onClick: () => setAdvanced(true) },
-              { label: tr(stickyOpen ? "Hide sticky notes" : "Sticky notes"), onClick: () => setStickyOpen((v) => !v) },
+              { label: tr("Sticky notes"), checked: stickyOpen, onClick: () => setStickyOpen((v) => !v) },
               { label: tr(effectiveDark ? "Switch to light mode" : "Switch to night mode"), onClick: toggleNight },
             ] as MenuItem[] : []),
             { divider: true, label: "" },
@@ -1290,7 +1426,9 @@ function Workspace() {
       )}
 
       {app === "mail" && isMobile && paneOpen && <div className="pane-backdrop" aria-hidden="true" onClick={() => setPaneOpen(false)} />}
-      {app === "mail" && <aside className={`folderpane${paneOpen ? "" : " collapsed"}${mini ? " mini" : ""}`} aria-label={tr("Folders")} {...(isMobile && !paneOpen ? { inert: true } : {})}>
+      {app === "mail" && isMobile && paneOpen && <DrawerFocus target={paneRef} onClose={() => setPaneOpen(false)} />}
+      {/* Hidden (width 0) it is inert, so Tab doesn't walk through folders nobody can see. */}
+      {app === "mail" && <aside ref={paneRef} className={`folderpane${paneOpen ? "" : " collapsed"}${mini ? " mini" : ""}`} aria-label={tr("Folders")} {...(!paneOpen ? { inert: true } : {})}>
         {canSend ? <div className="split">
           <button className="main-part" onClick={() => { if (isMobile) setPaneOpen(false); newMessage(); }} {...(mini ? { title: tr("New Mail"), "aria-label": tr("New Mail") } : {})}>{mini ? <SquarePen size={18} strokeWidth={1.8} /> : tr("New Mail")}</button>
           <button className="drop-part" title={tr("More compose options")} onClick={(e) => menu.openAt(e.currentTarget, [
@@ -1299,6 +1437,15 @@ function Workspace() {
           ])}><ChevronDown size={16} /></button>
         </div> : <div className="muted" style={{ padding: "12px 22px 4px", fontSize: 12 }}>{tr(mailbox.permission === "read" ? "You can read this mailbox, but not send from it." : "You can read and organize this mailbox, but not send from it.")}</div>}
         <nav>
+          {/* The rail: which mailbox this is (and a switch to the others). */}
+          {mini && me.mailboxes.length > 1 && (
+            <button type="button" className="navitem folder-item rail-btn" title={tr("Mailbox: {name}", { name: mailbox.permission === "owner" ? tr("My mailbox") : mailbox.displayName })}
+              aria-label={tr("Mailbox: {name}", { name: mailbox.permission === "owner" ? tr("My mailbox") : mailbox.displayName })} aria-haspopup="menu"
+              onClick={(e) => menu.openAt(e.currentTarget, me.mailboxes.map((m) => ({ label: `${m.permission === "owner" ? tr("My mailbox") : m.displayName}${m.id !== mailbox.id && (m.unread ?? 0) > 0 ? ` (${m.unread})` : ""}`, checked: m.id === mailbox.id, radio: true, onClick: () => switchMailbox(m.id) })))}>
+              <span className="nav-ico rail-mb" aria-hidden>{(mailbox.permission === "owner" ? me.user.displayName : mailbox.displayName).split(/\s+/).map((w) => w[0]).join("").slice(0, 2).toUpperCase() || "?"}</span>
+              {me.mailboxes.some((m) => m.id !== mailbox.id && (m.unread ?? 0) > 0) && <span className="count" aria-hidden>•</span>}
+            </button>
+          )}
           {me.mailboxes.length > 1 && (
             <>
               <div className="section-title">{tr("Mailboxes")}</div>
@@ -1314,16 +1461,36 @@ function Workspace() {
           {tree.map(({ f, depth }) => {
             const n = f.kind === "drafts" || f.kind === "outbox" ? f.total : f.unread;
             return (
-              <button key={f.id} className={`navitem folder-item${isView({ kind: "folder", folderId: f.id }) ? " active" : ""}${f.unread > 0 && f.kind !== "drafts" ? " unread" : ""}${dropTarget === f.id ? " drop" : ""}`} style={{ paddingLeft: 14 + depth * 16 }}
+              <div key={f.id} className="navrow folder-row">
+              <button className={`navitem folder-item${depth > 0 ? " sub-folder" : ""}${isView({ kind: "folder", folderId: f.id }) ? " active" : ""}${f.unread > 0 && f.kind !== "drafts" ? " unread" : ""}${dropTarget === f.id ? " drop" : ""}`} style={{ paddingLeft: 14 + depth * 16 }}
                 onClick={() => goView({ kind: "folder", folderId: f.id })} onMouseEnter={() => prefetchView({ kind: "folder", folderId: f.id })} onContextMenu={(e) => menu.open(e, folderMenu(f))}
                 {...(mini ? { title: n > 0 ? `${folderLabel(f)} (${n})` : folderLabel(f), "aria-label": n > 0 ? `${folderLabel(f)} (${n})` : folderLabel(f) } : {})}
                 {...(!canOrganize || ["drafts", "outbox", "templates", "snoozed"].includes(f.kind) || templateIdsMemo.has(f.id) ? {} : dropProps(f.id, (ids) => void act(ids, { op: "move", folderId: f.id }, tr("Moved to {name}", { name: folderLabel(f) }))))}>
-                {mini && <span className="nav-ico" aria-hidden>{folderIcon(f.kind)}</span>}
+                {mini && <span className="nav-ico" aria-hidden style={f.color ? { color: f.color } : undefined}>{folderIcon(f.kind)}</span>}
                 <span className="row nav-label" style={{ gap: 6, minWidth: 0 }}>{f.color && <span aria-hidden style={{ width: 8, height: 8, borderRadius: "50%", background: f.color, flex: "none" }} />}<span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{folderLabel(f)}</span>{mySharedIds.has(f.id) && <Users size={13} strokeWidth={1.7} aria-label={tr("Shared")} style={{ flex: "none", opacity: .6 }} />}</span>
                 {n > 0 && <span className="count">{n}</span>}
               </button>
+              {/* The folder's menu without a right-click (touch screens, keyboard). */}
+              {!mini && <button type="button" className="icon-btn sm nav-more" title={tr("Options for {name}", { name: folderLabel(f) })} aria-label={tr("Options for {name}", { name: folderLabel(f) })} aria-haspopup="menu"
+                onClick={(e) => menu.openAt(e.currentTarget, folderMenu(f))}><MoreHorizontal size={16} strokeWidth={1.6} /></button>}
+              </div>
             );
           })}
+          {/* The rail has no room for these sections: one button lists them. */}
+          {mini && (
+            <button type="button" className="navitem folder-item rail-btn" title={tr("Tags, views and more")} aria-label={tr("Tags, views and more")} aria-haspopup="menu"
+              onClick={(e) => menu.openAt(e.currentTarget, [
+                ...(tags.length ? [{ label: tr("Tags"), items: tags.map((t) => ({ label: t.name, checked: isView({ kind: "tag", tagId: t.id }), radio: true, onClick: () => goView({ kind: "tag", tagId: t.id }) })) }] : []),
+                { label: tr("Views"), items: [
+                  ...(mailbox.kind === "shared" ? ([[{ kind: "assigned", who: "me" }, "Assigned to me"], [{ kind: "assigned", who: "none" }, "Unassigned"], [{ kind: "assigned", who: "open" }, "Not handled yet"]] as [View, string][]) : []).map(([v, l]) => ({ label: tr(l), checked: isView(v), radio: true, onClick: () => goView(v) })),
+                  ...VIEWS.map(([v, l]) => ({ label: tr(l.trim()), checked: isView(v), radio: true, onClick: () => goView(v) })),
+                ] },
+                ...(sharedWithMe.length ? [{ label: tr("Shared with me"), items: sharedWithMe.map((x) => ({ label: `${x.folderName} · ${x.ownerName}${x.unread > 0 ? ` (${x.unread})` : ""}`, checked: activeShare === x.id, radio: true, onClick: () => { setShareQuery(""); setActiveShare(x.id); setActiveTab("mail"); setOpen(null); } })) }] : []),
+                ...(savedSearches.length ? [{ label: tr("Saved searches"), items: savedSearches.map((x) => ({ label: x.name, checked: activeQuery === x.query, radio: true, onClick: () => runSearch(x.query) })) }] : []),
+              ])}>
+              <span className="nav-ico" aria-hidden><TagIcon size={18} strokeWidth={1.7} /></span>
+            </button>
+          )}
           {sharedWithMe.length > 0 && <div className="section-title">{tr("Shared with me")}</div>}
           {sharedWithMe.map((s) => (
             <button key={s.id} className={`navitem${activeShare === s.id ? " active" : ""}${s.unread > 0 ? " unread" : ""}`} title={tr("{folder} · shared by {name} ({address})", { folder: s.folderName, name: s.ownerName, address: s.ownerAddress })}
@@ -1341,15 +1508,15 @@ function Workspace() {
             await loadFolders();
           } })}><SquarePlus size={16} strokeWidth={1.6} /></button>}</div>
           {tags.map((t) => (
-            <button key={t.id} className={`navitem${isView({ kind: "tag", tagId: t.id }) ? " active" : ""}${dropTarget === t.id ? " drop" : ""}`} onClick={() => goView({ kind: "tag", tagId: t.id })} onMouseEnter={() => prefetchView({ kind: "tag", tagId: t.id })}
-              onContextMenu={(e) => canOrganize && menu.open(e, [
-                { label: tr("Rename…"), onClick: () => setPrompt({ title: tr("Rename tag"), label: tr("Tag name"), initial: t.name, onSubmit: async (name) => { await api(`mailboxes/${mailbox.id}/tags/${t.id}`, { method: "PATCH", body: { name } }); await loadFolders(); } }) },
-                { label: tr("Change colour…"), onClick: () => setPrompt({ title: tr("Tag colour"), label: tr("Hex colour, e.g. #2563eb"), initial: t.color, onSubmit: async (color) => { await api(`mailboxes/${mailbox.id}/tags/${t.id}`, { method: "PATCH", body: { color } }); await loadFolders(); } }) },
-                { label: tr("Delete tag (messages are kept)"), danger: true, onClick: () => void askConfirm(tr("Delete tag \"{name}\"? Messages are kept.", { name: t.name }), { title: "Delete tag", ok: "Delete tag", danger: true }).then((yes) => { if (yes) return api(`mailboxes/${mailbox.id}/tags/${t.id}`, { method: "DELETE" }).then(refresh); }).catch(toastError) },
-              ])}
-              {...(!canOrganize ? {} : dropProps(t.id, (ids) => void act(ids, { op: "tag_add", tagId: t.id }, tr("Tagged {name}", { name: t.name }))))}>
-              <span className="dot" style={{ background: t.color }} />{t.name}
-            </button>
+            <div key={t.id} className="navrow">
+              <button className={`navitem${isView({ kind: "tag", tagId: t.id }) ? " active" : ""}${dropTarget === t.id ? " drop" : ""}`} onClick={() => goView({ kind: "tag", tagId: t.id })} onMouseEnter={() => prefetchView({ kind: "tag", tagId: t.id })}
+                onContextMenu={(e) => canOrganize && menu.open(e, tagMenu(t))}
+                {...(!canOrganize ? {} : dropProps(t.id, (ids) => void act(ids, { op: "tag_add", tagId: t.id }, tr("Tagged {name}", { name: t.name }))))}>
+                <span className="dot" style={{ background: t.color }} />{t.name}
+              </button>
+              {canOrganize && <button type="button" className="icon-btn sm nav-more" title={tr("Options for {name}", { name: t.name })} aria-label={tr("Options for {name}", { name: t.name })} aria-haspopup="menu"
+                onClick={(e) => menu.openAt(e.currentTarget, tagMenu(t))}><MoreHorizontal size={16} strokeWidth={1.6} /></button>}
+            </div>
           ))}
           {tags.length === 0 && <div className="muted" style={{ padding: "2px 22px", fontSize: 11.5 }}>{tr("No tags yet")}</div>}
           {savedSearches.length > 0 && <div className="section-title">{tr("Saved searches")}</div>}
@@ -1388,7 +1555,7 @@ function Workspace() {
           </div>
         ); })}
         {activeTab === "settings" && <div style={{ flex: 1, minHeight: 0 }}><Settings section={settingsSection} onSection={setSettingsSection} onShowFolder={(folderId) => goView({ kind: "folder", folderId }, "size_desc")} mailboxId={mailbox.id} mailboxAddress={mailbox.address} mailboxName={mailbox.displayName} sharedMailbox={mailbox.permission === "owner" ? undefined : { displayName: mailbox.displayName, canChange: canSend }} prefs={prefs} folders={folders} tags={tags} onPrefs={setPrefs} /></div>}
-        {messageTab && readerFor(messageTab.messageId, messageTab.conversationId, () => closeTab(messageTab.id), matchers(messageTab.highlight))}
+        {messageTab && readerFor(messageTab.messageId, messageTab.conversationId, () => closeMessageTab(messageTab), matchers(messageTab.highlight))}
 
         {activeTab === "mail" && activeShare && (() => {
           const s = sharedWithMe.find((x) => x.id === activeShare);
@@ -1397,18 +1564,18 @@ function Workspace() {
             : <div className="reader"><EmptyState kind="reader" text={tr("This folder is no longer shared with you.")} /></div>;
         })()}
         {(activeTab === "search" || (activeTab === "mail" && !activeShare)) && (
-          <div ref={mailviewRef} className={`mailview ${prefs.appearance.readingPane}${open ? " has-open" : ""}`}
+          <div ref={setMailviewRef} className={`mailview ${prefs.appearance.readingPane}${open ? " has-open" : ""}`}
             style={paneFrac[prefs.appearance.readingPane as "vertical" | "horizontal"] ? { ["--list-frac" as string]: paneFrac[prefs.appearance.readingPane as "vertical" | "horizontal"], ["--list-size" as string]: `${(paneFrac[prefs.appearance.readingPane as "vertical" | "horizontal"]! * 100).toFixed(2)}%` } : undefined}>
             {prefs.appearance.readingPane !== "off" && (
               <div className={`pane-resizer${dragging ? " dragging" : ""}`} role="separator" tabIndex={0} aria-orientation={prefs.appearance.readingPane === "vertical" ? "vertical" : "horizontal"}
-                aria-label={tr("Resize the reading pane")} aria-valuemin={20} aria-valuemax={80} aria-valuenow={Math.round((paneFrac[prefs.appearance.readingPane as "vertical" | "horizontal"] ?? (prefs.appearance.readingPane === "vertical" ? 0.44 : 0.45)) * 100)}
+                aria-label={tr("Resize the reading pane")} aria-valuemin={20} aria-valuemax={80} aria-valuenow={Math.round((paneFrac[prefs.appearance.readingPane as "vertical" | "horizontal"] ?? actualFrac ?? (prefs.appearance.readingPane === "vertical" ? 0.44 : 0.45)) * 100)}
                 onPointerDown={startPaneDrag} onDoubleClick={() => setPane(prefs.appearance.readingPane as "vertical" | "horizontal", null)}
                 onKeyDown={(e) => {
                   const o = prefs.appearance.readingPane as "vertical" | "horizontal";
                   const step = (o === "vertical" ? ["ArrowLeft", "ArrowRight"] : ["ArrowUp", "ArrowDown"]).indexOf(e.key);
                   if (step < 0) return;
                   e.preventDefault();
-                  setPane(o, (paneFrac[o] ?? (o === "vertical" ? 0.44 : 0.45)) + (step ? 0.03 : -0.03));
+                  setPane(o, (paneFrac[o] ?? actualFrac ?? (o === "vertical" ? 0.44 : 0.45)) + (step ? 0.03 : -0.03));
                 }} />
             )}
             <div className="listpane">
@@ -1425,8 +1592,8 @@ function Workspace() {
                 <div className="tools">
                   <button className="icon-btn" title={tr("Sort")} style={sort !== "date_desc" ? { color: "var(--accent)" } : undefined} onClick={(e) => menu.openAt(e.currentTarget, ([
                     ["date_desc", "Newest first"], ["date_asc", "Oldest first"], ["size_desc", "Largest first"], ["size_asc", "Smallest first"],
-                  ] as [Sort, string][]).map(([v, l]) => ({ label: `${sort === v ? "✓ " : ""}${tr(l)}`, onClick: () => setSort(v) })))}><ArrowDownUp {...ic} /></button>
-                  <button className="icon-btn" title={tr(prefs.conversation.enabled ? "Conversation view on" : "Conversation view off")} onClick={() => void updatePrefs({ conversation: { enabled: !prefs.conversation.enabled } })}
+                  ] as [Sort, string][]).map(([v, l]) => ({ label: tr(l), checked: sort === v, radio: true, onClick: () => setSort(v) })))}><ArrowDownUp {...ic} /></button>
+                  <button className="icon-btn" title={tr(prefs.conversation.enabled ? "Conversation view on" : "Conversation view off")} aria-label={tr("Conversation view")} aria-pressed={prefs.conversation.enabled} onClick={() => void updatePrefs({ conversation: { enabled: !prefs.conversation.enabled } })}
                     style={prefs.conversation.enabled ? { color: "var(--accent)" } : undefined}><MessagesSquare {...ic} /></button>
                   <button className="icon-btn" title={tr("Density: {value}", { value: tr({ classic: "Classic", compact: "Compact", super_compact: "Super compact" }[prefs.appearance.density]) })} onClick={() => void updatePrefs({ appearance: { density: densityCycle[(densityCycle.indexOf(prefs.appearance.density) + 1) % 3] } })}><LayoutList {...ic} /></button>
                   <button className="icon-btn" title={tr("Reading pane: {value}", { value: tr({ vertical: "Right", horizontal: "Bottom", off: "Off" }[prefs.appearance.readingPane]) })} onClick={() => void updatePrefs({ appearance: { readingPane: paneCycle[(paneCycle.indexOf(prefs.appearance.readingPane) + 1) % 3] } })}><PaneIcon {...ic} /></button>
@@ -1444,8 +1611,8 @@ function Workspace() {
                 ])}><ChevronDown size={16} /></button>
                 {bulkBar || (
                   <>
-                    <button className="tool" onClick={(e) => menu.openAt(e.currentTarget, VIEWS.map(([v, l]) => ({ label: tr(l.trim()), onClick: () => goView(v) })))}><Filter size={16} strokeWidth={1.6} />{tr("Views")}</button>
-                    <button className="tool" onClick={(e) => menu.openAt(e.currentTarget, [
+                    <button className="tool" title={tr("Views")} aria-label={tr("Views")} onClick={(e) => menu.openAt(e.currentTarget, VIEWS.map(([v, l]) => ({ label: tr(l.trim()), checked: isView(v), radio: true, onClick: () => goView(v) })))}><Filter size={16} strokeWidth={1.6} />{tr("Views")}</button>
+                    <button className="tool" title={tr("Attachment options")} aria-label={tr("Attachment options")} onClick={(e) => menu.openAt(e.currentTarget, [
                       { label: tr("Emails with attachments"), onClick: () => goView({ kind: "attachments" }) },
                       ...(currentFolder ? [{ label: tr("Attachments in this folder"), onClick: () => { const s = `in:${currentFolder.kind === "custom" ? `"${currentFolder.name}"` : currentFolder.kind} has:attachment`; setQuery(s); setActiveQuery(s); } }] : []),
                     ])}><Paperclip size={16} strokeWidth={1.6} />{tr("Attachment options")}</button>
@@ -1579,4 +1746,22 @@ function AdvancedSearch({ folders, tags, onClose, onSearch }: { folders: Folder[
       </form>
     </Modal>
   );
+}
+
+/**
+ * The folder drawer on phones behaves like a dialog while it is open: focus moves into it, Tab stays inside,
+ * Esc closes it, and focus goes back to the menu button that opened it.
+ */
+function DrawerFocus({ target, onClose }: { target: React.RefObject<HTMLElement | null>; onClose: () => void }) {
+  const trap = useDialogFocus(target, onClose);
+  const trapRef = useRef(trap);
+  useEffect(() => { trapRef.current = trap; });
+  useEffect(() => {
+    const el = target.current;
+    if (!el) return;
+    const k = (e: KeyboardEvent) => trapRef.current(e as unknown as React.KeyboardEvent);
+    el.addEventListener("keydown", k);
+    return () => el.removeEventListener("keydown", k);
+  }, [target]);
+  return null;
 }

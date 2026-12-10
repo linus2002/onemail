@@ -4,7 +4,7 @@
  * Mail and Attachments search the mail list; the other scopes, and "Search across apps", show a results
  * panel built from each app's own list endpoints (so every result is one the person may already see).
  */
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Bookmark, CalendarDays, ListTodo, Mail, MessageSquareText, NotebookPen, Paperclip, ScanSearch, Users, X } from "lucide-react";
 import { api } from "../api";
 import { t as tr } from "../i18n";
@@ -26,20 +26,44 @@ export const scopeLabel = (s: ScopeKey) => (s === "all" ? tr("All apps") : tr(SC
 /** "/m", "/c" … typed into an empty search box: the scope it switches to. */
 export const scopeFromSlash = (v: string): ScopeKey | null => { const m = /^\/([a-z])$/i.exec(v); return m ? SCOPES.find((s) => s.letter === m[1]!.toLowerCase())?.key ?? null : null; };
 
-/** The scope dropdown: each app with its "/ letter" shortcut, then Search across apps (Ctrl + /). */
-export function ScopeMenu({ scope, onPick, onAdvanced }: { scope: ScopeKey; onPick: (s: ScopeKey) => void; onAdvanced: () => void }) {
+/**
+ * The scope dropdown: each app with its "/ letter" shortcut, then Search across apps (Ctrl + /).
+ * Keyboard: arrows / Home / End move between the choices, Enter picks, Esc closes (onClose returns focus), Tab leaves.
+ * focusOnOpen: opened from the keyboard, so the current choice takes focus.
+ */
+export function ScopeMenu({ scope, onPick, onAdvanced, onClose, focusOnOpen = false }: { scope: ScopeKey; onPick: (s: ScopeKey) => void; onAdvanced: () => void; onClose?: () => void; focusOnOpen?: boolean }) {
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (focusOnOpen) (ref.current?.querySelector<HTMLElement>('[aria-checked="true"]') ?? ref.current?.querySelector<HTMLElement>("[role^='menuitem']"))?.focus();
+  }, [focusOnOpen]);
+  const onKeyDown = (e: React.KeyboardEvent) => {
+    if (e.target === document.getElementById("rm-search")) return; // keys typed in the box belong to it
+    const list = [...(ref.current?.querySelectorAll<HTMLElement>("[role^='menuitem']") ?? [])];
+    const i = list.indexOf(document.activeElement as HTMLElement);
+    let next: number | null = null;
+    if (e.key === "ArrowDown") next = (i + 1) % list.length;
+    else if (e.key === "ArrowUp") next = i <= 0 ? list.length - 1 : i - 1;
+    else if (e.key === "Home") next = 0;
+    else if (e.key === "End") next = list.length - 1;
+    else if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); onClose?.(); return; }
+    else if (e.key === "Tab") { onClose?.(); return; }
+    if (next === null || !list.length) return;
+    e.preventDefault();
+    e.stopPropagation(); // not the mail shortcuts
+    list[next]!.focus();
+  };
   return (
-    <div className="search-pop scope-menu" role="menu" aria-label={tr("Search in")} onMouseDown={(e) => e.preventDefault()}>
+    <div ref={ref} className="search-pop scope-menu" role="menu" aria-label={tr("Search in")} onMouseDown={(e) => e.preventDefault()} onKeyDown={onKeyDown}>
       {SCOPES.map(({ key, label, Icon, letter }) => (
-        <button key={key} type="button" role="menuitemradio" aria-checked={scope === key} className={`sp-row${scope === key ? " on" : ""}`} onClick={() => onPick(key)}>
-          <Icon size={17} strokeWidth={1.6} /><span className="sp-label">{tr(label)}</span><span className="kbd-pair"><kbd>/</kbd><kbd>{letter}</kbd></span>
+        <button key={key} type="button" role="menuitemradio" aria-checked={scope === key} tabIndex={-1} className={`sp-row${scope === key ? " on" : ""}`} onClick={() => onPick(key)}>
+          <Icon size={17} strokeWidth={1.6} /><span className="sp-label">{tr(label)}</span><span className="kbd-pair" aria-hidden><kbd>/</kbd><kbd>{letter}</kbd></span>
         </button>
       ))}
       <hr />
-      <button type="button" role="menuitemradio" aria-checked={scope === "all"} className={`sp-row accent${scope === "all" ? " on" : ""}`} onClick={() => onPick("all")}>
-        <ScanSearch size={17} strokeWidth={1.6} /><span className="sp-label">{tr("Search across apps")}</span><span className="kbd-pair"><kbd>Ctrl</kbd><kbd>/</kbd></span>
+      <button type="button" role="menuitemradio" aria-checked={scope === "all"} tabIndex={-1} className={`sp-row accent${scope === "all" ? " on" : ""}`} onClick={() => onPick("all")}>
+        <ScanSearch size={17} strokeWidth={1.6} /><span className="sp-label">{tr("Search across apps")}</span><span className="kbd-pair" aria-hidden><kbd>Ctrl</kbd><kbd>/</kbd></span>
       </button>
-      {scope === "mail" && <button type="button" className="sp-row sp-advanced" onClick={onAdvanced}><span className="sp-label">{tr("Advanced search")}</span></button>}
+      {scope === "mail" && <button type="button" role="menuitem" tabIndex={-1} className="sp-row sp-advanced" onClick={onAdvanced}><span className="sp-label">{tr("Advanced search")}</span></button>}
     </div>
   );
 }

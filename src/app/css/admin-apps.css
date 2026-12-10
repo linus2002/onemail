@@ -1,0 +1,68 @@
+/*
+ * Admin console and the small apps (calendar, contacts, notes): layout fixes for narrow screens,
+ * long lists and accessibility. Loaded after globals.css; selectors are specific enough not to depend on that order.
+ */
+
+/* ---------------------------------------------------------------- admin: page, tables, lists */
+
+/* Wide tables scroll sideways inside the page instead of stretching it (phones, narrow windows). */
+.table-scroll { max-width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; }
+.table-scroll > .table { min-width: 560px; }
+.table-scroll:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
+
+@media (max-width: 700px) {
+  .app-body .admin-page { padding: 14px 12px; }
+  /* Tables not wrapped in .table-scroll still may not push the page wider than the screen. */
+  .app-body .admin-page .table:not(.table-scroll .table) { display: block; max-width: 100%; overflow-x: auto; }
+  .app-body .admin-page .admin-card { min-width: 0; }
+}
+
+/* Search box and filters above a long list. */
+.admin-filters { flex-wrap: wrap; gap: 8px; }
+.admin-filters .input { width: auto; flex: 1 1 160px; min-width: 0; }
+.admin-filters .input[type="search"] { flex: 2 1 220px; max-width: 380px; }
+
+/* Paging under a long list. */
+.admin-pager { justify-content: flex-end; flex-wrap: wrap; gap: 8px; font-size: 12.5px; }
+
+/* Actions for the selected rows (quarantine). */
+.admin-bulkbar { flex-wrap: wrap; gap: 8px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--accent-soft); color: var(--fg); }
+
+/* "Unsaved changes" next to a Save button. */
+.unsaved-note { font-size: 12px; font-style: italic; margin-right: 4px; }
+
+/* Navigation headings (People, Mail, …). */
+.admin-nav .admin-nav-head { padding: 12px 14px 4px 22px; font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--fg-muted); }
+.admin-nav [role="group"] + [role="group"] { margin-top: 2px; }
+
+/* A section's heading gets focus when the section opens; no ring unless the keyboard is in use. */
+.admin-page h2[tabindex="-1"]:focus:not(:focus-visible) { outline: none; }
+
+/* ---------------------------------------------------------------- calendar */
+
+/* View switcher: six buttons on wide screens, a menu on narrow ones. */
+.cal-toolbar .cal-view-select { display: none; width: auto; }
+@media (max-width: 600px) {
+  .cal-toolbar .cal-view-seg { display: none; }
+  .cal-toolbar .cal-view-select { display: block; }
+  .cal-toolbar select.input { max-width: 100%; }
+}
+
+/*
+ * Event colours are darkened so white 10.5px text stays readable (WCAG AA 4.5:1): 70% of the colour with black
+ * gives at least 5:1 for every preset calendar colour (#e8710a → 5.7:1, #16a34a → 6:1, #0891b2 → 6.6:1).
+ */
+.ev-chip { background: var(--ev, var(--accent)); background: color-mix(in srgb, var(--ev, var(--accent)) 70%, #000); }
+.cal-week .ev { background: var(--ev, var(--accent)); background: color-mix(in srgb, var(--ev, var(--accent)) 70%, #000); box-shadow: 0 0 0 1px var(--bg); }
+
+/* Hour slots are buttons (keyboard and screen readers can create an event at a time). */
+.cal-week .col button.slot { display: block; width: 100%; height: 52px; padding: 0; margin: 0; border: 0; border-bottom: 1px solid var(--border); border-radius: 0; background: transparent; cursor: pointer; }
+.cal-week .col button.slot:hover { background: var(--hover); }
+.cal-week .col button.slot:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.cal-week .ev:focus-visible { outline: 2px solid var(--fg); outline-offset: 1px; }
+
+/* ---------------------------------------------------------------- notes */
+
+/* Colour swatches are buttons. */
+.swatches button.swatch { padding: 0; appearance: none; -webkit-appearance: none; flex: none; }
+.swatches button.swatch:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }

@@ -6,6 +6,8 @@ import { useToast, LoadingMail } from "../mail/ui";
 import { fmt as fmtDate } from "../time";
 import { LoadError } from "./LoadError";
 import { askConfirm } from "../apps/dialogs";
+import { useAdminDirty } from "./dirty";
+import { TableScroll, usePaged } from "./listTools";
 import { t as tr } from "../i18n";
 
 const I = { size: 16, strokeWidth: 1.6 } as const;
@@ -78,7 +80,7 @@ function TrustedCas() {
       <div className="muted" style={{ fontSize: 12 }}>{tr("Signed mail is shown as trusted when its certificate comes from a well-known authority. Add your organization's own authority (or a partner's) here to trust certificates it issues too.")}</div>
       {list.map((c) => (
         <div key={c.id} className="row" style={{ fontSize: 12.5 }}><strong>{c.name}</strong><span className="muted">{tr("valid until {date}", { date: new Date(c.notAfter).toLocaleDateString() })} · {c.fingerprint.slice(0, 16)}…</span>
-          <button type="button" className="icon-btn sm" title={tr("Stop trusting")} onClick={async () => { if (await askConfirm(tr("Stop trusting {name}?", { name: c.name }))) void api(`admin/security/smime-cas/${c.id}`, { method: "DELETE" }).then(load, (e) => toast({ text: errText(e), kind: "error" })); }}><Trash2 size={14} /></button></div>
+          <button type="button" className="icon-btn sm" title={tr("Stop trusting")} onClick={async () => { if (await askConfirm(tr("Stop trusting {name}?", { name: c.name }), { ok: "Stop trusting", danger: true })) void api(`admin/security/smime-cas/${c.id}`, { method: "DELETE" }).then(load, (e) => toast({ text: errText(e), kind: "error" })); }}><Trash2 size={14} /></button></div>
       ))}
       <textarea className="input" rows={3} placeholder="-----BEGIN CERTIFICATE-----" value={pem} onChange={(e) => setPem(e.target.value)} style={{ fontFamily: "monospace", fontSize: 11 }} />
       <div><button type="button" className="btn" disabled={!pem.trim()} onClick={() => void api("admin/security/smime-cas", { body: { pem } }).then(() => { setPem(""); toast({ text: tr("Authority added") }); load(); }, (e) => toast({ text: errText(e), kind: "error" }))}>{tr("Trust this authority")}</button></div>
@@ -120,12 +122,13 @@ export function SecuritySection() {
     void api<NonNullable<typeof data>>("admin/security").then((r) => { setData(r); setS(r.settings); setIpText(r.settings.ipRestriction.allowed.join("\n")); }, (e) => setLoadErr(errText(e)));
   }, [toast]);
   useEffect(load, [load]);
-  if (loadErr && (!data || !s)) return <LoadError error={loadErr} onRetry={() => { setLoadErr(null); load(); }} />;
-  if (!data || !s) return <LoadingMail />;
-
   const ipList = ipText.split(/[\s,;]+/).map((x) => x.trim()).filter(Boolean);
-  const next: Settings = { ...s, ipRestriction: { ...s.ipRestriction, allowed: ipList } };
-  const dirty = JSON.stringify(next) !== JSON.stringify(data.settings);
+  const next: Settings | null = s && { ...s, ipRestriction: { ...s.ipRestriction, allowed: ipList } };
+  const dirty = Boolean(data && next) && JSON.stringify(next) !== JSON.stringify(data?.settings);
+  // Leaving the section (or the page) with unsaved policy changes asks first.
+  useAdminDirty(dirty);
+  if (loadErr && (!data || !s || !next)) return <LoadError error={loadErr} onRetry={() => { setLoadErr(null); load(); }} />;
+  if (!data || !s || !next) return <LoadingMail />;
   const pw = s.password;
   const setPw = (p: Partial<Settings["password"]>) => setS({ ...s, password: { ...pw, ...p } });
   const needMfa = data.people.filter((p) => p.mfaRequired && !p.mfa).length;
@@ -201,6 +204,7 @@ export function SecuritySection() {
         </div>
 
         <div className="row" style={{ justifyContent: "flex-end" }}>
+          {dirty && <span className="muted unsaved-note" role="status">{tr("Unsaved changes")}</span>}
           <button type="button" className="btn" disabled={!dirty} onClick={() => { setS(data.settings); setIpText(data.settings.ipRestriction.allowed.join("\n")); }}>{tr("Discard changes")}</button>
           <button className="btn btn-primary" disabled={!dirty || busy}><CheckCircle2 {...I} />{tr("Save policies")}</button>
         </div>
@@ -208,11 +212,38 @@ export function SecuritySection() {
 
       <TrustedCas />
       <AiCard />
+      <PeopleSecurity people={data.people} />
+      <SignInActivity />
+      <VirusDetections />
+    </div>
+  );
+}
+
+/** Security → People: two-factor and password state per person, with search, a filter and 50 a page. */
+function PeopleSecurity({ people }: { people: Person[] }) {
+  const [q, setQ] = useState("");
+  const [only, setOnly] = useState<"all" | "mfa_missing" | "mfa_off" | "password">("all");
+  const needle = q.trim().toLowerCase();
+  const filtered = people.filter((p) => (only === "all" || (only === "mfa_missing" ? p.mfaRequired && !p.mfa : only === "mfa_off" ? !p.mfa : p.passwordExpired || p.mustChangePassword))
+    && (!needle || `${p.displayName} ${p.email}`.toLowerCase().includes(needle)));
+  const { rows, pager } = usePaged(filtered, `${needle}|${only}`);
+  return (
+    <>
       <h3>{tr("People")}</h3>
-      <table className="table">
+      <div className="row admin-filters">
+        <input className="input" type="search" placeholder={tr("Search by name or address")} aria-label={tr("Search people")} value={q} onChange={(e) => setQ(e.target.value)} />
+        <select className="input" aria-label={tr("Show")} value={only} onChange={(e) => setOnly(e.target.value as typeof only)}>
+          <option value="all">{tr("Everyone")}</option>
+          <option value="mfa_missing">{tr("Two-factor required but not set up")}</option>
+          <option value="mfa_off">{tr("Two-factor off")}</option>
+          <option value="password">{tr("Password expired or change required")}</option>
+        </select>
+      </div>
+      <TableScroll><table className="table">
         <thead><tr><th>{tr("Name")}</th><th>{tr("Role")}</th><th>{tr("Two-factor")}</th><th>{tr("Password last changed")}</th></tr></thead>
         <tbody>
-          {data.people.map((p) => {
+          {filtered.length === 0 && <tr><td colSpan={4} className="muted">{tr("No one matches the search or filters.")}</td></tr>}
+          {rows.map((p) => {
             const changed = fmtDate(p.passwordChangedAt, "dateLong");
             return (
               <tr key={p.userId}>
@@ -224,10 +255,9 @@ export function SecuritySection() {
             );
           })}
         </tbody>
-      </table>
-      <SignInActivity />
-      <VirusDetections />
-    </div>
+      </table></TableScroll>
+      {pager}
+    </>
   );
 }
 
@@ -241,7 +271,7 @@ function VirusDetections() {
     <>
       <h3 style={{ marginTop: 24 }}>{tr("Virus detections")}</h3>
       {error ? <LoadError error={error} onRetry={load} what="the virus detections" /> : !rows ? <LoadingMail /> : rows.length === 0 ? <div className="muted">{tr("No viruses found. (Scanning runs when the ClamAV scanner is configured.)")}</div> : (
-        <table className="table" style={{ fontSize: 12 }}>
+        <TableScroll><table className="table" style={{ fontSize: 12 }}>
           <thead><tr><th>{tr("When")}</th><th>{tr("Where")}</th><th>{tr("Virus")}</th><th>{tr("File")}</th><th>{tr("Mailbox")}</th><th>{tr("Sender / subject")}</th></tr></thead>
           <tbody>
             {rows.map((r) => (
@@ -251,7 +281,7 @@ function VirusDetections() {
               </tr>
             ))}
           </tbody>
-        </table>
+        </table></TableScroll>
       )}
     </>
   );
@@ -278,7 +308,7 @@ function SignInActivity() {
         </div>
       </div>
       {error ? <LoadError error={error} onRetry={load} what="the sign-in activity" /> : !rows ? <LoadingMail /> : rows.length === 0 ? <div className="muted">{tr("No sign-ins to show.")}</div> : (
-        <table className="table">
+        <TableScroll><table className="table">
           <thead><tr><th>{tr("When")}</th><th>{tr("Person")}</th><th>{tr("IP address")}</th><th>{tr("Result")}</th></tr></thead>
           <tbody>
             {rows.map((r) => (
@@ -290,7 +320,7 @@ function SignInActivity() {
               </tr>
             ))}
           </tbody>
-        </table>
+        </table></TableScroll>
       )}
     </>
   );

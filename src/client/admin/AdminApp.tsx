@@ -19,12 +19,15 @@ import { api, ApiError } from "../api";
 import { Modal, ToastProvider, useMenu, useToast, LoadingMail } from "../mail/ui";
 import { formatSize } from "../mail/types";
 import { configureRegion, fmt as fmtDate, fromInput } from "../time";
+import { applyAppearance, type AppearancePrefs } from "../appearance";
 import { AssignRoleModal, accessNow, can, RolesSection, setAccess } from "./Roles";
 import { ImportUsersModal } from "./UserImport";
 import { DirectorySection } from "./Directory";
 import { SingleSignOnSection } from "./SingleSignOn";
 import { askConfirm, askPrompt, errText, showAlert } from "../apps/dialogs";
 import { LoadError } from "./LoadError";
+import { confirmLeave, hasUnsavedAdminChanges, useAdminDirty } from "./dirty";
+import { TableScroll, usePaged } from "./listTools";
 import { clearAllHistory } from "../mail/search-history";
 import { t as tr } from "../i18n";
 
@@ -118,7 +121,8 @@ export default function AdminApp() {
   useEffect(() => {
     // Region settings and this person's admin access (which sections and actions they get).
     void Promise.all([
-      api<{ preferences: Parameters<typeof configureRegion>[0] }>("me").then((r) => configureRegion(r.preferences), () => undefined),
+      // The person's theme, accent colour and font size, as in Mail.
+      api<{ preferences: Parameters<typeof configureRegion>[0] & { appearance?: AppearancePrefs } }>("me").then((r) => { configureRegion(r.preferences); applyAppearance(r.preferences?.appearance); }, () => undefined),
       api<{ role: string; access: { full: boolean; permissions: string[]; roleName: string | null } }>("admin/overview").then((r) => setAccess({ ...r.access, isSuper: r.role === "super_admin" }), () => undefined),
     ]).finally(() => setReady(true));
   }, []);
@@ -152,11 +156,51 @@ function Console() {
       window.location.href = r.redirect ?? (r.next ? "/mail" : "/login");
     } catch (e) { setSigningOut(false); toast({ text: tr("Couldn't sign out: {error}", { error: errText(e) }), kind: "error" }); }
   };
+  // Switching sections drops what a section holds: ask first when something is unsaved.
+  const go = useCallback((s: Section) => {
+    if (s === section && !new URLSearchParams(window.location.search).has("id")) return;
+    void confirmLeave().then((ok) => { if (ok) setSection(s); });
+  }, [section, setSection]);
+  useEffect(() => {
+    const warn = (e: BeforeUnloadEvent) => { if (hasUnsavedAdminChanges()) e.preventDefault(); };
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, []);
+  // A new section starts at the top, with focus on its heading (screen readers announce where they are).
+  const bodyRef = useRef<HTMLDivElement>(null);
+  const firstSection = useRef(true);
+  useEffect(() => {
+    if (firstSection.current) { firstSection.current = false; return; }
+    const body = bodyRef.current;
+    if (!body) return;
+    body.scrollTop = 0;
+    const focus = () => {
+      const h = body.querySelector<HTMLElement>(".admin-page h2");
+      if (!h) return false;
+      if (!h.hasAttribute("tabindex")) h.tabIndex = -1;
+      h.focus({ preventScroll: true });
+      return true;
+    };
+    if (focus()) return;
+    // Sections that load first show their heading a moment later.
+    const obs = new MutationObserver(() => { if (focus()) obs.disconnect(); });
+    obs.observe(body, { childList: true, subtree: true });
+    const stop = setTimeout(() => obs.disconnect(), 5000);
+    return () => { obs.disconnect(); clearTimeout(stop); };
+  }, [section]);
   const ALL: [Section, string, typeof Users][] = [["dashboard", "Dashboard", LayoutDashboard], ["users", "Users", Users], ["groups", "Groups", UsersRound], ["shared", "Shared mailboxes", Inbox], ["aliases", "Email aliases", AtSign], ["policies", "Mail policies", FileLock2], ["signatures", "Signatures", PenLine], ["spam", "Spam control", ShieldAlert], ["security", "Security policies", LockKeyhole], ["reports", "Reports", BarChart3], ["status", "Status", Activity], ["retention", "Retention", Archive], ["ediscovery", "eDiscovery", FileSearch], ["migration", "Migration", ArrowLeftRight], ["backups", "Backups", DatabaseBackup], ["domains", "Domains", Globe], ["audit", "Audit log", ScrollText], ["org", "Organization", Building2], ["resources", "Rooms and equipment", DoorOpen], ["directory", "Directory sync", FolderSync], ["sso", "Single sign-on", LogIn], ["roles", "Admin roles", KeyRound]];
   // Each section needs a permission; the server checks the same table for every request.
   const NEED: Record<Section, string | null> = { dashboard: null, users: "users", groups: "groups", aliases: "groups", shared: "shared", policies: "policies", signatures: "policies", spam: "spam", security: "security",
     reports: "reports", status: "reports", retention: "retention", ediscovery: "ediscovery", migration: "migration", backups: "backups", domains: "domains", audit: "audit", org: "org", resources: "org", roles: "__full", directory: "directory", sso: "__full" };
   const NAV = ALL.filter(([k]) => { const n = NEED[k]; return n === null || (n === "__full" ? accessNow().full : can(n)); });
+  // The navigation in groups (headings are English keys); the section keys and URLs stay as they were.
+  const GROUPS: [string | null, Section[]][] = [
+    [null, ["dashboard"]],
+    ["People", ["users", "groups", "shared", "aliases", "roles"]],
+    ["Mail", ["policies", "signatures", "spam", "domains", "resources"]],
+    ["Security & compliance", ["security", "retention", "ediscovery", "audit", "reports"]],
+    ["Organization", ["org", "status", "backups", "migration", "directory", "sso"]],
+  ];
   useEffect(() => { const l = ALL.find(([k]) => k === section)?.[1]; document.title = `${l ? `${tr(l)} · ` : ""}${tr("Admin console")} · Relaymail`; }, [section]); // eslint-disable-line react-hooks/exhaustive-deps
   return (
     <div className="admin-shell">
@@ -167,11 +211,22 @@ function Console() {
         <button className="btn" onClick={() => void signOut()} disabled={signingOut} title={tr("Sign out of Relaymail")}><LogOut {...I} />{signingOut ? tr("Signing out…") : tr("Sign out")}</button>
       </header>
       <div className="app-layout" style={{ minHeight: 0 }}>
-        <aside className="app-side" style={{ paddingTop: 10 }}>
-          {NAV.map(([k, l, Icon]) => <button key={k} className={`navitem${section === k ? " active" : ""}`} aria-current={section === k ? "page" : undefined} onClick={() => setSection(k)}><Icon {...I} />{tr(l)}</button>)}
+        <aside className="app-side admin-nav" style={{ paddingTop: 10 }}>
+          <nav aria-label={tr("Admin console")}>
+            {GROUPS.map(([head, keys]) => {
+              const items = NAV.filter(([k]) => keys.includes(k));
+              if (!items.length) return null;
+              return (
+                <div key={head ?? "top"} role="group" aria-label={head ? tr(head) : undefined}>
+                  {head && <div className="section-title admin-nav-head" aria-hidden="true">{tr(head)}</div>}
+                  {items.map(([k, l, Icon]) => <button key={k} className={`navitem${section === k ? " active" : ""}`} aria-current={section === k ? "page" : undefined} onClick={() => go(k)}><Icon {...I} />{tr(l)}</button>)}
+                </div>
+              );
+            })}
+          </nav>
         </aside>
-        <div className="app-main"><div className="app-body">
-          {section === "dashboard" && <Dashboard onName={setOrgName} go={setSection} />}
+        <div className="app-main"><div className="app-body" ref={bodyRef}>
+          {section === "dashboard" && <Dashboard onName={setOrgName} go={go} />}
           {section === "users" && <UsersSection />}
           {section === "groups" && <GroupsSection />}
           {section === "shared" && <SharedMailboxesSection />}
@@ -216,9 +271,9 @@ function Dashboard({ onName, go }: { onName: (n: string) => void; go: (s: Sectio
       </div>
       {can("reports") && <DashboardTraffic go={go} />}
       <h3>{tr("Domains")}</h3>
-      <table className="table"><tbody>
+      <TableScroll><table className="table"><tbody>
         {d.domains.map((x) => <tr key={x.id}><td>{x.name}{x.isPrimary && <span className="tag-pill" style={{ marginLeft: 8 }}>{tr("Primary")}</span>}</td><td className={x.verified ? "" : "error"}>{x.verified ? tr("Verified") : tr("Not verified")}</td><td className="muted">{x.dkim === "signing" ? tr("DKIM signing") : x.dkim === "waiting" ? tr("DKIM waiting for DNS") : tr("No DKIM key")}</td><td>{can("domains") && <button className="btn" onClick={() => go("domains")}>{tr("Manage")}</button>}</td></tr>)}
-      </tbody></table>
+      </tbody></table></TableScroll>
       <h3>{tr("Recent activity")}</h3>
       <AuditTable rows={d.recent} />
     </div>
@@ -247,6 +302,9 @@ function DashboardTraffic({ go }: { go: (s: Section) => void }) {
   );
 }
 
+type StatusFilter = "all" | UserRow["status"];
+type RoleFilter = "all" | "admins" | "users";
+
 function UsersSection() {
   const toast = useToast();
   const menu = useMenu();
@@ -266,7 +324,16 @@ function UsersSection() {
     if (can("users")) void api<Invite[]>("admin/invitations").then(setInvites, (e) => setError(errText(e)));
   }, []);
   useEffect(load, [load]);
-  const run = async (fn: () => Promise<unknown>, ok: string) => { try { await fn(); toast({ text: ok }); load(); } catch (e) { toast({ text: e instanceof ApiError ? e.message : String(e) }); } };
+  const run = async (fn: () => Promise<unknown>, ok: string) => { try { await fn(); toast({ text: ok }); load(); } catch (e) { toast({ text: e instanceof ApiError ? e.message : String(e), kind: "error" }); } };
+  // Search and filters (client-side: the whole list is already loaded), 50 people a page.
+  const [q, setQ] = useState("");
+  const [statusF, setStatusF] = useState<StatusFilter>("all");
+  const [roleF, setRoleF] = useState<RoleFilter>("all");
+  const needle = q.trim().toLowerCase();
+  const isAdmin = (u: UserRow) => u.role !== "user" || Boolean(u.customRoleId);
+  const filtered = (users ?? []).filter((u) => (statusF === "all" || u.status === statusF) && (roleF === "all" || (roleF === "admins") === isAdmin(u))
+    && (!needle || [u.displayName, u.email, ...u.aliases, u.department ?? "", u.jobTitle ?? ""].join(" ").toLowerCase().includes(needle)));
+  const { rows: shown, pager } = usePaged(filtered, `${needle}|${statusF}|${roleF}`);
 
   return (
     <div className="admin-page">
@@ -275,43 +342,56 @@ function UsersSection() {
                   { label: tr("All users and pending invitations"), onClick: () => { window.location.href = "/api/admin/users/export?invitations=1"; } },
                 ])}><Download {...I} />{tr("Export CSV")}</button><button className="btn" onClick={() => setImporting(true)}><Upload {...I} />{tr("Import CSV")}</button><button className="btn btn-primary" onClick={() => setInviting(true)}><UserPlus {...I} />{tr("Invite user")}</button></div>}</div>
       {error && <LoadError error={error} onRetry={load} what="the user list" />}
-      <table className="table">
+      <div className="row admin-filters">
+        <input className="input" type="search" placeholder={tr("Search by name, address or department")} aria-label={tr("Search users")} value={q} onChange={(e) => setQ(e.target.value)} />
+        <select className="input" aria-label={tr("Status")} value={statusF} onChange={(e) => setStatusF(e.target.value as StatusFilter)}>
+          <option value="all">{tr("All statuses")}</option><option value="active">{tr("Active")}</option><option value="suspended">{tr("Suspended")}</option><option value="deleted">{tr("Deleted")}</option>
+        </select>
+        <select className="input" aria-label={tr("Role")} value={roleF} onChange={(e) => setRoleF(e.target.value as RoleFilter)}>
+          <option value="all">{tr("All roles")}</option><option value="admins">{tr("Administrators")}</option><option value="users">{tr("Regular users")}</option>
+        </select>
+      </div>
+      <TableScroll><table className="table">
         <thead><tr><th>{tr("Name")}</th><th>{tr("Role")}</th><th>{tr("Status")}</th><th>{tr("Storage")}</th><th>{tr("Last sign-in")}</th><th /></tr></thead>
         <tbody>
           {!users && !error && <tr><td colSpan={6} className="muted">{tr("Loading…")}</td></tr>}
-          {(users ?? []).map((u) => (
+          {users && users.length > 0 && filtered.length === 0 && <tr><td colSpan={6} className="muted">{tr("No one matches the search or filters.")}</td></tr>}
+          {shown.map((u) => (
             <tr key={u.id} style={u.status === "deleted" ? { opacity: 0.55 } : undefined}>
               <td><div>{u.displayName}{u.isSelf && <span className="muted"> {tr("(you)")}</span>}</div><div className="muted" style={{ fontSize: 11.5 }}>{u.email}{u.mfa && ` · ${tr("2FA on")}`}{u.aliases.length > 0 && ` · ${tr(u.aliases.length === 1 ? "{n} alias" : "{n} aliases", { n: u.aliases.length })}`}{u.status === "active" && !u.recovery && ` · ${tr("no recovery email")}`}{u.forwarding && ` · ${tr("forwarding mail")}`}{u.directory && ` · ${tr("from directory")}`}</div></td>
               <td>{tr(ROLE[u.role] ?? u.role)}{u.role === "user" && u.customRoleName && <div className="muted" style={{ fontSize: 11.5 }}>{tr("Admin role: {name}", { name: u.customRoleName })}</div>}</td>
               <td className={u.status === "active" ? "" : "error"}>{u.status === "active" ? tr("Active") : u.status === "suspended" ? tr("Suspended") : tr("Deleted")}</td>
               <td className="muted">{formatSize(u.usedBytes)} / {formatSize(u.quotaBytes)}</td>
               <td className="muted">{u.lastLogin ? fmtDate(u.lastLogin) : tr("Never")}</td>
-              <td>{!u.isSelf && u.status !== "deleted" && u.role !== "super_admin" && can("users") && (accessNow().full || (u.role === "user" && !u.customRoleId)) && <button className="btn" onClick={(e) => menu.openAt(e.currentTarget, [
+              <td>{u.status === "deleted" && can("backups") && can("users") && <button className="btn" onClick={async () => { if (await askConfirm(tr("Restore {email}? Their account and mailbox are turned back on; they sign in with their old password.", { email: u.email }), { ok: "Restore" })) void run(() => api(`admin/backups/deleted-users/${u.id}/restore`, { method: "POST" }), tr("{email} restored", { email: u.email })); }}>{tr("Restore…")}</button>}
+                {u.status === "deleted" && !can("backups") && <span className="muted" style={{ fontSize: 11.5 }}>{tr("Can be restored under Backups")}</span>}
+                {!u.isSelf && u.status !== "deleted" && u.role !== "super_admin" && can("users") && (accessNow().full || (u.role === "user" && !u.customRoleId)) && <button className="btn" onClick={(e) => menu.openAt(e.currentTarget, [
                 ...(accessNow().full ? [
                   u.role === "user" ? { label: tr("Make admin"), onClick: async () => { if (await askConfirm(tr("Make {name} an admin? They get full access to the admin console.", { name: u.displayName }), { ok: "Make admin" })) void run(() => api(`admin/users/${u.id}`, { method: "PATCH", body: { role: "admin" } }), tr("Role updated")); } }
                     : { label: tr("Make regular user"), onClick: async () => { if (await askConfirm(tr("Make {name} a regular user? They lose access to the admin console.", { name: u.displayName }), { ok: "Make regular user" })) void run(() => api(`admin/users/${u.id}`, { method: "PATCH", body: { role: "user" } }), tr("Role updated")); } },
                   ...(u.role === "user" ? [{ label: tr("Admin role…"), onClick: () => setRoleUser(u) }] : []),
                 ] : []),
-                u.status === "active" ? { label: tr("Suspend (signs them out)"), onClick: async () => { if (await askConfirm(tr("Suspend {name}? They are signed out everywhere and can't sign in until you restore access.", { name: u.displayName }))) void run(() => api(`admin/users/${u.id}`, { method: "PATCH", body: { status: "suspended" } }), tr("User suspended")); } }
+                u.status === "active" ? { label: tr("Suspend (signs them out)"), onClick: async () => { if (await askConfirm(tr("Suspend {name}? They are signed out everywhere and can't sign in until you restore access.", { name: u.displayName }), { ok: "Suspend", danger: true })) void run(() => api(`admin/users/${u.id}`, { method: "PATCH", body: { status: "suspended" } }), tr("User suspended")); } }
                   : { label: tr("Restore access"), onClick: () => void run(() => api(`admin/users/${u.id}`, { method: "PATCH", body: { status: "active" } }), tr("Access restored")) },
                 ...(u.mailboxId ? [{ label: tr("Email aliases…"), onClick: () => setAliasUser(u) }] : []),
                 { label: tr("Create password reset link…"), onClick: () => void api<{ url: string; emailedTo: string | null }>(`admin/users/${u.id}/password-reset`, { method: "POST" }).then((r) => setResetLink({ address: u.email, ...r }), (e: Error) => toast({ text: e.message, kind: "error" })) },
                 { label: tr("Require password change"), onClick: () => void run(() => api(`admin/users/${u.id}/require-password-change`, { method: "POST" }), tr("They will choose a new password next time they open Mail")) },
                 { label: tr("Sign out of all devices"), onClick: async () => { if (await askConfirm(tr("Sign {name} out of all devices? They will have to sign in again everywhere.", { name: u.displayName }), { ok: "Sign out" })) void run(() => api(`admin/users/${u.id}/sign-out`, { method: "POST" }), tr("Signed out everywhere")); } },
-                { label: tr("Reset two-factor…"), onClick: async () => { if (await askConfirm(tr("Reset two-factor for {name}? Their authenticator app, passkeys and recovery codes are removed and they are signed out everywhere. Only do this after confirming who is asking (for example by phone): anyone with their password could then sign in with it alone.", { name: u.displayName }))) void run(() => api(`admin/users/${u.id}/reset-mfa`, { method: "POST" }), tr("Two-factor reset. They were emailed and can set it up again.")); } },
+                { label: tr("Reset two-factor…"), onClick: async () => { if (await askConfirm(tr("Reset two-factor for {name}? Their authenticator app, passkeys and recovery codes are removed and they are signed out everywhere. Only do this after confirming who is asking (for example by phone): anyone with their password could then sign in with it alone.", { name: u.displayName }), { ok: "Reset", danger: true })) void run(() => api(`admin/users/${u.id}/reset-mfa`, { method: "POST" }), tr("Two-factor reset. They were emailed and can set it up again.")); } },
                 { label: tr("Edit work details…"), onClick: () => setWorkUser(u) },
-                { label: tr("Change storage quota…"), onClick: async () => { const gb = await askPrompt(tr("Mailbox quota in GB"), String(Math.round(u.quotaBytes / 1024 ** 3)), { title: tr("Storage quota for {name}", { name: u.displayName }) }); if (gb && !(Number(gb) > 0)) { toast({ text: tr("Enter a number of GB greater than 0") }); return; } if (gb && Number(gb) > 0) void run(() => api(`admin/users/${u.id}`, { method: "PATCH", body: { quotaBytes: Math.round(Number(gb) * 1024 ** 3) } }), tr("Quota updated")); } },
+                { label: tr("Change storage quota…"), onClick: async () => { const gb = await askPrompt(tr("Mailbox quota in GB"), String(Math.round(u.quotaBytes / 1024 ** 3)), { title: tr("Storage quota for {name}", { name: u.displayName }) }); if (gb && !(Number(gb) > 0)) { toast({ text: tr("Enter a number of GB greater than 0"), kind: "error" }); return; } if (gb && Number(gb) > 0) void run(() => api(`admin/users/${u.id}`, { method: "PATCH", body: { quotaBytes: Math.round(Number(gb) * 1024 ** 3) } }), tr("Quota updated")); } },
                 { divider: true, label: "" },
-                { label: tr("Delete user"), danger: true, onClick: async () => { if (await askConfirm(tr("Delete {name}? They can no longer sign in and their mailbox stops receiving mail. Data is kept.", { name: u.displayName }))) void run(() => api(`admin/users/${u.id}`, { method: "DELETE" }), tr("User deleted")); } },
+                { label: tr("Delete user"), danger: true, onClick: async () => { if (await askConfirm(`${tr("Delete {name}? They can no longer sign in and their mailbox stops receiving mail. Data is kept.", { name: u.displayName })} ${tr("You can restore them later under Backups → Deleted people.")}`, { ok: "Delete user", danger: true })) void run(() => api(`admin/users/${u.id}`, { method: "DELETE" }), tr("User deleted")); } },
               ])}>{tr("Manage")}</button>}</td>
             </tr>
           ))}
         </tbody>
-      </table>
+      </table></TableScroll>
+      {pager}
 
       <h3>{tr("Pending invitations")}</h3>
       {invites.length === 0 ? <div className="muted">{tr("No pending invitations.")}</div> : (
-        <table className="table"><tbody>
+        <TableScroll><table className="table"><tbody>
           {invites.map((v) => (
             <tr key={v.id}>
               <td><div>{v.displayName}</div><div className="muted" style={{ fontSize: 11.5 }}>{v.address}{v.notifyEmail && ` · ${tr("sent to {email}", { email: v.notifyEmail })}`}</div></td>
@@ -319,11 +399,11 @@ function UsersSection() {
               <td className={v.expired ? "error" : "muted"}>{v.expired ? tr("Expired") : tr("Expires {date}", { date: fmtDate(v.expiresAt, "dateLong") })}</td>
               <td style={{ whiteSpace: "nowrap" }}>
                 <button className="btn" onClick={() => void api<{ url: string; emailed: boolean }>(`admin/invitations/${v.id}/resend`, { method: "POST" }).then((r) => { setLink({ address: v.address, ...r }); load(); }, (e: Error) => toast({ text: e.message, kind: "error" }))}><RefreshCw {...I} />{tr("New link")}</button>{" "}
-                <button className="btn btn-danger" onClick={async () => { if (await askConfirm(tr("Revoke the invitation for {address}?", { address: v.address }))) void run(() => api(`admin/invitations/${v.id}`, { method: "DELETE" }), tr("Invitation revoked")); }}><X {...I} />{tr("Revoke")}</button>
+                <button className="btn btn-danger" onClick={async () => { if (await askConfirm(tr("Revoke the invitation for {address}?", { address: v.address }), { ok: "Revoke", danger: true })) void run(() => api(`admin/invitations/${v.id}`, { method: "DELETE" }), tr("Invitation revoked")); }}><X {...I} />{tr("Revoke")}</button>
               </td>
             </tr>
           ))}
-        </tbody></table>
+        </tbody></table></TableScroll>
       )}
       {inviting && <InviteModal onClose={() => setInviting(false)} onCreated={(r) => { setInviting(false); setLink(r); load(); }} />}
       {link && <LinkModal {...link} onClose={() => setLink(null)} />}
@@ -344,15 +424,16 @@ function InviteModal({ onClose, onCreated }: { onClose: () => void; onCreated: (
   const [busy, setBusy] = useState(false);
   useEffect(() => { api<Domain[]>("admin/domains").then((d) => { setDomains(d); setF((x) => ({ ...x, domainId: d.find((y) => y.isPrimary)?.id ?? d[0]?.id ?? "" })); }, (e) => setError(tr("Couldn't load domains: {error}", { error: errText(e) }))); }, []);
   const domain = domains.find((d) => d.id === f.domainId);
+  const dirty = Boolean(f.displayName.trim() || f.localPart.trim() || f.notifyEmail.trim()) || f.role !== "user";
   return (
-    <Modal title={tr("Invite user")} onClose={onClose}>
+    <Modal title={tr("Invite user")} onClose={onClose} dirty={dirty && !busy}>
       <form style={{ display: "grid", gap: 10 }} onSubmit={async (e) => {
         e.preventDefault(); if (busy) return; setError(null); setBusy(true);
         try { onCreated(await api("admin/invitations", { body: f })); } catch (err) { setError(err instanceof ApiError ? err.message : String(err)); } finally { setBusy(false); }
       }}>
         <label className="muted">{tr("Full name")}<input className="input" required value={f.displayName} onChange={(e) => setF({ ...f, displayName: e.target.value })} autoFocus /></label>
         <label className="muted">{tr("New email address")}
-          <div className="row"><input className="input" required placeholder={tr("firstname")} value={f.localPart} onChange={(e) => setF({ ...f, localPart: e.target.value })} />
+          <div className="row" style={{ flexWrap: "wrap" }}><input className="input" required placeholder={tr("firstname")} value={f.localPart} onChange={(e) => setF({ ...f, localPart: e.target.value })} />
             <span className="muted">@</span>
             <select className="input" value={f.domainId} onChange={(e) => setF({ ...f, domainId: e.target.value })}>{domains.map((d) => <option key={d.id} value={d.id}>{d.name}</option>)}</select></div>
         </label>
@@ -473,7 +554,7 @@ function BrandLogo({ d, busy, run }: { d: Domain; busy: boolean; run: (fn: () =>
       </label>
       <div className="row">
         <button className="btn btn-primary" disabled={busy || (!svg && !d.bimi)} onClick={() => { run(() => api(`admin/domains/${d.id}/bimi`, { method: "PUT", body: { ...(svg ? { svg } : {}), certUrl: certUrl.trim() } }), saved); setOpen(false); }}>{tr("Save")}</button>
-        {d.bimi && <button className="btn" disabled={busy} onClick={async () => { if (await askConfirm(tr("Remove the brand logo? Delete the BIMI record from DNS too, or receivers will keep looking for it."))) { run(() => api(`admin/domains/${d.id}/bimi`, { method: "PUT", body: { svg: null } }), () => tr("Brand logo removed")); setOpen(false); } }}>{tr("Remove")}</button>}
+        {d.bimi && <button className="btn" disabled={busy} onClick={async () => { if (await askConfirm(tr("Remove the brand logo? Delete the BIMI record from DNS too, or receivers will keep looking for it."), { ok: "Remove", danger: true })) { run(() => api(`admin/domains/${d.id}/bimi`, { method: "PUT", body: { svg: null } }), () => tr("Brand logo removed")); setOpen(false); } }}>{tr("Remove")}</button>}
         <button className="btn btn-ghost" onClick={() => setOpen(false)}>{tr("Cancel")}</button>
       </div>
       <span className="muted" style={{ fontSize: 11.5 }}>{tr("Receivers show the logo only when DMARC for the domain is enforced (p=quarantine or p=reject). The logo is published at a public address so receivers can fetch it.")}</span>
@@ -501,7 +582,7 @@ function MtaSts({ d, busy, run }: { d: Domain; busy: boolean; run: (fn: () => Pr
     if (next === mode) return;
     const confirm = next === "enforce" ? tr("Enforce MTA-STS for {domain}? Servers that honour it will only deliver over TLS with a valid certificate for this server, and keep doing so for a week even if you turn it off. Try \"Testing\" first and check the TLS reports.", { domain: d.name })
       : next === "off" ? tr("Turn off MTA-STS for {domain}? Delete the _mta-sts record too. Senders that cached the policy keep applying it until it expires (up to a week).", { domain: d.name }) : null;
-    if (confirm && !await askConfirm(confirm)) return;
+    if (confirm && !await askConfirm(confirm, { ok: next === "off" ? "Turn off" : "Continue", danger: next === "off" })) return;
     run(() => api(`admin/domains/${d.id}/mta-sts`, { method: "PUT", body: { mode: next } }), (r) => {
       const w = (r as { warnings?: string[] }).warnings ?? [];
       return `${next === "off" ? tr("MTA-STS turned off") : tr("MTA-STS policy updated — publish the records below")}${w.length ? `. ${w.join(" ")}` : ""}`;
@@ -556,7 +637,7 @@ function DomainReports({ d, onClose }: { d: Domain; onClose: () => void }) {
               {r.dmarc.failed > 0 && <span className="att-status declined">{tr("{n} failed", { n: n(r.dmarc.failed) })}</span>}
             </div>
             <div className="muted" style={{ fontSize: 11.5 }}>{tr("A source that fails is either a service you use that isn't set up to sign for your domain (add it to SPF or give it a DKIM key), or someone forging your address.")}</div>
-            <table className="table" style={{ fontSize: 11.5 }}>
+            <TableScroll><table className="table" style={{ fontSize: 11.5 }}>
               <thead><tr><th>{tr("Sending server")}</th><th>{tr("Messages")}</th><th>{tr("Passed")}</th><th>{tr("Failed")}</th><th>{tr("Authenticated as")}</th></tr></thead>
               <tbody>{r.dmarc.sources.map((s) => (
                 <tr key={s.sourceIp}>
@@ -567,7 +648,7 @@ function DomainReports({ d, onClose }: { d: Domain; onClose: () => void }) {
                   <td className="muted" style={{ wordBreak: "break-all" }}>{s.dkimDomains.length ? `DKIM: ${s.dkimDomains.join(", ")}` : tr("No DKIM")}{" · "}{s.spfDomains.length ? `SPF: ${s.spfDomains.join(", ")}` : tr("No SPF")}</td>
                 </tr>
               ))}</tbody>
-            </table>
+            </table></TableScroll>
             <details><summary className="muted" style={{ fontSize: 12 }}>{tr("{n} most recent reports", { n: r.dmarc.reports.length })}</summary>
               <table className="table" style={{ fontSize: 11.5 }}><tbody>{r.dmarc.reports.map((x, i) => <tr key={i}><td>{x.reporter}</td><td className="muted">{day(x.beginAt)} – {day(x.endAt)}</td><td>{tr("{n} messages", { n: n(x.messages) })}</td><td className="muted">p={x.policy.p ?? "?"}</td></tr>)}</tbody></table>
             </details>
@@ -600,7 +681,7 @@ function DomainRouting({ d, domains, targets, busy, run }: { d: Domain; domains:
     return (
       <div className="muted row" style={{ fontSize: 12.5, margin: "10px 0", flexWrap: "wrap" }}>
         <span>{tr("Mail to {from} is delivered to {to}, including its aliases, groups and catch-all.", { from: `name@${d.name}`, to: `name@${d.aliasOf.name}` })}{pending}</span>
-        <button className="btn" disabled={busy} onClick={async () => { if (await askConfirm(tr("Stop delivering mail for {domain} to {target}? Mail to {domain} will be refused.", { domain: d.name, target: d.aliasOf!.name }))) run(() => api(`admin/domains/${d.id}/alias`, { method: "PUT", body: { targetId: null } }), tr("Domain alias removed")); }}>{tr("Remove alias")}</button>
+        <button className="btn" disabled={busy} onClick={async () => { if (await askConfirm(tr("Stop delivering mail for {domain} to {target}? Mail to {domain} will be refused.", { domain: d.name, target: d.aliasOf!.name }), { ok: "Remove alias", danger: true })) run(() => api(`admin/domains/${d.id}/alias`, { method: "PUT", body: { targetId: null } }), tr("Domain alias removed")); }}>{tr("Remove alias")}</button>
       </div>
     );
   }
@@ -612,7 +693,14 @@ function DomainRouting({ d, domains, targets, busy, run }: { d: Domain; domains:
       <div className="row" style={{ flexWrap: "wrap" }}>
         <span style={{ minWidth: 92 }}>{tr("Catch-all")}</span>
         <select className="input" style={{ maxWidth: 320 }} disabled={busy} value={current?.mailboxId ?? ""}
-          onChange={(e) => { const v = e.target.value || null; run(() => api(`admin/domains/${d.id}/catch-all`, { method: "PUT", body: { mailboxId: v } }), v ? tr("Catch-all address set") : tr("Catch-all turned off")); }}>
+          onChange={async (e) => {
+            // Rerouting mail takes effect at once: say what will happen and ask first.
+            const v = e.target.value || null;
+            const target = targets.find((t) => t.id === v);
+            const question = v ? tr("Deliver mail sent to any unknown address @{domain} to {address}?", { domain: d.name, address: target?.address ?? "" }) : tr("Turn off the catch-all for {domain}? Mail to unknown addresses will be refused.", { domain: d.name });
+            if (!await askConfirm(question, { ok: v ? "Continue" : "Turn off", danger: !v })) return;
+            run(() => api(`admin/domains/${d.id}/catch-all`, { method: "PUT", body: { mailboxId: v } }), v ? tr("Catch-all address set") : tr("Catch-all turned off"));
+          }}>
           <option value="">{tr("Off: mail to unknown addresses is refused")}</option>
           {current && !targets.some((t) => t.id === current.mailboxId) && <option value={current.mailboxId}>{current.address || tr("Unknown mailbox")}{current.disabled ? ` ${tr("(turned off)")}` : ""}</option>}
           {targets.map((t) => <option key={t.id} value={t.id}>{t.displayName} ({t.address}){t.kind === "shared" ? ` · ${tr("shared")}` : ""}</option>)}
@@ -624,7 +712,7 @@ function DomainRouting({ d, domains, targets, busy, run }: { d: Domain; domains:
         <form className="row" style={{ flexWrap: "wrap" }} onSubmit={async (e) => {
           e.preventDefault();
           const t = domains.find((x) => x.id === aliasTarget);
-          if (t && await askConfirm(tr("Make {domain} an alias of {target}? Mail to name@{domain} will be delivered to name@{target}.", { domain: d.name, target: t.name }))) run(() => api(`admin/domains/${d.id}/alias`, { method: "PUT", body: { targetId: t.id } }), tr("{domain} is now an alias of {target}", { domain: d.name, target: t.name }));
+          if (t && await askConfirm(tr("Make {domain} an alias of {target}? Mail to name@{domain} will be delivered to name@{target}.", { domain: d.name, target: t.name }), { ok: "Make alias" })) run(() => api(`admin/domains/${d.id}/alias`, { method: "PUT", body: { targetId: t.id } }), tr("{domain} is now an alias of {target}", { domain: d.name, target: t.name }));
         }}>
           <span style={{ minWidth: 92 }}>{tr("Domain alias")}</span>
           <select className="input" style={{ maxWidth: 240 }} value={aliasTarget} onChange={(e) => setAliasTarget(e.target.value)}>
@@ -640,7 +728,7 @@ function DomainRouting({ d, domains, targets, busy, run }: { d: Domain; domains:
 
 function DomainsSection() {
   const toast = useToast();
-  const [domains, setDomains] = useState<Domain[]>([]);
+  const [domains, setDomains] = useState<Domain[] | null>(null);
   const [name, setName] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
   const [targets, setTargets] = useState<MailboxTarget[]>([]);
@@ -667,7 +755,8 @@ function DomainsSection() {
       </form>
       {error && <LoadError error={error} onRetry={() => void load()} what="the domains" />}
       {reportsFor && <DomainReports d={reportsFor} onClose={() => setReportsFor(null)} />}
-      {domains.map((d) => {
+      {!domains && !error && <LoadingMail />}
+      {(domains ?? []).map((d) => {
         const chk: DnsCheck = d.lastDnsCheck ?? {};
         const keyLabel = d.dkim.status === "none" ? tr("Generate DKIM key") : d.dkim.status === "waiting" ? tr("New DKIM key") : tr("Rotate DKIM key");
         const keyConfirm = d.dkim.status === "signing"
@@ -683,20 +772,20 @@ function DomainsSection() {
               <div className="row" style={{ flexWrap: "wrap" }}>
                 <button className="btn" disabled={busy === d.id} onClick={() => void run(d.id, () => api(`admin/domains/${d.id}/verify`, { method: "POST" }), checked)}><RefreshCw {...I} />{tr("Check DNS")}</button>
                 {!d.aliasOf && <button className="btn" onClick={() => setReportsFor(d)}><BarChart3 {...I} />{tr("Reports")}</button>}
-                <button className="btn" disabled={busy === d.id} onClick={async () => { if (!keyConfirm || await askConfirm(keyConfirm)) void run(d.id, () => api(`admin/domains/${d.id}/dkim`, { method: "POST" }), (r) => ((r as { rotation: boolean }).rotation ? tr("New key created — publish the new signing key record") : tr("DKIM key generated — publish the signing key record"))); }}><KeyRound {...I} />{keyLabel}</button>
-                {d.dkim.nextSelector && <button className="btn" disabled={busy === d.id} onClick={async () => { if (await askConfirm(tr("Cancel the key rotation? The current key keeps signing."))) void run(d.id, () => api(`admin/domains/${d.id}/dkim/next`, { method: "DELETE" }), () => tr("Key rotation cancelled")); }}><X {...I} />{tr("Cancel rotation")}</button>}
+                <button className="btn" disabled={busy === d.id} onClick={async () => { if (!keyConfirm || await askConfirm(keyConfirm, { ok: "Continue" })) void run(d.id, () => api(`admin/domains/${d.id}/dkim`, { method: "POST" }), (r) => ((r as { rotation: boolean }).rotation ? tr("New key created — publish the new signing key record") : tr("DKIM key generated — publish the signing key record"))); }}><KeyRound {...I} />{keyLabel}</button>
+                {d.dkim.nextSelector && <button className="btn" disabled={busy === d.id} onClick={async () => { if (await askConfirm(tr("Cancel the key rotation? The current key keeps signing."), { ok: "Cancel rotation" })) void run(d.id, () => api(`admin/domains/${d.id}/dkim/next`, { method: "DELETE" }), () => tr("Key rotation cancelled")); }}><X {...I} />{tr("Cancel rotation")}</button>}
                 {!d.isPrimary && !d.aliasOf && d.verifiedAt && <button className="btn" disabled={busy === d.id} onClick={() => void run(d.id, () => api(`admin/domains/${d.id}/primary`, { method: "POST" }), () => tr("Primary domain changed"))}>{tr("Make primary")}</button>}
-                {!d.isPrimary && d.mailboxes === 0 && <button className="btn btn-danger" title={tr("Remove {domain}", { domain: d.name })} aria-label={tr("Remove {domain}", { domain: d.name })} disabled={busy === d.id} onClick={async () => { if (await askConfirm(tr("Remove {domain}?", { domain: d.name }))) void run(d.id, () => api(`admin/domains/${d.id}`, { method: "DELETE" }), () => tr("Domain removed")); }}><Trash2 {...I} /></button>}
+                {!d.isPrimary && d.mailboxes === 0 && <button className="btn btn-danger" title={tr("Remove {domain}", { domain: d.name })} aria-label={tr("Remove {domain}", { domain: d.name })} disabled={busy === d.id} onClick={async () => { if (await askConfirm(tr("Remove {domain}?", { domain: d.name }), { ok: "Remove", danger: true })) void run(d.id, () => api(`admin/domains/${d.id}`, { method: "DELETE" }), () => tr("Domain removed")); }}><Trash2 {...I} /></button>}
               </div>
             </div>
-            <DomainRouting d={d} domains={domains} targets={targets} busy={busy === d.id} run={(fn, ok) => void run(d.id, fn, () => ok)} />
+            <DomainRouting d={d} domains={domains ?? []} targets={targets} busy={busy === d.id} run={(fn, ok) => void run(d.id, fn, () => ok)} />
             {!d.aliasOf && <Disclaimer d={d} busy={busy === d.id} run={(fn, ok) => void run(d.id, fn, () => ok)} />}
             {!d.aliasOf && <BrandLogo d={d} busy={busy === d.id} run={(fn, ok) => void run(d.id, fn, ok)} />}
             {!d.aliasOf && <MtaSts d={d} busy={busy === d.id} run={(fn, ok) => void run(d.id, fn, ok)} />}
             {!d.aliasOf && <Warmup d={d} busy={busy === d.id} run={(fn, ok) => void run(d.id, fn, ok)} />}
             <DkimSummary d={d} chk={chk} />
             {resolverDown(chk) && <div className="banner" role="alert" style={{ margin: "8px 0" }}>{tr("None of the records could be looked up. The server can't reach its DNS resolver. Check DNS_SERVERS in the server's .env (and that the server can reach those servers on port 53), then press Check DNS again.")}</div>}
-            <table className="table" style={{ fontSize: 11.5 }}>
+            <TableScroll><table className="table" style={{ fontSize: 11.5 }}>
               <thead><tr><th>{tr("Purpose")}</th><th>{tr("Type")}</th><th>{tr("Name")}</th><th>{tr("Value")}</th><th>{tr("Status")}</th></tr></thead>
               <tbody>
                 {d.records.map((r) => {
@@ -707,13 +796,13 @@ function DomainsSection() {
                   return (
                     <tr key={r.key}>
                       <td>{tr(r.purpose)}</td><td>{r.type}</td><td style={{ wordBreak: "break-all" }}>{r.name}</td>
-                      <td style={{ wordBreak: "break-all", maxWidth: 360 }}><code style={{ fontSize: 11 }}>{r.value}</code> <button className="icon-btn sm" title={tr("Copy")} onClick={() => void navigator.clipboard.writeText(r.value).then(() => toast({ text: tr("Copied") }), () => toast({ text: tr("Couldn't copy; select the value and copy it") }))}><Copy size={14} /></button></td>
+                      <td style={{ wordBreak: "break-all", maxWidth: 360 }}><code style={{ fontSize: 11 }}>{r.value}</code> <button className="icon-btn sm" title={tr("Copy")} onClick={() => void navigator.clipboard.writeText(r.value).then(() => toast({ text: tr("Copied") }), () => toast({ text: tr("Couldn't copy; select the value and copy it"), kind: "error" }))}><Copy size={14} /></button></td>
                       <td style={{ minWidth: 150 }}><span className={`att-status ${cls}`}>{tr(label)}</span>{s?.note && <div className="muted" style={{ fontSize: 11, marginTop: 3 }}>{s.note}</div>}</td>
                     </tr>
                   );
                 })}
               </tbody>
-            </table>
+            </table></TableScroll>
             {typeof chk.checkedAt === "string" && <div className="muted" style={{ fontSize: 11 }}>{tr("Last checked {time}", { time: fmtDate(chk.checkedAt) })}</div>}
           </div>
         );
@@ -731,7 +820,7 @@ function resolverDown(chk: DnsCheck | null | undefined): boolean {
 function AuditTable({ rows }: { rows: AuditRow[] }) {
   if (!rows.length) return <div className="muted">{tr("No activity yet.")}</div>;
   return (
-    <table className="table"><tbody>
+    <TableScroll><table className="table"><tbody>
       {rows.map((r) => (
         <tr key={r.id}>
           <td className="muted" style={{ whiteSpace: "nowrap" }}>{fmtDate(r.createdAt)}</td>
@@ -739,7 +828,7 @@ function AuditTable({ rows }: { rows: AuditRow[] }) {
           <td>{actionLabel(r.action)}{r.meta && typeof r.meta.address === "string" ? <span className="muted"> · {r.meta.address}</span> : typeof r.meta?.name === "string" ? <span className="muted"> · {r.meta.name}</span> : null}</td>
         </tr>
       ))}
-    </tbody></table>
+    </tbody></table></TableScroll>
   );
 }
 
@@ -761,7 +850,7 @@ function AuditSection() {
   useEffect(() => { void api<{ retentionDays: number | null; canChange: boolean }>("admin/audit/settings").then(setSettings).catch(() => undefined); }, []);
   const setRetention = async (v: string) => {
     const retentionDays = v === "" ? null : Number(v);
-    if (retentionDays && !await askConfirm(tr("Delete audit entries older than {n} days? Older entries are removed within the hour and can't be recovered.", { n: retentionDays }))) return;
+    if (retentionDays && !await askConfirm(tr("Delete audit entries older than {n} days? Older entries are removed within the hour and can't be recovered.", { n: retentionDays }), { ok: "Save", danger: true })) return;
     try { await api("admin/audit/settings", { method: "PUT", body: { retentionDays } }); setSettings((s) => s && { ...s, retentionDays }); toast({ text: tr("Audit log retention saved") }); }
     catch (e) { toast({ text: (e as Error).message, kind: "error" }); }
   };
@@ -794,15 +883,17 @@ function AuditSection() {
 function OrgSection({ onName }: { onName: (n: string) => void }) {
   const toast = useToast();
   const [name, setName] = useState("");
+  const [savedName, setSavedName] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const load = useCallback(() => { setError(null); api<{ org: { name: string } }>("admin/overview").then((r) => setName(r.org.name), (e) => setError(errText(e))); }, []);
+  useAdminDirty(name !== savedName);
+  const load = useCallback(() => { setError(null); api<{ org: { name: string } }>("admin/overview").then((r) => { setName(r.org.name); setSavedName(r.org.name); }, (e) => setError(errText(e))); }, []);
   useEffect(load, [load]);
   return (
     <div className="admin-page">
       <h2>{tr("Organization")}</h2>
       {error && <LoadError error={error} onRetry={load} what="the organization" />}
-      <form className="row" onSubmit={async (e) => { e.preventDefault(); if (busy) return; setBusy(true); try { await api("admin/org", { method: "PATCH", body: { name } }); onName(name); toast({ text: tr("Organization updated") }); } catch (err) { toast({ text: (err as Error).message, kind: "error" }); } finally { setBusy(false); } }}>
+      <form className="row" onSubmit={async (e) => { e.preventDefault(); if (busy) return; setBusy(true); try { await api("admin/org", { method: "PATCH", body: { name } }); onName(name); setSavedName(name); toast({ text: tr("Organization updated") }); } catch (err) { toast({ text: (err as Error).message, kind: "error" }); } finally { setBusy(false); } }}>
         <label htmlFor="org-name" className="muted">{tr("Name")}</label>
         <input id="org-name" className="input" style={{ maxWidth: 360 }} value={name} onChange={(e) => setName(e.target.value)} />
         <button className="btn btn-primary" disabled={busy || !name.trim()}>{busy ? tr("Saving…") : tr("Save")}</button>
@@ -817,6 +908,7 @@ function Branding() {
   const toast = useToast();
   const [b, setB] = useState<{ logoVersion: string | null; announcement: { text: string; level: "info" | "warning"; until: string | null } | null } | null>(null);
   const [draft, setDraft] = useState({ text: "", level: "info" as "info" | "warning", until: "" });
+  useAdminDirty(Boolean(draft.text.trim()));
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const load = () => api<NonNullable<typeof b>>("admin/org/branding").then((r) => { setB(r); setError(null); }, (e) => setError(errText(e)));
@@ -833,7 +925,7 @@ function Branding() {
           const f = e.target.files?.[0]; e.target.value = "";
           if (f) { const form = new FormData(); form.append("file", f); void run(() => api("admin/org/logo", { method: "PUT", form }), tr("Logo updated")); }
         }} /></label>
-        {b.logoVersion && <button className="btn btn-danger" disabled={busy} onClick={async () => { if (await askConfirm(tr("Remove the organization logo?"))) void run(() => api("admin/org/logo", { method: "DELETE" }), tr("Logo removed")); }}>{tr("Remove")}</button>}
+        {b.logoVersion && <button className="btn btn-danger" disabled={busy} onClick={async () => { if (await askConfirm(tr("Remove the organization logo?"), { ok: "Remove", danger: true })) void run(() => api("admin/org/logo", { method: "DELETE" }), tr("Logo removed")); }}>{tr("Remove")}</button>}
         <span className="muted" style={{ fontSize: 11.5 }}>{tr("PNG, JPEG or WebP, up to 256 KB. Shown to everyone in the organization.")}</span>
       </div>
       <h3 style={{ marginTop: 24 }}>{tr("Announcement")}</h3>

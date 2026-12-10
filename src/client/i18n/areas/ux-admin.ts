@@ -1,0 +1,72 @@
+import type { AreaCatalog } from ".";
+
+/** UI/UX fixes, December 2026: admin console (navigation, search, paging, unsaved changes, confirmations), calendar,
+ * contacts, notes and the invitation and password reset pages. Each row: English (the key), then es, fr, de, pt, fil. */
+const ROWS: [string, string, string, string, string, string][] = [
+  // Admin: navigation and unsaved changes
+  ["Security & compliance", "Seguridad y cumplimiento", "Sécurité et conformité", "Sicherheit und Compliance", "Segurança e conformidade", "Seguridad at pagsunod"],
+  ["You have unsaved changes on this page. Leave without saving them?", "Tienes cambios sin guardar en esta página. ¿Salir sin guardarlos?", "Vous avez des modifications non enregistrées sur cette page. Partir sans les enregistrer ?", "Auf dieser Seite gibt es nicht gespeicherte Änderungen. Ohne Speichern verlassen?", "Você tem alterações não salvas nesta página. Sair sem salvá-las?", "May mga pagbabago kang hindi pa nase-save sa page na ito. Umalis nang hindi sine-save?"],
+  ["Unsaved changes", "Cambios sin guardar", "Modifications non enregistrées", "Nicht gespeicherte Änderungen", "Alterações não salvas", "Mga pagbabagong hindi pa nase-save"],
+  ["Changes in this part are saved as soon as you make them.", "Los cambios de esta parte se guardan en cuanto los haces.", "Les modifications de cette partie sont enregistrées dès que vous les faites.", "Änderungen in diesem Bereich werden sofort gespeichert.", "As alterações desta parte são salvas assim que você as faz.", "Nase-save agad ang mga pagbabago sa bahaging ito sa oras na gawin mo ang mga ito."],
+
+  // Admin: search, filters and paging
+  ["Search users", "Buscar usuarios", "Rechercher des utilisateurs", "Benutzer suchen", "Pesquisar usuários", "Maghanap ng mga user"],
+  ["Search by name, address or department", "Buscar por nombre, dirección o departamento", "Rechercher par nom, adresse ou service", "Nach Name, Adresse oder Abteilung suchen", "Pesquisar por nome, endereço ou departamento", "Maghanap ayon sa pangalan, address o department"],
+  ["Search by name or address", "Buscar por nombre o dirección", "Rechercher par nom ou adresse", "Nach Name oder Adresse suchen", "Pesquisar por nome ou endereço", "Maghanap ayon sa pangalan o address"],
+  ["All statuses", "Todos los estados", "Tous les statuts", "Alle Status", "Todos os status", "Lahat ng status"],
+  ["All roles", "Todos los roles", "Tous les rôles", "Alle Rollen", "Todas as funções", "Lahat ng role"],
+  ["Regular users", "Usuarios normales", "Utilisateurs standard", "Normale Benutzer", "Usuários comuns", "Mga karaniwang user"],
+  ["No one matches the search or filters.", "Nadie coincide con la búsqueda o los filtros.", "Personne ne correspond à la recherche ou aux filtres.", "Niemand entspricht der Suche oder den Filtern.", "Ninguém corresponde à pesquisa ou aos filtros.", "Walang tumutugma sa paghahanap o sa mga filter."],
+  ["Show", "Mostrar", "Afficher", "Anzeigen", "Mostrar", "Ipakita"],
+  ["People with aliases", "Personas con alias", "Personnes avec des alias", "Personen mit Aliasen", "Pessoas com aliases", "Mga taong may alias"],
+  ["People without aliases", "Personas sin alias", "Personnes sans alias", "Personen ohne Aliase", "Pessoas sem aliases", "Mga taong walang alias"],
+  ["Two-factor required but not set up", "Verificación en dos pasos obligatoria pero sin configurar", "Double authentification requise mais non configurée", "Zwei-Faktor erforderlich, aber nicht eingerichtet", "Verificação em duas etapas obrigatória, mas não configurada", "Kailangan ang two-factor pero hindi pa naka-set up"],
+  ["Two-factor off", "Verificación en dos pasos desactivada", "Double authentification désactivée", "Zwei-Faktor aus", "Verificação em duas etapas desativada", "Naka-off ang two-factor"],
+  ["Password expired or change required", "Contraseña caducada o cambio obligatorio", "Mot de passe expiré ou changement requis", "Passwort abgelaufen oder Änderung erforderlich", "Senha expirada ou alteração obrigatória", "Expired ang password o kailangang palitan"],
+  ["Pages", "Páginas", "Pages", "Seiten", "Páginas", "Mga page"],
+  ["{from}–{to} of {n}", "{from}–{to} de {n}", "{from}–{to} sur {n}", "{from}–{to} von {n}", "{from}–{to} de {n}", "{from}–{to} sa {n}"],
+
+  // Admin: users
+  ["Can be restored under Backups", "Se puede restaurar en Copias de seguridad", "Peut être restauré dans Sauvegardes", "Kann unter Sicherungen wiederhergestellt werden", "Pode ser restaurado em Backups", "Maibabalik ito sa Mga backup"],
+  ["You can restore them later under Backups → Deleted people.", "Puedes restaurarlo más tarde en Copias de seguridad → Personas eliminadas.", "Vous pourrez restaurer cette personne plus tard dans Sauvegardes → Personnes supprimées.", "Sie können die Person später unter Sicherungen → Gelöschte Personen wiederherstellen.", "Você pode restaurá-la depois em Backups → Pessoas excluídas.", "Maibabalik mo siya mamaya sa Mga backup → Mga taong binura."],
+
+  // Admin: domains, groups, spam control
+  ["Deliver mail sent to any unknown address @{domain} to {address}?", "¿Entregar a {address} el correo enviado a cualquier dirección desconocida de @{domain}?", "Distribuer à {address} le courrier envoyé à toute adresse inconnue @{domain} ?", "Mail an unbekannte Adressen @{domain} an {address} zustellen?", "Entregar a {address} os e-mails enviados para qualquer endereço desconhecido @{domain}?", "Ihatid sa {address} ang mail na ipinadala sa anumang hindi kilalang address @{domain}?"],
+  ["Turn off the catch-all for {domain}? Mail to unknown addresses will be refused.", "¿Desactivar la dirección comodín de {domain}? Se rechazará el correo enviado a direcciones desconocidas.", "Désactiver l'adresse fourre-tout de {domain} ? Le courrier adressé à des adresses inconnues sera refusé.", "Catch-all für {domain} ausschalten? Mail an unbekannte Adressen wird abgelehnt.", "Desativar o catch-all de {domain}? E-mails para endereços desconhecidos serão recusados.", "I-off ang catch-all para sa {domain}? Tatanggihan ang mail sa mga hindi kilalang address."],
+  ["Remove {address} from the group? They stop getting the group's mail.", "¿Quitar a {address} del grupo? Dejará de recibir el correo del grupo.", "Retirer {address} du groupe ? Cette personne ne recevra plus le courrier du groupe.", "{address} aus der Gruppe entfernen? Die Person erhält dann keine Mail der Gruppe mehr.", "Remover {address} do grupo? Essa pessoa deixará de receber os e-mails do grupo.", "Alisin si {address} sa grupo? Hindi na niya matatanggap ang mail ng grupo."],
+  ["Remove the group {name} from this group? Its members stop getting this group's mail through it.", "¿Quitar el grupo {name} de este grupo? Sus miembros dejarán de recibir a través de él el correo de este grupo.", "Retirer le groupe {name} de ce groupe ? Ses membres ne recevront plus le courrier de ce groupe par son intermédiaire.", "Die Gruppe {name} aus dieser Gruppe entfernen? Ihre Mitglieder erhalten die Mail dieser Gruppe dann nicht mehr über sie.", "Remover o grupo {name} deste grupo? Os membros dele deixarão de receber os e-mails deste grupo por meio dele.", "Alisin ang grupong {name} sa grupong ito? Hindi na matatanggap ng mga miyembro nito ang mail ng grupong ito sa pamamagitan nito."],
+  ["Remove {name} from the allowed senders? Their mail goes through spam filtering again.", "¿Quitar {name} de los remitentes permitidos? Su correo volverá a pasar por el filtro de spam.", "Retirer {name} des expéditeurs autorisés ? Son courrier repassera par le filtre anti-spam.", "{name} aus den erlaubten Absendern entfernen? Die Mail wird dann wieder vom Spamfilter geprüft.", "Remover {name} dos remetentes permitidos? Os e-mails voltarão a passar pelo filtro de spam.", "Alisin ang {name} sa mga pinapayagang sender? Dadaan ulit sa spam filter ang mail nila."],
+  ["Remove {name} from the blocked senders? Their mail can arrive again.", "¿Quitar {name} de los remitentes bloqueados? Su correo podrá volver a llegar.", "Retirer {name} des expéditeurs bloqués ? Son courrier pourra de nouveau arriver.", "{name} aus den blockierten Absendern entfernen? Die Mail kann dann wieder ankommen.", "Remover {name} dos remetentes bloqueados? Os e-mails poderão chegar novamente.", "Alisin ang {name} sa mga naka-block na sender? Puwede nang dumating ulit ang mail nila."],
+  ["{name} removed", "{name} quitado", "{name} retiré", "{name} entfernt", "{name} removido", "Naalis ang {name}"],
+
+  // Admin: quarantine
+  ["Selected messages", "Mensajes seleccionados", "Messages sélectionnés", "Ausgewählte Nachrichten", "Mensagens selecionadas", "Mga napiling mensahe"],
+  ["Clear selection", "Borrar selección", "Effacer la sélection", "Auswahl aufheben", "Limpar seleção", "I-clear ang pinili"],
+  ["Select all on this page", "Seleccionar todo en esta página", "Tout sélectionner sur cette page", "Alle auf dieser Seite auswählen", "Selecionar tudo nesta página", "Piliin lahat sa page na ito"],
+  ["Select {subject}", "Seleccionar {subject}", "Sélectionner {subject}", "{subject} auswählen", "Selecionar {subject}", "Piliin ang {subject}"],
+  ["Delete {n} message? It cannot be recovered.", "¿Eliminar {n} mensaje? No se podrá recuperar.", "Supprimer {n} message ? Il ne pourra pas être récupéré.", "{n} Nachricht löschen? Sie kann nicht wiederhergestellt werden.", "Excluir {n} mensagem? Ela não poderá ser recuperada.", "Burahin ang {n} mensahe? Hindi na ito maibabalik."],
+  ["Delete {n} messages? They cannot be recovered.", "¿Eliminar {n} mensajes? No se podrán recuperar.", "Supprimer {n} messages ? Ils ne pourront pas être récupérés.", "{n} Nachrichten löschen? Sie können nicht wiederhergestellt werden.", "Excluir {n} mensagens? Elas não poderão ser recuperadas.", "Burahin ang {n} mensahe? Hindi na maibabalik ang mga ito."],
+  ["{n} message deleted", "{n} mensaje eliminado", "{n} message supprimé", "{n} Nachricht gelöscht", "{n} mensagem excluída", "Nabura ang {n} mensahe"],
+  ["{n} messages deleted", "{n} mensajes eliminados", "{n} messages supprimés", "{n} Nachrichten gelöscht", "{n} mensagens excluídas", "Nabura ang {n} mensahe"],
+  ["{n} message released", "{n} mensaje liberado", "{n} message libéré", "{n} Nachricht freigegeben", "{n} mensagem liberada", "Nailabas ang {n} mensahe"],
+  ["{n} messages released", "{n} mensajes liberados", "{n} messages libérés", "{n} Nachrichten freigegeben", "{n} mensagens liberadas", "Nailabas ang {n} mensahe"],
+  ["{ok} done, {failed} failed. Refresh and try the rest again.", "{ok} hechos, {failed} con error. Actualiza e inténtalo de nuevo con el resto.", "{ok} effectués, {failed} en échec. Actualisez et réessayez pour le reste.", "{ok} erledigt, {failed} fehlgeschlagen. Aktualisieren Sie und versuchen Sie den Rest erneut.", "{ok} concluídos, {failed} com falha. Atualize e tente o restante novamente.", "{ok} ang tapos, {failed} ang pumalya. I-refresh at subukan ulit ang natitira."],
+
+  // Calendar
+  ["View", "Vista", "Affichage", "Ansicht", "Visualização", "View"],
+  ["New event on {date} at {time}", "Evento nuevo el {date} a las {time}", "Nouvel événement le {date} à {time}", "Neuer Termin am {date} um {time}", "Novo evento em {date} às {time}", "Bagong event sa {date} nang {time}"],
+  ["This event repeats. The dates shown are this occurrence; when you save, you choose whether to change only it or the whole series.", "Este evento se repite. Las fechas que se muestran son las de esta repetición; al guardar, eliges si cambiar solo esta o toda la serie.", "Cet événement se répète. Les dates affichées sont celles de cette occurrence ; à l'enregistrement, vous choisissez de modifier seulement celle-ci ou toute la série.", "Dieser Termin wiederholt sich. Angezeigt werden die Daten dieses Termins; beim Speichern wählen Sie, ob nur dieser oder die ganze Serie geändert wird.", "Este evento se repete. As datas mostradas são desta ocorrência; ao salvar, você escolhe se altera só esta ou a série inteira.", "Umuulit ang event na ito. Ang mga petsang nakikita ay sa pagkakataong ito; pagka-save, pipiliin mo kung ito lang o ang buong serye ang babaguhin."],
+
+  // Contacts and notes
+  ["Discard your changes to this contact?", "¿Descartar los cambios en este contacto?", "Abandonner vos modifications de ce contact ?", "Ihre Änderungen an diesem Kontakt verwerfen?", "Descartar suas alterações neste contato?", "Itapon ang mga pagbabago mo sa contact na ito?"],
+  ["Note colour", "Color de la nota", "Couleur de la note", "Farbe der Notiz", "Cor da nota", "Kulay ng tala"],
+
+  // Invitation and password reset pages
+  ["Choose a password", "Elige una contraseña", "Choisissez un mot de passe", "Passwort wählen", "Escolha uma senha", "Pumili ng password"],
+  ["Password requirements", "Requisitos de la contraseña", "Exigences du mot de passe", "Anforderungen an das Passwort", "Requisitos da senha", "Mga kailangan sa password"],
+  ["Reset links work once and expire after a while (an hour for a link you asked for, a day for one from your administrator). If you asked more than once, only the newest link works.", "Los enlaces para restablecer funcionan una sola vez y caducan pasado un tiempo (una hora si lo pediste tú, un día si te lo dio tu administrador). Si lo pediste más de una vez, solo funciona el enlace más reciente.", "Les liens de réinitialisation ne fonctionnent qu'une fois et expirent au bout d'un moment (une heure pour un lien que vous avez demandé, un jour pour un lien de votre administrateur). Si vous en avez demandé plusieurs, seul le plus récent fonctionne.", "Links zum Zurücksetzen funktionieren nur einmal und laufen nach einer Weile ab (eine Stunde, wenn Sie ihn angefordert haben, einen Tag, wenn er von Ihrem Administrator kommt). Wenn Sie mehrmals angefragt haben, funktioniert nur der neueste Link.", "Os links de redefinição funcionam uma vez e expiram depois de um tempo (uma hora para um link que você pediu, um dia para um do seu administrador). Se você pediu mais de uma vez, só o link mais recente funciona.", "Isang beses lang gumagana ang mga reset link at nag-e-expire pagkalipas ng ilang oras (isang oras kung ikaw ang humingi, isang araw kung galing sa iyong administrator). Kung humingi ka nang higit sa isang beses, ang pinakabagong link lang ang gagana."],
+];
+
+const pick = (i: number) => Object.fromEntries(ROWS.map((r) => [r[0], r[i]!]));
+const area: AreaCatalog = { es: pick(1), fr: pick(2), de: pick(3), pt: pick(4), fil: pick(5) };
+export default area;

@@ -373,7 +373,7 @@ route("POST", "mailboxes/:mb/folders/reorder", async (c) => {
 });
 route("DELETE", "mailboxes/:mb/folders/:id", async (c) => { const x = await mb(c, "write"); await mail.deleteFolder(x.mailboxId, uuid.parse(c.params.id)); return { ok: true }; });
 route("POST", "mailboxes/:mb/folders/:id/empty", async (c) => { const x = await mb(c, "write"); await mail.emptyFolder(x.mailboxId, uuid.parse(c.params.id), c.user); return { ok: true }; });
-route("POST", "mailboxes/:mb/folders/:id/mark-read", async (c) => { const x = await mb(c, "write"); await mail.markFolderRead(x.mailboxId, uuid.parse(c.params.id)); return { ok: true }; });
+route("POST", "mailboxes/:mb/folders/:id/mark-read", async (c) => { const x = await mb(c, "write"); return { ok: true, ...await mail.markFolderRead(x.mailboxId, uuid.parse(c.params.id)) }; });
 route("POST", "mailboxes/:mb/tags", async (c) => { const x = await mb(c, "write"); return mail.createTag(x.mailboxId, z.object({ name: z.string(), color: z.string() }).parse(c.body)); });
 route("PATCH", "mailboxes/:mb/tags/:id", async (c) => { const x = await mb(c, "write"); await mail.updateTag(x.mailboxId, uuid.parse(c.params.id), c.body as never); return { ok: true }; });
 route("DELETE", "mailboxes/:mb/tags/:id", async (c) => { const x = await mb(c, "write"); await mail.deleteTag(x.mailboxId, uuid.parse(c.params.id)); return { ok: true }; });
@@ -455,8 +455,12 @@ const optionalViewer = async (req: NextRequest) => {
   const u = await auth.resolveSession(req.cookies.get(SESSION_COOKIE)?.value).catch(() => null);
   return u ? { userId: u.userId } : null;
 };
-const sharePage = (status: number, text: string) => new NextResponse(`<!doctype html><meta charset="utf-8"><title>Relaymail</title><p style="font:15px system-ui;margin:40px">${text}</p>`,
-  { status, headers: { "Content-Type": "text/html; charset=utf-8", "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'", "Cache-Control": "no-store", "Referrer-Policy": "no-referrer" } });
+/** Small styles shared by the public link pages (light and dark, phone-sized). */
+const PUBLIC_PAGE_CSS = `body{margin:0;min-height:100vh;display:grid;place-items:center;background:#f4f5f7;font:15px/1.5 system-ui,"Segoe UI",sans-serif;color:#1f2329}main{background:#fff;border:1px solid #e6e8eb;border-radius:12px;padding:28px;max-width:440px;width:calc(100% - 32px);box-sizing:border-box;display:grid;gap:10px}.brand{font-weight:600;font-size:14px;color:#2563eb}h1{font-size:17px;margin:0;word-break:break-word}.m{color:#5b616b;font-size:13px}@media (prefers-color-scheme:dark){body{background:#111318;color:#e6e8eb}main{background:#1a1d23;border-color:#2b2f36}.brand{color:#8ab0ff}.m{color:#a3a9b3}}`;
+/** A public link that can't be shown: a short page that says why and what to do next. */
+const sharePage = (status: number, title: string, text: string) => new NextResponse(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>${esc(title)} · Relaymail</title><style>${PUBLIC_PAGE_CSS}</style></head>
+<body><main><div class="brand">Relaymail</div><h1>${esc(title)}</h1><div class="m">${esc(text)}</div></main></body></html>`,
+  { status, headers: { "Content-Type": "text/html; charset=utf-8", "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'", "Cache-Control": "no-store", "Referrer-Policy": "no-referrer", "X-Robots-Tag": "noindex" } });
 // ---------------------------------------------------------------- SCIM 2.0 provisioning (directory/scim.ts)
 // Called by identity providers with a bearer token: no session cookie, no same-origin check.
 const scimRoute = (method: string, path: string, fn: (orgId: string, c: Ctx, body: unknown) => Promise<unknown>, status = 200) =>
@@ -506,20 +510,23 @@ const esc = (v: string) => v.replace(/[&<>"']/g, (ch) => ({ "&": "&amp;", "<": "
 const fmtBytes = (n: number) => n >= 1024 ** 3 ? `${(n / 1024 ** 3).toFixed(2)} GB` : `${(n / 1024 ** 2).toFixed(1)} MB`;
 route("GET", "large/:token", async ({ params }) => {
   const info = await largeFiles.linkInfo(params.token!);
-  if (!info) return sharePage(404, "This download link has expired, was removed, or doesn't exist.");
+  if (!info) return sharePage(404, "This download link isn't available", "It has expired, the sender removed it, or the address is incomplete. Ask the sender to send you a new link.");
   const r = info.row;
   const left = r.maxDownloads !== null ? ` · ${r.maxDownloads - r.downloadCount} download${r.maxDownloads - r.downloadCount === 1 ? "" : "s"} left` : "";
   const warn = r.scanStatus === "clean" ? "Checked for viruses." : "This file is too large to be checked for viruses. Open it only if you trust the sender.";
+  // The expiry is written in UTC; a tiny script (allowed by its nonce only) rewrites it in the visitor's own time zone.
+  const nonce = crypto.randomUUID().replace(/-/g, "");
   const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>${esc(r.filename)} · Relaymail</title>
-<style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#f4f5f7;font:15px/1.5 system-ui,"Segoe UI",sans-serif;color:#1f2329}main{background:#fff;border:1px solid #e6e8eb;border-radius:12px;padding:28px;max-width:440px;width:calc(100% - 32px);display:grid;gap:10px}h1{font-size:17px;margin:0;word-break:break-word}.m{color:#6b7280;font-size:13px}a.b{display:inline-block;background:#2563eb;color:#fff;text-decoration:none;padding:9px 16px;border-radius:7px;font-weight:500;justify-self:start}.w{font-size:12.5px;color:${r.scanStatus === "clean" ? "#16a34a" : "#b45309"}}</style></head>
-<body><main><div class="m">${esc(info.sender.name)} &lt;${esc(info.sender.address)}&gt; sent you a file</div><h1>${esc(r.filename)}</h1>
-<div class="m">${fmtBytes(r.sizeBytes)} · available until ${esc(r.expiresAt.toUTCString().replace(/:\d\d GMT$/, " UTC"))}${left}</div>
-<a class="b" href="/api/large/${esc(params.token!)}/download" rel="nofollow">Download</a><div class="w">${warn}</div></main></body></html>`;
-  return new NextResponse(html, { headers: { "Content-Type": "text/html; charset=utf-8", "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'none'; frame-ancestors 'none'", "Cache-Control": "no-store", "Referrer-Policy": "no-referrer", "X-Robots-Tag": "noindex" } });
+<style>${PUBLIC_PAGE_CSS}a.b{display:inline-block;background:#2563eb;color:#fff;text-decoration:none;padding:9px 16px;border-radius:7px;font-weight:500;justify-self:start}.w{font-size:12.5px;color:${r.scanStatus === "clean" ? "#15803d" : "#b45309"}}@media (prefers-color-scheme:dark){.w{color:${r.scanStatus === "clean" ? "#4ade80" : "#fbbf24"}}}</style></head>
+<body><main><div class="brand">Relaymail</div><div class="m">${esc(info.sender.name)} &lt;${esc(info.sender.address)}&gt; sent you a file</div><h1>${esc(r.filename)}</h1>
+<div class="m">${fmtBytes(r.sizeBytes)} · available until <time datetime="${esc(r.expiresAt.toISOString())}">${esc(r.expiresAt.toUTCString().replace(/:\d\d GMT$/, " UTC"))}</time>${left}</div>
+<a class="b" href="/api/large/${esc(params.token!)}/download" rel="nofollow">Download</a><div class="w">${warn}</div><div class="m" style="font-size:12px">After that date the link stops working; ask the sender if you need the file again.</div></main>
+<script nonce="${nonce}">for(const t of document.querySelectorAll("time[datetime]")){try{t.textContent=new Date(t.getAttribute("datetime")).toLocaleString(undefined,{year:"numeric",month:"short",day:"numeric",hour:"numeric",minute:"2-digit",timeZoneName:"short"})}catch(e){}}</script></body></html>`;
+  return new NextResponse(html, { headers: { "Content-Type": "text/html; charset=utf-8", "Content-Security-Policy": `default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${nonce}'; form-action 'none'; frame-ancestors 'none'`, "Cache-Control": "no-store", "Referrer-Policy": "no-referrer", "X-Robots-Tag": "noindex" } });
 }, { public: true, raw: true });
 route("GET", "large/:token/download", async ({ params }) => {
   const d = await largeFiles.startDownload(params.token!);
-  if (!d) return sharePage(404, "This download link has expired, was removed, reached its download limit, or doesn't exist.");
+  if (!d) return sharePage(404, "This download isn't available", "The link has expired, the sender removed it, or it reached its download limit. Ask the sender to send you a new link.");
   return new NextResponse(d.body, { headers: {
     "Content-Type": "application/octet-stream", "Content-Length": String(d.row.sizeBytes),
     "Content-Disposition": `attachment; filename*=UTF-8''${encodeURIComponent(d.row.filename)}`,
@@ -560,7 +567,7 @@ route("GET", "share/:token", async ({ req, params }) => {
     } });
   } catch (e) {
     if (e instanceof AppError && e.code === "unauthenticated") return NextResponse.redirect(new URL(`/login?returnTo=${encodeURIComponent(`/share/${params.token}`)}`, req.url));
-    if (e instanceof AppError) return sharePage(404, "This link isn't available. It may have expired or been turned off.");
+    if (e instanceof AppError) return sharePage(404, "This link isn't available", "It has expired or the sender turned it off. Ask the sender to send you a new link.");
     throw e;
   }
 }, { public: true, raw: true });
@@ -573,7 +580,7 @@ route("GET", "share/:token/attachments/:id", async ({ req, params }) => {
       "X-Content-Type-Options": "nosniff", "Cache-Control": "private, no-store", "Referrer-Policy": "no-referrer",
     } });
   } catch (e) {
-    if (e instanceof AppError || e instanceof z.ZodError) return sharePage(404, "This file isn't available.");
+    if (e instanceof AppError || e instanceof z.ZodError) return sharePage(404, "This file isn't available", "The link has expired or the sender turned it off. Ask the sender to send you a new link.");
     throw e;
   }
 }, { public: true, raw: true });

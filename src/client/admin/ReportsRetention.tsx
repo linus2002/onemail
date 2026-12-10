@@ -8,6 +8,7 @@ import { PeoplePicker, toggleIn, usePeople } from "./GroupsAliases";
 import { fmt as fmtDate, num, regionNow } from "../time";
 import { askConfirm } from "../apps/dialogs";
 import { LoadError } from "./LoadError";
+import { snapshot } from "./dirty";
 import { folderLabel, t as tr } from "../i18n";
 
 const I = { size: 16, strokeWidth: 1.6 } as const;
@@ -386,7 +387,7 @@ export function RetentionSection() {
       <div className="row" style={{ justifyContent: "space-between", flexWrap: "wrap" }}>
         <h3>{tr("Retention rules")}</h3>
         <div className="row">
-          {data.rules.some((r) => r.enabled) && <button className="btn" onClick={async () => { if (await askConfirm(tr("Run all turned-on rules now? Matching mail is permanently deleted and cannot be recovered."))) void api<{ deleted: number }>("admin/retention/run", { method: "POST" }).then((r) => { toast({ text: deletedToast(r.deleted) }); load(); }, (e) => toast({ text: errText(e), kind: "error" })); }}><Play {...I} />{tr("Run all now")}</button>}
+          {data.rules.some((r) => r.enabled) && <button className="btn" onClick={async () => { if (await askConfirm(tr("Run all turned-on rules now? Matching mail is permanently deleted and cannot be recovered."), { ok: "Run all now", danger: true })) void api<{ deleted: number }>("admin/retention/run", { method: "POST" }).then((r) => { toast({ text: deletedToast(r.deleted) }); load(); }, (e) => toast({ text: errText(e), kind: "error" })); }}><Play {...I} />{tr("Run all now")}</button>}
           <button className="btn btn-primary" onClick={() => setEditing("new")}><Plus {...I} />{tr("Create rule")}</button>
         </div>
       </div>
@@ -406,9 +407,9 @@ export function RetentionSection() {
                 <td style={{ width: 1 }}><button className="btn" onClick={(e) => menu.openAt(e.currentTarget, [
                   { label: tr("Edit…"), onClick: () => setEditing(r) },
                   { label: r.enabled ? tr("Turn off") : tr("Turn on"), onClick: () => void run(() => api(`admin/retention/rules/${r.id}`, { method: "PATCH", body: { enabled: !r.enabled } }), r.enabled ? tr("Rule turned off") : tr("Rule turned on")) },
-                  ...(r.enabled ? [{ label: tr("Run now"), onClick: async () => { if (await askConfirm(tr("Permanently delete the {n} matching messages now? This cannot be undone.", { n: fmt(r.matching) }))) void api<{ deleted: number }>(`admin/retention/rules/${r.id}/run`, { method: "POST" }).then((x) => { toast({ text: deletedToast(x.deleted) }); load(); }, (e) => toast({ text: errText(e), kind: "error" })); } }] : []),
+                  ...(r.enabled ? [{ label: tr("Run now"), onClick: async () => { if (await askConfirm(tr("Permanently delete the {n} matching messages now? This cannot be undone.", { n: fmt(r.matching) }), { ok: "Run now", danger: true })) void api<{ deleted: number }>(`admin/retention/rules/${r.id}/run`, { method: "POST" }).then((x) => { toast({ text: deletedToast(x.deleted) }); load(); }, (e) => toast({ text: errText(e), kind: "error" })); } }] : []),
                   { divider: true, label: "" },
-                  { label: tr("Delete rule"), danger: true, onClick: async () => { if (await askConfirm(tr("Delete the rule \"{name}\"? Mail it would have deleted is kept.", { name: r.name }))) void run(() => api(`admin/retention/rules/${r.id}`, { method: "DELETE" }), tr("Rule deleted")); } },
+                  { label: tr("Delete rule"), danger: true, onClick: async () => { if (await askConfirm(tr("Delete the rule \"{name}\"? Mail it would have deleted is kept.", { name: r.name }), { ok: "Delete rule", danger: true })) void run(() => api(`admin/retention/rules/${r.id}`, { method: "DELETE" }), tr("Rule deleted")); } },
                 ])}>{tr("Manage")}</button></td>
               </tr>
             ))}
@@ -425,7 +426,7 @@ export function RetentionSection() {
               <td><div>{h.displayName}</div><div className="muted" style={{ fontSize: 11.5 }}>{h.address}</div></td>
               <td className="muted">{h.note || tr("No reason given")}</td>
               <td className="muted">{fmtDate(h.legalHoldAt, "dateLong")}</td>
-              <td style={{ width: 1 }}><button className="btn" onClick={async () => { if (await askConfirm(tr("Release the legal hold on {address}? Retention rules and deletion apply again.", { address: h.address }))) void run(() => api(`admin/retention/holds/${h.mailboxId}`, { method: "DELETE" }), tr("Hold released")); }}>{tr("Release")}</button></td>
+              <td style={{ width: 1 }}><button className="btn" onClick={async () => { if (await askConfirm(tr("Release the legal hold on {address}? Retention rules and deletion apply again.", { address: h.address }), { ok: "Release" })) void run(() => api(`admin/retention/holds/${h.mailboxId}`, { method: "DELETE" }), tr("Hold released")); }}>{tr("Release")}</button></td>
             </tr>
           ))}</tbody></table>
       )}
@@ -446,8 +447,9 @@ function RuleModal({ rule, people, minimumDays, onClose, onSaved }: { rule: Rule
   const [members, setMembers] = useState<Set<string>>(new Set(rule?.mailboxIds ?? []));
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [start] = useState(() => snapshot([f, members]));
   return (
-    <Modal title={rule ? tr("Edit retention rule") : tr("Create retention rule")} onClose={onClose}>
+    <Modal title={rule ? tr("Edit retention rule") : tr("Create retention rule")} onClose={onClose} dirty={snapshot([f, members]) !== start && !busy}>
       <form style={{ display: "grid", gap: 10 }} onSubmit={async (e) => {
         e.preventDefault(); setError(null); setBusy(true);
         const split = (v: string) => v.split(/[,\n;]+/).map((x) => x.trim()).filter(Boolean);

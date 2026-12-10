@@ -1,10 +1,10 @@
 "use client";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { t as tr } from "../i18n";
 import { queueOfflineSend } from "../pwa";
 import {
   AlignCenter, AlignLeft, AlignRight, Baseline, Bold, CalendarClock, FileText, Highlighter, Paintbrush, PilcrowLeft, PilcrowRight, Subscript, Superscript, Image as ImageIcon, IndentDecrease, IndentIncrease, Italic, Link2,
-  List, ListOrdered, Minus, Paperclip, Quote, Redo2, RemoveFormatting, Strikethrough, Table, Underline, Undo2, X,
+  List, ListOrdered, Minus, MoreHorizontal, Paperclip, Quote, Redo2, RemoveFormatting, Strikethrough, Table, Underline, Undo2, X,
 } from "lucide-react";
 
 const I = { size: 18, strokeWidth: 1.6 } as const;
@@ -49,18 +49,33 @@ interface Props {
   ai?: boolean;
 }
 
-type Upload = { id?: string; filename: string; sizeBytes: number; progress: number; error?: string; /** Sent as a download link (large file id), not attached. */ linkId?: string };
+type Upload = {
+  id?: string; filename: string; sizeBytes: number; progress: number; error?: string; /** Sent as a download link (large file id), not attached. */ linkId?: string;
+  /** Stops an upload still in progress (removing it from the list). */ cancel?: () => void;
+};
+/** Toolbar buttons that show whether their formatting is on at the caret. */
+const FORMAT_STATES = ["bold", "italic", "underline", "strikeThrough", "subscript", "superscript", "insertUnorderedList", "insertOrderedList", "justifyLeft", "justifyCenter", "justifyRight"] as const;
 const ATTACH_LIMIT = 25 * 1024 * 1024;
 const LINK_CHUNK = 8 * 1024 * 1024;
 const LINK_DAYS = 14;
 
-function RecipientField({ label, value, onChange, autoFocus }: { label: string; value: string; onChange: (v: string) => void; autoFocus?: boolean }) {
+/** The addresses in a To/Cc/Bcc field (commas inside a quoted name don't split). */
+const splitAddresses = (v: string) => (v.match(/(?:"[^"]*"|[^,;])+/g) ?? []).map((s) => s.trim()).filter(Boolean);
+/** Entries that aren't a usable address, as typed. */
+export const invalidAddresses = (v: string) => splitAddresses(v).filter((s) => !/^[^\s@<>"]+@[^\s@<>"]+\.[^\s@<>"]{2,}$/.test((/<([^>]*)>\s*$/.exec(s)?.[1] ?? s).trim()));
+
+function RecipientField({ label, value, onChange, autoFocus, showErrors }: { label: string; value: string; onChange: (v: string) => void; autoFocus?: boolean; showErrors?: boolean }) {
   const [sugs, setSugs] = useState<{ address: string; name: string | null }[]>([]);
   const [hi, setHi] = useState(0);
+  const [focused, setFocused] = useState(false);
   /** Arrow keys were used on the current suggestions: Tab then takes the highlighted one. */
   const [navigated, setNavigated] = useState(false);
   const timer = useRef<ReturnType<typeof setTimeout>>(undefined);
   const lastToken = value.split(/[,;]/).pop()!.trim();
+  const listId = useId();
+  const errId = useId();
+  // Flagged once the person has left the field (or tried to send), not while still typing.
+  const bad = !focused || showErrors ? invalidAddresses(value) : [];
 
   useEffect(() => {
     clearTimeout(timer.current);
@@ -77,17 +92,23 @@ function RecipientField({ label, value, onChange, autoFocus }: { label: string; 
     setSugs([]);
   };
 
+  const open = sugs.length > 0;
   return (
-    <div className="field">
+    <div className={`field${bad.length ? " invalid" : ""}`}>
       <label>{label}</label>
       <input
         value={value} autoFocus={autoFocus} aria-label={label} autoComplete="off"
+        role="combobox" aria-autocomplete="list" aria-expanded={open} aria-controls={listId}
+        aria-activedescendant={open ? `${listId}-${hi}` : undefined}
+        aria-invalid={bad.length > 0 || undefined} aria-describedby={bad.length ? errId : undefined}
         onChange={(e) => onChange(e.target.value)}
+        onFocus={() => setFocused(true)}
         onKeyDown={(e) => {
           if (!sugs.length) return;
           if (e.key === "ArrowDown") { e.preventDefault(); setNavigated(true); setHi((h) => Math.min(h + 1, sugs.length - 1)); }
           if (e.key === "ArrowUp") { e.preventDefault(); setNavigated(true); setHi((h) => Math.max(h - 1, 0)); }
-          if (e.key === "Enter") { e.preventDefault(); pick(sugs[hi]!); }
+          // Enter (also Ctrl+Enter) takes the suggestion and nothing else: the composer mustn't send as well.
+          if (e.key === "Enter") { e.preventDefault(); e.stopPropagation(); pick(sugs[hi]!); }
           if (e.key === "Tab") {
             // Tab only completes when the person chose a suggestion with the arrows, or is mid-way through typing one;
             // after a complete address it just moves on to the next field.
@@ -97,18 +118,17 @@ function RecipientField({ label, value, onChange, autoFocus }: { label: string; 
           }
           if (e.key === "Escape") { e.stopPropagation(); setSugs([]); }
         }}
-        onBlur={() => setTimeout(() => setSugs([]), 150)}
+        onBlur={() => { setFocused(false); setTimeout(() => setSugs([]), 150); }}
       />
       <span />
-      {sugs.length > 0 && (
-        <div className="suggest" role="listbox">
-          {sugs.map((s, i) => (
-            <button key={s.address} className={i === hi ? "on" : undefined} onMouseDown={(e) => { e.preventDefault(); pick(s); }}>
-              {s.name ? <><strong>{s.name}</strong> <span className="muted">{s.address}</span></> : s.address}
-            </button>
-          ))}
-        </div>
-      )}
+      {bad.length > 0 && <div className="field-error error" id={errId}>{tr("Check these addresses: {list}", { list: bad.join(", ") })}</div>}
+      <div className="suggest" role="listbox" id={listId} aria-label={label} hidden={!open}>
+        {sugs.map((s, i) => (
+          <div key={s.address} role="option" id={`${listId}-${i}`} aria-selected={i === hi} className={i === hi ? "on" : undefined} onMouseDown={(e) => { e.preventDefault(); pick(s); }}>
+            {s.name ? <><strong>{s.name}</strong> <span className="muted">{s.address}</span></> : s.address}
+          </div>
+        ))}
+      </div>
     </div>
   );
 }
@@ -178,7 +198,28 @@ export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTit
   const [dragging, setDragging] = useState(false);
   const [scheduleOpen, setScheduleOpen] = useState(false);
   const [scheduleAt, setScheduleAt] = useState("");
-  const [repeat, setRepeat] = useState<{ freq: "" | "daily" | "weekdays" | "weekly" | "monthly"; end: "never" | "on" | "after"; endsOn: string; count: number }>({ freq: "", end: "never", endsOn: "", count: 5 });
+  const [repeat, setRepeat] = useState<{ freq: "" | "daily" | "weekdays" | "weekly" | "monthly"; end: "never" | "on" | "after"; endsOn: string; count: number | "" }>({ freq: "", end: "never", endsOn: "", count: 5 });
+  /** What's wrong with the chosen repetition (it is only sent with a scheduled time). */
+  const repeatProblem = (at?: string) => {
+    if (!repeat.freq) return null;
+    if (repeat.end === "on" && !repeat.endsOn) return tr("Choose the last day it repeats.");
+    if (repeat.end === "on" && at && repeat.endsOn < at.slice(0, 10)) return tr("The last day must be on or after the first send.");
+    if (repeat.end === "after" && !(Number(repeat.count) >= 2 && Number(repeat.count) <= 500)) return tr("Send it between 2 and 500 times.");
+    return null;
+  };
+  /** Small screens: the less used footer controls are behind "More". */
+  const [moreOpen, setMoreOpen] = useState(false);
+  const footRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!moreOpen) return;
+    const down = (e: MouseEvent) => { if (!footRef.current?.contains(e.target as Node)) setMoreOpen(false); };
+    const key = (e: KeyboardEvent) => { if (e.key === "Escape") { e.stopPropagation(); setMoreOpen(false); } };
+    window.addEventListener("mousedown", down);
+    window.addEventListener("keydown", key, true);
+    return () => { window.removeEventListener("mousedown", down); window.removeEventListener("keydown", key, true); };
+  }, [moreOpen]);
+  /** A send was tried with addresses that aren't valid: flag them in every field. */
+  const [showAddrErrors, setShowAddrErrors] = useState(false);
   const [signatures, setSignatures] = useState<{ id: string; name: string; html: string; defaultForNew: string[]; defaultForReply: string[] }[]>([]);
   const editor = useRef<HTMLDivElement>(null);
   const dirty = useRef(false);
@@ -243,6 +284,42 @@ export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTit
     // A line above the signature to write on, when nothing is there yet.
     if (at && !el.previousSibling) root.insertBefore(document.createElement("br"), el);
   };
+  /** Set before the composer itself changes the plain-text body (default signature), so it doesn't count as an edit. */
+  const quietPlain = useRef(false);
+  /**
+   * Plain text: puts the signature ("-- " and the text) in place of the one already there, or else above the quoted
+   * message (replies, unless it goes below) or at the end. An empty signature takes the current one out.
+   */
+  const withPlainSignature = (body: string, sig: string) => {
+    const block = sig ? `-- \n${sig}\n` : "";
+    const quote = /\n(?:On .{4,200} wrote:\n|>|-{5,} Forwarded message)/;
+    const at = body.search(/(^|\n)-- \n/);
+    if (at >= 0) {
+      const start = body[at] === "\n" ? at + 1 : at;
+      const q = body.slice(start).search(quote);
+      const end = q < 0 ? body.length : start + q + 1;
+      return body.slice(0, start) + block + (q < 0 ? "" : "\n") + body.slice(end);
+    }
+    if (!block) return body;
+    const q = init.replyMode && prefs.compose.signaturePlacement !== "below_quote" ? body.search(quote) : -1;
+    if (q >= 0) return `${body.slice(0, q).replace(/\s+$/, "")}\n\n${block}\n${body.slice(q + 1)}`;
+    return `${body.replace(/\s+$/, "")}\n\n${block}`;
+  };
+  /** The Signature menu: swaps the signature in the message (or takes it out) instead of adding a second one. */
+  const chooseSignature = (value: string) => {
+    const s = value === "org" && orgSig ? orgSig : signatures.find((x) => x.id === value);
+    if (value !== "none" && !s) return;
+    dirty.current = true;
+    if (plain) { setPlainBody((cur) => withPlainSignature(cur, s ? htmlToPlain(s.html).trim() : "")); return; }
+    const root = editor.current;
+    if (!root) return;
+    const current = root.querySelector<HTMLElement>("[data-signature]");
+    if (!s) { current?.remove(); return; }
+    const el = document.createElement("div");
+    el.dataset.signature = "1"; // chosen by hand: changing From leaves it alone
+    el.innerHTML = `<br>-- <br>${s.html}`;
+    if (current) current.replaceWith(el); else placeSignature(root, el);
+  };
 
   useEffect(() => {
     if (editor.current && !plain) {
@@ -257,7 +334,12 @@ export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTit
       const def = list.find((s) => (init.replyMode ? s.defaultForReply : s.defaultForNew).includes(init.from)) ?? (org?.mode === "default" ? { html: org.html } : undefined);
       const root = editor.current;
       // Not if one is there already (From was changed meanwhile and put its own in).
-      if (def && !init.draftId && root && !plain && !root.querySelector('[data-signature][data-auto="1"]')) placeSignature(root, signatureEl(def.html));
+      if (def && !init.draftId && root && !plain && !root.querySelector("[data-signature]")) placeSignature(root, signatureEl(def.html));
+      // Plain text gets the default signature as text (not counted as an edit, like the rich editor's).
+      if (def && !init.draftId && plain) {
+        quietPlain.current = true;
+        setPlainBody((cur) => (/(^|\n)-- \n/.test(cur) ? cur : withPlainSignature(cur, htmlToPlain(def.html).trim())));
+      }
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -270,6 +352,7 @@ export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTit
   function swapSignature(next: string, org: OrgSig) {
     const root = editor.current;
     if (!root || plain) return;
+    if (root.querySelector("[data-signature]:not([data-auto])")) return; // picked from the Signature menu: leave it
     const current = root.querySelector<HTMLElement>('[data-signature][data-auto="1"]');
     if (current && current.dataset.html !== undefined && current.innerHTML !== current.dataset.html) return; // edited by hand: leave it
     const def = signatures.find((s) => (init.replyMode ? s.defaultForReply : s.defaultForNew).map((a) => a.toLowerCase()).includes(next.toLowerCase())) ?? (org?.mode === "default" ? { html: org.html } : undefined);
@@ -396,7 +479,8 @@ export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTit
   const fieldsSeen = useRef<string | null>(null);
   useEffect(() => {
     const now = JSON.stringify([to, cc, bcc, subject, priority, receipt, plainBody, from]);
-    if (fieldsSeen.current !== null && fieldsSeen.current !== now) dirty.current = true;
+    if (quietPlain.current) quietPlain.current = false;
+    else if (fieldsSeen.current !== null && fieldsSeen.current !== now) dirty.current = true;
     fieldsSeen.current = now;
   }, [to, cc, bcc, subject, priority, receipt, plainBody, from]);
 
@@ -413,6 +497,21 @@ export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTit
 
   async function send(scheduledAt?: string) {
     if (sending.current) return;
+    // Addresses that can't be delivered to: say which, before anything goes out.
+    const bad = [...invalidAddresses(to), ...invalidAddresses(cc), ...invalidAddresses(bcc)];
+    if (bad.length) {
+      setShowAddrErrors(true);
+      if (bad.some((b) => invalidAddresses(cc).includes(b) || invalidAddresses(bcc).includes(b))) setShowCc(true);
+      toast({ text: tr("Check these addresses: {list}", { list: bad.join(", ") }), kind: "error" });
+      return;
+    }
+    // A repetition only goes with a scheduled time (Schedule or a preset), never with Send now.
+    if (!scheduledAt && scheduleOpen && repeat.freq) {
+      toast({ text: tr("A repeating message starts at a scheduled time: choose it and click Schedule."), kind: "error" });
+      return;
+    }
+    const problem = scheduledAt ? repeatProblem(scheduledAt) : null;
+    if (problem) { toast({ text: problem, kind: "error" }); return; }
     // Attachments still uploading would be left out without a word.
     if (uploads.some((u) => !u.error && (u.progress < 1 || (!u.id && !u.linkId)))) {
       toast({ text: tr("Wait until the attachments finish uploading"), kind: "error" });
@@ -435,7 +534,7 @@ export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTit
       sendBody = {
         message: payload(), scheduledAt: scheduledAt ? fromInput(scheduledAt)?.toISOString() : undefined,
         remindIfNoReplyAt: remindDays ? new Date((scheduledAt ? fromInput(scheduledAt)?.getTime() ?? Date.now() : Date.now()) + remindDays * 86400_000).toISOString() : undefined,
-        repeat: scheduledAt && repeat.freq ? { freq: repeat.freq, ...(repeat.end === "on" && repeat.endsOn ? { endsOn: repeat.endsOn } : {}), ...(repeat.end === "after" ? { count: repeat.count } : {}) } : undefined,
+        repeat: scheduledAt && repeat.freq ? { freq: repeat.freq, ...(repeat.end === "on" && repeat.endsOn ? { endsOn: repeat.endsOn } : {}), ...(repeat.end === "after" ? { count: Math.min(500, Math.max(2, Math.round(Number(repeat.count) || 2))) } : {}) } : undefined,
       };
       const r = await api<{ messageId: string; sendAt: string }>(`mailboxes/${mailboxId}/send`, { body: sendBody });
       dirty.current = false;
@@ -467,32 +566,52 @@ export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTit
 
 ${tr("Send it as a download link instead? Anyone with the link can download it for {n} days.", { n: LINK_DAYS })}`, { title: "File too large to attach", ok: "Send as a link" }))) return undefined;
     const entry: Upload = { filename: file.name, sizeBytes: file.size, progress: 0, linkId: "pending" };
+    // Removing it from the list stops the upload: the chunk in flight is aborted, the link deleted, no card is put in.
+    const ctrl = new AbortController();
+    entry.cancel = () => ctrl.abort();
     setUploads((u) => [...u, entry]);
+    let linkId: string | null = null;
+    const dropLink = () => { if (linkId) void api(`mailboxes/${mailboxId}/large-files/${linkId}`, { method: "DELETE" }).catch(() => undefined); };
     try {
       const lf = await api<{ id: string; url: string; expiresAt: string }>(`mailboxes/${mailboxId}/large-files`, { body: { filename: file.name, contentType: file.type || "application/octet-stream", sizeBytes: file.size, expiresInDays: LINK_DAYS } });
+      linkId = lf.id;
+      if (ctrl.signal.aborted) { dropLink(); return undefined; }
       entry.linkId = lf.id;
       let offset = 0, tries = 0;
       while (offset < file.size) {
-        const res = await fetch(`/api/mailboxes/${mailboxId}/large-files/${lf.id}/chunk?offset=${offset}`, { method: "PUT", body: file.slice(offset, offset + LINK_CHUNK), headers: { "Content-Type": "application/octet-stream" }, credentials: "same-origin" }).catch(() => null);
+        const res = await fetch(`/api/mailboxes/${mailboxId}/large-files/${lf.id}/chunk?offset=${offset}`, { method: "PUT", body: file.slice(offset, offset + LINK_CHUNK), headers: { "Content-Type": "application/octet-stream" }, credentials: "same-origin", signal: ctrl.signal }).catch(() => null);
+        if (ctrl.signal.aborted) { dropLink(); return undefined; }
         const data = res ? await res.json().catch(() => null) as { receivedBytes?: number; error?: { message: string } } | null : null;
         if (res?.ok && typeof data?.receivedBytes === "number") { offset = data.receivedBytes; tries = 0; entry.progress = offset / file.size; setUploads((u) => [...u]); continue; }
-        if ((!res || res.status >= 500) && ++tries <= 5) { await new Promise((r) => setTimeout(r, 2000 * tries)); continue; }
+        if ((!res || res.status >= 500) && ++tries <= 5) { await new Promise((r) => setTimeout(r, 2000 * tries)); if (ctrl.signal.aborted) { dropLink(); return undefined; } continue; }
         throw new Error(data?.error?.message ?? tr("Upload failed"));
       }
       await api(`mailboxes/${mailboxId}/large-files/${lf.id}/finish`, { method: "POST" });
+      if (ctrl.signal.aborted) { dropLink(); return undefined; }
       entry.progress = 1;
+      entry.cancel = undefined;
       setUploads((u) => [...u]);
       const until = fmtDate(lf.expiresAt, "dayMonth");
-      if (plain) setPlainBody((cur) => `${cur.replace(/\s+$/, "")}
-
-${file.name} (${formatSize(file.size)}): ${lf.url}
-Download link, available until ${until}.
-`);
-      else editor.current?.insertAdjacentHTML("beforeend", `<div data-large-file="${lf.id}" style="border:1px solid #dfe3e8;border-radius:8px;padding:10px 12px;margin:10px 0;max-width:440px;font-family:Arial,sans-serif"><div style="font-weight:600">&#128206; <a href="${escapeHtml(lf.url)}">${escapeHtml(file.name)}</a></div><div style="color:#6b7280;font-size:12px">${formatSize(file.size)} · download link, available until ${escapeHtml(until)}</div></div><div><br></div>`);
+      // The link goes above the signature and the quoted message (where the person is writing), not at the very end.
+      if (plain) setPlainBody((cur) => {
+        const text = `${file.name} (${formatSize(file.size)}): ${lf.url}\nDownload link, available until ${until}.\n`;
+        const at = cur.search(/\n(?:-- \n|On .{4,200} wrote:\n|>|-{5,} Forwarded message)/);
+        return at < 0 ? `${cur.replace(/\s+$/, "")}\n\n${text}` : `${cur.slice(0, at).replace(/\s+$/, "")}\n\n${text}${cur.slice(at)}`;
+      });
+      else if (editor.current) {
+        const root = editor.current;
+        const holder = document.createElement("div");
+        holder.innerHTML = `<div data-large-file="${lf.id}" style="border:1px solid #dfe3e8;border-radius:8px;padding:10px 12px;margin:10px 0;max-width:440px;font-family:Arial,sans-serif"><div style="font-weight:600">&#128206; <a href="${escapeHtml(lf.url)}">${escapeHtml(file.name)}</a></div><div style="color:#6b7280;font-size:12px">${formatSize(file.size)} · download link, available until ${escapeHtml(until)}</div></div><div><br></div>`;
+        const own = ownNodes();
+        const before = own.length ? own[own.length - 1]!.nextSibling : root.firstChild;
+        for (const n of Array.from(holder.childNodes)) root.insertBefore(n, before);
+      }
       dirty.current = true;
       return entry;
     } catch (e) {
+      if (ctrl.signal.aborted) { dropLink(); return undefined; }
       entry.error = e instanceof Error ? e.message : tr("Upload failed");
+      entry.cancel = undefined;
       setUploads((u) => [...u]);
       return undefined;
     }
@@ -501,34 +620,42 @@ Download link, available until ${until}.
   function uploadFile(file: File, inline = false): Promise<Upload | undefined> {
     if (!inline && file.size > ATTACH_LIMIT) return uploadLarge(file);
     return new Promise((resolve) => {
-      const entry: Upload = { filename: file.name, sizeBytes: file.size, progress: 0 };
-      if (!inline) setUploads((u) => [...u, entry]);
+      // Inline images are listed too while they upload, so their progress shows (and they can be cancelled).
+      const entry: Upload = { filename: inline ? `${file.name} (inline)` : file.name, sizeBytes: file.size, progress: 0 };
+      setUploads((u) => [...u, entry]);
       const form = new FormData();
       form.append("file", file);
       if (inline) form.append("inline", "1");
       const xhr = new XMLHttpRequest();
+      entry.cancel = () => xhr.abort();
       xhr.open("POST", `/api/mailboxes/${mailboxId}/attachments`);
-      xhr.upload.onprogress = (e) => { if (e.lengthComputable && !inline) { entry.progress = e.loaded / e.total; setUploads((u) => [...u]); } };
+      xhr.upload.onprogress = (e) => { if (e.lengthComputable) { entry.progress = Math.min(0.99, e.loaded / e.total); setUploads((u) => [...u]); } };
       xhr.onload = () => {
+        entry.cancel = undefined;
         // A proxy in between can answer with an HTML page (413, 502): that is an error, not a crash that leaves the upload hanging.
         let data: { id?: string; error?: { message?: string } } | null = null;
         try { data = JSON.parse(xhr.responseText || "{}"); } catch { data = null; }
-        if (xhr.status >= 300 || !data) entry.error = data?.error?.message ?? tr(xhr.status === 413 ? "The file is too large" : "Upload failed");
-        else { entry.id = data.id; entry.progress = 1; dirty.current = true; }
+        if (xhr.status >= 300 || !data) {
+          entry.error = data?.error?.message ?? tr(xhr.status === 413 ? "The file is too large" : "Upload failed");
+          if (inline) toast({ text: `${tr("Image upload failed")}: ${entry.error}`, kind: "error" });
+        } else { entry.id = data.id; entry.progress = 1; dirty.current = true; }
         setUploads((u) => [...u]);
         resolve(xhr.status < 300 && data ? ({ ...entry, ...(data as object) } as Upload) : undefined);
       };
-      xhr.onerror = () => { entry.error = tr("Network error"); setUploads((u) => [...u]); resolve(undefined); };
+      xhr.onerror = () => { entry.cancel = undefined; entry.error = tr("Network error"); setUploads((u) => [...u]); resolve(undefined); };
+      xhr.onabort = () => resolve(undefined);
       xhr.send(form);
     });
   }
 
   async function insertImage(file: File) {
+    // Where the caret is now: the image goes there when it has uploaded, even if the person kept typing.
+    const at = saveSelection();
     const r = (await uploadFile(file, true)) as (Upload & { contentId?: string }) | undefined;
-    if (!r?.id || !r.contentId) return toast({ text: tr("Image upload failed"), kind: "error" });
-    setUploads((u) => [...u, { ...r, progress: 1, filename: `${r.filename} (inline)` }]);
-    editor.current?.focus();
-    document.execCommand("insertHTML", false, `<img src="/api/mailboxes/${mailboxId}/attachments/${r.id}" data-cid="${r.contentId}" alt="${r.filename.replace(/"/g, "")}" style="max-width:100%">`);
+    if (!r) return; // failed (shown in the list with the reason) or cancelled
+    if (!r.id || !r.contentId) return toast({ text: tr("Image upload failed"), kind: "error" });
+    restoreSelection(at && editor.current?.contains(at.startContainer) ? at : null);
+    document.execCommand("insertHTML", false, `<img src="/api/mailboxes/${mailboxId}/attachments/${r.id}" data-cid="${r.contentId}" alt="${file.name.replace(/"/g, "")}" style="max-width:100%">`);
     dirty.current = true;
   }
 
@@ -646,7 +773,51 @@ Download link, available until ${until}.
     sel?.removeAllRanges();
     sel?.addRange(range);
   };
-  const exec = (cmd: string, arg?: string) => { editor.current?.focus(); document.execCommand(cmd, false, arg); dirty.current = true; };
+  const exec = (cmd: string, arg?: string) => { editor.current?.focus(); document.execCommand(cmd, false, arg); dirty.current = true; readFormat(); };
+
+  /** Which formatting is on where the caret is, for the toolbar's pressed buttons (aria-pressed). */
+  const [fmtOn, setFmtOn] = useState<Record<string, boolean>>({});
+  const readFormat = useCallback(() => {
+    const sel = window.getSelection();
+    if (!sel?.rangeCount || !editor.current?.contains(sel.anchorNode)) return;
+    const next: Record<string, boolean> = {};
+    for (const c of FORMAT_STATES) { try { next[c] = document.queryCommandState(c); } catch { next[c] = false; } }
+    setFmtOn((cur) => (FORMAT_STATES.every((c) => cur[c] === next[c]) ? cur : next));
+  }, []);
+  useEffect(() => {
+    if (plain) return;
+    document.addEventListener("selectionchange", readFormat);
+    return () => document.removeEventListener("selectionchange", readFormat);
+  }, [plain, readFormat]);
+  const pressed = (c: string) => Boolean(fmtOn[c]);
+
+  /**
+   * The formatting toolbar is one tab stop: Tab enters it on the last used control, arrow keys (and Home/End)
+   * move between its buttons, lists and colour pickers.
+   */
+  const toolbarRef = useRef<HTMLDivElement>(null);
+  const toolItems = () => [...(toolbarRef.current?.querySelectorAll<HTMLElement>("button, select, input") ?? [])].filter((el) => !(el as HTMLButtonElement).disabled);
+  useEffect(() => {
+    const items = toolItems();
+    if (!items.length) return;
+    const current = items.find((el) => el.tabIndex === 0 && el.dataset.roving === "1") ?? items[0]!;
+    items.forEach((el) => { el.tabIndex = el === current ? 0 : -1; el.dataset.roving = "1"; });
+  });
+  const toolbarKeys = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key)) return;
+    const items = toolItems();
+    const i = items.indexOf(document.activeElement as HTMLElement);
+    if (i < 0) return;
+    e.preventDefault(); // also keeps a focused list from changing its value
+    const next = e.key === "Home" ? 0 : e.key === "End" ? items.length - 1 : (i + (e.key === "ArrowRight" ? 1 : -1) + items.length) % items.length;
+    items.forEach((el, k) => { el.tabIndex = k === next ? 0 : -1; });
+    items[next]!.focus();
+  };
+  const toolbarFocus = (e: React.FocusEvent<HTMLDivElement>) => {
+    const items = toolItems();
+    if (!items.includes(e.target as HTMLElement)) return;
+    items.forEach((el) => { el.tabIndex = el === e.target ? 0 : -1; });
+  };
 
   async function togglePlain() {
     if (!plain) {
@@ -716,27 +887,39 @@ Download link, available until ${until}.
       onDrop={(e) => { if (e.dataTransfer.files.length) { e.preventDefault(); setDragging(false); for (const f of e.dataTransfer.files) void uploadFile(f); } }}
       onKeyDown={(e) => { if ((e.ctrlKey || e.metaKey) && e.key === "Enter") { e.preventDefault(); if (!e.repeat) void send(); } if ((e.ctrlKey || e.metaKey) && e.key === "s") { e.preventDefault(); void saveDraft(true); } }}
     >
+      {/* Fields, toolbar and message scroll as one area; the footer with Send stays in view. */}
+      <div className="composer-body">
       <div className="fields">
         <div className="field">
           <label>{tr("From")}</label>
-          <select value={from} onChange={(e) => changeFrom(e.target.value)} style={{ border: 0, background: "transparent", padding: "7px 0" }}>
+          <select value={from} onChange={(e) => changeFrom(e.target.value)} aria-label={tr("From")} style={{ border: 0, background: "transparent", padding: "7px 0" }}>
             {fromAddresses.map((a) => <option key={a}>{a}</option>)}
           </select>
           <span />
         </div>
-        <RecipientField label={tr("To")} value={to} onChange={setTo} autoFocus={!init.to} />
-        {showCc ? (<><RecipientField label={tr("Cc")} value={cc} onChange={setCc} /><RecipientField label={tr("Bcc")} value={bcc} onChange={setBcc} /></>)
+        <RecipientField label={tr("To")} value={to} onChange={setTo} autoFocus={!init.to} showErrors={showAddrErrors} />
+        {showCc ? (<><RecipientField label={tr("Cc")} value={cc} onChange={setCc} showErrors={showAddrErrors} /><RecipientField label={tr("Bcc")} value={bcc} onChange={setBcc} showErrors={showAddrErrors} /></>)
           : <div style={{ padding: "2px 12px" }}><button className="btn btn-ghost" onClick={() => setShowCc(true)}>{tr("Cc / Bcc")}</button></div>}
         <div className="field"><label>{tr("Subject")}</label><input value={subject} onChange={(e) => setSubject(e.target.value)} aria-label={tr("Subject")} maxLength={998} /><span /></div>
       </div>
+      {plain && (signatures.length > 0 || orgSig?.mode === "default") && (
+        <div className="fmtbar">
+          <select title={tr("Insert signature")} aria-label={tr("Insert signature")} value="" onChange={(e) => chooseSignature(e.target.value)}>
+            <option value="">{tr("Signature…")}</option>
+            {orgSig?.mode === "default" && <option value="org">{tr("{name} (organization)", { name: orgSig.name })}</option>}
+            {signatures.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
+            <option value="none">{tr("No signature")}</option>
+          </select>
+        </div>
+      )}
       {!plain && (
-        <div className="fmtbar" role="toolbar" aria-label={tr("Formatting")}>
-          <button title={tr("Bold (Ctrl+B)")} onClick={() => exec("bold")}><Bold {...I} /></button>
-          <button title={tr("Italic (Ctrl+I)")} onClick={() => exec("italic")}><Italic {...I} /></button>
-          <button title={tr("Underline (Ctrl+U)")} onClick={() => exec("underline")}><Underline {...I} /></button>
-          <button title={tr("Strikethrough")} onClick={() => exec("strikeThrough")}><Strikethrough {...I} /></button>
-          <button title={tr("Subscript")} onClick={() => exec("subscript")}><Subscript {...I} /></button>
-          <button title={tr("Superscript")} onClick={() => exec("superscript")}><Superscript {...I} /></button>
+        <div className="fmtbar" role="toolbar" aria-label={tr("Formatting")} ref={toolbarRef} onKeyDown={toolbarKeys} onFocus={toolbarFocus}>
+          <button title={tr("Bold (Ctrl+B)")} aria-pressed={pressed("bold")} onClick={() => exec("bold")}><Bold {...I} /></button>
+          <button title={tr("Italic (Ctrl+I)")} aria-pressed={pressed("italic")} onClick={() => exec("italic")}><Italic {...I} /></button>
+          <button title={tr("Underline (Ctrl+U)")} aria-pressed={pressed("underline")} onClick={() => exec("underline")}><Underline {...I} /></button>
+          <button title={tr("Strikethrough")} aria-pressed={pressed("strikeThrough")} onClick={() => exec("strikeThrough")}><Strikethrough {...I} /></button>
+          <button title={tr("Subscript")} aria-pressed={pressed("subscript")} onClick={() => exec("subscript")}><Subscript {...I} /></button>
+          <button title={tr("Superscript")} aria-pressed={pressed("superscript")} onClick={() => exec("superscript")}><Superscript {...I} /></button>
           <button title={tr(painter ? "Format painter: select the text to format (Esc to cancel)" : "Format painter: copy this formatting to other text")} aria-pressed={Boolean(painter)} className={painter ? "active" : undefined} onClick={pickFormat}><Paintbrush {...I} /></button>
           <span className="sep" />
           <select title={tr("Font")} onChange={(e) => exec("fontName", e.target.value)} defaultValue={prefs.compose.fontFamily}>
@@ -745,14 +928,14 @@ Download link, available until ${until}.
           <select title={tr("Size")} onChange={(e) => exec("fontSize", e.target.value)} defaultValue="3">
             {[["1", "8pt"], ["2", "10pt"], ["3", "12pt"], ["4", "14pt"], ["5", "18pt"], ["6", "24pt"], ["7", "36pt"]].map(([v, l]) => <option key={v} value={v}>{l}</option>)}
           </select>
-          <label title={tr("Text colour")} className="color"><Baseline {...I} /><input type="color" onChange={(e) => exec("foreColor", e.target.value)} /></label>
-          <label title={tr("Highlight")} className="color"><Highlighter {...I} /><input type="color" defaultValue="#ffff00" onChange={(e) => exec("hiliteColor", e.target.value)} /></label>
+          <label title={tr("Text colour")} className="color"><Baseline {...I} /><input type="color" aria-label={tr("Text colour")} onChange={(e) => exec("foreColor", e.target.value)} /></label>
+          <label title={tr("Highlight")} className="color"><Highlighter {...I} /><input type="color" aria-label={tr("Highlight")} defaultValue="#ffff00" onChange={(e) => exec("hiliteColor", e.target.value)} /></label>
           <span className="sep" />
-          <button title={tr("Bulleted list")} onClick={() => exec("insertUnorderedList")}><List {...I} /></button>
-          <button title={tr("Numbered list")} onClick={() => exec("insertOrderedList")}><ListOrdered {...I} /></button>
-          <button title={tr("Align left")} onClick={() => exec("justifyLeft")}><AlignLeft {...I} /></button>
-          <button title={tr("Center")} onClick={() => exec("justifyCenter")}><AlignCenter {...I} /></button>
-          <button title={tr("Align right")} onClick={() => exec("justifyRight")}><AlignRight {...I} /></button>
+          <button title={tr("Bulleted list")} aria-pressed={pressed("insertUnorderedList")} onClick={() => exec("insertUnorderedList")}><List {...I} /></button>
+          <button title={tr("Numbered list")} aria-pressed={pressed("insertOrderedList")} onClick={() => exec("insertOrderedList")}><ListOrdered {...I} /></button>
+          <button title={tr("Align left")} aria-pressed={pressed("justifyLeft")} onClick={() => exec("justifyLeft")}><AlignLeft {...I} /></button>
+          <button title={tr("Center")} aria-pressed={pressed("justifyCenter")} onClick={() => exec("justifyCenter")}><AlignCenter {...I} /></button>
+          <button title={tr("Align right")} aria-pressed={pressed("justifyRight")} onClick={() => exec("justifyRight")}><AlignRight {...I} /></button>
           <button title={tr("Increase indent")} onClick={() => exec("indent")}><IndentIncrease {...I} /></button>
           <button title={tr("Decrease indent")} onClick={() => exec("outdent")}><IndentDecrease {...I} /></button>
           <button title={tr("Quote")} onClick={() => exec("formatBlock", "blockquote")}><Quote {...I} /></button>
@@ -785,10 +968,11 @@ Download link, available until ${until}.
           <button title={tr("Undo")} onClick={() => exec("undo")}><Undo2 {...I} /></button>
           <button title={tr("Redo")} onClick={() => exec("redo")}><Redo2 {...I} /></button>
           {(signatures.length > 0 || orgSig?.mode === "default") && (
-            <select title={tr("Insert signature")} value="" onChange={(e) => { const s = e.target.value === "org" && orgSig ? orgSig : signatures.find((x) => x.id === e.target.value); if (s) exec("insertHTML", `<div data-signature="1">-- <br>${s.html}</div>`); }}>
+            <select title={tr("Insert signature")} value="" onChange={(e) => chooseSignature(e.target.value)}>
               <option value="">{tr("Signature…")}</option>
               {orgSig?.mode === "default" && <option value="org">{tr("{name} (organization)", { name: orgSig.name })}</option>}
               {signatures.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
+              <option value="none">{tr("No signature")}</option>
             </select>
           )}
         </div>
@@ -816,6 +1000,7 @@ Download link, available until ${until}.
               {u.linkId ? <Link2 size={16} strokeWidth={1.6} /> : <Paperclip size={16} strokeWidth={1.6} />} {u.filename} <span className="muted">{formatSize(u.sizeBytes)}{u.linkId ? ` · ${tr("link")}` : ""}</span>
               {u.error ? <span className="error">{u.error}</span> : u.progress < 1 ? <span className="muted">{Math.round(u.progress * 100)}%</span> : null}
               <button className="btn btn-ghost" style={{ padding: 0 }} onClick={() => {
+                u.cancel?.(); // still uploading: stop it (a large file's link is then deleted and no card goes in)
                 setUploads((list) => list.filter((x) => x !== u)); dirty.current = true;
                 // A link: revoke it and take its card out of the message.
                 if (u.linkId && u.linkId !== "pending") { void api(`mailboxes/${mailboxId}/large-files/${u.linkId}`, { method: "DELETE" }).catch(() => undefined); editor.current?.querySelector(`[data-large-file="${u.linkId}"]`)?.remove(); }
@@ -824,32 +1009,48 @@ Download link, available until ${until}.
           ))}
         </div>
       )}
-      <div className="foot">
-        <button className="btn btn-primary" disabled={busy} onClick={() => void send()} title={tr("Send (Ctrl+Enter)")}>{tr("Send")}</button>
-        <button className="btn" onClick={() => setScheduleOpen((v) => !v)}><CalendarClock {...I} />{tr("Send later")}</button>
-        {scheduleOpen && (
-          <span className="row">
-            <input type="datetime-local" className="input" style={{ width: "auto" }} value={scheduleAt} min={toInput(new Date(Date.now() + 60_000))} onChange={(e) => setScheduleAt(e.target.value)} />
-            <button className="btn" disabled={!scheduleAt || busy} onClick={() => void send(scheduleAt)}>{tr("Schedule")}</button>
-            {sendLaterPresets().map(([label, at]) => (
-              <button key={label} className="btn btn-ghost" disabled={busy} title={fmtDate(at)} onClick={() => void send(toInput(at))}>{tr(label)}</button>
-            ))}
-            <span className="muted" style={{ fontSize: 11 }}>{zone()}</span>
-            <select className="input" style={{ width: "auto" }} aria-label={tr("Repeat")} value={repeat.freq} onChange={(e) => setRepeat({ ...repeat, freq: e.target.value as typeof repeat.freq })}>
-              <option value="">{tr("Doesn't repeat")}</option><option value="daily">{tr("Every day")}</option><option value="weekdays">{tr("Every weekday")}</option><option value="weekly">{tr("Every week")}</option><option value="monthly">{tr("Every month")}</option>
-            </select>
-            {repeat.freq && (
-              <>
-                <select className="input" style={{ width: "auto" }} aria-label={tr("Ends")} value={repeat.end} onChange={(e) => setRepeat({ ...repeat, end: e.target.value as typeof repeat.end })}>
+      </div>
+      {scheduleOpen && (() => {
+        // In reading order: when, quick picks, time zone, repetition, its end, then Schedule. It wraps instead of running off the edge.
+        const problem = repeatProblem(scheduleAt || undefined);
+        return (
+          <div className="schedule-panel" id={`${init.key}-schedule`} role="group" aria-label={tr("Send later")}>
+            <label className="sp-item">
+              <span className="muted">{tr("Send at")}</span>
+              <input type="datetime-local" className="input" value={scheduleAt} min={toInput(new Date(Date.now() + 60_000))} onChange={(e) => setScheduleAt(e.target.value)} />
+            </label>
+            <span className="sp-presets">
+              {sendLaterPresets().map(([label, at]) => (
+                <button key={label} className="btn btn-ghost" disabled={busy || Boolean(repeatProblem(toInput(at)))} title={fmtDate(at)} onClick={() => void send(toInput(at))}>{tr(label)}</button>
+              ))}
+            </span>
+            <span className="muted sp-zone">{tr("Time zone: {zone}", { zone: zone() })}</span>
+            <span className="sp-repeat">
+              <select className="input" aria-label={tr("Repeat")} value={repeat.freq} onChange={(e) => setRepeat({ ...repeat, freq: e.target.value as typeof repeat.freq })}>
+                <option value="">{tr("Doesn't repeat")}</option><option value="daily">{tr("Every day")}</option><option value="weekdays">{tr("Every weekday")}</option><option value="weekly">{tr("Every week")}</option><option value="monthly">{tr("Every month")}</option>
+              </select>
+              {repeat.freq && (
+                <select className="input" aria-label={tr("Ends")} value={repeat.end} onChange={(e) => setRepeat({ ...repeat, end: e.target.value as typeof repeat.end })}>
                   <option value="never">{tr("No end")}</option><option value="on">{tr("Until")}</option><option value="after">{tr("Number of times")}</option>
                 </select>
-                {repeat.end === "on" && <input type="date" className="input" style={{ width: "auto" }} aria-label={tr("Last day")} value={repeat.endsOn} onChange={(e) => setRepeat({ ...repeat, endsOn: e.target.value })} />}
-                {repeat.end === "after" && <input type="number" className="input" style={{ width: 70 }} min={2} max={500} aria-label={tr("Number of sends")} value={repeat.count} onChange={(e) => setRepeat({ ...repeat, count: Number(e.target.value) })} />}
-              </>
-            )}
-          </span>
-        )}
-        <button className="btn" onClick={() => fileInput.current?.click()} title={tr("Attach files (or drag & drop)")}><Paperclip {...I} />{tr("Attach")}</button>
+              )}
+              {repeat.freq && repeat.end === "on" && <input type="date" className="input" aria-label={tr("Last day")} required min={scheduleAt ? scheduleAt.slice(0, 10) : undefined} value={repeat.endsOn} onChange={(e) => setRepeat({ ...repeat, endsOn: e.target.value })} />}
+              {repeat.freq && repeat.end === "after" && <input type="number" className="input" style={{ width: 80 }} min={2} max={500} aria-label={tr("Number of sends")} value={repeat.count}
+                onChange={(e) => setRepeat({ ...repeat, count: e.target.value === "" ? "" : Number(e.target.value) })}
+                onBlur={() => setRepeat((r) => ({ ...r, count: Math.min(500, Math.max(2, Math.round(Number(r.count) || 2))) }))} />}
+            </span>
+            <button className="btn btn-primary" disabled={!scheduleAt || busy || Boolean(problem)} onClick={() => void send(scheduleAt)}>{tr("Schedule")}</button>
+            {problem && <span className="error sp-note" role="status">{problem}</span>}
+            {!problem && repeat.freq && <span className="muted sp-note">{tr("Repeating messages go out at the scheduled time, so Send is off while a repeat is chosen.")}</span>}
+          </div>
+        );
+      })()}
+      <div className="foot" ref={footRef}>
+        <button className="btn btn-primary" disabled={busy || (scheduleOpen && Boolean(repeat.freq))} onClick={() => void send()} title={scheduleOpen && repeat.freq ? tr("A repeating message starts at a scheduled time: choose it and click Schedule.") : tr("Send (Ctrl+Enter)")}>{tr("Send")}</button>
+        <button className="btn" onClick={() => setScheduleOpen((v) => !v)} aria-expanded={scheduleOpen} aria-controls={`${init.key}-schedule`} title={tr("Send later")}><CalendarClock {...I} /><span className="foot-label">{tr("Send later")}</span></button>
+        <button className="btn" onClick={() => fileInput.current?.click()} title={tr("Attach files (or drag & drop)")}><Paperclip {...I} /><span className="foot-label">{tr("Attach")}</span></button>
+        <button className="btn btn-ghost foot-more-btn" aria-expanded={moreOpen} aria-controls={`${init.key}-more`} onClick={() => setMoreOpen((v) => !v)} title={tr("More options")}><MoreHorizontal {...I} />{tr("More")}</button>
+        <div className={`foot-more${moreOpen ? " open" : ""}`} id={`${init.key}-more`}>
         <button className="btn btn-ghost" title={tr("Attach your contact card (.vcf) for the address you're sending from")} onClick={async () => {
           try {
             const r = await api<{ id: string; filename: string; sizeBytes: number }>(`mailboxes/${mailboxId}/attachments/vcard`, { body: { from } });
@@ -904,15 +1105,16 @@ Download link, available until ${until}.
         </>}
         <button className="btn" onClick={() => void togglePlain()}>{tr(plain ? "Rich text" : "Plain text")}</button>
         <button className="btn" onClick={() => void saveDraft(true)} title={tr("Save draft (Ctrl+S)")}>{tr("Save")}</button>
-        <button className="btn" title={tr("Send this message to everyone in a spreadsheet, personalized")} onClick={() => setMergeOpen(true)}>{tr("Mail merge…")}</button>
-        {mergeOpen && <MailMergeDialog mailboxId={mailboxId} from={from} subject={subject} html={body()} attachmentIds={uploads.filter((u) => u.id && !u.linkId).map((u) => u.id!)}
-          onClose={() => setMergeOpen(false)} onStarted={() => { setMergeOpen(false); void closeAfterMerge(); }} />}
+        <button className="btn" title={tr("Send this message to everyone in a spreadsheet, personalized")} onClick={() => { setMoreOpen(false); setMergeOpen(true); }}>{tr("Mail merge…")}</button>
         <button className="btn" onClick={() => void api(`mailboxes/${mailboxId}/drafts`, { body: { ...payload(), draftId: undefined, saveAsTemplate: true } }).then(() => toast({ text: tr("Saved to Templates") }), (e: Error) => toast({ text: tr("Couldn't save the template: {error}", { error: e.message }), kind: "error" }))}>{tr("Save as template")}</button>
-        <span className="muted" style={{ marginLeft: "auto" }}>{status}</span>
+        <span className="muted foot-status">{status}</span>
         {canPopOut && <button className="btn btn-ghost" onClick={() => void popOut()} title={tr("Continue in a separate window")}>{tr("Pop out")}</button>}
         <button className="btn btn-ghost" onClick={() => void close()} title={tr("Close (saves draft)")}>{tr("Close")}</button>
+        </div>
         <button className="btn btn-ghost btn-danger" onClick={() => void discard()}>{tr("Discard")}</button>
       </div>
+      {mergeOpen && <MailMergeDialog mailboxId={mailboxId} from={from} subject={subject} html={body()} attachmentIds={uploads.filter((u) => u.id && !u.linkId).map((u) => u.id!)}
+        onClose={() => setMergeOpen(false)} onStarted={() => { setMergeOpen(false); void closeAfterMerge(); }} />}
       <input ref={fileInput} type="file" multiple hidden onChange={(e) => { for (const f of e.target.files ?? []) void uploadFile(f); e.target.value = ""; }} />
       <input ref={imageInput} type="file" accept="image/png,image/jpeg,image/gif,image/webp" hidden onChange={(e) => { const f = e.target.files?.[0]; if (f) void insertImage(f); e.target.value = ""; }} />
     </div>

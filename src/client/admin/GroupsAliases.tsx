@@ -5,6 +5,9 @@ import { api, ApiError } from "../api";
 import { Modal, useMenu, useToast, LoadingMail } from "../mail/ui";
 import { askConfirm } from "../apps/dialogs";
 import { LoadError } from "./LoadError";
+import { useUrlParam } from "./urlParam";
+import { confirmLeave, useAdminDirty } from "./dirty";
+import { TableScroll, usePaged } from "./listTools";
 import { t } from "../i18n";
 
 const I = { size: 16, strokeWidth: 1.6 } as const;
@@ -60,7 +63,7 @@ export function AliasesModal({ user, onClose, onChanged }: { user: AliasUser; on
     } catch (err) { setError(errText(err)); } finally { setBusy(false); }
   }
   async function remove(address: string) {
-    if (!await askConfirm(t("Remove {address}? Mail sent to it will no longer arrive.", { address }))) return;
+    if (!await askConfirm(t("Remove {address}? Mail sent to it will no longer arrive.", { address }), { ok: "Remove", danger: true })) return;
     try {
       await api(`admin/users/${user.id}/aliases/${encodeURIComponent(address)}`, { method: "DELETE" });
       setAliases((a) => a.filter((x) => x !== address)); onChanged(); toast({ text: t("Removed {address}", { address }) });
@@ -68,7 +71,7 @@ export function AliasesModal({ user, onClose, onChanged }: { user: AliasUser; on
   }
 
   return (
-    <Modal title={t("Email aliases for {name}", { name: user.displayName })} onClose={onClose}>
+    <Modal title={t("Email aliases for {name}", { name: user.displayName })} onClose={onClose} dirty={Boolean(f.localPart.trim()) && !busy}>
       <div className="muted" style={{ fontSize: 12 }}>{t("Mail sent to an alias arrives in {email}. {name} can also choose the alias in the From field when writing mail.", { email: user.email, name: user.displayName.split(" ")[0] ?? "" })}</div>
       {aliases.length === 0 ? <div className="muted">{t("No aliases yet.")}</div> : (
         <table className="table"><tbody>
@@ -85,9 +88,14 @@ export function AliasesModal({ user, onClose, onChanged }: { user: AliasUser; on
 }
 
 export function AliasesSection() {
-  const [users, setUsers] = useState<AliasUser[]>([]);
+  const [users, setUsers] = useState<AliasUser[] | null>(null);
   const [editing, setEditing] = useState<AliasUser | null>(null);
   const [loadErr, setLoadErr] = useState<string | null>(null);
+  const [q, setQ] = useState("");
+  const [only, setOnly] = useState<"all" | "with" | "without">("all");
+  const needle = q.trim().toLowerCase();
+  const filtered = (users ?? []).filter((u) => (only === "all" || (only === "with") === (u.aliases.length > 0)) && (!needle || [u.displayName, u.email, ...u.aliases].join(" ").toLowerCase().includes(needle)));
+  const { rows, pager } = usePaged(filtered, `${needle}|${only}`);
   const load = useCallback(() => { setLoadErr(null); void api<AliasUser[]>("admin/users").then((u) => setUsers(u.filter((x) => x.status !== "deleted" && x.mailboxId)), (e) => setLoadErr(errText(e))); }, []);
   useEffect(load, [load]);
   return (
@@ -95,10 +103,19 @@ export function AliasesSection() {
       <h2>{t("Email aliases")}</h2>
       <div className="muted">{t("An alias is an extra address for a user, such as sales@ or info@. Mail sent to it arrives in their mailbox, and they can send from it. To deliver one address to several people, create a group instead.")}</div>
       {loadErr && <LoadError error={loadErr} onRetry={load} what="the user list" />}
-      <table className="table">
+      {!users && !loadErr && <LoadingMail />}
+      {users && <>
+      <div className="row admin-filters">
+        <input className="input" type="search" placeholder={t("Search by name or address")} aria-label={t("Search users")} value={q} onChange={(e) => setQ(e.target.value)} />
+        <select className="input" aria-label={t("Show")} value={only} onChange={(e) => setOnly(e.target.value as typeof only)}>
+          <option value="all">{t("Everyone")}</option><option value="with">{t("People with aliases")}</option><option value="without">{t("People without aliases")}</option>
+        </select>
+      </div>
+      <TableScroll><table className="table">
         <thead><tr><th>{t("User")}</th><th>{t("Aliases")}</th><th /></tr></thead>
         <tbody>
-          {users.map((u) => (
+          {filtered.length === 0 && <tr><td colSpan={3} className="muted">{t("No one matches the search or filters.")}</td></tr>}
+          {rows.map((u) => (
             <tr key={u.id}>
               <td><div>{u.displayName}</div><div className="muted" style={{ fontSize: 11.5 }}>{u.email}</div></td>
               <td>{u.aliases.length ? u.aliases.map((a) => <span key={a} className="tag-pill">{a}</span>) : <span className="muted">{t("None")}</span>}</td>
@@ -106,7 +123,9 @@ export function AliasesSection() {
             </tr>
           ))}
         </tbody>
-      </table>
+      </table></TableScroll>
+      {pager}
+      </>}
       {editing && <AliasesModal user={editing} onClose={() => setEditing(null)} onChanged={load} />}
     </div>
   );
@@ -117,17 +136,18 @@ export function GroupsSection() {
   const [groups, setGroups] = useState<Group[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
-  const [openId, setOpenId] = useState<string | null>(null);
+  // The open group lives in the URL (?section=groups&id=…), like the other sections' detail views.
+  const [openId, setOpenId] = useUrlParam("id");
   const load = useCallback(() => { setError(null); void api<Group[]>("admin/groups").then(setGroups, (e) => setError(errText(e))); }, []);
   useEffect(load, [load]);
 
-  if (openId) return <GroupDetail id={openId} onBack={() => { setOpenId(null); load(); }} />;
+  if (openId) return <GroupDetail id={openId} onBack={() => { void confirmLeave().then((ok) => { if (ok) { setOpenId(null); load(); } }); }} onDeleted={() => { setOpenId(null); load(); }} />;
   return (
     <div className="admin-page">
       <div className="row" style={{ justifyContent: "space-between" }}><h2>{t("Groups")}</h2><button className="btn btn-primary" onClick={() => setCreating(true)}><Plus {...I} />{t("Create group")}</button></div>
       <div className="muted">{t("A group has one email address, such as team@, that delivers each message to every member.")}</div>
       {error ? <LoadError error={error} onRetry={load} what="the groups" /> : !groups ? <LoadingMail /> : groups.length === 0 ? <div className="empty">{t("No groups yet.")}</div> : (
-        <table className="table">
+        <TableScroll><table className="table">
           <thead><tr><th>{t("Group")}</th><th>{t("Who can send")}</th><th>{t("Members")}</th><th /></tr></thead>
           <tbody>
             {groups.map((g) => (
@@ -139,7 +159,7 @@ export function GroupsSection() {
               </tr>
             ))}
           </tbody>
-        </table>
+        </table></TableScroll>
       )}
       {creating && <CreateGroupModal onClose={() => setCreating(false)} onCreated={(id) => { setCreating(false); setOpenId(id); }} />}
     </div>
@@ -186,8 +206,9 @@ function CreateGroupModal({ onClose, onCreated }: { onClose: () => void; onCreat
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const patch = useCallback((v: { localPart?: string; domainId?: string }) => setF((x) => ({ ...x, ...v })), []);
+  const dirty = Boolean(f.name.trim() || f.localPart.trim() || f.description.trim()) || f.access !== "org" || members.size > 0;
   return (
-    <Modal title={t("Create group")} onClose={onClose}>
+    <Modal title={t("Create group")} onClose={onClose} dirty={dirty && !busy}>
       <form style={{ display: "grid", gap: 10 }} onSubmit={async (e) => {
         e.preventDefault(); setError(null); setBusy(true);
         try { const g = await api<{ id: string }>("admin/groups", { body: { ...f, memberMailboxIds: [...members] } }); onCreated(g.id); }
@@ -214,6 +235,7 @@ function GroupPolicies({ g, onSaved }: { g: Group; onSaved: () => void }) {
   const [f, setF] = useState({ policyId: g.policyId ?? "", requireMfa: Boolean(g.requireMfa), spam: g.spamThreshold === null || g.spamThreshold === undefined ? "" : String(g.spamThreshold) });
   useEffect(() => { void api<{ id: string; name: string; isDefault: boolean }[]>("admin/mail-policies").then(setPolicies, () => undefined); }, []);
   const dirty = f.policyId !== (g.policyId ?? "") || f.requireMfa !== Boolean(g.requireMfa) || f.spam !== (g.spamThreshold === null || g.spamThreshold === undefined ? "" : String(g.spamThreshold));
+  useAdminDirty(dirty);
   const save = async () => {
     try {
       await api(`admin/groups/${g.id}/policies`, { method: "PUT", body: { policyId: f.policyId || null, requireMfa: f.requireMfa, spamThreshold: f.spam === "" ? null : Number(f.spam) } });
@@ -237,12 +259,12 @@ function GroupPolicies({ g, onSaved }: { g: Group; onSaved: () => void }) {
         <input className="input" type="number" min={1} max={30} step={0.5} style={{ width: 120 }} placeholder={t("Organization's")} value={f.spam} onChange={(e) => setF({ ...f, spam: e.target.value })} />
         <span style={{ fontSize: 11.5 }}>{t("Lower catches more as spam. Empty uses the organization's (Spam control). In several groups, the lowest applies.")}</span>
       </label>
-      <div className="row" style={{ justifyContent: "flex-end" }}><button className="btn btn-primary" disabled={!dirty} onClick={() => void save()}>{t("Save policies")}</button></div>
+      <div className="row" style={{ justifyContent: "flex-end" }}>{dirty && <span className="muted unsaved-note" role="status">{t("Unsaved changes")}</span>}<button className="btn btn-primary" disabled={!dirty} onClick={() => void save()}>{t("Save policies")}</button></div>
     </div>
   );
 }
 
-function GroupDetail({ id, onBack }: { id: string; onBack: () => void }) {
+function GroupDetail({ id, onBack, onDeleted }: { id: string; onBack: () => void; onDeleted: () => void }) {
   const toast = useToast();
   const menu = useMenu();
   const people = usePeople();
@@ -255,16 +277,17 @@ function GroupDetail({ id, onBack }: { id: string; onBack: () => void }) {
   }, [id, toast]);
   useEffect(load, [load]);
   const run = async (fn: () => Promise<unknown>, ok: string) => { try { await fn(); toast({ text: ok }); load(); } catch (e) { toast({ text: errText(e), kind: "error" }); } };
+  const dirty = g ? edit.name !== g.name || edit.description !== g.description || edit.access !== g.access : false;
+  useAdminDirty(dirty);
   if (loadErr && (!g)) return <LoadError error={loadErr} onRetry={() => { setLoadErr(null); load(); }} />;
   if (!g) return <LoadingMail />;
-  const dirty = edit.name !== g.name || edit.description !== g.description || edit.access !== g.access;
 
   return (
     <div className="admin-page">
       <div className="row"><button className="btn btn-ghost" onClick={onBack}><ArrowLeft {...I} />{t("All groups")}</button></div>
       <div className="row" style={{ justifyContent: "space-between" }}>
         <div><h2>{g.name}</h2><div className="muted">{g.address}</div></div>
-        <button className="btn btn-danger" onClick={async () => { if (await askConfirm(t("Delete the group {address}? Mail sent to it will be rejected.", { address: g.address }))) void api(`admin/groups/${g.id}`, { method: "DELETE" }).then(() => { toast({ text: t("Group deleted") }); onBack(); }, (e) => toast({ text: errText(e), kind: "error" })); }}><Trash2 {...I} />{t("Delete group")}</button>
+        <button className="btn btn-danger" onClick={async () => { if (await askConfirm(t("Delete the group {address}? Mail sent to it will be rejected.", { address: g.address }), { ok: "Delete group", danger: true })) void api(`admin/groups/${g.id}`, { method: "DELETE" }).then(() => { toast({ text: t("Group deleted") }); onDeleted(); }, (e) => toast({ text: errText(e), kind: "error" })); }}><Trash2 {...I} />{t("Delete group")}</button>
       </div>
 
       <form className="admin-card" onSubmit={(e) => { e.preventDefault(); void run(() => api(`admin/groups/${g.id}`, { method: "PATCH", body: edit }), t("Group updated")); }}>
@@ -273,7 +296,7 @@ function GroupDetail({ id, onBack }: { id: string; onBack: () => void }) {
         <label className="muted">{t("Who can send to this group")}<select className="input" value={edit.access} onChange={(e) => setEdit({ ...edit, access: e.target.value as Access })}>
           {(Object.keys(ACCESS) as Access[]).map((k) => <option key={k} value={k}>{t(ACCESS[k])}</option>)}</select></label>
         <div className="muted" style={{ fontSize: 11.5 }}>{t("Senders who are not allowed get their message returned with an explanation. Settings other than the first option only accept mail sent from this organization's accounts.")}</div>
-        <div className="row" style={{ justifyContent: "flex-end" }}><button className="btn btn-primary" disabled={!dirty}>{t("Save changes")}</button></div>
+        <div className="row" style={{ justifyContent: "flex-end" }}>{dirty && <span className="muted unsaved-note" role="status">{t("Unsaved changes")}</span>}<button className="btn btn-primary" disabled={!dirty}>{t("Save changes")}</button></div>
       </form>
 
       {g.provisionedBy && <div className="banner">{g.provisionedBy === "scim"
@@ -283,7 +306,7 @@ function GroupDetail({ id, onBack }: { id: string; onBack: () => void }) {
 
       <div className="row" style={{ justifyContent: "space-between" }}><h3>{t("Members ({n})", { n: g.members.length })}</h3><button className="btn" onClick={() => setAdding(true)}><UserPlus {...I} />{t("Add members")}</button></div>
       {g.members.length === 0 ? <div className="muted">{t("This group has no members, so mail sent to it is not delivered to anyone yet.")}</div> : (
-        <table className="table">
+        <TableScroll><table className="table">
           <thead><tr><th>{t("Name")}</th><th>{t("Role")}</th><th /></tr></thead>
           <tbody>
             {g.members.map((m) => (
@@ -299,7 +322,7 @@ function GroupDetail({ id, onBack }: { id: string; onBack: () => void }) {
               </tr>
             ))}
           </tbody>
-        </table>
+        </table></TableScroll>
       )}
       <GroupExtras groupId={g.id} />
       {adding && <AddMembersModal people={people} existing={new Set(g.members.map((m) => m.mailboxId))} onClose={() => setAdding(false)}
@@ -336,17 +359,19 @@ function GroupExtras({ groupId }: { groupId: string }) {
   useEffect(() => { void load(); void loadAll(); }, [groupId]); // eslint-disable-line react-hooks/exhaustive-deps
   const me = all.find((c) => c.id === groupId);
   const setCalendar = async (access: "off" | "view" | "edit") => {
-    if (access === "off" && !await askConfirm(t("Turn the group calendar off? Members stop seeing it; its events are kept and come back if you turn it on again."))) return;
+    if (access === "off" && !await askConfirm(t("Turn the group calendar off? Members stop seeing it; its events are kept and come back if you turn it on again."), { ok: "Turn off" })) return;
     try { await api(`admin/groups/${groupId}/calendar`, { method: "PUT", body: { access } }); toast({ text: access === "off" ? t("Group calendar turned off") : t("Group calendar saved") }); await loadAll(); } catch (e) { toast({ text: errText(e), kind: "error" }); }
   };
   const setArchive = async (enabled: boolean) => {
-    if (!enabled && !await askConfirm(t("Stop keeping the archive? Members lose access to it; the mail already kept isn't deleted, and turning the archive on again brings it back."))) return;
+    if (!enabled && !await askConfirm(t("Stop keeping the archive? Members lose access to it; the mail already kept isn't deleted, and turning the archive on again brings it back."), { ok: "Turn off" })) return;
     try { await api(`admin/groups/${groupId}/archive`, { method: "PUT", body: { enabled } }); toast({ text: enabled ? t("The group now keeps an archive") : t("Archive turned off") }); await loadAll(); } catch (e) { toast({ text: errText(e), kind: "error" }); }
   };
   const patch = async (body: Record<string, unknown>, ok: string) => { try { setX(await api(`admin/groups/${groupId}/extras`, { method: "PATCH", body })); toast({ text: ok }); } catch (e) { toast({ text: errText(e), kind: "error" }); } };
   if (!x) return null;
   return (
     <div className="admin-card" style={{ marginTop: 16 }}>
+      {/* Unlike the forms above, these take effect at once (each change confirms with a message). */}
+      <div className="muted" style={{ fontSize: 11.5 }}>{t("Changes in this part are saved as soon as you make them.")}</div>
       <label className="row"><input type="checkbox" checked={x.moderated} onChange={(e) => void patch({ moderated: e.target.checked }, e.target.checked ? t("Mail now needs a moderator's approval") : t("Moderation turned off"))} />
         {t("Moderated: mail from anyone but a moderator waits for approval (moderators approve it in Settings → Group moderation)")}</label>
       {me && <label className="row"><input type="checkbox" checked={Boolean(me.archive)} onChange={(e) => void setArchive(e.target.checked)} />
@@ -358,13 +383,13 @@ function GroupExtras({ groupId }: { groupId: string }) {
         <span className="muted" style={{ fontSize: 11.5 }}>{t("Shown in every member's Calendar (also members of groups inside this one).")}</span></label>}
       <h4 style={{ margin: "12px 0 4px" }}>{t("Members outside the organization")}</h4>
       {x.external.length === 0 && <div className="muted">{t("None.")}</div>}
-      {x.external.map((e) => <div key={e} className="row" style={{ justifyContent: "space-between" }}><span>{e}</span><button className="btn btn-ghost" onClick={() => void patch({ removeExternal: [e] }, t("Removed"))}>{t("Remove")}</button></div>)}
-      <form className="row" onSubmit={(ev) => { ev.preventDefault(); if (email.trim()) void patch({ addExternal: [email.trim()] }, t("Added")).then(() => setEmail("")); }}>
+      {x.external.map((e) => <div key={e} className="row" style={{ justifyContent: "space-between" }}><span>{e}</span><button className="btn btn-ghost" onClick={async () => { if (await askConfirm(t("Remove {address} from the group? They stop getting the group's mail.", { address: e }), { ok: "Remove", danger: true })) void patch({ removeExternal: [e] }, t("Removed")); }}>{t("Remove")}</button></div>)}
+      <form className="row" style={{ flexWrap: "wrap" }} onSubmit={(ev) => { ev.preventDefault(); if (email.trim()) void patch({ addExternal: [email.trim()] }, t("Added")).then(() => setEmail("")); }}>
         <input className="input" type="email" placeholder="someone@partner.example" value={email} onChange={(e) => setEmail(e.target.value)} /><button className="btn">{t("Add")}</button>
       </form>
       <h4 style={{ margin: "12px 0 4px" }}>{t("Groups inside this group")}</h4>
       {x.groups.length === 0 && <div className="muted">{t("None.")}</div>}
-      {x.groups.map((c) => <div key={c.id} className="row" style={{ justifyContent: "space-between" }}><span>{c.name} <span className="muted">{c.address}</span></span><button className="btn btn-ghost" onClick={() => void patch({ removeGroups: [c.id] }, t("Removed"))}>{t("Remove")}</button></div>)}
+      {x.groups.map((c) => <div key={c.id} className="row" style={{ justifyContent: "space-between" }}><span>{c.name} <span className="muted">{c.address}</span></span><button className="btn btn-ghost" onClick={async () => { if (await askConfirm(t("Remove the group {name} from this group? Its members stop getting this group's mail through it.", { name: c.name }), { ok: "Remove", danger: true })) void patch({ removeGroups: [c.id] }, t("Removed")); }}>{t("Remove")}</button></div>)}
       <div className="row">
         <select className="input" value={pick} onChange={(e) => setPick(e.target.value)}>
           <option value="">{t("Choose a group…")}</option>

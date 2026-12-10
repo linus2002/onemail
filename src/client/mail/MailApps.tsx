@@ -21,6 +21,16 @@ function CopyText({ value }: { value: string }) {
   return <button className="icon-btn sm" title="Copy" onClick={() => void navigator.clipboard.writeText(value).then(() => { setDone(true); setTimeout(() => setDone(false), 1500); })}>{done ? <Check size={14} /> : <Copy size={14} />}</button>;
 }
 
+/** A labelled copy button that says "Copied" for a moment (or that copying didn't work). */
+function CopyButton({ value }: { value: string }) {
+  const [state, setState] = useState<"idle" | "done" | "failed">("idle");
+  return (
+    <button type="button" className="btn" aria-live="polite" onClick={() => void navigator.clipboard.writeText(value).then(() => setState("done"), () => setState("failed")).finally(() => setTimeout(() => setState("idle"), 2000))}>
+      {state === "done" ? <Check {...I} /> : <Copy {...I} />}{state === "done" ? t("Copied") : state === "failed" ? t("Couldn't copy. Select the text and copy it.") : t("Copy")}
+    </button>
+  );
+}
+
 export function MailApps() {
   const toast = useToast();
   const [d, setD] = useState<Data | null>(null);
@@ -107,9 +117,10 @@ export function MailApps() {
         <button className="btn btn-primary" disabled={creating}><KeyRound {...I} />{creating ? t("Creating…") : t("Create")}</button>
       </form>
       {created && (
-        <Modal title={t("App password for {name}", { name: created.name })} onClose={() => setCreated(null)}>
+        // Shown once: Esc and clicks outside don't close it (like the recovery codes), only Done does.
+        <Modal title={t("App password for {name}", { name: created.name })} onClose={() => undefined}>
           <div>{t("Enter this as the password in the mail app. It won't be shown again.")}</div>
-          <div className="row"><code style={{ fontSize: 18, letterSpacing: 1 }}>{created.password}</code><CopyText value={created.password} /></div>
+          <div className="row" style={{ flexWrap: "wrap" }}><code style={{ fontSize: 18, letterSpacing: 1, wordBreak: "break-all" }}>{created.password}</code><CopyButton value={created.password} /></div>
           <div className="muted" style={{ fontSize: 11.5 }}>{t("Spaces don't matter. Use it for both incoming (IMAP/POP) and outgoing (SMTP) mail.")}</div>
           <div className="row" style={{ justifyContent: "flex-end" }}><button className="btn btn-primary" onClick={() => setCreated(null)}>{t("Done")}</button></div>
         </Modal>

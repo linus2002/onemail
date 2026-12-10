@@ -525,11 +525,14 @@ export async function emptyFolder(mailboxId: string, folderId: string, actor: { 
   await publish({ type: "mail.changed", mailboxId });
 }
 
-export async function markFolderRead(mailboxId: string, folderId: string) {
+/** Marks a whole folder read. Returns how to undo it (marking those messages unread) when the action can take them all (at most 1,000). */
+export async function markFolderRead(mailboxId: string, folderId: string): Promise<{ affected: number; undo?: { op: "mark_unread"; ids: string[] } }> {
   const db = getDb();
   await assertFolder(db, mailboxId, folderId);
-  await db.update(m).set({ isRead: true }).where(and(eq(m.mailboxId, mailboxId), eq(m.folderId, folderId), eq(m.isRead, false)));
+  const changed = await db.update(m).set({ isRead: true }).where(and(eq(m.mailboxId, mailboxId), eq(m.folderId, folderId), eq(m.isRead, false))).returning({ id: m.id });
   await publish({ type: "mail.changed", mailboxId });
+  const ids = changed.map((r) => r.id);
+  return { affected: ids.length, ...(ids.length && ids.length <= 1000 ? { undo: { op: "mark_unread" as const, ids } } : {}) };
 }
 
 // ---------------------------------------------------------------- tags

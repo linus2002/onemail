@@ -5,7 +5,12 @@ import { X } from "lucide-react";
 import { api, loginUrl, onSessionExpired } from "../api";
 
 // ---------------------------------------------------------------- context menu / dropdown
-export interface MenuItem { label: string; onClick?: () => void; danger?: boolean; divider?: boolean; disabled?: boolean; /** A submenu: opens in place, with a way back. */ items?: MenuItem[] }
+export interface MenuItem {
+  label: string; onClick?: () => void; danger?: boolean; divider?: boolean; disabled?: boolean; /** A submenu: opens in place, with a way back. */ items?: MenuItem[];
+  /** A choice that is on or off: shown with a check mark and announced as checked (menuitemcheckbox, or menuitemradio with `radio`). */
+  checked?: boolean; radio?: boolean;
+}
+const ITEM = '[role^="menuitem"]:not(:disabled)';
 
 /** Keyboard: focus moves to the first item on open, arrows/Home/End move between items, Esc closes and returns focus. */
 export function Menu({ x, y, items, onClose }: { x: number; y: number; items: MenuItem[]; onClose: () => void }) {
@@ -33,17 +38,18 @@ export function Menu({ x, y, items, onClose }: { x: number; y: number; items: Me
   }, []);
   // Focus the first item; give focus back to the opener when the menu goes away (unless focus moved elsewhere meanwhile).
   useEffect(() => {
-    ref.current?.querySelector<HTMLElement>('[role="menuitem"]:not(:disabled)')?.focus({ preventScroll: true });
+    // The checked choice (a sort order, a scope) has focus first, else the first item.
+    (ref.current?.querySelector<HTMLElement>('[aria-checked="true"]:not(:disabled)') ?? ref.current?.querySelector<HTMLElement>(ITEM))?.focus({ preventScroll: true });
     return () => {
       const now = document.activeElement;
       if (opener && opener.isConnected && (!now || now === document.body)) opener.focus({ preventScroll: true });
     };
   }, [opener]);
   useEffect(() => {
-    if (stack.length) ref.current?.querySelector<HTMLElement>('[role="menuitem"]:not(:disabled)')?.focus({ preventScroll: true });
+    if (stack.length) ref.current?.querySelector<HTMLElement>(ITEM)?.focus({ preventScroll: true });
   }, [stack.length]);
   const onKeyDown = (e: React.KeyboardEvent) => {
-    const list = [...(ref.current?.querySelectorAll<HTMLElement>('[role="menuitem"]:not(:disabled)') ?? [])];
+    const list = [...(ref.current?.querySelectorAll<HTMLElement>(ITEM) ?? [])];
     if (!list.length) return;
     const i = list.indexOf(document.activeElement as HTMLElement);
     let next: number | null = null;
@@ -65,7 +71,10 @@ export function Menu({ x, y, items, onClose }: { x: number; y: number; items: Me
       {shown.map((it, i) => it.divider ? <hr key={i} /> : it.items ? (
         <button key={`${stack.length}-${i}`} role="menuitem" tabIndex={-1} disabled={it.disabled} data-sub="1" className="menu-sub" aria-haspopup="menu" onClick={() => setStack((st) => [...st, it])}>{it.label}<span aria-hidden>›</span></button>
       ) : (
-        <button key={`${stack.length}-${i}`} role="menuitem" tabIndex={-1} disabled={it.disabled} className={it.danger ? "btn-danger" : undefined} onClick={() => { onClose(); it.onClick?.(); }}>{it.label}</button>
+        <button key={`${stack.length}-${i}`} role={it.checked === undefined ? "menuitem" : it.radio ? "menuitemradio" : "menuitemcheckbox"} aria-checked={it.checked}
+          tabIndex={-1} disabled={it.disabled} className={it.danger ? "btn-danger" : undefined} onClick={() => { onClose(); it.onClick?.(); }}>
+          {it.checked !== undefined && <span className="menu-check" aria-hidden>{it.checked ? "✓" : ""}</span>}{it.label}
+        </button>
       ))}
     </div>
   );
@@ -177,8 +186,9 @@ export function ConfirmModal({ title, message, confirmLabel = t("OK"), cancelLab
       <div style={{ whiteSpace: "pre-wrap" }}>{message}</div>
       {error && <div className="error" role="alert">{error}</div>}
       <div className="row" style={{ justifyContent: "flex-end" }}>
-        <button type="button" className="btn" onClick={onClose} disabled={busy}>{cancelLabel}</button>
-        <button type="button" autoFocus className={danger ? "btn btn-danger-solid" : "btn btn-primary"} disabled={busy} onClick={async () => {
+        {/* A question that destroys something starts on Cancel, so Enter doesn't confirm it by accident. */}
+        <button type="button" autoFocus={danger} className="btn" onClick={onClose} disabled={busy}>{cancelLabel}</button>
+        <button type="button" autoFocus={!danger} className={danger ? "btn btn-danger-solid" : "btn btn-primary"} disabled={busy} onClick={async () => {
           setBusy(true); setError(null);
           try { await onConfirm(); } catch (e) { setError(e instanceof Error ? e.message : String(e)); setBusy(false); }
         }}>{confirmLabel}</button>

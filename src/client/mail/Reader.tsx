@@ -107,7 +107,7 @@ export function InvitationCard({ mailboxId, messageId }: { mailboxId: string; me
       {inv.attendees.length > 0 && <div className="invite-row"><Users size={17} strokeWidth={1.6} /><span>{inv.attendees.map((a) => `${a.name ?? a.email} (${tr(PS[a.partstat] ?? a.partstat)})`).join(", ")}</span></div>}
       {inv.method === "REQUEST" && !inv.isOrganizer && (inv.outdated
         ? <div className="muted">{tr("A newer version of this invitation has been received.")}</div>
-        : <div className="row" style={{ marginTop: 6 }}>
+        : <div className="row" style={{ marginTop: 6, flexWrap: "wrap" }}>
             <span className="muted">{inv.myStatus && inv.myStatus !== "needs_action" ? tr("Your response: {status}", { status: tr(STATUS[inv.myStatus] ?? "") }) : tr("Going?")}</span>
             <button className={`btn${inv.myStatus === "accepted" ? " btn-primary" : ""}`} disabled={busy} onClick={() => void answer("accepted")}><Check size={17} strokeWidth={1.6} />{tr("Yes")}</button>
             <button className={`btn${inv.myStatus === "tentative" ? " btn-primary" : ""}`} disabled={busy} onClick={() => void answer("tentative")}><CircleHelp size={17} strokeWidth={1.6} />{tr("Maybe")}</button>
@@ -163,6 +163,21 @@ export function MessageBody({ mailboxId, m, prefs, hl, attachmentBase }: { mailb
     const doc = frame.current?.contentDocument;
     if (doc?.body) setHeight(Math.max(60, doc.documentElement.scrollHeight + 8));
   };
+  // After the first measure the frame follows its content: images that load late, fonts, a narrower pane
+  // that makes the text wrap. Only growth is acted on (a body styled height:100% would otherwise grow forever).
+  const stopWatching = useRef<(() => void) | null>(null);
+  const watch = () => {
+    stopWatching.current?.();
+    const f = frame.current, doc = f?.contentDocument;
+    if (!f || !doc?.body) return;
+    const grow = () => { const h = doc.documentElement.scrollHeight; if (h > f.clientHeight) setHeight(Math.max(60, h + 8)); };
+    const ro = new ResizeObserver(grow);
+    ro.observe(doc.documentElement);
+    ro.observe(doc.body);
+    doc.addEventListener("load", grow, true); // an <img> finished loading (load doesn't bubble; capture sees it)
+    stopWatching.current = () => { ro.disconnect(); doc.removeEventListener("load", grow, true); stopWatching.current = null; };
+  };
+  useEffect(() => () => stopWatching.current?.(), []);
 
   return (
     <>
@@ -178,7 +193,7 @@ export function MessageBody({ mailboxId, m, prefs, hl, attachmentBase }: { mailb
         srcDoc={buildSrcDoc(html, allowRemote)}
         style={{ height }}
         // Marks are added to the frame's own document after it loads; a new srcDoc (e.g. Show images) starts clean and is marked again.
-        onLoad={() => { const body = frame.current?.contentDocument?.body; if (body) markDom(body, hl?.body); measure(); setTimeout(measure, 300); }}
+        onLoad={() => { const body = frame.current?.contentDocument?.body; if (body) markDom(body, hl?.body); measure(); setTimeout(measure, 300); watch(); }}
       />
       {files.length > 0 && (
         <div className="att-cards">
@@ -324,6 +339,8 @@ export function Reader(p: Props) {
   const ro = Boolean(p.readOnly);
   /** What the reader toolbar acts on: the whole conversation when it is shown as one, else the open message. */
   const target = p.conversationMode ? ids : [primary.id];
+  /** The toolbar acts on a conversation of several messages: its labels say so. */
+  const whole = p.conversationMode && ids.length > 1;
   /** Restore, Not spam and Delete forever only touch the conversation's messages in this same folder (Trash or Spam). */
   const sameFolder = p.conversationMode ? messages.filter((m) => m.folderId === primary.folderId).map((m) => m.id) : [primary.id];
   const deleteForever = async (list: string[] = [primary.id]) => {
@@ -337,7 +354,7 @@ export function Reader(p: Props) {
   const tagItems = (list: string[]): MenuItem[] => {
     // A tag every message has is shown checked, and choosing it removes it; otherwise it is added to all.
     const has = (tagId: string) => messages.filter((m) => list.includes(m.id)).every((m) => m.tagIds.includes(tagId));
-    return p.tags.length ? p.tags.map((tg) => ({ label: `${has(tg.id) ? "✓ " : ""}${tg.name}`, onClick: () => p.onAction(list, has(tg.id) ? { op: "tag_remove", tagId: tg.id } : { op: "tag_add", tagId: tg.id }, tr("Tags updated")) }))
+    return p.tags.length ? p.tags.map((tg) => ({ label: tg.name, checked: has(tg.id), onClick: () => p.onAction(list, has(tg.id) ? { op: "tag_remove", tagId: tg.id } : { op: "tag_add", tagId: tg.id }, tr("Tags updated")) }))
       : [{ label: tr("No tags yet — create one in the folder pane"), disabled: true }];
   };
   /** Saves a server file without leaving the page; an error response becomes a toast instead of a page. */
@@ -405,9 +422,9 @@ export function Reader(p: Props) {
         {/* One-click actions on what is open: the whole conversation in conversation view. */}
         {!ro && (inTrash || inSpam
           ? <button className="tb label" onClick={() => void deleteForever(sameFolder)} title={tr("Delete permanently (#)")}><Trash2 {...I} />{tr("Delete forever")}</button>
-          : <button className="tb label" onClick={() => p.onAction(target, { op: "trash" }, tr("Moved to Trash"))} title={tr("Delete (#)")}><Trash2 {...I} />{tr("Delete")}</button>)}
-        {!ro && !isDraft && !inTrash && !inSpam && <button className="tb label" onClick={() => p.onAction(target, primary.isArchived ? { op: "unarchive" } : { op: "archive" }, tr(primary.isArchived ? "Unarchived" : "Archived"))} title={tr(primary.isArchived ? "Unarchive" : "Archive (e)")}>
-          {primary.isArchived ? <><ArchiveRestore {...I} />{tr("Unarchive")}</> : <><Archive {...I} />{tr("Archive")}</>}</button>}
+          : <button className="tb label" onClick={() => p.onAction(target, { op: "trash" }, tr("Moved to Trash"))} title={tr(whole ? "Delete conversation (#)" : "Delete (#)")} aria-label={tr(whole ? "Delete conversation" : "Delete")}><Trash2 {...I} />{tr(whole ? "Delete conversation" : "Delete")}</button>)}
+        {!ro && !isDraft && !inTrash && !inSpam && <button className="tb label" onClick={() => p.onAction(target, primary.isArchived ? { op: "unarchive" } : { op: "archive" }, tr(primary.isArchived ? "Unarchived" : "Archived"))} title={tr(primary.isArchived ? "Unarchive" : whole ? "Archive conversation (e)" : "Archive (e)")} aria-label={tr(primary.isArchived ? "Unarchive" : whole ? "Archive conversation" : "Archive")}>
+          {primary.isArchived ? <><ArchiveRestore {...I} />{tr("Unarchive")}</> : <><Archive {...I} />{tr(whole ? "Archive conversation" : "Archive")}</>}</button>}
         {!ro && <button className="tb label tb-collapse" onClick={(e) => p.openMenu(e.currentTarget, moveItems(false, target, primary.folderId))} title={tr("Move")}><FolderInput {...I} />{tr("Move")}<ChevronDown size={14} /></button>}
         {!ro && !isDraft && <button className="tb label tb-collapse" onClick={(e) => p.openMenu(e.currentTarget, tagItems(target))} title={tr("Tag")}><TagIcon {...I} />{tr("Tag")}<ChevronDown size={14} /></button>}
         {!isDraft && <>
@@ -431,8 +448,11 @@ export function Reader(p: Props) {
         const toggle = (id: string) => { if (messages.length > 1) setExpanded((s) => { const n = new Set(s); if (n.has(id)) n.delete(id); else n.add(id); return n; }); };
         return (
           <article className="msg" key={m.id}>
-            <div className="hdr" onClick={() => toggle(m.id)}
-              {...(messages.length > 1 ? { role: "button", tabIndex: 0, "aria-expanded": open, onKeyDown: (e: React.KeyboardEvent) => { if ((e.key === "Enter" || e.key === " ") && e.target === e.currentTarget) { e.preventDefault(); toggle(m.id); } } } : {})} style={{ cursor: messages.length > 1 ? "pointer" : "default" }}>
+            <div className="hdr" style={{ cursor: messages.length > 1 ? "pointer" : "default" }}>
+              {/* In a conversation the header opens and closes its message: a button over the whole header, beside
+                  (not around) the header's own buttons, which sit above it. */}
+              {messages.length > 1 && <button type="button" className="hdr-toggle" aria-expanded={open} onClick={() => toggle(m.id)}
+                aria-label={tr("Message from {name}, {time}", { name: displayFrom(m), time: fmtDate(m.sentAt ?? m.receivedAt) })} />}
               <SenderAvatar m={m} />
               <div style={{ flex: 1, minWidth: 0 }}>
                 <div><strong>{displayFrom(m)}</strong> {m.fromName && <span className="muted">&lt;{m.fromAddress}&gt;</span>}
@@ -440,7 +460,7 @@ export function Reader(p: Props) {
                   {open && m.unsubscribe?.doneAt && !inSpam && <span className="muted" style={{ fontSize: 11, marginLeft: 8 }} title={tr("Unsubscribed {time}", { time: fmtDate(m.unsubscribe.doneAt) })}>{tr("Unsubscribed")}</span>}
                 </div>
                 {open ? (
-                  <div className="muted" style={{ fontSize: 10 }}>
+                  <div className="muted" style={{ fontSize: 12 }}>
                     {tr("To:")} {m.toList.map((a) => a.name || a.address).join(", ") || "—"}
                     {m.ccList.length > 0 && <> · {tr("Cc:")} {m.ccList.map((a) => a.name || a.address).join(", ")}</>}
                     {m.bccList.length > 0 && <> · {tr("Bcc:")} {m.bccList.map((a) => a.address).join(", ")}</>}
@@ -480,7 +500,7 @@ export function Reader(p: Props) {
                 {m.replyReminder?.status === "pending" && <div className="banner"><BellRing {...I} />{tr("If nobody replies by {time}, you’ll be reminded.", { time: fmtDate(m.replyReminder.remindAt) })} <button className="btn" onClick={() => setReminding(m)}>{tr("Change")}</button></div>}
                 {m.replyReminder?.status === "reminded" && <div className="banner"><BellRing {...I} />{tr("Nobody had replied by {time}, so you were reminded.", { time: fmtDate(m.replyReminder.remindAt) })}</div>}
                 {showHeaders === m.id && (
-                  <pre className="banner" style={{ whiteSpace: "pre-wrap", display: "block", maxHeight: 300, overflow: "auto", fontSize: 9 }}>
+                  <pre className="banner" style={{ whiteSpace: "pre-wrap", display: "block", maxHeight: 300, overflow: "auto", fontSize: 12 }}>
                     {(m.headers ?? []).map(([, line]) => line).join("\n") || tr("No stored headers (message composed here).")}
                   </pre>
                 )}

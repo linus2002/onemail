@@ -34,7 +34,7 @@ const de: Record<string, string> = {
   "Not spam": "Kein Spam", "Moved to Inbox": "In den Posteingang verschoben", "Restore": "Wiederherstellen", "Restored": "Wiederhergestellt",
   // Header
   "Hide folder pane": "Ordnerbereich ausblenden", "Show folder pane": "Ordnerbereich einblenden", "Hide folders": "Ordner ausblenden", "Show folders": "Ordner einblenden", "Show navigation": "Navigation einblenden",
-  "Settings": "Einstellungen", "Search: {query}": "Suche: {query}", "Close tab": "Tab schließen", "Advanced search": "Erweiterte Suche", "Search ( / )": "Suchen ( / )", "Search mail": "E-Mails durchsuchen",
+  "Settings": "Einstellungen", "Search: {query}": "Suche: {query}", "Advanced search": "Erweiterte Suche", "Search ( / )": "Suchen ( / )", "Search mail": "E-Mails durchsuchen",
   "Recent searches": "Letzte Suchen", "Remove from history": "Aus dem Verlauf entfernen", "Clear search history": "Suchverlauf löschen", "Save this search": "Diese Suche speichern", "Clear search": "Suche löschen",
   "Sync now": "Jetzt synchronisieren", "Notifications": "Benachrichtigungen", "Admin console": "Verwaltungskonsole",
   "Signatures, filters, mail apps, security": "Signaturen, Filter, Mail-Apps, Sicherheit", "Users, domains, policies and reports": "Benutzer, Domains, Richtlinien und Berichte",

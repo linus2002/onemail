@@ -6,6 +6,7 @@ import { useToast, LoadingMail } from "../mail/ui";
 import { fmt as fmtDate } from "../time";
 import { askConfirm } from "../apps/dialogs";
 import { LoadError } from "./LoadError";
+import { snapshot, useAdminDirty } from "./dirty";
 import { t } from "../i18n";
 
 const I = { size: 16, strokeWidth: 1.6 } as const;
@@ -37,15 +38,20 @@ export function SingleSignOnSection() {
   const [f, setF] = useState<Form | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [loadErr, setLoadErr] = useState<string | null>(null);
+  // The form as loaded: switching sections with edits not saved asks first.
+  const [savedF, setSavedF] = useState("");
+  useAdminDirty(f !== null && snapshot(f) !== savedF);
   const load = useCallback(() => {
     void api<Overview>("admin/sso").then((o) => {
       setD(o);
       const c = o.config;
-      setF({
+      const form: NonNullable<typeof f> = {
         enabled: c?.enabled ?? false, idpEntityId: c?.idpEntityId ?? "", idpSsoUrl: c?.idpSsoUrl ?? "", idpCerts: c?.idpCerts.map((x) => x.pem).join("\n") ?? "",
         emailAttribute: c?.emailAttribute ?? "", nameAttribute: c?.nameAttribute ?? "", enforce: c?.enforce ?? false, createUsers: c?.createUsers ?? false,
         idpSloUrl: c?.idpSloUrl ?? "", allowIdpInitiated: c?.allowIdpInitiated ?? false, signRequests: c?.signRequests ?? true,
-      });
+      };
+      setF(form);
+      setSavedF(snapshot(form));
     }, (e) => setLoadErr(errText(e)));
   }, [toast]);
   useEffect(load, [load]);
@@ -112,7 +118,7 @@ export function SingleSignOnSection() {
           <button className="btn btn-primary" onClick={() => void save()}>{t("Save")}</button>
           {c && !c.enabled && <button className="btn" onClick={() => void save({ enabled: true })}>{t("Turn on")}</button>}
           {c?.enabled && <button className="btn" onClick={() => void save({ enabled: false, enforce: false })}>{t("Turn off")}</button>}
-          {c && <button className="btn btn-danger" onClick={async () => { if (await askConfirm(t("Remove single sign-on? People who only ever signed in with it will need a password (send reset links from Users)."))) void act("remove", async () => { await api("admin/sso", { method: "DELETE" }); load(); }, t("Single sign-on removed")); }}><Trash2 {...I} />{t("Remove")}</button>}
+          {c && <button className="btn btn-danger" onClick={async () => { if (await askConfirm(t("Remove single sign-on? People who only ever signed in with it will need a password (send reset links from Users)."), { ok: "Remove", danger: true })) void act("remove", async () => { await api("admin/sso", { method: "DELETE" }); load(); }, t("Single sign-on removed")); }}><Trash2 {...I} />{t("Remove")}</button>}
         </div>
       </fieldset>
 

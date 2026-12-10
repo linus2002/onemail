@@ -37,6 +37,15 @@ export function ContactsApp({ onCompose, openItemId, onOpenedItem }: { onCompose
   // A selection belongs to the list it was made in.
   const setFilter = (f: Filter) => { setFilterRaw(f); setSelected(new Set()); };
   const [edit, setEdit] = useState<(Omit<Contact, "id"> & { id?: string }) | null>(null);
+  // The editor's values when it opened (or was last saved): closing it or opening another contact asks before dropping edits.
+  const [editStart, setEditStart] = useState("");
+  const editDirty = edit !== null && JSON.stringify(edit) !== editStart;
+  const openEdit = async (next: typeof edit, force = false) => {
+    if (!force && next && edit?.id && next.id === edit.id) return; // the contact already open keeps its edits
+    if (!force && editDirty && !await askConfirm(t("Discard your changes to this contact?"), { title: t("Discard changes?"), ok: "Discard changes", danger: true })) return;
+    setEdit(next);
+    setEditStart(next ? JSON.stringify(next) : "");
+  };
   const [dupes, setDupes] = useState<Contact[][] | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const [trash, setTrash] = useState<Contact[]>([]);
@@ -64,7 +73,7 @@ export function ContactsApp({ onCompose, openItemId, onOpenedItem }: { onCompose
     if (loadedFor !== "") return;
     handled.current = openItemId;
     const c = all.find((x) => x.id === openItemId);
-    if (c) setEdit({ ...c, emails: c.emails.length ? c.emails : [""], phones: c.phones.length ? c.phones : [""] });
+    if (c) void openEdit({ ...c, emails: c.emails.length ? c.emails : [""], phones: c.phones.length ? c.phones : [""] });
     else toast({ text: t("That contact wasn't found. It may have been deleted.") });
     onOpenedItem?.();
   }, [openItemId, loadedFor, q, filter.kind]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -83,10 +92,10 @@ export function ContactsApp({ onCompose, openItemId, onOpenedItem }: { onCompose
     setSaving(true);
     try {
       const saved = await api<Contact>(edit.id ? `contacts/${edit.id}` : "contacts", { method: edit.id ? "PUT" : "POST", body });
-      setEdit({ ...saved, emails: saved.emails.length ? saved.emails : [""], phones: saved.phones.length ? saved.phones : [""] });
+      void openEdit({ ...saved, emails: saved.emails.length ? saved.emails : [""], phones: saved.phones.length ? saved.phones : [""] }, true);
       toast({ text: t("Contact saved") });
       await load();
-    } catch (e) { toast({ text: e instanceof ApiError ? e.message : String(e) }); }
+    } catch (e) { toast({ text: e instanceof ApiError ? e.message : String(e), kind: "error" }); }
     finally { setSaving(false); }
   }
   async function importFile(file: File) {
@@ -104,7 +113,7 @@ export function ContactsApp({ onCompose, openItemId, onOpenedItem }: { onCompose
   return (
     <div className="app-layout">
       <aside className="app-side">
-        <button className="btn btn-primary primary" onClick={() => setEdit(blank())}><UserPlus size={17} strokeWidth={1.6} />{t("New Contact")}</button>
+        <button className="btn btn-primary primary" onClick={() => void openEdit(blank())}><UserPlus size={17} strokeWidth={1.6} />{t("New Contact")}</button>
         <div className="section-title">{t("Contacts")}</div>
         {nav({ kind: "all" }, t("All contacts"), all.length)}
         {nav({ kind: "favorite" }, t("Favourites"), all.filter((c) => c.favorite).length)}
@@ -150,7 +159,7 @@ export function ContactsApp({ onCompose, openItemId, onOpenedItem }: { onCompose
         <div className={edit ? "split-view" : ""} style={{ flex: 1, minHeight: 0 }}>
           <div className="app-body">
             {shown.map((c) => (
-              <div key={c.id} className={`item-row${edit?.id === c.id ? " on" : ""}`} {...pressable(() => { if (!inTrash) setEdit({ ...c, emails: c.emails.length ? c.emails : [""], phones: c.phones.length ? c.phones : [""] }); })}>
+              <div key={c.id} className={`item-row${edit?.id === c.id ? " on" : ""}`} {...pressable(() => { if (!inTrash) void openEdit({ ...c, emails: c.emails.length ? c.emails : [""], phones: c.phones.length ? c.phones : [""] }); })}>
                 <input className="check" type="checkbox" checked={selected.has(c.id)} onClick={(e) => e.stopPropagation()} onChange={() => setSelected((s) => { const n = new Set(s); if (n.has(c.id)) n.delete(c.id); else n.add(c.id); return n; })} aria-label={t("Select {name}", { name: c.displayName })} />
                 <Avatar c={c} />
                 <div className="grow"><div className="ellipsis">{c.displayName}</div><div className="muted ellipsis" style={{ fontSize: 11.5 }}>{c.emails[0] ?? c.phones[0] ?? ""}</div></div>
@@ -180,9 +189,9 @@ export function ContactsApp({ onCompose, openItemId, onOpenedItem }: { onCompose
                   }} /></label>}
                   {current?.photoKey && <button type="button" className="btn btn-ghost" style={{ fontSize: 11.5 }} onClick={() => attempt(async () => { await api(`contacts/${current.id}/photo`, { method: "DELETE" }); await load(); })}>{t("Remove photo")}</button>}
                 </div>
-                <button type="button" className="icon-btn" onClick={() => setEdit(null)} aria-label={t("Close")}><X size={17} strokeWidth={1.6} /></button>
+                <button type="button" className="icon-btn" onClick={() => void openEdit(null)} aria-label={t("Close")}><X size={17} strokeWidth={1.6} /></button>
               </div>
-              <div className="row">
+              <div className="row" style={{ flexWrap: "wrap" }}>
                 <label style={{ flex: 1 }}>{t("First name")}<input className="input" value={edit.firstName} onChange={(e) => setEdit({ ...edit, firstName: e.target.value })} /></label>
                 <label style={{ flex: 1 }}>{t("Last name")}<input className="input" value={edit.lastName} onChange={(e) => setEdit({ ...edit, lastName: e.target.value })} /></label>
               </div>

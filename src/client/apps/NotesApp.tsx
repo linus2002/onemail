@@ -193,7 +193,7 @@ function NoteEditor({ note, allBooks, onClose, onDeleted }: { note: Note; allBoo
             {[...new Set([notebook, ...allBooks])].map((b) => <option key={b} value={b}>{bookName(b)}</option>)}
             <option value="__new">{t("New notebook…")}</option>
           </select>
-          <div className="swatches">{COLORS.map(([k, c]) => <span key={k} title={t(COLOR_NAME[k] ?? k)} className={`swatch${color === k ? " on" : ""}`} style={{ background: c }} onClick={() => { setColor(k); void save({ color: k }); }} />)}</div>
+          <div className="swatches" role="group" aria-label={t("Note colour")}>{COLORS.map(([k, c]) => <button type="button" key={k} title={t(COLOR_NAME[k] ?? k)} aria-label={t(COLOR_NAME[k] ?? k)} aria-pressed={color === k} className={`swatch${color === k ? " on" : ""}`} style={{ background: c }} onClick={() => { setColor(k); void save({ color: k }); }} />)}</div>
           <span className="muted" style={{ fontSize: 11 }}>{status}</span>
           <button className="btn btn-danger" onClick={async () => { if (await askConfirm(t("Delete this note?"), { ok: "Delete", danger: true })) { clearTimeout(timer.current); try { await api(`notes/${note.id}`, { method: "DELETE" }); onDeleted(); } catch (e) { setStatus(errText(e)); } } }}><Trash2 {...I} />{t("Delete")}</button>
         </div>}

@@ -14,6 +14,7 @@ import { MessageBody } from "./Reader";
 import { displayFrom, type Folder, type ListItem, type MessageDetail, type Preferences } from "./types";
 import { fmt as fmtDate } from "../time";
 import { askConfirm } from "../apps/dialogs";
+import { t as tr } from "../i18n";
 
 export type FolderSharePermission = "read" | "write" | "delete";
 export interface SharedFolder { id: string; permission: FolderSharePermission; folderName: string; ownerName: string; ownerAddress: string; unread: number }
@@ -232,17 +233,17 @@ export function SharedFolderView({ share, prefs, onLeave, onChanged, liveTick = 
               <div className="avatar" aria-hidden style={{ width: 40, height: 40 }}>{displayFrom(detail).slice(0, 1).toUpperCase()}</div>
               <div style={{ flex: 1, minWidth: 0 }}>
                 <div><strong>{displayFrom(detail)}</strong> {detail.fromName && <span className="muted">&lt;{detail.fromAddress}&gt;</span>}</div>
-                <div className="muted" style={{ fontSize: 10 }}>
+                <div className="muted" style={{ fontSize: 12 }}>
                   To: {detail.toList.map((a) => a.name || a.address).join(", ") || "—"}
                   {detail.ccList.length > 0 && <> · Cc: {detail.ccList.map((a) => a.name || a.address).join(", ")}</>}
                 </div>
               </div>
-              <div className="muted" style={{ fontSize: 10, whiteSpace: "nowrap" }}>{fmtDate(detail.sentAt ?? detail.receivedAt)}</div>
+              <div className="muted" style={{ fontSize: 11, whiteSpace: "nowrap" }}>{fmtDate(detail.sentAt ?? detail.receivedAt)}</div>
             </div>
             <MessageBody mailboxId="" m={detail} prefs={prefs} attachmentBase={`/api/${base}/attachments`} />
           </article>
         </div>
-      ) : <div className="reader">{openId ? <LoadingMail text="Opening message…" /> : <EmptyState kind="reader" text="Select a message to read it." />}</div>}
+      ) : <div className="reader">{openId ? <LoadingMail text={tr("Opening message…")} /> : <EmptyState kind="reader" text={tr("Select a message to read it.")} />}</div>}
     </div>
   );
 }

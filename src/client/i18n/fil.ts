@@ -34,7 +34,7 @@ const fil: Record<string, string> = {
   "Not spam": "Hindi spam", "Moved to Inbox": "Inilipat sa Inbox", "Restore": "Ibalik", "Restored": "Naibalik",
   // Header
   "Hide folder pane": "Itago ang panel ng folder", "Show folder pane": "Ipakita ang panel ng folder", "Hide folders": "Itago ang mga folder", "Show folders": "Ipakita ang mga folder", "Show navigation": "Ipakita ang navigation",
-  "Settings": "Mga Setting", "Search: {query}": "Paghahanap: {query}", "Close tab": "Isara ang tab", "Advanced search": "Advanced na paghahanap", "Search ( / )": "Maghanap ( / )", "Search mail": "Maghanap sa mail",
+  "Settings": "Mga Setting", "Search: {query}": "Paghahanap: {query}", "Advanced search": "Advanced na paghahanap", "Search ( / )": "Maghanap ( / )", "Search mail": "Maghanap sa mail",
   "Recent searches": "Mga kamakailang hinanap", "Remove from history": "Alisin sa history", "Clear search history": "Burahin ang history ng paghahanap", "Save this search": "I-save ang paghahanap na ito", "Clear search": "I-clear ang paghahanap",
   "Sync now": "I-sync ngayon", "Notifications": "Mga Notification", "Admin console": "Admin console",
   "Signatures, filters, mail apps, security": "Mga lagda, filter, mail app, seguridad", "Users, domains, policies and reports": "Mga user, domain, patakaran at ulat",

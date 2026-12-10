@@ -10,6 +10,7 @@ import { api, ApiError } from "../api";
 import { Modal, useToast, LoadingMail } from "./ui";
 import { fmt as fmtDate } from "../time";
 import { askConfirm, askPassword, askPrompt } from "../apps/dialogs";
+import { t as tr } from "../i18n";
 
 const I = { size: 16, strokeWidth: 1.6 } as const;
 export const errText = (e: unknown) =>
@@ -34,6 +35,37 @@ export async function addPasskey(name: string, password: string): Promise<{ reco
   const optionsJSON = await api<Parameters<typeof startRegistration>[0]["optionsJSON"]>("me/passkeys/options", { body: { password } });
   const response = await startRegistration({ optionsJSON });
   return api<{ recoveryCodes?: string[] }>("me/passkeys", { body: { name, response } });
+}
+
+/**
+ * The authenticator app key: a QR code to scan (made here, from the otpauth: link; nothing is sent anywhere),
+ * the key as text to copy or type, and the link itself for a phone that has the app.
+ */
+export function TotpKey({ secret, uri }: { secret: string; uri: string }) {
+  const [qr, setQr] = useState<string | null>(null);
+  const [copied, setCopied] = useState(false);
+  useEffect(() => {
+    let live = true;
+    void import("qrcode").then((m) => ((m as unknown as { default?: typeof m }).default ?? m).toDataURL(uri, { margin: 1, width: 192, errorCorrectionLevel: "M", color: { dark: "#000000", light: "#ffffff" } }))
+      .then((url) => { if (live) setQr(url); }, () => undefined); // no QR code: the key below still works
+    return () => { live = false; };
+  }, [uri]);
+  return (
+    <div className="totp-key">
+      {/* eslint-disable-next-line @next/next/no-img-element -- a data: URL made on this page, nothing to optimize */}
+      {qr && <img src={qr} width={192} height={192} alt={tr("QR code for your authenticator app. If you can't scan it, enter the key shown next to it.")} />}
+      <div style={{ display: "grid", gap: 6, minWidth: 0 }}>
+        <div className="muted" style={{ fontSize: 11.5 }}>{tr("Can't scan it? Enter this key in the app:")}</div>
+        <div className="row" style={{ flexWrap: "wrap" }}>
+          <code style={{ wordBreak: "break-all" }}>{secret}</code>
+          <button type="button" className="btn" onClick={() => void navigator.clipboard.writeText(secret).then(() => { setCopied(true); setTimeout(() => setCopied(false), 2000); }, () => undefined)}>
+            <Copy {...I} />{copied ? tr("Copied") : tr("Copy key")}
+          </button>
+        </div>
+        <a href={uri}>{tr("Open in authenticator app")}</a>
+      </div>
+    </div>
+  );
 }
 
 /** Shown once: the codes are not stored readably anywhere. */
@@ -169,11 +201,10 @@ export function TwoFactorSettings() {
             try { withCodes(await api<{ recoveryCodes?: string[] }>("me/mfa/confirm", { body: { code } })); setTotpSetup(null); setCode(""); toast({ text: "Authenticator app set up" }); load(); } catch (err) { toast({ text: errText(err), kind: "error" }); }
             finally { setBusy(false); }
           }}>
-            <div>Add this key to your authenticator app (or open the link on your phone), then enter the 6-digit code it shows:</div>
-            <code style={{ wordBreak: "break-all" }}>{totpSetup.secret}</code>
-            <a href={totpSetup.uri}>Open in authenticator app</a>
-            <div className="row">
-              <input className="input" inputMode="numeric" autoComplete="one-time-code" maxLength={6} required value={code} onChange={(e) => setCode(e.target.value.replace(/\D/g, ""))} placeholder="123456" style={{ maxWidth: 140 }} />
+            <div>{tr("Scan this QR code with your authenticator app (or enter the key), then enter the 6-digit code it shows:")}</div>
+            <TotpKey secret={totpSetup.secret} uri={totpSetup.uri} />
+            <div className="row" style={{ flexWrap: "wrap" }}>
+              <input className="input" inputMode="numeric" autoComplete="one-time-code" maxLength={6} required value={code} onChange={(e) => setCode(e.target.value.replace(/\D/g, ""))} placeholder="123456" aria-label={tr("6-digit code")} style={{ maxWidth: 140 }} />
               <button className="btn btn-primary" disabled={busy}>Verify and turn on</button>
               <button type="button" className="btn" onClick={() => { setTotpSetup(null); setCode(""); }}>Cancel</button>
             </div>

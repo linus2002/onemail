@@ -22,7 +22,7 @@ export function Forwarding({ mailboxId, canChange }: { mailboxId: string; canCha
   const load = useCallback(() => { void api<Overview>(base).then(setD, (e) => toast({ text: errText(e), kind: "error" })); }, [base, toast]);
   useEffect(load, [load]);
   // Confirmation happens in another inbox; check back while something is waiting.
-  useEffect(() => { if (!d?.addresses.some((a) => !a.verified)) return; const t = setInterval(load, 10_000); return () => clearInterval(t); }, [d, load]);
+  useEffect(() => { if (!d?.addresses.some((a) => !a.verified)) return; const tm = setInterval(load, 10_000); return () => clearInterval(tm); }, [d, load]);
   const run = async (fn: () => Promise<unknown>, ok: string) => { setBusy(true); try { await fn(); toast({ text: ok }); load(); } catch (e) { toast({ text: errText(e), kind: "error" }); } finally { setBusy(false); } };
   if (!d) return <LoadingMail compact />;
   const confirmed = d.addresses.filter((a) => a.verified && !a.blocked);
@@ -30,47 +30,47 @@ export function Forwarding({ mailboxId, canChange }: { mailboxId: string; canCha
   return (
     <>
       <h2>{t("Forwarding")}</h2>
-      <div className="muted">Send a copy of every message that arrives here to up to {d.max} other addresses. Each address must confirm first. Spam isn&apos;t forwarded, and messages arrive with their original sender and attachments.</div>
-      {!d.externalAllowed && <div className="banner">Your organization only allows forwarding to addresses inside the organization.</div>}
+      <div className="muted">{t("Send a copy of every message that arrives here to up to {n} other addresses. Each address must confirm first. Spam isn't forwarded, and messages arrive with their original sender and attachments.", { n: d.max })}</div>
+      {!d.externalAllowed && <div className="banner">{t("Your organization only allows forwarding to addresses inside the organization.")}</div>}
 
       <div className="admin-card">
         <label className="row" style={{ display: "flex" }}>
           <input type="checkbox" className="check" disabled={!canChange || busy || (!d.enabled && !confirmed.length)} checked={d.enabled}
-            onChange={(e) => void run(() => api(base, { method: "PUT", body: { enabled: e.target.checked } }), e.target.checked ? "Forwarding is on" : "Forwarding is off")} />
-          <strong>Forward incoming mail</strong>
+            onChange={(e) => void run(() => api(base, { method: "PUT", body: { enabled: e.target.checked } }), e.target.checked ? t("Forwarding is on") : t("Forwarding is off"))} />
+          <strong>{t("Forward incoming mail")}</strong>
         </label>
-        {!d.enabled && !confirmed.length && <div className="muted" style={{ fontSize: 11.5 }}>Add an address below and confirm it to turn this on.</div>}
-        <label className="muted" style={{ maxWidth: 360 }}>After forwarding
-          <select className="input" disabled={!canChange || busy} value={d.mode} onChange={(e) => void run(() => api(base, { method: "PUT", body: { mode: e.target.value } }), "Saved")}>
-            {MODES.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+        {!d.enabled && !confirmed.length && <div className="muted" style={{ fontSize: 11.5 }}>{t("Add an address below and confirm it to turn this on.")}</div>}
+        <label className="muted" style={{ maxWidth: 360 }}>{t("After forwarding")}
+          <select className="input" disabled={!canChange || busy} value={d.mode} onChange={(e) => void run(() => api(base, { method: "PUT", body: { mode: e.target.value } }), t("Saved"))}>
+            {MODES.map(([v, l]) => <option key={v} value={v}>{t(l)}</option>)}
           </select>
         </label>
-        {d.mode === "trash" && <div className="muted" style={{ fontSize: 11.5 }}>Trash is emptied after 30 days, unless your organization keeps mail longer.</div>}
+        {d.mode === "trash" && <div className="muted" style={{ fontSize: 11.5 }}>{t("Trash is emptied after 30 days, unless your organization keeps mail longer.")}</div>}
       </div>
 
-      <h3>Forward to</h3>
-      {d.addresses.length === 0 ? <div className="muted">No forwarding addresses.</div> : (
+      <h3>{t("Forward to")}</h3>
+      {d.addresses.length === 0 ? <div className="muted">{t("No forwarding addresses.")}</div> : (
         <table className="table" style={{ maxWidth: 640 }}><tbody>
           {d.addresses.map((a) => (
             <tr key={a.id}>
               <td style={{ wordBreak: "break-all" }}>{a.address}</td>
-              <td>{a.blocked ? <span className="att-status declined" title={a.blocked}>Not allowed</span> : a.verified ? <span className="att-status accepted">Confirmed</span> : <span className="att-status tentative">Waiting for confirmation</span>}
+              <td>{a.blocked ? <span className="att-status declined" title={a.blocked}>{t("Not allowed")}</span> : a.verified ? <span className="att-status accepted">{t("Confirmed")}</span> : <span className="att-status tentative">{t("Waiting for confirmation")}</span>}
                 {a.blocked && <div className="muted" style={{ fontSize: 11 }}>{a.blocked}</div>}</td>
               <td style={{ whiteSpace: "nowrap", width: 1 }}>
-                {canChange && !a.verified && <button className="btn" disabled={busy} onClick={() => void run(() => api(`${base}/addresses/${a.id}/resend`, { method: "POST" }), `Sent a new confirmation to ${a.address}`)}>Resend</button>}{" "}
-                {canChange && <button className="icon-btn sm" title="Remove" onClick={async () => { if (await askConfirm(`Stop forwarding to ${a.address}?`)) void run(() => api(`${base}/addresses/${a.id}`, { method: "DELETE" }), "Address removed"); }}><Trash2 size={15} /></button>}
+                {canChange && !a.verified && <button className="btn" disabled={busy} onClick={() => void run(() => api(`${base}/addresses/${a.id}/resend`, { method: "POST" }), t("Sent a new confirmation to {address}", { address: a.address }))}>{t("Resend")}</button>}{" "}
+                {canChange && <button className="icon-btn sm" title={t("Remove")} aria-label={t("Remove {name}", { name: a.address })} onClick={async () => { if (await askConfirm(t("Stop forwarding to {address}?", { address: a.address }))) void run(() => api(`${base}/addresses/${a.id}`, { method: "DELETE" }), t("Address removed")); }}><Trash2 size={15} /></button>}
               </td>
             </tr>
           ))}
         </tbody></table>
       )}
       {canChange && d.addresses.length < d.max && (
-        <form className="row" style={{ maxWidth: 480 }} onSubmit={(e) => { e.preventDefault(); void run(async () => { await api(`${base}/addresses`, { body: { address } }); setAddress(""); }, `We sent a confirmation email to ${address}`); }}>
-          <input className="input" type="email" required placeholder="name@example.com" value={address} onChange={(e) => setAddress(e.target.value)} />
-          <button className="btn btn-primary" disabled={busy}><Plus {...I} />Add</button>
+        <form className="row" style={{ maxWidth: 480 }} onSubmit={(e) => { e.preventDefault(); void run(async () => { await api(`${base}/addresses`, { body: { address } }); setAddress(""); }, t("We sent a confirmation email to {address}", { address })); }}>
+          <input className="input" type="email" required placeholder="name@example.com" aria-label={t("Address to forward to")} value={address} onChange={(e) => setAddress(e.target.value)} />
+          <button className="btn btn-primary" disabled={busy}><Plus {...I} />{t("Add")}</button>
         </form>
       )}
-      {!canChange && <div className="muted" style={{ fontSize: 11.5 }}>Only people who can send from this mailbox can change forwarding.</div>}
+      {!canChange && <div className="muted" style={{ fontSize: 11.5 }}>{t("Only people who can send from this mailbox can change forwarding.")}</div>}
     </>
   );
 }

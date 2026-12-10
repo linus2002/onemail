@@ -58,13 +58,13 @@ export function BookmarksApp() {
       const r = await api<{ imported: number; skipped: number }>("bookmarks/import", { body: { html: await f.text() } });
       toast({ text: r.skipped ? tr("Imported {n} bookmarks ({skipped} already here or skipped)", { n: r.imported, skipped: r.skipped }) : tr(r.imported === 1 ? "Imported {n} bookmark" : "Imported {n} bookmarks", { n: r.imported }) });
       await load();
-    } catch (e) { toast({ text: e instanceof ApiError ? e.message : String(e) }); }
+    } catch (e) { toast({ text: e instanceof ApiError ? e.message : String(e), kind: "error" }); }
   };
   const renameCollection = async (from: string) => {
     const to = (await askPrompt(tr("Rename or move \"{name}\" (use / for nesting, e.g. Work/Clients)", { name: from }), from))?.trim();
     if (!to || to === from) return;
     try { if (all.some((b) => b.collection === from || b.collection.startsWith(`${from}/`))) await api("bookmarks/collections/rename", { body: { from, to } }); setExtra((x) => x.map((c) => (c === from || c.startsWith(`${from}/`) ? to + c.slice(from.length) : c))); setFilter({ kind: "collection", name: to }); await load(); }
-    catch (e) { toast({ text: e instanceof ApiError ? e.message : String(e) }); }
+    catch (e) { toast({ text: e instanceof ApiError ? e.message : String(e), kind: "error" }); }
   };
   const nav = (f: Filter, label: string, n: number) => (
     <button key={label} className={`navitem${JSON.stringify(f) === JSON.stringify(filter) ? " active" : ""}`} onClick={() => setFilter(f)}><span>{label}</span>{n > 0 && <span className="count">{n}</span>}</button>
@@ -78,7 +78,7 @@ export function BookmarksApp() {
       setEdit(null);
       await load();
       toast({ text: tr("Bookmark saved") });
-    } catch (e) { toast({ text: e instanceof ApiError ? e.message : String(e) }); }
+    } catch (e) { toast({ text: e instanceof ApiError ? e.message : String(e), kind: "error" }); }
     finally { setSaving(false); }
   };
   const host = (u: string) => { try { return new URL(u).hostname; } catch { return u; } };
@@ -187,7 +187,7 @@ function ShareCollection({ collection, onClose }: { collection: string; onClose:
     if (busy) return;
     setBusy(true);
     try { await api("bookmarks/collection-shares", { body: { collection, email, canEdit } }); setEmail(""); await load(); toast({ text: tr("Shared") }); }
-    catch (err) { toast({ text: err instanceof ApiError ? err.message : String(err) }); }
+    catch (err) { toast({ text: err instanceof ApiError ? err.message : String(err), kind: "error" }); }
     finally { setBusy(false); }
   };
   return (

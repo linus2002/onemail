@@ -61,7 +61,7 @@ export function ImportMail({ mailboxId, folders, canChange, onImported }: { mail
   const runPst = async (file: File) => {
     let imp: PstImport;
     try { imp = await api<PstImport>(`mailboxes/${mailboxId}/imports`, { body: { fileName: file.name, sizeBytes: file.size, folderId: folderId || null } }); }
-    catch (e) { toast({ text: e instanceof Error ? e.message : String(e) }); return false; }
+    catch (e) { toast({ text: e instanceof Error ? e.message : String(e), kind: "error" }); return false; }
     let offset = 0;
     setUploading({ file: file.name, done: 0, total: file.size });
     try {
@@ -83,7 +83,7 @@ export function ImportMail({ mailboxId, folders, canChange, onImported }: { mail
       toast({ text: "Uploaded. The import continues in the background; you can leave this page." });
       return true;
     } catch (e) {
-      toast({ text: e instanceof Error ? e.message : String(e) });
+      toast({ text: e instanceof Error ? e.message : String(e), kind: "error" });
       return false;
     } finally {
       setUploading(null);

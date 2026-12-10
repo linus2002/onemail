@@ -7,6 +7,7 @@ import { Modal, useMenu, useToast, LoadingMail } from "../mail/ui";
 import { askConfirm } from "../apps/dialogs";
 import { t } from "../i18n";
 import { LoadError } from "./LoadError";
+import { snapshot } from "./dirty";
 import { useUrlParam } from "./urlParam";
 
 const I = { size: 16, strokeWidth: 1.6 } as const;
@@ -277,8 +278,9 @@ export function WorkDetailsModal({ user, onClose, onSaved }: { user: { id: strin
   const toast = useToast();
   const [v, setV] = useState({ jobTitle: user.jobTitle ?? "", department: user.department ?? "", mobilePhone: user.mobilePhone ?? "", officePhone: user.officePhone ?? "" });
   const [busy, setBusy] = useState(false);
+  const [start] = useState(() => snapshot(v));
   return (
-    <Modal title={t("Work details for {name}", { name: user.displayName })} onClose={onClose}>
+    <Modal title={t("Work details for {name}", { name: user.displayName })} onClose={onClose} dirty={snapshot(v) !== start && !busy}>
       <form className="stack" onSubmit={async (e) => {
         e.preventDefault(); setBusy(true);
         try { await api(`admin/users/${user.id}`, { method: "PATCH", body: v }); toast({ text: t("Work details saved") }); onSaved(); } catch (err) { toast({ text: errText(err), kind: "error" }); } finally { setBusy(false); }

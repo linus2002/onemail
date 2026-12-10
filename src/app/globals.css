@@ -3,7 +3,7 @@
   --bg: #ffffff; --bg-pane: #ffffff; --bg-soft: #f4f5f7; --bg-group: #f1f2f4; --rail: #16181d;
   --hit-bg: #ffe58a;
   --fg: #1f2329; --fg-muted: #6b7280; --fg-soft: #6c737e; --border: #e6e8eb; --hover: #f5f6f8; --selected: #eceef1;
-  --accent: #2563eb; --accent-soft: #eaf1ff; --accent-fg: #ffffff; --danger: #d92d20; --unread: #111418;
+  --accent: #2563eb; --accent-soft: #eaf1ff; --accent-fg: #ffffff; --danger: #d92d20; --danger-fg: #ffffff; --unread: #111418;
   --shadow: 0 8px 28px rgba(16, 24, 40, .14);
   --flag-important: #d92d20; --flag-info: #2563eb; --flag-followup: #16a34a;
   --font: var(--font-poppins), "Segoe UI", system-ui, sans-serif;
@@ -17,7 +17,8 @@
     --bg: #15181d; --bg-pane: #15181d; --bg-soft: #1d2127; --bg-group: #1b1f25; --rail: #0d0f12;
     --hit-bg: #6b5410;
   --fg: #e6e9ee; --fg-muted: #9aa3af; --fg-soft: #7d8693; --border: #2a2f37; --hover: #1e232a; --selected: #252b33;
-    --accent: #5b8cff; --accent-soft: #1f2b45; --unread: #ffffff; color-scheme: dark;
+    --unread: #ffffff; color-scheme: dark;
+    --danger: #ff7b72; --danger-fg: #1a0b0a;
     --series-1: #3987e5; --series-2: #d95926; --grid: #242931;
   }
 }
@@ -25,13 +26,29 @@
   --bg: #15181d; --bg-pane: #15181d; --bg-soft: #1d2127; --bg-group: #1b1f25; --rail: #0d0f12;
   --hit-bg: #6b5410;
   --fg: #e6e9ee; --fg-muted: #9aa3af; --fg-soft: #7d8693; --border: #2a2f37; --hover: #1e232a; --selected: #252b33;
-  --accent: #5b8cff; --accent-soft: #1f2b45; --unread: #ffffff; color-scheme: dark;
+  --unread: #ffffff; color-scheme: dark;
+  --danger: #ff7b72; --danger-fg: #1a0b0a;
     --series-1: #3987e5; --series-2: #d95926; --grid: #242931;
 }
-:root[data-accent="green"] { --accent: #16a34a; --accent-soft: #e8f6ed; }
+/* Accent colours. Light themes: dark enough for white text (--accent-fg) and for links on white (4.5:1 or more).
+   Dark themes (Dark, or System on a dark OS): light tints with dark text on them, and dark tints for selected rows,
+   so the person's accent shows in every theme. (The System rules have to name the accent to beat the dark-OS block.) */
+:root[data-accent="green"] { --accent: #15803d; --accent-soft: #e8f6ed; }
 :root[data-accent="red"] { --accent: #d92d20; --accent-soft: #fdecea; }
 :root[data-accent="yellow"] { --accent: #b45309; --accent-soft: #fdf3e2; }
 :root[data-accent="grey"] { --accent: #4b5563; --accent-soft: #eef0f2; }
+:root[data-theme="dark"] { --accent: #5b8cff; --accent-soft: #1f2b45; --accent-fg: #0b1220; }
+:root[data-theme="dark"][data-accent="green"] { --accent: #4cc77a; --accent-soft: #183324; }
+:root[data-theme="dark"][data-accent="red"] { --accent: #ff7b72; --accent-soft: #3d1d1c; }
+:root[data-theme="dark"][data-accent="yellow"] { --accent: #e0a03a; --accent-soft: #3a2c12; }
+:root[data-theme="dark"][data-accent="grey"] { --accent: #a3acb9; --accent-soft: #2b313b; }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme]) { --accent: #5b8cff; --accent-soft: #1f2b45; --accent-fg: #0b1220; }
+  :root:not([data-theme])[data-accent="green"] { --accent: #4cc77a; --accent-soft: #183324; }
+  :root:not([data-theme])[data-accent="red"] { --accent: #ff7b72; --accent-soft: #3d1d1c; }
+  :root:not([data-theme])[data-accent="yellow"] { --accent: #e0a03a; --accent-soft: #3a2c12; }
+  :root:not([data-theme])[data-accent="grey"] { --accent: #a3acb9; --accent-soft: #2b313b; }
+}
 :root[data-fs="small"] { --fs: 12px; } :root[data-fs="large"] { --fs: 14px; }
 
 * { box-sizing: border-box; }
@@ -95,7 +112,10 @@ svg.lucide { flex: none; }
 .tab span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tab.active { border-color: var(--border); background: var(--bg); color: var(--fg); }
 .tab .tab-ico { color: var(--accent); }
-.tab .x { opacity: .55; display: grid; } .tab .x:hover { opacity: 1; }
+.tab .x { opacity: .55; display: grid; border: 0; background: none; padding: 2px; margin: -2px; color: inherit; border-radius: 4px; flex: none; } .tab .x:hover { opacity: 1; background: var(--hover); }
+/* The tab itself is a button inside .tab, with its close button beside it. */
+.tab .tab-btn { border: 0; background: none; padding: 0; margin: 0; color: inherit; font: inherit; display: flex; gap: 8px; align-items: center; min-width: 0; }
+.tab .tab-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
 .head-tools { display: flex; align-items: center; gap: 6px; align-self: center; }
 .search { display: flex; align-items: center; gap: 8px; background: var(--bg-soft); border: 1px solid transparent; border-radius: 8px; padding: 0 10px; height: 36px; width: min(400px, 36vw); color: var(--fg-muted); }
 .search:focus-within { border-color: var(--accent); background: var(--bg); }
@@ -112,6 +132,7 @@ mark.hit { background: var(--hit-bg); color: inherit; border-radius: 2px; }
 .scope-menu hr { border: 0; border-top: 1px solid var(--border); margin: 6px 8px; }
 .scope-menu .sp-row { display: flex; align-items: center; gap: 12px; width: 100%; border: 0; background: none; padding: 7px 10px; border-radius: 7px; color: var(--fg); text-align: left; font-size: 13.5px; }
 .scope-menu .sp-row:hover, .scope-menu .sp-row.on { background: var(--hover); }
+.scope-menu .sp-row:focus-visible { background: var(--hover); outline: 2px solid var(--accent); outline-offset: -2px; }
 .scope-menu .sp-row svg { color: var(--fg-muted); flex: none; }
 .scope-menu .sp-row.accent, .scope-menu .sp-row.accent svg { color: var(--accent); }
 .scope-menu .sp-label { flex: 1; }
@@ -176,7 +197,7 @@ mark.hit { background: var(--hit-bg); color: inherit; border-radius: 2px; }
 :root[data-theme="white"] .appbar button[data-app="streams"] { --app: #db2777; }
 .appbar button.active::before { content: ""; position: absolute; left: 0; top: 6px; bottom: 6px; width: 3px; border-radius: 0 3px 3px 0; background: var(--app); }
 
-.folderpane { grid-row: 2; width: 240px; background: var(--bg-pane); border-right: 1px solid var(--border); display: flex; flex-direction: column; overflow: hidden; }
+.folderpane { grid-row: 2; width: 216px; background: var(--bg-pane); border-right: 1px solid var(--border); display: flex; flex-direction: column; overflow: hidden; }
 .folderpane.collapsed { width: 0; border: 0; }
 .pane-mini-toggle { display: flex; align-items: center; gap: 8px; margin: 4px 8px 0; padding: 6px 12px; border: 0; border-radius: 6px; background: transparent; color: var(--fg-muted); font-size: 12.5px; }
 .pane-mini-toggle:hover { background: var(--hover); color: var(--fg); }
@@ -184,18 +205,23 @@ mark.hit { background: var(--hit-bg); color: inherit; border-radius: 2px; }
 .folderpane.mini { width: 64px; }
 .folderpane.mini .split { margin: 12px 10px 8px; }
 .folderpane.mini .split .drop-part { display: none; }
-.folderpane.mini nav > :not(.folder-item) { display: none; }
+.folderpane.mini nav > :not(.folder-item):not(.folder-row) { display: none; }
+.folderpane.mini .nav-more { display: none; }
+/* Subfolders in the rail: a small branch mark at the left (the names are only in the tooltips). */
+.folderpane.mini .navitem.sub-folder::before { content: ""; position: absolute; left: 4px; top: 50%; width: 6px; height: 6px; border-left: 1px solid var(--fg-soft); border-bottom: 1px solid var(--fg-soft); transform: translateY(-75%); }
+/* The rail's mailbox button (initials of the mailbox shown) and Tags / views button. */
+.folderpane.mini .rail-mb { width: 26px; height: 26px; border-radius: 50%; background: var(--accent-soft); color: var(--fg); font-size: 10.5px; font-weight: 600; }
 .folderpane.mini .navitem.folder-item { position: relative; justify-content: center; width: calc(100% - 16px); padding: 9px 0 !important; }
 .folderpane.mini .nav-label { display: none; }
 .folderpane.mini .nav-ico { display: grid; place-items: center; color: var(--fg-muted); }
 .folderpane.mini .navitem.active .nav-ico { color: var(--fg); }
-.folderpane.mini .navitem .count { position: absolute; top: 2px; right: 4px; margin: 0; min-width: 16px; padding: 0 4px; border-radius: 8px; background: var(--accent); color: #fff; font-size: 10px; line-height: 16px; text-align: center; }
+.folderpane.mini .navitem .count { position: absolute; top: 2px; right: 4px; margin: 0; min-width: 16px; padding: 0 4px; border-radius: 8px; background: var(--accent); color: var(--accent-fg); font-size: 10px; line-height: 16px; text-align: center; }
 .folderpane.mini .pane-mini-toggle { justify-content: center; padding: 8px 0; }
 .folderpane.mini .quota { display: none; }
 .split { display: flex; margin: 12px 12px 8px; border-radius: 7px; overflow: hidden; }
-.split button { border: 0; background: var(--accent); color: #fff; height: 36px; font-size: 13.5px; font-weight: 500; }
+.split button { border: 0; background: var(--accent); color: var(--accent-fg); height: 36px; font-size: 13.5px; font-weight: 500; }
 .split .main-part { flex: 1; display: flex; align-items: center; justify-content: center; gap: 8px; }
-.split .drop-part { width: 36px; display: grid; place-items: center; border-left: 1px solid rgba(255,255,255,.35); }
+.split .drop-part { width: 36px; display: grid; place-items: center; border-left: 1px solid color-mix(in srgb, var(--accent-fg) 35%, transparent); }
 .split button:hover { filter: brightness(1.06); }
 .folderpane nav { overflow-y: auto; flex: 1; padding: 4px 0 16px; }
 .section-title { display: flex; justify-content: space-between; align-items: center; padding: 14px 14px 6px 22px; font-size: 12px; font-weight: 500; color: var(--accent); }
@@ -207,6 +233,16 @@ mark.hit { background: var(--hit-bg); color: inherit; border-radius: 2px; }
 .navitem .count { margin-left: auto; font-size: 11.5px; font-weight: 400; color: var(--fg); }
 .navitem .dot { width: 10px; height: 10px; border-radius: 50%; flex: none; }
 .navitem .sub { color: var(--fg-soft); }
+/* A folder or tag row with its own menu button (the same menu as a right-click; touch screens have no right-click). */
+.navrow { position: relative; }
+.navrow .nav-more { position: absolute; right: 12px; top: 50%; transform: translateY(-50%); opacity: 0; }
+.navrow:hover .nav-more, .navrow:focus-within .nav-more { opacity: 1; }
+.navrow:hover > .navitem .count, .navrow:focus-within > .navitem .count { visibility: hidden; }
+@media (hover: none) {
+  .navrow .nav-more { opacity: 1; }
+  .navrow > .navitem { padding-right: 40px; }
+  .navrow:focus-within > .navitem .count { visibility: visible; }
+}
 .quota { padding: 12px 22px; font-size: 11px; color: var(--fg-muted); border-top: 1px solid var(--border); }
 .quota .bar { height: 4px; background: var(--border); border-radius: 2px; margin-top: 6px; overflow: hidden; }
 .quota .bar span { display: block; height: 100%; background: var(--accent); }
@@ -236,11 +272,12 @@ mark.hit { background: var(--hit-bg); color: inherit; border-radius: 2px; }
 /* Drag handle between the list and the reading pane. */
 .pane-resizer { position: absolute; z-index: 5; background: transparent; touch-action: none; }
 .pane-resizer:hover, .pane-resizer:focus-visible, .pane-resizer.dragging { background: color-mix(in srgb, var(--accent) 35%, transparent); outline: none; }
-.mailview.vertical .pane-resizer { top: 0; bottom: 0; width: 6px; left: calc(var(--list-frac, .44) * 100% - 3px); cursor: col-resize; }
-.mailview.horizontal .pane-resizer { left: 0; right: 0; height: 6px; top: calc(var(--list-frac, .45) * 100% - 3px); cursor: row-resize; }
+/* On the list's real edge: the saved size, else the default (which has a minimum, as in the grid above). */
+.mailview.vertical .pane-resizer { top: 0; bottom: 0; width: 6px; left: calc(var(--list-size, max(360px, 44%)) - 3px); cursor: col-resize; }
+.mailview.horizontal .pane-resizer { left: 0; right: 0; height: 6px; top: calc(var(--list-size, max(200px, 45%)) - 3px); cursor: row-resize; }
 .mailview.off .pane-resizer { display: none; }
 .mailview.off { grid-template-columns: 1fr; }
-.listpane { display: flex; flex-direction: column; min-height: 0; min-width: 0; border-right: 1px solid var(--border); }
+.listpane { display: flex; flex-direction: column; min-height: 0; min-width: 0; border-right: 1px solid var(--border); container: listpane / inline-size; }
 .mailview.off .listpane { border-right: 0; }
 .mailview.horizontal .listpane { border-right: 0; border-bottom: 1px solid var(--border); }
 .list-head { display: flex; align-items: center; gap: 12px; padding: 18px 24px 6px; min-height: 58px; }
@@ -248,7 +285,7 @@ mark.hit { background: var(--hit-bg); color: inherit; border-radius: 2px; }
 .list-head .unread-link { color: var(--accent); font-size: 13px; display: flex; align-items: center; gap: 8px; border: 0; background: none; padding: 0; }
 .list-head .unread-link::before { content: ""; width: 5px; height: 5px; border-radius: 50%; background: var(--fg-soft); }
 .list-head .tools { margin-left: auto; display: flex; gap: 2px; }
-.listtools { display: flex; align-items: center; gap: 2px; padding: 6px 18px 8px 24px; border-bottom: 1px solid var(--border); min-height: 46px; flex-wrap: nowrap; overflow: hidden; }
+.listtools { display: flex; align-items: center; gap: 2px; padding: 6px 18px 8px 24px; border-bottom: 1px solid var(--border); min-height: 46px; flex-wrap: wrap; row-gap: 2px; }
 .listtools .sel-count { color: var(--fg-muted); font-size: 13px; margin-left: 6px; white-space: nowrap; }
 .listtools .tool { border: 0; background: none; display: inline-flex; align-items: center; gap: 6px; padding: 4px 7px; border-radius: 6px; color: var(--fg); font-size: 13px; }
 .listtools .tool:hover { background: var(--hover); }
@@ -272,7 +309,13 @@ mark.hit { background: var(--hit-bg); color: inherit; border-radius: 2px; }
 .mrow .c-hover { grid-row: 1; grid-column: 5; justify-self: end; display: none; gap: 2px; }
 .mrow:hover .c-hover, .mrow:focus-within .c-hover, .list:focus-visible .mrow.kbd .c-hover { display: flex; }
 /* Touch screens have no hover: the row's quick actions stay visible. */
-@media (hover: none) { .mrow .c-hover { display: flex; } }
+@media (hover: none) {
+  .mrow .c-hover { display: flex; }
+  /* …so the sender's name stops before them instead of running underneath. */
+  .mrow .c-from { grid-column: 3 / 5; }
+}
+/* Fingers: a 24 px target for the row and Select-all check boxes. */
+@media (pointer: coarse) { .mrow .c-check, .listtools .check { width: 22px; height: 22px; } }
 .mrow.unread .c-from, .mrow.unread .c-subj { font-weight: 600; color: var(--unread); }
 .density-compact .mrow .c-subj .snip { display: none; }
 .density-super_compact .mrow { grid-template-columns: 26px 30px 220px 1fr auto auto; grid-template-rows: auto; }
@@ -282,6 +325,18 @@ mark.hit { background: var(--hit-bg); color: inherit; border-radius: 2px; }
 .density-super_compact .mrow .c-subj .snip, .density-super_compact .mrow .c-size { display: none; }
 .density-super_compact .mrow .c-date { grid-row: 1; grid-column: 6; }
 .density-super_compact .mrow .c-hover { grid-column: 5; }
+/* A narrow list (a window around 1024 px, a wide reading pane, phones): the toolbars show icons (names in their
+   tooltips), rows use less padding, and the date no longer takes a fixed 120 px from the subject. */
+@container listpane (max-width: 540px) {
+  .listtools { padding: 6px 8px 8px 12px; }
+  .listtools .tb.label, .listtools .tool { font-size: 0; gap: 0; padding: 0 7px; height: 30px; }
+  .listtools .sel-count { margin: 0 4px; }
+  .list-head { padding-left: 12px; padding-right: 8px; }
+  .mrow { padding: 0 12px; column-gap: 8px; }
+  .mrow .c-date { min-width: 0; }
+  .mrow .c-size { display: none; }
+  .density-super_compact .mrow { grid-template-columns: 26px 26px minmax(70px, 32%) minmax(0, 1fr) auto auto; }
+}
 .flagbtn { border: 0; background: none; padding: 0; width: 22px; height: 22px; color: var(--fg-soft); display: grid; place-items: center; border-radius: 4px; }
 .flagbtn:hover { background: var(--selected); }
 .flag-important { color: var(--flag-important); } .flag-info { color: var(--flag-info); } .flag-followup { color: var(--flag-followup); }
@@ -295,7 +350,11 @@ mark.hit { background: var(--hit-bg); color: inherit; border-radius: 2px; }
 .reader-toolbar { display: flex; gap: 2px; padding: 8px 14px; min-height: 48px; border-bottom: 1px solid var(--border); flex-wrap: wrap; position: sticky; top: 0; background: var(--bg); z-index: 1; align-items: center; }
 .msg { border-bottom: 1px solid var(--border); padding: 16px 24px; }
 .msg h2 { font-size: 16.5px; margin: 0 0 8px; font-weight: 600; }
-.msg .hdr { display: flex; gap: 12px; align-items: flex-start; }
+.msg .hdr { display: flex; gap: 12px; align-items: flex-start; position: relative; }
+/* Conversation: a button over the whole header opens and closes the message; the header's own buttons sit above it. */
+.msg .hdr-toggle { position: absolute; inset: -4px; border: 0; background: transparent; padding: 0; cursor: pointer; border-radius: 6px; z-index: 0; }
+.msg .hdr-toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: 0; }
+.msg .hdr-actions, .msg .unsub-link { position: relative; z-index: 1; }
 .msg .collapsed-body { color: var(--fg-muted); cursor: pointer; }
 .bodyframe { width: 100%; border: 0; min-height: 80px; display: block; margin-top: 14px; background: #fff; border-radius: 4px; }
 .banner { background: var(--bg-soft); border: 1px solid var(--border); padding: 8px 14px; border-radius: 6px; margin-top: 10px; display: flex; gap: 10px; align-items: center; font-size: 11.5px; }
@@ -311,6 +370,8 @@ mark.hit { background: var(--hit-bg); color: inherit; border-radius: 2px; }
 /* Attachment cards in the reader: type badge, name, size and type, then Preview | Download. */
 .att-cards { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-top: 14px; max-width: 620px; }
 @media (max-width: 560px) { .att-cards { grid-template-columns: minmax(0, 1fr); } }
+/* By the reading pane's own width (it can be narrow on a wide screen). */
+@container (max-width: 560px) { .att-cards { grid-template-columns: minmax(0, 1fr); } }
 .att-card { min-width: 0; border: 1px solid var(--border); border-radius: 10px; background: var(--bg); box-shadow: 0 1px 2px rgba(15, 23, 42, .05); display: flex; flex-direction: column; overflow: hidden; transition: box-shadow .15s, border-color .15s; }
 .att-card:hover { box-shadow: 0 4px 14px rgba(15, 23, 42, .09); border-color: color-mix(in srgb, var(--border) 60%, var(--fg-soft)); }
 .att-card-top { display: flex; gap: 12px; align-items: center; padding: 12px 14px; min-width: 0; }
@@ -351,6 +412,7 @@ mark.hit { background: var(--hit-bg); color: inherit; border-radius: 2px; }
 .menu button:hover { background: var(--hover); }
 .menu button:disabled { color: var(--fg-soft); cursor: default; }
 .menu hr { border: 0; border-top: 1px solid var(--border); margin: 6px 0; }
+.menu .menu-check { width: 12px; margin-right: -4px; flex: none; color: var(--accent); text-align: center; }
 /* Reader: actions on each message's header line. */
 .msg .hdr-side { display: flex; flex-direction: column; align-items: flex-end; gap: 2px; flex: none; }
 .msg .hdr-date { font-size: 11px; white-space: nowrap; }
@@ -374,13 +436,14 @@ mark.hit { background: var(--hit-bg); color: inherit; border-radius: 2px; }
 .modal-back { position: fixed; inset: 0; background: rgba(0,0,0,.35); z-index: 60; display: grid; place-items: center; padding: 16px; }
 .modal { background: var(--bg); border-radius: 12px; box-shadow: var(--shadow); width: 100%; max-width: 520px; padding: 22px; display: grid; gap: 14px; max-height: 90vh; overflow: auto; }
 .modal h3 { margin: 0; font-size: 15px; }
-.toasts { position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%); display: grid; gap: 8px; z-index: 70; }
+/* Above the notices at the bottom and the phone's app bar (MailApp measures both into these variables). */
+.toasts { position: fixed; bottom: calc(20px + var(--appbar-offset, 0px) + var(--notices-offset, 0px)); left: 50%; transform: translateX(-50%); display: grid; gap: 8px; z-index: 70; }
 .toast { background: #22272e; color: #fff; padding: 10px 16px; border-radius: 8px; display: flex; gap: 16px; align-items: center; box-shadow: var(--shadow); }
 .toast button { background: none; border: 0; color: #8ab4ff; font-weight: 500; }
 .toast .toast-x { color: #c9ced6; padding: 2px; display: grid; place-items: center; border-radius: 4px; margin-left: -6px; }
 .toast .toast-x:hover { color: #fff; background: rgba(255,255,255,.12); }
 .toast.toast-error { background: #5c1a14; border-left: 4px solid #f97066; }
-.btn-danger-solid { background: var(--danger); border-color: var(--danger); color: #fff; font-weight: 500; }
+.btn-danger-solid { background: var(--danger); border-color: var(--danger); color: var(--danger-fg); font-weight: 500; }
 .btn-danger-solid:hover { background: var(--danger); filter: brightness(1.08); }
 
 /* ---------- composer */
@@ -454,6 +517,8 @@ textarea.editor { border: 0; resize: none; font-family: ui-monospace, Consolas, 
   .pane-resizer { display: none; }
   .mailview:not(.has-open) .reader { display: none; }
   .mrow { padding: 0 12px; } .mrow .c-size { display: none; }
+  /* Results from other apps: across the screen (the search box is narrow and not at the right edge here). */
+  .search-results { position: fixed; top: 52px; left: 8px; right: 8px; width: auto; max-width: none; max-height: calc(100dvh - 140px); }
   .settings { grid-template-columns: 1fr; } .settings aside { display: flex; overflow-x: auto; }
   .setting { grid-template-columns: 1fr; }
 }
@@ -488,7 +553,7 @@ textarea.editor { border: 0; resize: none; font-family: ui-monospace, Consolas, 
 .cal-cell:hover { background: var(--hover); }
 .cal-cell.other { background: var(--bg-soft); color: var(--fg-soft); }
 .cal-cell .num { font-size: 11.5px; width: 28px; height: 28px; display: grid; place-items: center; border-radius: 50%; }
-.cal-cell.today .num { background: var(--accent); color: #fff; }
+.cal-cell.today .num { background: var(--accent); color: var(--accent-fg); }
 .ev-chip { display: block; width: 100%; text-align: left; border: 0; border-radius: 4px; padding: 1px 6px; margin-top: 2px; font-size: 10.5px; color: #fff; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ev-chip.timed { background: transparent !important; color: var(--fg); }
 .ev-chip.timed::before { content: ""; display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--dot); margin-right: 6px; }
@@ -655,6 +720,10 @@ button.notif-item, .notif-open { display: grid; grid-template-columns: 12px 1fr 
 .notif-item .when { grid-column: 3; grid-row: 1; font-size: 11px; color: var(--fg-soft); white-space: nowrap; }
 
 /* Organization announcement (Admin → Organization) */
+/* The offline notice and the announcement, stacked in one place at the bottom (above the phone's app bar). */
+.bottom-notices { position: fixed; left: 50%; bottom: calc(18px + var(--appbar-offset, 0px)); transform: translateX(-50%); z-index: 70; display: grid; gap: 8px; width: min(640px, calc(100vw - 32px)); }
+.bottom-notices:empty { display: none; }
+.bottom-notices .org-notice { position: static; transform: none; width: auto; }
 .org-notice { position: fixed; left: 50%; bottom: 18px; transform: translateX(-50%); z-index: 70; display: flex; align-items: center; gap: 10px; width: min(640px, calc(100vw - 32px)); padding: 10px 12px 10px 16px; border-radius: 10px; border: 1px solid var(--border); background: var(--bg); box-shadow: var(--shadow); font-size: 13px; }
 .org-notice.info { border-left: 4px solid var(--accent); }
 .org-notice.warning { border-left: 4px solid #d97706; background: color-mix(in srgb, #f59e0b 10%, var(--bg)); }

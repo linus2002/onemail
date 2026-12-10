@@ -93,7 +93,6 @@ export function LanguageRegion({ prefs, update, Row }: { prefs: Preferences; upd
           <div className="muted" style={{ fontSize: 11.5 }}>{formatDate(sample, "dateTime", region)} · {new Intl.NumberFormat(effectiveLocale).format(1234567.89)}</div>
         </div>
       </Row>
-      <div className="muted" style={{ fontSize: 11.5 }}>The interface itself is in English for now.</div>
     </>
   );
 }

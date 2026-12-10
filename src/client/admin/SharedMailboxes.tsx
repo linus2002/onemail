@@ -7,6 +7,7 @@ import { formatSize } from "../mail/types";
 import { AddressInput, PeoplePicker, toggleIn, useDomains, usePeople } from "./GroupsAliases";
 import { askConfirm, askPrompt } from "../apps/dialogs";
 import { LoadError } from "./LoadError";
+import { snapshot } from "./dirty";
 import { useUrlParam } from "./urlParam";
 import { t } from "../i18n";
 
@@ -69,8 +70,9 @@ function CreateShared({ onClose, onCreated }: { onClose: () => void; onCreated: 
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const onAddr = useCallback((v: { localPart?: string; domainId?: string }) => setF((x) => ({ ...x, ...v })), []);
+  const [start] = useState(() => snapshot([f.displayName, f.localPart, f.access, selected]));
   return (
-    <Modal title={t("Create shared mailbox")} onClose={onClose}>
+    <Modal title={t("Create shared mailbox")} onClose={onClose} dirty={snapshot([f.displayName, f.localPart, f.access, selected]) !== start && !busy}>
       <form style={{ display: "grid", gap: 10 }} onSubmit={async (e) => {
         e.preventDefault(); setError(null); setBusy(true);
         const members = people.filter((p) => selected.has(p.mailboxId!)).map((p) => ({ userId: p.id, access: f.access }));
@@ -115,7 +117,7 @@ function SharedDetail({ id, onBack }: { id: string; onBack: () => void }) {
             const typed = await askPrompt(t("Delete {address} and all its mail for good? This can't be undone.\n\nType the address to confirm:", { address: d.address }), "", { title: t("Delete shared mailbox"), ok: t("Delete for good") });
             if (typed !== null) void api(base, { method: "DELETE", body: { confirm: typed } }).then(() => { toast({ text: t("Shared mailbox deleted") }); onBack(); }, (e) => toast({ text: errText(e), kind: "error" }));
           }}>{t("Delete for good")}</button>}
-          <button className={d.disabled ? "btn btn-primary" : "btn btn-danger"} onClick={async () => { if (d.disabled || await askConfirm(t("Turn off {address}? It stops receiving mail (senders get a bounce) and members can no longer open it. Its mail is kept, and you can turn it back on.", { address: d.address }))) void run(() => api(base, { method: "PATCH", body: { disabled: !d.disabled } }), d.disabled ? t("Turned on") : t("Turned off")); }}>{d.disabled ? t("Turn on") : t("Turn off")}</button>
+          <button className={d.disabled ? "btn btn-primary" : "btn btn-danger"} onClick={async () => { if (d.disabled || await askConfirm(t("Turn off {address}? It stops receiving mail (senders get a bounce) and members can no longer open it. Its mail is kept, and you can turn it back on.", { address: d.address }), { ok: "Turn off", danger: true })) void run(() => api(base, { method: "PATCH", body: { disabled: !d.disabled } }), d.disabled ? t("Turned on") : t("Turned off")); }}>{d.disabled ? t("Turn on") : t("Turn off")}</button>
         </div>
       </div>
       <div className="muted">{d.address} · {t("{used} of {quota} used", { used: formatSize(d.usedBytes), quota: formatSize(d.quotaBytes) })}{d.disabled ? ` · ${t("turned off")}` : ""}</div>
@@ -134,7 +136,7 @@ function SharedDetail({ id, onBack }: { id: string; onBack: () => void }) {
             <tr key={m.userId} style={m.status !== "active" ? { opacity: 0.55 } : undefined}>
               <td><div>{m.displayName}</div><div className="muted" style={{ fontSize: 11.5 }}>{m.email}{m.status !== "active" && ` · ${t(USER_STATUS[m.status] ?? m.status)}`}</div></td>
               <td><AccessSelect value={m.access} onChange={(access) => void run(() => api(`${base}/members/${m.userId}`, { method: "PATCH", body: { access } }), `${m.displayName}: ${t(ACCESS_LABEL[access])}`)} /></td>
-              <td style={{ width: 1 }}><button className="icon-btn sm" title={t("Remove")} onClick={async () => { if (await askConfirm(t("Remove {name}? They lose access right away.", { name: m.displayName }))) void run(() => api(`${base}/members/${m.userId}`, { method: "DELETE" }), t("Member removed")); }}><X size={15} /></button></td>
+              <td style={{ width: 1 }}><button className="icon-btn sm" title={t("Remove")} onClick={async () => { if (await askConfirm(t("Remove {name}? They lose access right away.", { name: m.displayName }), { ok: "Remove", danger: true })) void run(() => api(`${base}/members/${m.userId}`, { method: "DELETE" }), t("Member removed")); }}><X size={15} /></button></td>
             </tr>
           ))}</tbody>
         </table>

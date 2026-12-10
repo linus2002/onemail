@@ -5,6 +5,8 @@ import { api } from "../api";
 import { Modal, useToast } from "../mail/ui";
 import { askConfirm, errText } from "../apps/dialogs";
 import { LoadError } from "./LoadError";
+import { snapshot } from "./dirty";
+import { TableScroll } from "./listTools";
 import { t } from "../i18n";
 
 type Resource = { id: string; name: string; kind: "room" | "equipment"; capacity: number | null; location: string; description: string; archivedAt: string | null };
@@ -17,6 +19,8 @@ export function ResourcesSection() {
   const [list, setList] = useState<Resource[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [edit, setEdit] = useState<Draft | null>(null);
+  const [editStart, setEditStart] = useState("");
+  const startEdit = (d: Draft) => { setEdit(d); setEditStart(snapshot(d)); };
   const [busy, setBusy] = useState(false);
   const load = useCallback(() => { setError(null); api<Resource[]>("admin/resources").then(setList, (e) => setError(errText(e))); }, []);
   useEffect(load, [load]);
@@ -39,10 +43,10 @@ export function ResourcesSection() {
     <div className="admin-page">
       <h2>{t("Rooms and equipment")}</h2>
       <div className="muted">{t("Meeting rooms and shared equipment people book with their events. A room can't be booked twice for the same time: the event editor shows when it's free.")}</div>
-      <div className="row"><button className="btn btn-primary" onClick={() => setEdit({ name: "", kind: "room", capacity: "", location: "", description: "" })}><Plus {...I} />{t("Add room or equipment")}</button></div>
+      <div className="row"><button className="btn btn-primary" onClick={() => startEdit({ name: "", kind: "room", capacity: "", location: "", description: "" })}><Plus {...I} />{t("Add room or equipment")}</button></div>
       {list && !active.length && <div className="muted">{t("Nothing yet. Add your meeting rooms, projectors, cars and other things people book.")}</div>}
       {active.length > 0 && (
-        <table className="table">
+        <TableScroll><table className="table">
           <thead><tr><th>{t("Name")}</th><th>{t("Type")}</th><th>{t("Capacity")}</th><th>{t("Location")}</th><th /></tr></thead>
           <tbody>{active.map((r) => (
             <tr key={r.id}>
@@ -51,18 +55,18 @@ export function ResourcesSection() {
               <td>{r.capacity ?? "—"}</td>
               <td>{r.location || "—"}</td>
               <td style={{ whiteSpace: "nowrap" }}>
-                <button className="icon-btn sm" title={t("Edit")} onClick={() => setEdit({ id: r.id, name: r.name, kind: r.kind, capacity: r.capacity ? String(r.capacity) : "", location: r.location, description: r.description })}><Pencil size={15} /></button>
+                <button className="icon-btn sm" title={t("Edit")} onClick={() => startEdit({ id: r.id, name: r.name, kind: r.kind, capacity: r.capacity ? String(r.capacity) : "", location: r.location, description: r.description })}><Pencil size={15} /></button>
                 <button className="btn btn-ghost btn-danger" onClick={async () => {
                   if (!(await askConfirm(t("Remove {name}? It can't be booked any more; events that already have it keep it.", { name: r.name }), { ok: t("Remove"), danger: true }))) return;
-                  try { await api(`admin/resources/${r.id}`, { method: "DELETE" }); load(); } catch (e) { toast({ text: errText(e), kind: "error" }); }
+                  try { await api(`admin/resources/${r.id}`, { method: "DELETE" }); toast({ text: t("{name} removed", { name: r.name }) }); load(); } catch (e) { toast({ text: errText(e), kind: "error" }); }
                 }}>{t("Remove")}</button>
               </td>
             </tr>
           ))}</tbody>
-        </table>
+        </table></TableScroll>
       )}
       {edit && (
-        <Modal title={edit.id ? t("Edit {name}", { name: edit.name }) : t("Add room or equipment")} onClose={() => setEdit(null)}>
+        <Modal title={edit.id ? t("Edit {name}", { name: edit.name }) : t("Add room or equipment")} onClose={() => setEdit(null)} dirty={snapshot(edit) !== editStart && !busy}>
           <label className="muted">{t("Name")}<input className="input" autoFocus maxLength={100} value={edit.name} onChange={(e) => setEdit({ ...edit, name: e.target.value })} placeholder={t("For example: Boardroom, Projector 2")} /></label>
           <label className="muted">{t("Type")}
             <select className="input" value={edit.kind} onChange={(e) => setEdit({ ...edit, kind: e.target.value as Draft["kind"] })}>

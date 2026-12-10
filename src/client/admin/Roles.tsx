@@ -5,6 +5,7 @@ import { api, ApiError } from "../api";
 import { Modal, useToast, LoadingMail } from "../mail/ui";
 import { askConfirm } from "../apps/dialogs";
 import { LoadError } from "./LoadError";
+import { snapshot } from "./dirty";
 import { t } from "../i18n";
 
 const I = { size: 16, strokeWidth: 1.6 } as const;
@@ -49,7 +50,7 @@ export function RolesSection() {
               <td className="num">{r.members}</td>
               <td style={{ whiteSpace: "nowrap", width: 1 }}>
                 <button className="icon-btn sm" title={t("Edit")} onClick={() => setEditing(r)}><Pencil size={15} /></button>{" "}
-                <button className="icon-btn sm" title={t("Delete")} onClick={async () => { if (await askConfirm(!r.members ? t("Delete \"{name}\"?", { name: r.name }) : t(r.members === 1 ? "Delete \"{name}\"? {n} person loses this admin access right away." : "Delete \"{name}\"? {n} people lose this admin access right away.", { name: r.name, n: r.members }))) void api(`admin/roles/${r.id}`, { method: "DELETE" }).then(() => { toast({ text: t("Role deleted") }); load(); }, (e) => toast({ text: errText(e), kind: "error" })); }}><Trash2 size={15} /></button>
+                <button className="icon-btn sm" title={t("Delete")} onClick={async () => { if (await askConfirm(!r.members ? t("Delete \"{name}\"?", { name: r.name }) : t(r.members === 1 ? "Delete \"{name}\"? {n} person loses this admin access right away." : "Delete \"{name}\"? {n} people lose this admin access right away.", { name: r.name, n: r.members }), { ok: "Delete", danger: true })) void api(`admin/roles/${r.id}`, { method: "DELETE" }).then(() => { toast({ text: t("Role deleted") }); load(); }, (e) => toast({ text: errText(e), kind: "error" })); }}><Trash2 size={15} /></button>
               </td>
             </tr>
           ))}</tbody>
@@ -76,8 +77,9 @@ function RoleModal({ catalog, role, onClose, onSaved }: { catalog: Perm[]; role:
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const isSuper = accessNow().isSuper;
+  const [start] = useState(() => snapshot([f, perms, readOnly, scopeDomains, scopeGroups]));
   return (
-    <Modal title={role ? t("Edit admin role") : t("Create admin role")} onClose={onClose}>
+    <Modal title={role ? t("Edit admin role") : t("Create admin role")} onClose={onClose} dirty={snapshot([f, perms, readOnly, scopeDomains, scopeGroups]) !== start && !busy}>
       <form style={{ display: "grid", gap: 10 }} onSubmit={async (e) => {
         e.preventDefault(); setError(null); setBusy(true);
         const body = { ...f, permissions: [...perms], readOnly: [...readOnly].filter((p) => perms.has(p)), scopeDomainIds: [...scopeDomains], scopeGroupIds: [...scopeGroups] };

@@ -161,7 +161,7 @@ export function StreamsApp({ tick, focusGroupId }: { tick: number; focusGroupId:
       if (!draft.trim() && failed.length === pending.length) await api(`streams/posts/${post.id}`, { method: "DELETE" }).catch(() => undefined);
       setDraft(""); setMentions([]); setPending([]);
       await loadFeed(false);
-    } catch (e) { toast({ text: e instanceof ApiError ? e.message : String(e) }); }
+    } catch (e) { toast({ text: e instanceof ApiError ? e.message : String(e), kind: "error" }); }
     finally { setPosting(false); }
   }
   const pickFiles = (list: FileList | null) => {
@@ -198,11 +198,11 @@ export function StreamsApp({ tick, focusGroupId }: { tick: number; focusGroupId:
                 ...(group.role === "moderator" ? [
                   { label: tr("Rename group…"), onClick: async () => { const name = (await askPrompt(tr("Group name"), group.name))?.trim(); if (name) { try { await api(`streams/groups/${group.id}`, { method: "PATCH", body: { name } }); await loadGroups(); } catch (err) { toast({ text: errText(err), kind: "error" }); } } } },
                   { label: tr("Edit description…"), onClick: async () => { const description = await askPrompt(tr("Description"), group.description, { required: false }); if (description !== null) { try { await api(`streams/groups/${group.id}`, { method: "PATCH", body: { description } }); await loadGroups(); } catch (err) { toast({ text: errText(err), kind: "error" }); } } } },
-                  { label: tr("Delete group"), danger: true, onClick: async () => { if (await askConfirm(tr("Delete \"{name}\" and all its posts?", { name: group.name }))) { try { await api(`streams/groups/${group.id}`, { method: "DELETE" }); setGroupId(null); await loadGroups(); } catch (err) { toast({ text: errText(err), kind: "error" }); } } } },
+                  { label: tr("Delete group"), danger: true, onClick: async () => { if (await askConfirm(tr("Delete \"{name}\" and all its posts?", { name: group.name }), { ok: "Delete group", danger: true })) { try { await api(`streams/groups/${group.id}`, { method: "DELETE" }); setGroupId(null); await loadGroups(); } catch (err) { toast({ text: errText(err), kind: "error" }); } } } },
                 ] : []),
                 { label: tr("Post by email…"), onClick: () => setEmailing(true) },
                 { label: tr("Leave group"), danger: true, onClick: async () => {
-                  if (!await askConfirm(tr("Leave \"{name}\"?", { name: group.name }))) return;
+                  if (!await askConfirm(tr("Leave \"{name}\"?", { name: group.name }), { ok: "Leave group" })) return;
                   try { await api(`streams/groups/${group.id}/members/${meId}`, { method: "DELETE" }); setGroupId(null); await loadGroups(); }
                   catch (err) { toast({ text: (err as Error).message, kind: "error" }); }
                 } },
@@ -257,7 +257,7 @@ function PostCard({ post, showGroup, members, onChanged, onEdit, openMenu }: {
   const items = useMemo(() => [
     ...(post.canModerate ? [{ label: post.pinned ? tr("Unpin post") : tr("Pin to top"), onClick: () => void api(`streams/posts/${post.id}/pin`, { body: { pinned: !post.pinned } }).then(onChanged, fail) }] : []),
     ...(post.mine ? [{ label: tr("Edit post"), onClick: onEdit }] : []),
-    ...(post.mine || post.canModerate ? [{ label: tr("Delete post"), danger: true, onClick: async () => { if (await askConfirm(tr("Delete this post?"))) void api(`streams/posts/${post.id}`, { method: "DELETE" }).then(onChanged, fail); } }] : []),
+    ...(post.mine || post.canModerate ? [{ label: tr("Delete post"), danger: true, onClick: async () => { if (await askConfirm(tr("Delete this post?"), { ok: "Delete post", danger: true })) void api(`streams/posts/${post.id}`, { method: "DELETE" }).then(onChanged, fail); } }] : []),
   ], [post, onChanged, onEdit, fail]);
   // "in {group}", split around the group name so the name keeps its colour.
   const inGroup = tr("in {group}").split("{group}");
@@ -305,7 +305,7 @@ function PostCard({ post, showGroup, members, onChanged, onEdit, openMenu }: {
                 <div><strong>{c.authorName ?? tr("Former member")}</strong> <span className="muted" style={{ fontSize: 11 }}>{ago(c.createdAt)}</span></div>
                 <div className="post-body" dangerouslySetInnerHTML={{ __html: c.html }} />
               </div>
-              {(c.mine || post.canModerate) && <button className="icon-btn sm" title={tr("Delete comment")} onClick={async () => { if (await askConfirm(tr("Delete this comment?"))) void api(`streams/comments/${c.id}`, { method: "DELETE" }).then(onChanged, fail); }}><X size={15} /></button>}
+              {(c.mine || post.canModerate) && <button className="icon-btn sm" title={tr("Delete comment")} onClick={async () => { if (await askConfirm(tr("Delete this comment?"), { ok: "Delete comment", danger: true })) void api(`streams/comments/${c.id}`, { method: "DELETE" }).then(onChanged, fail); }}><X size={15} /></button>}
             </div>
           ))}
           <div className="row" style={{ alignItems: "flex-start" }}>
@@ -334,10 +334,10 @@ function PostByEmail({ group, onClose, onChanged }: { group: Group; onClose: () 
         {group.postAddress ? <>
           <p style={{ margin: 0 }}>{tr("Send an email to this address from your own mailbox and it becomes your post in this group. The subject is its first line; attachments become its files; quoted replies and your signature are left out.")}</p>
           <div className="row"><input className="input" readOnly value={group.postAddress} onFocus={(e) => e.target.select()} aria-label={tr("Posting address")} />
-            <button className="btn" onClick={() => void navigator.clipboard.writeText(group.postAddress!).then(() => toast({ text: tr("Address copied") }), () => toast({ text: tr("Couldn't copy; select the address and copy it") }))}><Copy size={15} strokeWidth={1.6} />{tr("Copy")}</button></div>
+            <button className="btn" onClick={() => void navigator.clipboard.writeText(group.postAddress!).then(() => toast({ text: tr("Address copied") }), () => toast({ text: tr("Couldn't copy; select the address and copy it"), kind: "error" }))}><Copy size={15} strokeWidth={1.6} />{tr("Copy")}</button></div>
           <p className="muted" style={{ margin: 0, fontSize: 12 }}>{tr("Only members of the group can post this way; mail from anyone else is refused.")}</p>
           {mod && <div className="row" style={{ justifyContent: "flex-end" }}>
-            <button className="btn" disabled={busy} onClick={async () => { if (await askConfirm(tr("Make a new address? The current one stops working."))) void set(true); }}>{tr("New address")}</button>
+            <button className="btn" disabled={busy} onClick={async () => { if (await askConfirm(tr("Make a new address? The current one stops working."), { ok: "New address", danger: true })) void set(true); }}>{tr("New address")}</button>
             <button className="btn btn-danger" disabled={busy} onClick={async () => { if (await askConfirm(tr("Turn off posting by email? Mail sent to the address is refused."), { ok: tr("Turn off"), danger: true })) void set(false); }}>{tr("Turn off")}</button>
           </div>}
         </> : <>
@@ -403,7 +403,7 @@ function ManageMembers({ group, members, onClose, onChanged }: { group: Group; m
             <div className="row">
               <span className="muted" style={{ fontSize: 11 }}>{m.role === "moderator" ? tr("Moderator") : tr("Member")}</span>
               {mod && m.role === "member" && <button className="btn btn-ghost" onClick={() => void run(() => api(`streams/groups/${group.id}/members`, { body: { emails: [m.email], role: "moderator" } }))}>{tr("Make moderator")}</button>}
-              {mod && <button className="icon-btn sm" title={tr("Remove from group")} disabled={busy} onClick={async () => { if (await askConfirm(tr("Remove {person} from {group}?", { person: m.displayName, group: group.name }))) void run(() => api(`streams/groups/${group.id}/members/${m.userId}`, { method: "DELETE" })); }}><X size={15} /></button>}
+              {mod && <button className="icon-btn sm" title={tr("Remove from group")} disabled={busy} onClick={async () => { if (await askConfirm(tr("Remove {person} from {group}?", { person: m.displayName, group: group.name }), { ok: "Remove", danger: true })) void run(() => api(`streams/groups/${group.id}/members/${m.userId}`, { method: "DELETE" })); }}><X size={15} /></button>}
             </div>
           </div>
         ))}
@@ -424,7 +424,7 @@ function EditPost({ post, members, onClose, onSaved }: { post: Post; members: Me
   const [mentions, setMentions] = useState<string[]>(members.filter((m) => post.text.includes(`@${m.displayName}`)).map((m) => m.userId));
   const [busy, setBusy] = useState(false);
   return (
-    <Modal title={tr("Edit post")} onClose={onClose}>
+    <Modal title={tr("Edit post")} onClose={onClose} dirty={text !== post.text && !busy}>
       <MentionInput value={text} onChange={setText} members={members} onMentions={(ids) => setMentions((cur) => [...new Set([...cur.filter((id) => text.includes(`@${members.find((m) => m.userId === id)?.displayName}`)), ...ids])])} placeholder="" rows={5} />
       <div className="row" style={{ justifyContent: "flex-end" }}>
         <button className="btn" onClick={onClose}>{tr("Cancel")}</button>

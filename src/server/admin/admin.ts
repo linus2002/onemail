@@ -34,7 +34,7 @@ import { registerRetentionRoutes } from "./retention";
 import { registerMigrationRoutes } from "./migration";
 import { registerSharedRoutes } from "./shared";
 import { registerEdiscoveryRoutes } from "./ediscovery";
-import { assertPasswordAllowed, securityForOrg } from "../auth/security-policy";
+import { assertPasswordAllowed, passwordRules, securityForOrg } from "../auth/security-policy";
 import { adminResetLink, adoptInvitationEmail } from "../auth/recovery";
 import { accessFor, assertAllowed, assertCustomRoleTarget, registerRoleRoutes, ruleFor, scopedUserIds } from "./roles";
 import { previewImport, runImport } from "./user-import";
@@ -377,7 +377,9 @@ export function registerAdminRoutes(baseRoute: RouteRegistrar) {
   // Public: invitation landing + acceptance (token is the credential).
   route("GET", "invite/:token", async ({ params }) => {
     const { org, meta, row, state } = await lookupInvitation(params.token!);
-    return { orgName: org.name, address: row.email, displayName: meta.displayName, state, expiresAt: row.expiresAt };
+    // The organization's password rules, so the page can show them before the person picks one.
+    const rules = passwordRules((await securityForOrg(org.id)).password);
+    return { orgName: org.name, address: row.email, displayName: meta.displayName, state, expiresAt: row.expiresAt, passwordRules: rules };
   }, { public: true });
   route("POST", "invite/:token/accept", async ({ req, params, body }) => {
     const v = z.object({ password: z.string(), displayName: z.string().trim().max(100).optional() }).parse(body);

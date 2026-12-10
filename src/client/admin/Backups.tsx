@@ -65,7 +65,7 @@ export function BackupsSection() {
           <table className="table" style={{ maxWidth: 720 }}><tbody>
             {d.deletedUsers.map((u) => (
               <tr key={u.id}><td>{u.displayName} <span className="muted">{u.email}</span></td><td className="muted" style={{ fontSize: 11.5 }}>{tr("deleted {date}", { date: fmtDate(u.updatedAt, "dateLong") })}</td>
-                <td style={{ width: 1 }}><button className="btn" disabled={busy} onClick={async () => { if (await askConfirm(tr("Restore {email}? Their account and mailbox are turned back on; they sign in with their old password.", { email: u.email }))) void run(() => api(`admin/backups/deleted-users/${u.id}/restore`, { method: "POST" }), tr("{email} restored", { email: u.email })); }}><UserRoundCheck {...I} />{tr("Restore")}</button></td></tr>
+                <td style={{ width: 1 }}><button className="btn" disabled={busy} onClick={async () => { if (await askConfirm(tr("Restore {email}? Their account and mailbox are turned back on; they sign in with their old password.", { email: u.email }), { ok: "Restore" })) void run(() => api(`admin/backups/deleted-users/${u.id}/restore`, { method: "POST" }), tr("{email} restored", { email: u.email })); }}><UserRoundCheck {...I} />{tr("Restore")}</button></td></tr>
             ))}
           </tbody></table>
         </>}

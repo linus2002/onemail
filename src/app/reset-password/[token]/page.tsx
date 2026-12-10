@@ -43,7 +43,7 @@ export default function ResetPasswordPage({ params }: { params: Promise<{ token:
         {!done && info && info.state !== "valid" && (
           <>
             <h1>{info.state === "expired" ? t("This link has expired") : info.state === "used" ? t("This link was already used") : t("This link isn't valid")}</h1>
-            <div className="muted">{t("Reset links work once and expire after an hour. If you asked more than once, only the newest link works.")}</div>
+            <div className="muted">{t("Reset links work once and expire after a while (an hour for a link you asked for, a day for one from your administrator). If you asked more than once, only the newest link works.")}</div>
             <a className="btn btn-primary" href="/forgot-password">{t("Get a new link")}</a>
           </>
         )}

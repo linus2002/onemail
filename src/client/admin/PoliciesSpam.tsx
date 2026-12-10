@@ -8,6 +8,9 @@ import { PeoplePicker, toggleIn, usePeople } from "./GroupsAliases";
 import { fmt as fmtDate } from "../time";
 import { askConfirm } from "../apps/dialogs";
 import { LoadError } from "./LoadError";
+import { useUrlParam } from "./urlParam";
+import { confirmLeave, useAdminDirty } from "./dirty";
+import { TableScroll, usePaged } from "./listTools";
 import { t } from "../i18n";
 
 const I = { size: 16, strokeWidth: 1.6 } as const;
@@ -59,19 +62,20 @@ function summary(r: Rules): string[] {
 export function MailPoliciesSection() {
   const [policies, setPolicies] = useState<Policy[] | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [openId, setOpenId] = useState<string | null>(null);
+  // The open policy lives in the URL (?section=policies&id=…), like the other sections' detail views.
+  const [openId, setOpenId] = useUrlParam("id");
   const [creating, setCreating] = useState(false);
   const load = useCallback(() => { setError(null); void api<Policy[]>("admin/mail-policies").then(setPolicies, (e) => setError(errText(e))); }, []);
   useEffect(load, [load]);
   const defaultId = policies?.find((p) => p.isDefault)?.id ?? "";
 
-  if (openId) return <PolicyDetail id={openId} defaultId={defaultId} onBack={() => { setOpenId(null); load(); }} />;
+  if (openId) return <PolicyDetail id={openId} defaultId={defaultId} onBack={() => { void confirmLeave().then((ok) => { if (ok) { setOpenId(null); load(); } }); }} onDeleted={() => { setOpenId(null); load(); }} />;
   return (
     <div className="admin-page">
       <div className="row" style={{ justifyContent: "space-between" }}><h2>{t("Mail policies")}</h2><button className="btn btn-primary" onClick={() => setCreating(true)}><Plus {...I} />{t("Create policy")}</button></div>
       <div className="muted">{t("A mail policy controls who people can send mail to and receive it from, how much they can send, and which attachments are allowed. Everyone follows the default policy unless you assign them another one.")}</div>
       {error ? <LoadError error={error} onRetry={load} what="the mail policies" /> : !policies ? <LoadingMail /> : (
-        <table className="table">
+        <TableScroll><table className="table">
           <thead><tr><th>{t("Policy")}</th><th>{t("Rules")}</th><th>{t("Users")}</th><th /></tr></thead>
           <tbody>
             {policies.map((p) => (
@@ -83,7 +87,7 @@ export function MailPoliciesSection() {
               </tr>
             ))}
           </tbody>
-        </table>
+        </table></TableScroll>
       )}
       {creating && <CreatePolicyModal onClose={() => setCreating(false)} onCreated={(id) => { setCreating(false); setOpenId(id); }} />}
     </div>
@@ -95,7 +99,7 @@ function CreatePolicyModal({ onClose, onCreated }: { onClose: () => void; onCrea
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   return (
-    <Modal title={t("Create mail policy")} onClose={onClose}>
+    <Modal title={t("Create mail policy")} onClose={onClose} dirty={Boolean(f.name.trim() || f.description.trim()) && !busy}>
       <form style={{ display: "grid", gap: 10 }} onSubmit={async (e) => {
         e.preventDefault(); setError(null); setBusy(true);
         try { onCreated((await api<{ id: string }>("admin/mail-policies", { body: f })).id); } catch (err) { setError(errText(err)); } finally { setBusy(false); }
@@ -169,7 +173,7 @@ function ContentRules({ value, onChange }: { value: ContentRule[]; onChange: (v:
   );
 }
 
-function PolicyDetail({ id, defaultId, onBack }: { id: string; defaultId: string; onBack: () => void }) {
+function PolicyDetail({ id, defaultId, onBack, onDeleted }: { id: string; defaultId: string; onBack: () => void; onDeleted: () => void }) {
   const toast = useToast();
   const people = usePeople();
   const [p, setP] = useState<PolicyFull | null>(null);
@@ -182,6 +186,8 @@ function PolicyDetail({ id, defaultId, onBack }: { id: string; defaultId: string
     void api<PolicyFull>(`admin/mail-policies/${id}`).then((r) => { setP(r); setEdit({ name: r.name, description: r.description, rules: r.rules }); setExtText(r.rules.blockedExtensions.join(", ")); }, (e) => setLoadErr(errText(e)));
   }, [id, toast]);
   useEffect(load, [load]);
+  const dirty = p && edit ? JSON.stringify({ name: p.name, description: p.description, rules: p.rules }) !== JSON.stringify(edit) || extText !== p.rules.blockedExtensions.join(", ") : false;
+  useAdminDirty(dirty);
   if (loadErr && (!p || !edit)) return <LoadError error={loadErr} onRetry={() => { setLoadErr(null); load(); }} />;
   if (!p || !edit) return <LoadingMail />;
   const r = edit.rules;
@@ -202,8 +208,8 @@ function PolicyDetail({ id, defaultId, onBack }: { id: string; defaultId: string
         <div><h2>{p.name}{p.isDefault && <span className="tag-pill" style={{ marginLeft: 8 }}>{t("Default")}</span>}</h2>{p.description && <div className="muted">{p.description}</div>}</div>
         {!p.isDefault && (
           <div className="row">
-            <button className="btn" onClick={async () => { if (await askConfirm(t("Make {name} the default policy? Everyone without another policy will follow it.", { name: p.name }))) void run(() => api(`admin/mail-policies/${p.id}/default`, { method: "POST" }), t("Default policy changed")); }}><Star {...I} />{t("Make default")}</button>
-            <button className="btn btn-danger" onClick={async () => { if (await askConfirm(t("Delete {name}? Its users will follow the default policy.", { name: p.name }))) void run(() => api(`admin/mail-policies/${p.id}`, { method: "DELETE" }), t("Policy deleted"), onBack); }}><Trash2 {...I} />{t("Delete")}</button>
+            <button className="btn" onClick={async () => { if (await askConfirm(t("Make {name} the default policy? Everyone without another policy will follow it.", { name: p.name }), { ok: "Make default" })) void run(() => api(`admin/mail-policies/${p.id}/default`, { method: "POST" }), t("Default policy changed")); }}><Star {...I} />{t("Make default")}</button>
+            <button className="btn btn-danger" onClick={async () => { if (await askConfirm(t("Delete {name}? Its users will follow the default policy.", { name: p.name }), { ok: "Delete", danger: true })) void run(() => api(`admin/mail-policies/${p.id}`, { method: "DELETE" }), t("Policy deleted"), onDeleted); }}><Trash2 {...I} />{t("Delete")}</button>
           </div>
         )}
       </div>
@@ -252,20 +258,20 @@ function PolicyDetail({ id, defaultId, onBack }: { id: string; defaultId: string
           <div className="muted" style={{ fontSize: 11.5 }}>{t("When this is off, filters that forward mail automatically only forward to people in the organization.")}</div>
         </div>
 
-        <div className="row" style={{ justifyContent: "flex-end" }}><button className="btn btn-primary" disabled={busy}><CheckCircle2 {...I} />{t("Save policy")}</button></div>
+        <div className="row" style={{ justifyContent: "flex-end" }}>{dirty && <span className="muted unsaved-note" role="status">{t("Unsaved changes")}</span>}<button className="btn btn-primary" disabled={busy}><CheckCircle2 {...I} />{t("Save policy")}</button></div>
       </form>
 
       <div className="row" style={{ justifyContent: "space-between" }}><h3>{t("Users ({n})", { n: p.users.length })}</h3><button className="btn" onClick={() => setAssigning(true)}><UserPlus {...I} />{t("Assign users")}</button></div>
       {p.isDefault && <div className="muted" style={{ fontSize: 11.5 }}>{t("Everyone who has not been given another policy follows this one.")}</div>}
       {p.users.length === 0 ? <div className="muted">{t("No one follows this policy yet.")}</div> : (
-        <table className="table"><tbody>
+        <TableScroll><table className="table"><tbody>
           {p.users.map((u) => (
             <tr key={u.mailboxId}>
               <td><div>{u.displayName}</div><div className="muted" style={{ fontSize: 11.5 }}>{u.address}</div></td>
               <td style={{ width: 1 }}>{!p.isDefault && defaultId && <button className="btn" onClick={() => void run(() => api(`admin/mail-policies/${defaultId}/assign`, { body: { mailboxIds: [u.mailboxId] } }), t("{name} now follows the default policy", { name: u.displayName }))}>{t("Move to default")}</button>}</td>
             </tr>
           ))}
-        </tbody></table>
+        </tbody></table></TableScroll>
       )}
       {assigning && <AssignModal people={people} exclude={new Set(p.users.map((u) => u.mailboxId))} policyName={p.name} onClose={() => setAssigning(false)}
         onAssign={(ids) => void run(() => api(`admin/mail-policies/${p.id}/assign`, { body: { mailboxIds: ids } }), t(ids.length === 1 ? "Assigned {n} user" : "Assigned {n} users", { n: ids.length })).then(() => setAssigning(false))} />}
@@ -276,7 +282,7 @@ function PolicyDetail({ id, defaultId, onBack }: { id: string; defaultId: string
 function AssignModal({ people, exclude, policyName, onClose, onAssign }: { people: ReturnType<typeof usePeople>; exclude: Set<string>; policyName: string; onClose: () => void; onAssign: (ids: string[]) => void }) {
   const [selected, setSelected] = useState<Set<string>>(new Set());
   return (
-    <Modal title={t("Assign users to {name}", { name: policyName })} onClose={onClose}>
+    <Modal title={t("Assign users to {name}", { name: policyName })} onClose={onClose} dirty={selected.size > 0}>
       <div className="muted" style={{ fontSize: 11.5 }}>{t("Each person follows one policy. Assigning someone here moves them from their current policy.")}</div>
       <PeoplePicker people={people} exclude={exclude} selected={selected} onToggle={(id) => setSelected((s) => toggleIn(s, id))} />
       <div className="row" style={{ justifyContent: "flex-end" }}>
@@ -308,9 +314,9 @@ export function SpamControlSection() {
       <h2>{t("Spam control")}</h2>
       <div className="muted">{t("These settings apply to all mail arriving in the organization. People can still keep their own allowed and blocked senders in their mail settings.")}</div>
       <div className="seg" style={{ alignSelf: "flex-start" }}>
-        <button className={tab === "settings" ? "on" : ""} onClick={() => setTab("settings")}>{t("Settings")}</button>
-        <button className={tab === "lists" ? "on" : ""} onClick={() => setTab("lists")}>{t("Allowed and blocked senders")}</button>
-        <button className={tab === "quarantine" ? "on" : ""} onClick={() => setTab("quarantine")}>{t("Quarantine")}{data.quarantined ? ` (${data.quarantined})` : ""}</button>
+        <button className={tab === "settings" ? "on" : ""} aria-pressed={tab === "settings"} onClick={() => setTab("settings")}>{t("Settings")}</button>
+        <button className={tab === "lists" ? "on" : ""} aria-pressed={tab === "lists"} onClick={() => void confirmLeave().then((ok) => { if (ok) setTab("lists"); })}>{t("Allowed and blocked senders")}</button>
+        <button className={tab === "quarantine" ? "on" : ""} aria-pressed={tab === "quarantine"} onClick={() => void confirmLeave().then((ok) => { if (ok) setTab("quarantine"); })}>{t("Quarantine")}{data.quarantined ? ` (${data.quarantined})` : ""}</button>
       </div>
       {tab === "settings" && <SpamSettingsForm settings={data.settings} onSaved={load} />}
       {tab === "settings" && (
@@ -373,6 +379,7 @@ function SpamSettingsForm({ settings, onSaved }: { settings: SpamSettings; onSav
   const [s, setS] = useState(settings);
   const [busy, setBusy] = useState(false);
   const dirty = JSON.stringify(s) !== JSON.stringify(settings);
+  useAdminDirty(dirty);
   return (
     <form style={{ display: "grid", gap: 14 }} onSubmit={async (e) => {
       e.preventDefault(); setBusy(true);
@@ -419,6 +426,7 @@ function SpamSettingsForm({ settings, onSaved }: { settings: SpamSettings; onSav
       <TrustedForwarders list={s.trustedArcSealers} onChange={(trustedArcSealers) => setS({ ...s, trustedArcSealers })} />
 
       <div className="row" style={{ justifyContent: "flex-end" }}>
+        {dirty && <span className="muted unsaved-note" role="status">{t("Unsaved changes")}</span>}
         <button type="button" className="btn" disabled={!dirty} onClick={() => setS(settings)}>{t("Discard changes")}</button>
         <button className="btn btn-primary" disabled={!dirty || busy}><CheckCircle2 {...I} />{t("Save settings")}</button>
       </div>
@@ -456,14 +464,17 @@ function ListCard({ list, title, hint, entries, onChanged }: { list: "allow" | "
       </form>
       {error && <div className="error">{error}</div>}
       {shown.length > 0 && (
-        <table className="table"><tbody>
+        <TableScroll><table className="table"><tbody>
           {shown.map((e) => (
             <tr key={e.id}>
               <td>{e.value}</td><td className="muted">{t(KIND[e.kind])}</td><td className="muted">{e.note}</td>
-              <td style={{ width: 1 }}><button className="icon-btn sm" title={t("Remove")} aria-label={t("Remove {name}", { name: e.value })} onClick={() => void api(`admin/spam/lists/${e.id}`, { method: "DELETE" }).then(() => { toast({ text: t("Removed {value}", { value: e.value }) }); onChanged(); }, (err) => toast({ text: errText(err), kind: "error" }))}><Trash2 {...I} /></button></td>
+              <td style={{ width: 1 }}><button className="icon-btn sm" title={t("Remove")} aria-label={t("Remove {name}", { name: e.value })} onClick={async () => {
+                if (!await askConfirm(list === "allow" ? t("Remove {name} from the allowed senders? Their mail goes through spam filtering again.", { name: e.value }) : t("Remove {name} from the blocked senders? Their mail can arrive again.", { name: e.value }), { ok: "Remove", danger: true })) return;
+                void api(`admin/spam/lists/${e.id}`, { method: "DELETE" }).then(() => { toast({ text: t("Removed {value}", { value: e.value }) }); onChanged(); }, (err) => toast({ text: errText(err), kind: "error" }));
+              }}><Trash2 {...I} /></button></td>
             </tr>
           ))}
-        </tbody></table>
+        </tbody></table></TableScroll>
       )}
     </div>
   );
@@ -475,8 +486,33 @@ function QuarantineList({ onChanged }: { onChanged: () => void }) {
   const [rows, setRows] = useState<Quarantined[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [open, setOpen] = useState<Quarantined | null>(null);
-  const load = useCallback(() => { setError(null); void api<Quarantined[]>("admin/quarantine").then(setRows, (e) => setError(errText(e))); }, []);
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [bulkBusy, setBulkBusy] = useState(false);
+  const load = useCallback(() => { setError(null); void api<Quarantined[]>("admin/quarantine").then((r) => { setRows(r); setSelected((s) => new Set(r.filter((x) => s.has(x.id)).map((x) => x.id))); }, (e) => setError(errText(e))); }, []);
   useEffect(load, [load]);
+  const { rows: pageRows, pager } = usePaged(rows ?? [], "quarantine");
+  const allOnPage = pageRows.length > 0 && pageRows.every((q) => selected.has(q.id));
+  /** Release or delete every selected message, one request each (there is no bulk endpoint). */
+  const bulk = async (kind: "release" | "delete") => {
+    const list = (rows ?? []).filter((q) => selected.has(q.id));
+    if (!list.length || bulkBusy) return;
+    if (kind === "delete" && !await askConfirm(t(list.length === 1 ? "Delete {n} message? It cannot be recovered." : "Delete {n} messages? They cannot be recovered.", { n: list.length }), { ok: "Delete", danger: true })) return;
+    setBulkBusy(true);
+    let ok = 0, failed = 0;
+    for (const q of list) {
+      try {
+        if (kind === "delete") await api(`admin/quarantine/${q.id}`, { method: "DELETE" });
+        else await api(`admin/quarantine/${q.id}/release`, { body: { allowSender: false } });
+        ok++;
+      } catch { failed++; }
+    }
+    setBulkBusy(false);
+    setSelected(new Set());
+    toast(failed
+      ? { text: t("{ok} done, {failed} failed. Refresh and try the rest again.", { ok, failed }), kind: "error" }
+      : { text: kind === "delete" ? t(ok === 1 ? "{n} message deleted" : "{n} messages deleted", { n: ok }) : t(ok === 1 ? "{n} message released" : "{n} messages released", { n: ok }) });
+    load(); onChanged();
+  };
   const act = async (q: Quarantined, kind: "release" | "allow" | "delete") => {
     try {
       if (kind === "delete") { await api(`admin/quarantine/${q.id}`, { method: "DELETE" }); toast({ text: t("Message deleted") }); }
@@ -491,7 +527,7 @@ function QuarantineList({ onChanged }: { onChanged: () => void }) {
     { label: t("Release to inbox"), onClick: () => void act(q, "release") },
     ...(q.fromAddress ? [{ label: t("Release and allow {address}", { address: q.fromAddress }), onClick: () => void act(q, "allow") }] : []),
     { divider: true, label: "" },
-    { label: t("Delete"), danger: true, onClick: async () => { if (await askConfirm(t("Delete this message? It cannot be recovered."))) void act(q, "delete"); } },
+    { label: t("Delete"), danger: true, onClick: async () => { if (await askConfirm(t("Delete this message? It cannot be recovered."), { ok: "Delete", danger: true })) void act(q, "delete"); } },
   ];
   return (
     <div style={{ display: "grid", gap: 10 }}>
@@ -500,11 +536,21 @@ function QuarantineList({ onChanged }: { onChanged: () => void }) {
         <button className="btn" onClick={load}><RefreshCw {...I} />{t("Refresh")}</button>
       </div>
       {error ? <LoadError error={error} onRetry={load} what="the quarantine" /> : !rows ? <LoadingMail /> : rows.length === 0 ? <div className="empty"><Inbox size={28} strokeWidth={1.3} /><div>{t("No messages in quarantine.")}</div></div> : (
-        <table className="table">
-          <thead><tr><th>{t("From")}</th><th>{t("To")}</th><th>{t("Subject")}</th><th>{t("Reason")}</th><th>{t("Received")}</th><th /></tr></thead>
+        <>
+        {selected.size > 0 && (
+          <div className="row admin-bulkbar" role="region" aria-label={t("Selected messages")}>
+            <span>{t("{n} selected", { n: selected.size })}</span>
+            <button className="btn btn-primary" disabled={bulkBusy} onClick={() => void bulk("release")}><ShieldCheck {...I} />{t("Release to inbox")}</button>
+            <button className="btn btn-danger" disabled={bulkBusy} onClick={() => void bulk("delete")}><Trash2 {...I} />{t("Delete")}</button>
+            <button className="btn btn-ghost" disabled={bulkBusy} onClick={() => setSelected(new Set())}>{t("Clear selection")}</button>
+          </div>
+        )}
+        <TableScroll><table className="table">
+          <thead><tr><th style={{ width: 1 }}><input type="checkbox" className="check" aria-label={t("Select all on this page")} checked={allOnPage} onChange={(e) => setSelected((s) => { const n = new Set(s); for (const q of pageRows) { if (e.target.checked) n.add(q.id); else n.delete(q.id); } return n; })} /></th><th>{t("From")}</th><th>{t("To")}</th><th>{t("Subject")}</th><th>{t("Reason")}</th><th>{t("Received")}</th><th /></tr></thead>
           <tbody>
-            {rows.map((q) => (
+            {pageRows.map((q) => (
               <tr key={q.id}>
+                <td><input type="checkbox" className="check" aria-label={t("Select {subject}", { subject: q.subject || t("(no subject)") })} checked={selected.has(q.id)} onChange={() => setSelected((s) => { const n = new Set(s); if (n.has(q.id)) n.delete(q.id); else n.add(q.id); return n; })} /></td>
                 <td><div>{q.fromName ?? q.fromAddress ?? t("Unknown sender")}</div>{q.fromName && <div className="muted" style={{ fontSize: 11.5 }}>{q.fromAddress}</div>}</td>
                 <td className="muted">{q.recipient}</td>
                 <td><button className="link-btn" style={{ textAlign: "left" }} onClick={() => setOpen(q)}>{q.subject || t("(no subject)")}</button></td>
@@ -514,7 +560,9 @@ function QuarantineList({ onChanged }: { onChanged: () => void }) {
               </tr>
             ))}
           </tbody>
-        </table>
+        </table></TableScroll>
+        {pager}
+        </>
       )}
       {open && (
         <Modal title={open.subject || t("(no subject)")} onClose={() => setOpen(null)}>
@@ -528,7 +576,7 @@ function QuarantineList({ onChanged }: { onChanged: () => void }) {
           {open.snippet && <div className="admin-card muted" style={{ whiteSpace: "pre-wrap" }}>{open.snippet}</div>}
           <div className="muted" style={{ fontSize: 11.5 }}>{t("Only a short preview is shown, so links and images in the message stay inactive.")}</div>
           <div className="row" style={{ justifyContent: "flex-end" }}>
-            <button className="btn btn-danger" onClick={async () => { if (await askConfirm(t("Delete this message? It cannot be recovered."))) void act(open, "delete"); }}><Trash2 {...I} />{t("Delete")}</button>
+            <button className="btn btn-danger" onClick={async () => { if (await askConfirm(t("Delete this message? It cannot be recovered."), { ok: "Delete", danger: true })) void act(open, "delete"); }}><Trash2 {...I} />{t("Delete")}</button>
             <button className="btn btn-primary" onClick={() => void act(open, "release")}><ShieldCheck {...I} />{t("Release to inbox")}</button>
           </div>
         </Modal>

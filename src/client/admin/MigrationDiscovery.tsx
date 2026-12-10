@@ -9,6 +9,7 @@ import { fmt as fmtDate, num } from "../time";
 import { readSpreadsheet } from "../spreadsheet";
 import { askConfirm, askPassword, showAlert } from "../apps/dialogs";
 import { LoadError } from "./LoadError";
+import { snapshot } from "./dirty";
 import { useUrlParam } from "./urlParam";
 import { t as tr } from "../i18n";
 
@@ -89,8 +90,9 @@ function MigrationModal({ existing, onClose, onSaved }: { existing?: MigrationDe
     skipSpamTrash: existing?.options.skipSpamTrash ?? true, since: existing?.options.since ?? "", exclude: existing?.options.excludeFolders.join(", ") ?? "" });
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [start] = useState(() => snapshot(f));
   return (
-    <Modal title={existing ? tr("Migration settings") : tr("New migration")} onClose={onClose}>
+    <Modal title={existing ? tr("Migration settings") : tr("New migration")} onClose={onClose} dirty={snapshot(f) !== start && !busy}>
       <form style={{ display: "grid", gap: 10 }} onSubmit={async (e) => {
         e.preventDefault(); setError(null); setBusy(true);
         const body = { name: f.name, host: f.host.trim(), port: Number(f.port), secure: f.secure, options: { skipSpamTrash: f.skipSpamTrash, since: f.since || null, excludeFolders: f.exclude.split(",").map((s) => s.trim()).filter(Boolean) } };
@@ -153,7 +155,7 @@ function MigrationDetailView({ id, onBack }: { id: string; onBack: () => void })
         <div className="row"><button className="btn" onClick={onBack}><ArrowLeft {...I} />{tr("All migrations")}</button><h2 style={{ margin: 0 }}>{d.name}</h2></div>
         <div className="row">
           <button className="btn" onClick={() => setEditing(true)}>{tr("Settings")}</button>
-          <button className="btn btn-danger" onClick={async () => { if (await askConfirm(tr("Delete \"{name}\"? Copying stops and saved passwords are deleted. Mail already copied stays in people's mailboxes.", { name: d.name }))) void api(`admin/migrations/${id}`, { method: "DELETE" }).then(onBack, (e) => toast({ text: errText(e), kind: "error" })); }}><Trash2 {...I} />{tr("Delete")}</button>
+          <button className="btn btn-danger" onClick={async () => { if (await askConfirm(tr("Delete \"{name}\"? Copying stops and saved passwords are deleted. Mail already copied stays in people's mailboxes.", { name: d.name }), { ok: "Delete", danger: true })) void api(`admin/migrations/${id}`, { method: "DELETE" }).then(onBack, (e) => toast({ text: errText(e), kind: "error" })); }}><Trash2 {...I} />{tr("Delete")}</button>
         </div>
       </div>
       <div className="muted">{summary}</div>
@@ -191,7 +193,7 @@ function MigrationDetailView({ id, onBack }: { id: string; onBack: () => void })
                 ...(a.folders.length ? [{ label: tr("Folder details…"), onClick: () => setDetail(a) }] : []),
                 ...(["queued", "running"].includes(a.status) ? [] : [{ label: tr("Change password…"), onClick: async () => { const pw = await askPassword(tr("Password for {user} on the old mail server (or an app password)", { user: a.username }), { title: tr("Change password"), ok: tr("Save"), autoComplete: "off" }); if (pw) void run(() => api(`admin/migrations/${id}/accounts/${a.id}`, { method: "PATCH", body: { password: pw } }), tr("Password updated")); } }]),
                 { divider: true, label: "" },
-                { label: tr("Remove from migration"), danger: true, onClick: async () => { if (await askConfirm(tr("Remove {user}? Mail already copied is kept.", { user: a.username }))) void run(() => api(`admin/migrations/${id}/accounts/${a.id}`, { method: "DELETE" }), tr("Account removed")); } },
+                { label: tr("Remove from migration"), danger: true, onClick: async () => { if (await askConfirm(tr("Remove {user}? Mail already copied is kept.", { user: a.username }), { ok: "Remove", danger: true })) void run(() => api(`admin/migrations/${id}/accounts/${a.id}`, { method: "DELETE" }), tr("Account removed")); } },
               ])}>{tr("Manage")}</button></td>
             </tr>
           ))}</tbody>
@@ -371,8 +373,9 @@ function CaseModal({ existing, onClose, onSaved }: { existing?: Case; onClose: (
   const [f, setF] = useState({ name: existing?.name ?? "", description: existing?.description ?? "" });
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [start] = useState(() => snapshot(f));
   return (
-    <Modal title={existing ? tr("Edit case") : tr("New case")} onClose={onClose}>
+    <Modal title={existing ? tr("Edit case") : tr("New case")} onClose={onClose} dirty={snapshot(f) !== start && !busy}>
       <form style={{ display: "grid", gap: 10 }} onSubmit={async (e) => {
         e.preventDefault(); if (busy) return; setError(null); setBusy(true);
         try {
@@ -419,9 +422,9 @@ function CaseView({ id, onBack }: { id: string; onBack: () => void }) {
           {isOpen && <button className="btn" onClick={() => setHolding(true)}><Gavel {...I} />{tr("Place people on hold")}</button>}
           <button className="btn" onClick={(e) => menu.openAt(e.currentTarget, [
             { label: tr("Edit name and description…"), onClick: () => setEditingCase(true) },
-            isOpen ? { label: tr("Close case"), onClick: async () => { if (await askConfirm(tr("Close this case? Searches, viewing and downloads are turned off until it is reopened. Legal holds stay in place; release them under Retention."))) void run(() => api(`admin/ediscovery/cases/${id}`, { method: "PATCH", body: { status: "closed" } }), tr("Case closed")); } }
+            isOpen ? { label: tr("Close case"), onClick: async () => { if (await askConfirm(tr("Close this case? Searches, viewing and downloads are turned off until it is reopened. Legal holds stay in place; release them under Retention."), { ok: "Close case" })) void run(() => api(`admin/ediscovery/cases/${id}`, { method: "PATCH", body: { status: "closed" } }), tr("Case closed")); } }
               : { label: tr("Reopen case"), onClick: () => void run(() => api(`admin/ediscovery/cases/${id}`, { method: "PATCH", body: { status: "open" } }), tr("Case reopened")) },
-            ...(!isOpen ? [{ divider: true, label: "" }, { label: tr("Delete case"), danger: true, onClick: async () => { if (await askConfirm(tr("Delete \"{name}\" with its searches and exports? The audit log keeps its history. Mail itself is not affected.", { name: c.name }))) void api(`admin/ediscovery/cases/${id}`, { method: "DELETE" }).then(onBack, (e) => toast({ text: errText(e), kind: "error" })); } }] : []),
+            ...(!isOpen ? [{ divider: true, label: "" }, { label: tr("Delete case"), danger: true, onClick: async () => { if (await askConfirm(tr("Delete \"{name}\" with its searches and exports? The audit log keeps its history. Mail itself is not affected.", { name: c.name }), { ok: "Delete case", danger: true })) void api(`admin/ediscovery/cases/${id}`, { method: "DELETE" }).then(onBack, (e) => toast({ text: errText(e), kind: "error" })); } }] : []),
           ])}>{tr("Case")}</button>
         </div>
       </div>
@@ -444,7 +447,7 @@ function CaseView({ id, onBack }: { id: string; onBack: () => void }) {
                     { label: tr("Export results (mbox)"), onClick: () => void api<{ messages: number }>(`admin/ediscovery/cases/${id}/searches/${s.id}/export`, { method: "POST" }).then((r) => { toast({ text: tr("Preparing an export of {n} messages", { n: fmt(r.messages) }) }); load(); }, (e) => toast({ text: errText(e), kind: "error" })) },
                     { label: tr("Edit search…"), onClick: () => setEditingSearch(s) },
                   ] : []),
-                  { label: tr("Delete search"), danger: true, onClick: async () => { if (await askConfirm(tr("Delete the search \"{name}\"? Exports made from it are kept.", { name: s.name }))) void run(() => api(`admin/ediscovery/cases/${id}/searches/${s.id}`, { method: "DELETE" }), tr("Search deleted")).then(() => selected === s.id && setSelected(null)); } },
+                  { label: tr("Delete search"), danger: true, onClick: async () => { if (await askConfirm(tr("Delete the search \"{name}\"? Exports made from it are kept.", { name: s.name }), { ok: "Delete search", danger: true })) void run(() => api(`admin/ediscovery/cases/${id}/searches/${s.id}`, { method: "DELETE" }), tr("Search deleted")).then(() => selected === s.id && setSelected(null)); } },
                 ])}>{tr("More")}</button>
               </td>
             </tr>
@@ -466,7 +469,7 @@ function CaseView({ id, onBack }: { id: string; onBack: () => void }) {
               <td className="muted">{e.status === "done" ? formatSize(e.sizeBytes) : "—"}</td>
               <td style={{ whiteSpace: "nowrap", width: 1 }}>
                 {e.status === "done" && isOpen && <><a className="btn" href={`${base}/exports/${e.id}/zip`} title={tr("One .eml file per message, by mailbox and folder, with the list. Drag .eml files into Outlook, or load the ZIP into a review tool.")}><Download {...I} />{tr("Mail (.eml in .zip)")}</a>{" "}<a className="btn" href={`${base}/exports/${e.id}/mbox`}><Download {...I} />{tr("Mail (.mbox)")}</a>{" "}<a className="btn" href={`${base}/exports/${e.id}/manifest`}><Download {...I} />{tr("List (.csv)")}</a>{" "}</>}
-                <button className="icon-btn sm" title={tr("Delete export")} onClick={async () => { if (await askConfirm(tr("Delete this export file?"))) void run(() => api(`admin/ediscovery/cases/${id}/exports/${e.id}`, { method: "DELETE" }), tr("Export deleted")); }}><Trash2 size={15} /></button>
+                <button className="icon-btn sm" title={tr("Delete export")} onClick={async () => { if (await askConfirm(tr("Delete this export file?"), { ok: "Delete", danger: true })) void run(() => api(`admin/ediscovery/cases/${id}/exports/${e.id}`, { method: "DELETE" }), tr("Export deleted")); }}><Trash2 size={15} /></button>
               </td>
             </tr>
           ))}</tbody>
@@ -490,8 +493,9 @@ function SearchModal({ caseId, search, people, onClose, onSaved }: { caseId: str
   const [members, setMembers] = useState<Set<string>>(new Set(search?.mailboxIds ?? []));
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [start] = useState(() => snapshot([f, members]));
   return (
-    <Modal title={search ? tr("Edit search") : tr("New search")} onClose={onClose}>
+    <Modal title={search ? tr("Edit search") : tr("New search")} onClose={onClose} dirty={snapshot([f, members]) !== start && !busy}>
       <form style={{ display: "grid", gap: 10 }} onSubmit={async (e) => {
         e.preventDefault(); if (busy) return; setError(null); setBusy(true);
         const body = { ...f, mailboxIds: f.allMailboxes ? [] : [...members] };

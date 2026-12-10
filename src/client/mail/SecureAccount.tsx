@@ -4,7 +4,8 @@ import { useState } from "react";
 import { clearAllHistory } from "./search-history";
 import { CheckCircle2, Fingerprint, KeyRound, LogOut, ShieldCheck, Smartphone } from "lucide-react";
 import { browserSupportsWebAuthn } from "@simplewebauthn/browser";
-import { addPasskey, deviceName, errText as mfaErrText, RecoveryCodes } from "./TwoFactor";
+import { addPasskey, deviceName, errText as mfaErrText, RecoveryCodes, TotpKey } from "./TwoFactor";
+import { t as tr } from "../i18n";
 import { api, ApiError } from "../api";
 import { PasswordStrength } from "../PasswordStrength";
 import { askPassword } from "../apps/dialogs";
@@ -27,18 +28,18 @@ export default function SecureAccount({ actions, passwordRules }: { actions: Act
     <main className="auth-wrap">
       <div className="auth-card" style={{ maxWidth: 480 }}>
         <div className="brand"><Logo size={24} />Relaymail</div>
-        <h1>Secure your account</h1>
+        <h1>{tr("Secure your account")}</h1>
         {left.length > 0 ? (
-          <div className="muted">Your organization&apos;s security policy asks you to finish {left.length === 1 ? "this step" : "these steps"} before you continue.</div>
+          <div className="muted">{left.length === 1 ? tr("Your organization's security policy asks you to finish this step before you continue.") : tr("Your organization's security policy asks you to finish these steps before you continue.")}</div>
         ) : (
           <>
-            <div className="row"><CheckCircle2 size={20} strokeWidth={1.6} color="#16a34a" />Your account meets your organization&apos;s security policy.</div>
-            <button className="btn btn-primary" onClick={() => { window.location.href = "/mail"; }}>Continue to Relaymail</button>
+            <div className="row"><CheckCircle2 size={20} strokeWidth={1.6} color="#16a34a" />{tr("Your account meets your organization's security policy.")}</div>
+            <button className="btn btn-primary" onClick={() => { window.location.href = "/mail"; }}>{tr("Continue to Relaymail")}</button>
           </>
         )}
-        {actions.includes("password_change") && (left.includes("password_change") ? <PasswordStep rules={passwordRules} onDone={() => done("password_change")} /> : <div className="row muted"><CheckCircle2 {...I} />Password changed</div>)}
-        {actions.includes("mfa_setup") && (left.includes("mfa_setup") ? <MfaStep onDone={() => done("mfa_setup")} /> : <div className="row muted"><CheckCircle2 {...I} />Two-factor authentication is on</div>)}
-        <button className="btn btn-ghost" style={{ justifySelf: "start" }} onClick={() => void signOut()}><LogOut {...I} />Sign out</button>
+        {actions.includes("password_change") && (left.includes("password_change") ? <PasswordStep rules={passwordRules} onDone={() => done("password_change")} /> : <div className="row muted"><CheckCircle2 {...I} />{tr("Password changed")}</div>)}
+        {actions.includes("mfa_setup") && (left.includes("mfa_setup") ? <MfaStep onDone={() => done("mfa_setup")} /> : <div className="row muted"><CheckCircle2 {...I} />{tr("Two-factor authentication is on")}</div>)}
+        <button className="btn btn-ghost" style={{ justifySelf: "start" }} onClick={() => void signOut()}><LogOut {...I} />{tr("Sign out")}</button>
       </div>
     </main>
   );
@@ -51,18 +52,18 @@ function PasswordStep({ rules, onDone }: { rules: string[]; onDone: () => void }
   return (
     <form className="admin-card" onSubmit={async (e) => {
       e.preventDefault(); setError(null);
-      if (f.next !== f.confirm) { setError("The new passwords do not match"); return; }
+      if (f.next !== f.confirm) { setError(tr("The new passwords do not match")); return; }
       setBusy(true);
       try { await api("me/password", { body: { current: f.current, next: f.next } }); onDone(); } catch (err) { setError(errText(err)); } finally { setBusy(false); }
     }}>
-      <div className="row"><KeyRound {...I} />Choose a new password</div>
+      <div className="row"><KeyRound {...I} />{tr("Choose a new password")}</div>
       <ul className="muted" style={{ margin: 0, paddingLeft: 18, fontSize: 11.5 }}>{rules.map((r) => <li key={r}>{r}</li>)}</ul>
-      <label>Current password<input className="input" type="password" autoComplete="current-password" required value={f.current} onChange={(e) => setF({ ...f, current: e.target.value })} /></label>
-      <label>New password<input className="input" type="password" autoComplete="new-password" required value={f.next} onChange={(e) => setF({ ...f, next: e.target.value })} /></label>
+      <label>{tr("Current password")}<input className="input" type="password" autoComplete="current-password" required value={f.current} onChange={(e) => setF({ ...f, current: e.target.value })} /></label>
+      <label>{tr("New password")}<input className="input" type="password" autoComplete="new-password" required value={f.next} onChange={(e) => setF({ ...f, next: e.target.value })} /></label>
       <PasswordStrength password={f.next} />
-      <label>Confirm new password<input className="input" type="password" autoComplete="new-password" required value={f.confirm} onChange={(e) => setF({ ...f, confirm: e.target.value })} /></label>
+      <label>{tr("Confirm new password")}<input className="input" type="password" autoComplete="new-password" required value={f.confirm} onChange={(e) => setF({ ...f, confirm: e.target.value })} /></label>
       {error && <div className="error">{error}</div>}
-      <button className="btn btn-primary" disabled={busy}>Change password</button>
+      <button className="btn btn-primary" disabled={busy}>{tr("Change password")}</button>
     </form>
   );
 }
@@ -74,34 +75,33 @@ function MfaStep({ onDone }: { onDone: () => void }) {
   const [codes, setCodes] = useState<string[] | null>(null);
   const [busy, setBusy] = useState(false);
   const finish = (r: { recoveryCodes?: string[] }) => { if (r.recoveryCodes?.length) setCodes(r.recoveryCodes); else onDone(); };
-  if (codes) return <div className="admin-card"><div className="row"><KeyRound {...I} />Save your recovery codes</div><RecoveryCodes codes={codes} onDone={onDone} /></div>;
+  if (codes) return <div className="admin-card"><div className="row"><KeyRound {...I} />{tr("Save your recovery codes")}</div><RecoveryCodes codes={codes} onDone={onDone} /></div>;
   return (
     <div className="admin-card">
-      <div className="row"><ShieldCheck {...I} />Turn on two-factor authentication</div>
+      <div className="row"><ShieldCheck {...I} />{tr("Turn on two-factor authentication")}</div>
       {!setup ? (
         <>
-          <div className="muted" style={{ fontSize: 11.5 }}>Choose how you&apos;ll confirm it&apos;s you after your password. A passkey uses your fingerprint, face, screen lock or a security key. An authenticator app (Google Authenticator, Microsoft Authenticator, 1Password…) shows a 6-digit code.</div>
+          <div className="muted" style={{ fontSize: 11.5 }}>{tr("Choose how you'll confirm it's you after your password. A passkey uses your fingerprint, face, screen lock or a security key. An authenticator app (Google Authenticator, Microsoft Authenticator, 1Password…) shows a 6-digit code.")}</div>
           {typeof window !== "undefined" && browserSupportsWebAuthn() && (
             <button className="btn btn-primary" disabled={busy} onClick={async () => {
               setError(null);
-              const password = await askPassword("Your password", { title: "Confirm it's you", ok: "Continue" });
+              const password = await askPassword(tr("Your password"), { title: "Confirm it's you", ok: "Continue" });
               if (password === null) return;
               setBusy(true);
               try { finish(await addPasskey(deviceName(navigator.userAgent), password)); } catch (err) { setError(mfaErrText(err)); } finally { setBusy(false); }
-            }}><Fingerprint {...I} />{busy ? "Waiting for your device…" : "Use a passkey or security key"}</button>
+            }}><Fingerprint {...I} />{busy ? tr("Waiting for your device…") : tr("Use a passkey or security key")}</button>
           )}
-          <button className="btn" onClick={() => void api<{ secret: string; uri: string }>("me/mfa/setup", { method: "POST" }).then(setSetup, (e) => setError(errText(e)))}><Smartphone {...I} />Use an authenticator app</button>
+          <button className="btn" onClick={() => void api<{ secret: string; uri: string }>("me/mfa/setup", { method: "POST" }).then(setSetup, (e) => setError(errText(e)))}><Smartphone {...I} />{tr("Use an authenticator app")}</button>
         </>
       ) : (
         <form style={{ display: "grid", gap: 8 }} onSubmit={async (e) => {
           e.preventDefault(); setError(null);
           try { finish(await api<{ recoveryCodes?: string[] }>("me/mfa/confirm", { body: { code } })); } catch (err) { setError(errText(err)); }
         }}>
-          <div className="muted" style={{ fontSize: 11.5 }}>Add this key to your authenticator app (or open the link on your phone), then enter the 6-digit code it shows.</div>
-          <code style={{ wordBreak: "break-all" }}>{setup.secret}</code>
-          <a href={setup.uri}>Open in authenticator app</a>
-          <input className="input" inputMode="numeric" autoComplete="one-time-code" maxLength={6} required placeholder="123456" value={code} onChange={(e) => setCode(e.target.value.replace(/\D/g, ""))} />
-          <button className="btn btn-primary">Verify and turn on</button>
+          <div className="muted" style={{ fontSize: 11.5 }}>{tr("Scan this QR code with your authenticator app (or enter the key), then enter the 6-digit code it shows:")}</div>
+          <TotpKey secret={setup.secret} uri={setup.uri} />
+          <input className="input" inputMode="numeric" autoComplete="one-time-code" maxLength={6} required placeholder="123456" aria-label={tr("6-digit code")} value={code} onChange={(e) => setCode(e.target.value.replace(/\D/g, ""))} />
+          <button className="btn btn-primary">{tr("Verify and turn on")}</button>
         </form>
       )}
       {error && <div className="error">{error}</div>}

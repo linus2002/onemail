@@ -5,10 +5,11 @@
  * pop-out composer; moving to Trash, archiving and the like close the window.
  */
 import { useCallback, useEffect, useState } from "react";
+import { applyAppearance } from "../appearance";
 import { api, ApiError } from "../api";
-import { configureRegion, fmt as fmtDate, fromInput, toInput } from "../time";
+import { configureRegion, fmt as fmtDate, fromInput, toInput, zone } from "../time";
 import { Reader } from "./Reader";
-import { PromptModal, ToastProvider, useMenu, useToast, type MenuItem } from "./ui";
+import { Modal, ToastProvider, useMenu, useToast, type MenuItem } from "./ui";
 import type { Action, Folder, Mailbox, MessageDetail, Preferences, Tag } from "./types";
 import { t, useT } from "../i18n";
 
@@ -24,7 +25,6 @@ function Window() {
   const tt = useT();
   const [st, setSt] = useState<{ box: Mailbox; prefs: Preferences; folders: Folder[]; tags: Tag[]; msg: MessageDetail } | { error: string } | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
-  const [prompt, setPrompt] = useState<null | { title: string; label: string; initial: string; onSubmit: (v: string) => Promise<void> }>(null);
 
   useEffect(() => {
     const q = new URLSearchParams(window.location.search);
@@ -40,18 +40,36 @@ function Window() {
 
   const prefs = st && "prefs" in st ? st.prefs : null;
   useEffect(() => {
-    if (!prefs) return;
-    const root = document.documentElement;
-    if (prefs.appearance.theme === "system") root.removeAttribute("data-theme"); else root.dataset.theme = prefs.appearance.theme;
-    root.dataset.accent = prefs.appearance.accent;
-    root.dataset.fs = prefs.appearance.fontSize;
+    applyAppearance(prefs?.appearance); // the same theme, accent and font size as the main window
   }, [prefs]);
   useEffect(() => { if (st && "msg" in st) document.title = `${st.msg.subject || t("(no subject)")} · Relaymail`; }, [st]);
   if (prefs) configureRegion(prefs as unknown as Parameters<typeof configureRegion>[0]);
 
+  const draftUrl = (mailboxId: string, draftId: string) => `/mail/compose?mb=${encodeURIComponent(mailboxId)}&draft=${encodeURIComponent(draftId)}`;
+  /** The pop-up was blocked: offer the composer from a click of its own (which browsers allow). */
+  const blocked = useCallback((url: string) => {
+    toast({ text: t("Your browser blocked the new window."), kind: "error", ttl: 20_000, action: { label: t("Open the message"), run: () => { if (!window.open(url, "_blank")) window.location.href = url; } } });
+  }, [toast]);
   const openDraft = useCallback((mailboxId: string, draftId: string) => {
-    window.open(`/mail/compose?mb=${encodeURIComponent(mailboxId)}&draft=${encodeURIComponent(draftId)}`, "_blank", "popup,width=920,height=780");
-  }, []);
+    const url = draftUrl(mailboxId, draftId);
+    if (!window.open(url, "_blank", "popup,width=920,height=780")) blocked(url);
+  }, [blocked]);
+  /**
+   * Opens the composer window at once, inside the click (pop-up blockers allow that, not a window opened after
+   * waiting for the server), and points it at the draft once it exists. Closed again if preparing fails.
+   */
+  const withComposerWindow = async (mailboxId: string, make: () => Promise<string>, failText: string) => {
+    const win = window.open("", "_blank", "popup,width=920,height=780");
+    if (win) { try { win.document.title = t("Opening the draft…"); win.document.body.textContent = t("Opening the draft…"); } catch { /* not ours to write to */ } }
+    try {
+      const url = draftUrl(mailboxId, await make());
+      if (win && !win.closed) win.location.href = url; else blocked(url);
+    } catch (e) {
+      win?.close();
+      toast({ text: e instanceof ApiError ? e.message : failText, kind: "error" });
+    }
+  };
+  const [snoozeFor, setSnoozeFor] = useState<string[] | null>(null);
 
   /** Close this window; opened directly (not by the app) the browser ignores close(), so go to Mail instead. */
   const leave = () => { window.close(); if (!window.closed) window.location.href = "/mail"; };
@@ -70,34 +88,26 @@ function Window() {
       setReloadKey((k) => k + 1);
     } catch (e) { toast({ text: e instanceof ApiError ? e.message : t("Action failed"), kind: "error" }); }
   };
-  const onReply = async (id: string, mode: "reply" | "reply_all" | "forward") => {
-    try {
-      const r = await api<Prefill>(`mailboxes/${box.id}/prepare/${id}?mode=${mode}`);
-      const draft = await api<{ id: string }>(`mailboxes/${box.id}/drafts`, { body: {
-        from: r.from, to: r.to, cc: r.cc, bcc: "", subject: r.subject, html: r.html, plainText: false, priority: "normal", requestReadReceipt: false,
-        attachmentIds: (r.forwardAttachments ?? []).map((a) => a.id), saveAsTemplate: false, replyMode: mode, inReplyToMessageId: r.inReplyToMessageId, forwardOfMessageId: r.forwardOfMessageId,
-      } });
-      openDraft(box.id, draft.id);
-    } catch (e) { toast({ text: e instanceof ApiError ? e.message : t("Couldn't start the reply"), kind: "error" }); }
-  };
+  const onReply = (id: string, mode: "reply" | "reply_all" | "forward") => withComposerWindow(box.id, async () => {
+    const r = await api<Prefill>(`mailboxes/${box.id}/prepare/${id}?mode=${mode}`);
+    const draft = await api<{ id: string }>(`mailboxes/${box.id}/drafts`, { body: {
+      from: r.from, to: r.to, cc: r.cc, bcc: "", subject: r.subject, html: r.html, plainText: false, priority: "normal", requestReadReceipt: false,
+      attachmentIds: (r.forwardAttachments ?? []).map((a) => a.id), saveAsTemplate: false, replyMode: mode, inReplyToMessageId: r.inReplyToMessageId, forwardOfMessageId: r.forwardOfMessageId,
+    } });
+    return draft.id;
+  }, t("Couldn't start the reply"));
   /** Each message goes along as an .eml attachment; the new message opens in the pop-out composer. */
-  const onForwardAsAttachment = async (ids: string[]) => {
-    try {
-      const r = await api<Prefill>(`mailboxes/${box.id}/prepare/forward-as-attachment`, { body: { ids } });
-      const draft = await api<{ id: string }>(`mailboxes/${box.id}/drafts`, { body: {
-        from: r.from, to: r.to, cc: r.cc, bcc: "", subject: r.subject, html: r.html, plainText: false, priority: "normal", requestReadReceipt: false,
-        attachmentIds: (r.forwardAttachments ?? []).map((a) => a.id), saveAsTemplate: false, replyMode: "forward", forwardOfMessageId: r.forwardOfMessageId,
-      } });
-      openDraft(box.id, draft.id);
-    } catch (e) { toast({ text: e instanceof ApiError ? e.message : t("Couldn't forward the message"), kind: "error" }); }
-  };
+  const onForwardAsAttachment = (ids: string[]) => withComposerWindow(box.id, async () => {
+    const r = await api<Prefill>(`mailboxes/${box.id}/prepare/forward-as-attachment`, { body: { ids } });
+    const draft = await api<{ id: string }>(`mailboxes/${box.id}/drafts`, { body: {
+      from: r.from, to: r.to, cc: r.cc, bcc: "", subject: r.subject, html: r.html, plainText: false, priority: "normal", requestReadReceipt: false,
+      attachmentIds: (r.forwardAttachments ?? []).map((a) => a.id), saveAsTemplate: false, replyMode: "forward", forwardOfMessageId: r.forwardOfMessageId,
+    } });
+    return draft.id;
+  }, t("Couldn't forward the message"));
   const snoozeItems = (ids: string[]): MenuItem[] => [
     ...st.prefs.snoozePresets.map((s) => ({ label: s.label, onClick: () => void onAction(ids, { op: "snooze", until: new Date(Date.now() + s.minutes * 60_000).toISOString() }, t("Snoozed: {label}", { label: s.label })) })),
-    { label: t("Custom date & time…"), onClick: () => setPrompt({ title: t("Snooze until"), label: t("Date and time (YYYY-MM-DD HH:MM)"), initial: toInput(new Date(Date.now() + 86400_000)).replace("T", " "), onSubmit: async (v) => {
-      const d = fromInput(v.trim().replace(" ", "T"));
-      if (!d || d.getTime() <= Date.now()) throw new Error(t("Enter a future date and time"));
-      await onAction(ids, { op: "snooze", until: d.toISOString() }, t("Snoozed until {date}", { date: fmtDate(d) }));
-    } }) },
+    { label: t("Custom date & time…"), onClick: () => setSnoozeFor(ids) },
   ];
 
   return (
@@ -109,7 +119,35 @@ function Window() {
         onEditDraft={(m) => openDraft(box.id, m.id)} openMenu={menu.openAt} onClose={leave} snoozeItems={snoozeItems}
       />
       {menu.node}
-      {prompt && <PromptModal title={prompt.title} label={prompt.label} initial={prompt.initial} onSubmit={prompt.onSubmit} onClose={() => setPrompt(null)} />}
+      {snoozeFor && <SnoozeUntil onClose={() => setSnoozeFor(null)} onPick={(d) => onAction(snoozeFor, { op: "snooze", until: d.toISOString() }, t("Snoozed until {date}", { date: fmtDate(d) }))} />}
     </div>
+  );
+}
+
+/** Custom snooze: a date and time picker (in the chosen time zone) instead of typing "YYYY-MM-DD HH:MM". */
+function SnoozeUntil({ onPick, onClose }: { onPick: (d: Date) => Promise<void>; onClose: () => void }) {
+  const [value, setValue] = useState(() => toInput(new Date(Date.now() + 86400_000)));
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  return (
+    <Modal title={t("Snooze until")} onClose={() => { if (!busy) onClose(); }}>
+      <form style={{ display: "grid", gap: 10 }} onSubmit={async (e) => {
+        e.preventDefault();
+        const d = fromInput(value);
+        if (!d || d.getTime() <= Date.now()) { setError(t("Enter a future date and time")); return; }
+        setBusy(true); setError(null);
+        try { await onPick(d); onClose(); } catch (err) { setError(err instanceof Error ? err.message : String(err)); setBusy(false); }
+      }}>
+        <label className="muted" style={{ display: "grid", gap: 4 }}>{t("Date and time")}
+          <input className="input" type="datetime-local" required autoFocus min={toInput(new Date(Date.now() + 60_000))} value={value} onChange={(e) => setValue(e.target.value)} />
+        </label>
+        <span className="muted" style={{ fontSize: 11.5 }}>{t("Time zone: {zone}", { zone: zone() })}</span>
+        {error && <div className="error" role="alert">{error}</div>}
+        <div className="row" style={{ justifyContent: "flex-end" }}>
+          <button type="button" className="btn" onClick={onClose} disabled={busy}>{t("Cancel")}</button>
+          <button className="btn btn-primary" disabled={busy || !value}>{t("Snooze")}</button>
+        </div>
+      </form>
+    </Modal>
   );
 }

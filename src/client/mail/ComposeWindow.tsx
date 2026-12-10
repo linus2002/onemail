@@ -4,6 +4,7 @@
  * It loads the saved draft and closes the window when the message is sent, saved or discarded.
  */
 import { useEffect, useState } from "react";
+import { applyAppearance } from "../appearance";
 import { api, ApiError } from "../api";
 import { configureRegion } from "../time";
 import { setOfflineUser } from "../pwa";
@@ -47,11 +48,7 @@ function Window() {
 
   const prefs = state && "me" in state ? state.me.preferences : null;
   useEffect(() => {
-    if (!prefs) return;
-    const root = document.documentElement;
-    if (prefs.appearance.theme === "system") root.removeAttribute("data-theme"); else root.dataset.theme = prefs.appearance.theme;
-    root.dataset.accent = prefs.appearance.accent;
-    root.dataset.fs = prefs.appearance.fontSize;
+    applyAppearance(prefs?.appearance); // the same theme, accent and font size as the main window
   }, [prefs]);
   useEffect(() => { document.title = `${title} · Relaymail`; }, [title]);
   if (prefs) configureRegion(prefs as unknown as Parameters<typeof configureRegion>[0]);
@@ -62,7 +59,7 @@ function Window() {
   if ("error" in state) return <div style={{ padding: 24 }}><p>{state.error}</p><a className="btn" href="/mail">{tt("Go to Mail")}</a></div>;
   const { box, init } = state;
   return (
-    <div style={{ display: "flex", flexDirection: "column", height: "100vh" }}>
+    <div style={{ display: "flex", flexDirection: "column", height: "100dvh", minHeight: 0 }}>
       <Composer init={init} mailboxId={box.id} ai={Boolean(state.me.ai)} fromAddresses={[box.address, ...(box.aliases ?? []), ...(box.domainAliasAddresses ?? []), ...(box.sendAs ?? [])]}
         prefs={state.me.preferences} onClose={done} onTitle={setTitle} canPopOut={false} />
     </div>
