@@ -392,10 +392,14 @@ mark.hit { background: var(--hit-bg); color: inherit; border-radius: 2px; }
 .att-card.infected .att-badge { filter: grayscale(1); opacity: .6; }
 .att-card.infected .att-card-meta { color: var(--danger); }
 .att-viewer { position: fixed; inset: 0; z-index: 65; background: rgba(0,0,0,.82); display: flex; flex-direction: column; }
-.att-viewer-bar { display: flex; align-items: center; gap: 4px; padding: 8px 12px; background: var(--bg); color: var(--fg); border-bottom: 1px solid var(--border); }
+.att-viewer-bar { display: flex; align-items: center; gap: 4px; padding: 8px 12px; background: #16181d; color: #e6e9ee; border-bottom: 1px solid #2a2f37; }
+/* The viewer is dark in every theme (like a photo viewer), so its bar matches the dimmed backdrop. */
+.att-viewer-bar .icon-btn { color: #c3c9d2; }
+.att-viewer-bar .icon-btn:hover { background: rgba(255,255,255,.1); color: #fff; }
+.att-viewer-bar .icon-btn:focus-visible { outline: 2px solid #8fb0ff; outline-offset: -2px; }
 .att-viewer-title { flex: 1; min-width: 0; display: flex; gap: 10px; align-items: baseline; }
 .att-viewer-title strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.att-viewer-title span { color: var(--fg-muted); font-size: 11.5px; white-space: nowrap; }
+.att-viewer-title span { color: #9aa3af; font-size: 11.5px; white-space: nowrap; }
 .att-viewer-body { flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; padding: 16px; overflow: auto; }
 .att-viewer-img { max-width: 100%; max-height: 100%; object-fit: contain; background: #fff; box-shadow: 0 2px 16px rgba(0,0,0,.4); }
 .att-viewer-frame { width: min(1000px, 100%); height: 100%; border: 0; background: #fff; }
