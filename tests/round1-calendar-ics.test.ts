@@ -111,10 +111,18 @@ const fromDevice = (zone: string, current: string, start = "20260115T140000Z") =
 ] }, current);
 
 describe("ActiveSync: zones sent back by phones", () => {
-  it("keeps the event's zone for a UTC blob or a zone with the same offset, takes one that really differs", () => {
-    expect(fromDevice("UTC", "America/New_York").timezone).toBe("America/New_York");
-    // Bogota is UTC-5 all year: the same as New York in January.
-    expect(fromDevice("America/Bogota", "America/New_York").timezone).toBe("America/New_York");
+  it("keeps the event's zone for the old all-zero blob or a zone with the same clock all year, takes one that really differs", () => {
+    // The unnamed all-zero blob every event used to be sent with: the phone just echoes it back.
+    const legacy = eventFromData({ tag: "AirSync:ApplicationData", children: [
+      el("Calendar:TimeZone", Buffer.alloc(172).toString("base64")), el("Calendar:Subject", "Standup"), el("Calendar:StartTime", "20260115T140000Z"), el("Calendar:EndTime", "20260115T150000Z"),
+    ] }, "America/New_York");
+    expect(legacy.timezone).toBe("America/New_York");
+    // A real UTC zone (Iceland, Ghana) is a choice the phone made: taken (round 2).
+    expect(fromDevice("UTC", "America/New_York").timezone).toBe("UTC");
+    // Bogota is UTC-5 all year, New York only in winter: a different clock half the year, so the phone's zone wins (round 2).
+    expect(fromDevice("America/Bogota", "America/New_York").timezone).toBe("America/Bogota");
+    // Paris and Berlin keep the same clock all year: the event's zone stays.
+    expect(fromDevice("Europe/Paris", "Europe/Berlin").timezone).toBe("Europe/Berlin");
     expect(fromDevice("Europe/Berlin", "America/New_York").timezone).toBe("Europe/Berlin");
     // A UTC event takes the phone's zone; a new event (no current zone) too.
     expect(fromDevice("Europe/Berlin", "UTC").timezone).toBe("Europe/Berlin");

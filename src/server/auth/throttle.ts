@@ -35,7 +35,31 @@ export interface SignInAttempt {
   finish(outcome: { success: boolean; reason?: string | null; userId?: string | null; keep?: boolean }): Promise<void>;
 }
 
+/**
+ * Attempts on one address in this process wait their turn here, before taking a database connection: a burst
+ * for one address would otherwise fill the whole connection pool with transactions queued on the lock below.
+ */
+const addressQueues = new Map<string, Promise<void>>();
+async function oneAtATime<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const prev = addressQueues.get(key) ?? Promise.resolve();
+  let done!: () => void;
+  const mine = new Promise<void>((r) => { done = r; });
+  const tail = prev.then(() => mine);
+  addressQueues.set(key, tail);
+  try {
+    await prev;
+    return await fn();
+  } finally {
+    done();
+    if (addressQueues.get(key) === tail) addressQueues.delete(key);
+  }
+}
+
 export async function beginSignInAttempt(a: { email: string; ip: string | null; channel: SignInChannel; userAgent?: string | null }): Promise<SignInAttempt> {
+  return oneAtATime(a.email.toLowerCase(), () => recordSignInAttempt(a));
+}
+
+async function recordSignInAttempt(a: { email: string; ip: string | null; channel: SignInChannel; userAgent?: string | null }): Promise<SignInAttempt> {
   const db = getDb();
   const le = schema.loginEvents;
   const window = sql`now() - make_interval(secs => ${SIGNIN_WINDOW_MS / 1000})`;
@@ -43,6 +67,9 @@ export async function beginSignInAttempt(a: { email: string; ip: string | null; 
   // otherwise a burst of parallel attempts each counts all the others, every one is refused and dropped, and the
   // limit stops meaning a fixed number of tries.
   const { id, rows } = await db.transaction(async (tx) => {
+    // Other app processes (mail access, DAV) queue on the same address here; a wait longer than this means a flood,
+    // and the attempt fails rather than holding a connection.
+    await tx.execute(sql`set local lock_timeout = '5s'`);
     await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${"signin:" + a.email.toLowerCase()}))`);
     const [row] = await tx.insert(le).values({
       email: a.email, success: false, reason: PENDING, ip: a.ip, channel: a.channel, userAgent: a.userAgent?.slice(0, 500) ?? null,

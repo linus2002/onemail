@@ -102,8 +102,9 @@ export async function freeBusy(viewerId: string, emails: string[], from: Date, t
     if ((await orgOf(p.id)) !== org) continue;
     const cals = await db.select({ id: schema.calendars.id }).from(schema.calendars).where(eq(schema.calendars.userId, p.id));
     if (!cals.length) { out[p.email] = []; continue; }
+    // A day wider than asked: an all-day event's UTC dates can lie up to a day from the local day it covers (busySpan trims).
     const rows = await db.select().from(schema.events).where(and(inArray(schema.events.calendarId, cals.map((c) => c.id)),
-      or(sql`${schema.events.rrule} is not null`, and(lt(schema.events.startsAt, to), gte(schema.events.endsAt, from)))));
+      or(sql`${schema.events.rrule} is not null`, and(lt(schema.events.startsAt, new Date(to.getTime() + 86_400_000)), gte(schema.events.endsAt, new Date(from.getTime() - 86_400_000))))));
     const busy: { start: string; end: string }[] = [];
     for (const ev of rows) {
       // Invitations they declined don't make them busy.

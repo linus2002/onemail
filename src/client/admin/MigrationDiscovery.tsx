@@ -9,7 +9,7 @@ import { fmt as fmtDate, num } from "../time";
 import { readSpreadsheet } from "../spreadsheet";
 import { askConfirm, askPassword, showAlert } from "../apps/dialogs";
 import { LoadError } from "./LoadError";
-import { snapshot } from "./dirty";
+import { snapshot, useAdminDirty } from "./dirty";
 import { useUrlParam } from "./urlParam";
 import { t as tr } from "../i18n";
 import { EmptyState } from "./EmptyState";
@@ -92,6 +92,7 @@ function MigrationModal({ existing, onClose, onSaved }: { existing?: MigrationDe
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [start] = useState(() => snapshot(f));
+  useAdminDirty(snapshot(f) !== start && !busy);
   return (
     <Modal title={existing ? tr("Migration settings") : tr("New migration")} onClose={onClose} dirty={snapshot(f) !== start && !busy}>
       <form style={{ display: "grid", gap: 10 }} onSubmit={async (e) => {
@@ -375,6 +376,7 @@ function CaseModal({ existing, onClose, onSaved }: { existing?: Case; onClose: (
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [start] = useState(() => snapshot(f));
+  useAdminDirty(snapshot(f) !== start && !busy);
   return (
     <Modal title={existing ? tr("Edit case") : tr("New case")} onClose={onClose} dirty={snapshot(f) !== start && !busy}>
       <form style={{ display: "grid", gap: 10 }} onSubmit={async (e) => {
@@ -495,6 +497,7 @@ function SearchModal({ caseId, search, people, onClose, onSaved }: { caseId: str
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [start] = useState(() => snapshot([f, members]));
+  useAdminDirty(snapshot([f, members]) !== start && !busy);
   return (
     <Modal title={search ? tr("Edit search") : tr("New search")} onClose={onClose} dirty={snapshot([f, members]) !== start && !busy}>
       <form style={{ display: "grid", gap: 10 }} onSubmit={async (e) => {
@@ -564,7 +567,7 @@ function Results({ caseId, search, onRan }: { caseId: string; search: SavedSearc
                 <td><button className="link-btn" style={{ textAlign: "left" }} onClick={() => setViewing(h.id)}>{h.subject || tr("(no subject)")}</button>{h.hasAttachments && <Paperclip size={12} style={{ marginLeft: 4 }} />}<div className="muted" style={{ fontSize: 11 }}>{h.snippet.slice(0, 120)}</div></td>
                 <td className="muted">{h.folder}</td>
                 <td onClick={(e) => e.stopPropagation()}>
-                  <select className="input" style={{ width: "auto", padding: "2px 6px" }} value={h.reviewTag ?? ""} onChange={(e) => void setTag(h.id, e.target.value)}>
+                  <select className="input" style={{ width: "auto", padding: "2px 30px 2px 6px" }} value={h.reviewTag ?? ""} onChange={(e) => void setTag(h.id, e.target.value)}>
                     <option value="">—</option>{Object.entries(REVIEW).map(([k, l]) => <option key={k} value={k}>{tr(l)}</option>)}
                   </select>
                 </td>

@@ -351,6 +351,9 @@ function Workspace() {
   const loadSharedWithMe = useCallback(() => api<SharedFolder[]>("shared-folders").then((r) => { setSharedWithMe(r); setSharesLoaded(true); }, () => setSharesLoaded(true)), []);
   // A search runs over my own mailbox, so it closes a shared folder.
   useEffect(() => { if (activeQuery) setActiveShare(null); }, [activeQuery]);
+  // Opening a shared folder (pane, menu, search, notification, Back) hides my own list: nothing of mine stays
+  // selected or open there for the toolbar or a shortcut to act on unseen.
+  useEffect(() => { if (activeShare) { setOpen(null); setSelected(new Set()); } }, [activeShare]);
   const loadNotes = useCallback(() => api<typeof notes>("notifications").then(setNotes, () => undefined), []);
   const listVersion = useRef(0);
   const mailboxIdRef = useRef<string | null>(null);
@@ -389,15 +392,25 @@ function Workspace() {
   }, [bootTick]);
 
   /** Switch between my mailbox and shared mailboxes: everything shown belongs to one mailbox at a time. */
-  const switchMailbox = useCallback((id: string) => {
-    if (id === mailboxId) return;
+  const doSwitchMailbox = useCallback((id: string) => {
     setView(null); setFolders([]); setTags([]); setSavedSearches([]); setItems([]); setCursor(null); setSelected(new Set()); setOpen(null); setRecent([]);
     setQuery(""); setActiveQuery("");
     setTabs((t) => t.filter((x) => x.kind !== "message")); // message tabs belong to the old mailbox; drafts keep theirs
     setActiveTab("mail");
     try { localStorage.setItem(LAST_MAILBOX, id); } catch { /* storage unavailable */ }
     setMailboxId(id);
-  }, [mailboxId]);
+  }, []);
+  const switchMailbox = useCallback((id: string) => {
+    if (id === mailboxId) return;
+    // Settings belong to the mailbox (filters, vacation reply…) and start afresh in the new one (keyed by mailbox),
+    // so a half-edited form there would be lost: ask first.
+    if (settingsHaveUnsavedChanges()) {
+      void askConfirm(tr("You have unsaved changes in this section. Leave without saving them?"), { title: "Discard changes?", ok: "Discard changes", danger: true })
+        .then((yes) => { if (yes && mailboxIdRef.current !== id) doSwitchMailbox(id); });
+      return;
+    }
+    doSwitchMailbox(id);
+  }, [mailboxId, doSwitchMailbox]);
 
   /** Re-read my mailboxes (access granted or removed, unread counts); leave a mailbox I can no longer open. */
   const reloadMe = useCallback(() => {
@@ -929,12 +942,17 @@ function Workspace() {
     let pendingG = false;
     const onKey = (e: KeyboardEvent) => {
       const t = e.target as HTMLElement;
-      if (t.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(t.tagName)) return;
+      // A message's tick box in the list keeps the focus after a click (Chrome): "tick, press Delete" still works.
+      const listCheck = t instanceof HTMLInputElement && t.type === "checkbox" && t.closest(".list") !== null;
+      if (t.isContentEditable || (["INPUT", "TEXTAREA", "SELECT"].includes(t.tagName) && !listCheck)) return;
       if (app !== "mail" || (activeTab !== "mail" && activeTab !== "search" && !activeTab.startsWith("msg-"))) return;
       // A dialog or a dropdown menu has the keyboard (and its own Esc).
       if (e.defaultPrevented || isModalOpen() || document.querySelector(".menu[role='menu']")) return;
       // The phone's folder drawer covers the list: nothing may act on messages behind it.
       if (isMobile && paneOpen) return;
+      // A folder shared with me is shown instead of my list: the message shortcuts would act on my own, hidden,
+      // messages. Only writing a new message, search and the shortcut list work there.
+      if (activeShare && activeTab === "mail" && !["c", "n", "/", "?"].includes(e.key)) return;
       const idx = open ? items.findIndex((i) => i.id === open.id) : -1;
       const target = selected.size ? [...selected] : open ? [open.id] : [];
       const box = me?.mailboxes.find((m) => m.id === mailboxId);
@@ -981,7 +999,7 @@ function Workspace() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [prefs, app, activeTab, items, open, selected, folders, newMessage, openItem, reply, act, deleteForever, me, mailboxId, view, activeQuery, isMobile, paneOpen]);
+  }, [prefs, app, activeTab, items, open, selected, folders, newMessage, openItem, reply, act, deleteForever, me, mailboxId, view, activeQuery, isMobile, paneOpen, activeShare]);
 
   // Narrow screens: Esc closes the folder drawer (before anything else handles Esc), unless a dialog or a
   // menu (a folder's "…") is open: that closes first.
@@ -1590,7 +1608,7 @@ function Workspace() {
           </div>
         ); })}
         {/* Mounted while its tab is open (hidden on other tabs), so switching tab, folder or app keeps unsaved edits. */}
-        {tabs.some((t) => t.kind === "settings") && <div style={{ flex: 1, minHeight: 0, display: activeTab === "settings" ? undefined : "none" }}><Settings section={settingsSection} onSection={setSettingsSection} onShowFolder={(folderId) => goView({ kind: "folder", folderId }, "size_desc")} mailboxId={mailbox.id} mailboxAddress={mailbox.address} mailboxName={mailbox.displayName} sharedMailbox={mailbox.permission === "owner" ? undefined : { displayName: mailbox.displayName, canChange: canSend }} prefs={prefs} folders={folders} tags={tags} onPrefs={setPrefs} /></div>}
+        {tabs.some((t) => t.kind === "settings") && <div style={{ flex: 1, minHeight: 0, display: activeTab === "settings" ? undefined : "none" }}><Settings key={mailbox.id} visible={activeTab === "settings" && app === "mail"} section={settingsSection} onSection={setSettingsSection} onShowFolder={(folderId) => goView({ kind: "folder", folderId }, "size_desc")} mailboxId={mailbox.id} mailboxAddress={mailbox.address} mailboxName={mailbox.displayName} sharedMailbox={mailbox.permission === "owner" ? undefined : { displayName: mailbox.displayName, canChange: canSend }} prefs={prefs} folders={folders} tags={tags} onPrefs={setPrefs} /></div>}
         {app === "mail" && messageTab && readerFor(messageTab.messageId, messageTab.conversationId, () => closeMessageTab(messageTab), matchers(messageTab.highlight))}
 
         {app === "mail" && activeTab === "mail" && activeShare && (() => {

@@ -262,6 +262,7 @@ export function WorkDetailsModal({ user, onClose, onSaved }: { user: { id: strin
   const [v, setV] = useState({ jobTitle: user.jobTitle ?? "", department: user.department ?? "", mobilePhone: user.mobilePhone ?? "", officePhone: user.officePhone ?? "" });
   const [busy, setBusy] = useState(false);
   const [start] = useState(() => snapshot(v));
+  useAdminDirty(snapshot(v) !== start && !busy);
   return (
     <Modal title={t("Work details for {name}", { name: user.displayName })} onClose={onClose} dirty={snapshot(v) !== start && !busy}>
       <form className="stack" onSubmit={async (e) => {

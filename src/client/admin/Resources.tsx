@@ -5,7 +5,7 @@ import { api } from "../api";
 import { Modal, useToast } from "../mail/ui";
 import { askConfirm, errText } from "../apps/dialogs";
 import { LoadError } from "./LoadError";
-import { snapshot } from "./dirty";
+import { snapshot, useAdminDirty } from "./dirty";
 import { TableScroll } from "./listTools";
 import { t } from "../i18n";
 import { EmptyState } from "./EmptyState";
@@ -25,6 +25,7 @@ export function ResourcesSection() {
   const [busy, setBusy] = useState(false);
   const load = useCallback(() => { setError(null); api<Resource[]>("admin/resources").then(setList, (e) => setError(errText(e))); }, []);
   useEffect(load, [load]);
+  useAdminDirty(edit !== null && snapshot(edit) !== editStart && !busy);
   if (error && !list) return <LoadError error={error} onRetry={load} />;
 
   const save = async () => {

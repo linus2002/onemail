@@ -6,7 +6,7 @@
  * Expansion runs on the event's wall clock in its own time zone, so "every
  * Monday 9:00" in New York stays at 9:00 across daylight-saving changes.
  */
-import { fromWall, isValidTimeZone, wallOf } from "../../lib/time";
+import { fromWall, isValidTimeZone, offsetMinutes, wallOf } from "../../lib/time";
 
 export interface RRule {
   freq: "DAILY" | "WEEKLY" | "MONTHLY" | "YEARLY";
@@ -183,6 +183,43 @@ export function busySpan(e: { allDay?: boolean | null; timezone?: string | null 
   const at = (t: number) => { const d = new Date(t); return fromWall(z, d.getUTCFullYear(), d.getUTCMonth() + 1, d.getUTCDate()).getTime(); };
   return [at(start.getTime()), at(start.getTime() + durationMs)];
 }
+
+/** Whether two zones show the same time over the year from `from` (checked daily, at that time of day). */
+export function sameClock(a: string | null | undefined, b: string | null | undefined, from: Date): boolean {
+  if (!a || !b || !isValidTimeZone(a) || !isValidTimeZone(b)) return false;
+  for (let i = 0; i <= 366; i++) {
+    const t = new Date(from.getTime() + i * DAY_MS);
+    if (offsetMinutes(t, a) !== offsetMinutes(t, b)) return false;
+  }
+  return true;
+}
+
+/**
+ * Whether two RRULEs give the same dates for a series starting at `start` (repeated in `timeZone`), however they
+ * are written: "FREQ=WEEKLY" and "FREQ=WEEKLY;BYDAY=TU" for a Tuesday start, parts in another order, a WKST.
+ * Compared written the same way (parts sorted), else by their first occurrences (up to 500, over ten years), and
+ * whether and how each one ends.
+ */
+export function sameRecurrence(a: string | null | undefined, b: string | null | undefined, start: Date, timeZone = "UTC"): boolean {
+  if ((a ?? null) === (b ?? null)) return true;
+  if (!a || !b) return false;
+  let ra: RRule, rb: RRule;
+  try { ra = parseRRule(a); rb = parseRRule(b); } catch { return false; }
+  if (canonicalRRule(ra) === canonicalRRule(rb)) return true;
+  if (Boolean(ra.count || ra.until) !== Boolean(rb.count || rb.until)) return false;
+  const MAX = 500;
+  const to = new Date(start.getTime() + 10 * 366 * DAY_MS);
+  const zone = isValidTimeZone(timeZone) ? timeZone : "UTC";
+  const xa = expand(start, ra, start, to, 1, [], MAX, zone), xb = expand(start, rb, start, to, 1, [], MAX, zone);
+  if (xa.length !== xb.length || !xa.every((d, i) => d.getTime() === xb[i]!.getTime())) return false;
+  // Past what was compared, two counts still differ.
+  return !(xa.length >= MAX && ra.count && rb.count && ra.count !== rb.count);
+}
+const sorted = (v: number[] | undefined) => (v?.length ? [...v].sort((x, y) => x - y) : undefined);
+const canonicalRRule = (r: RRule) => formatRRule({
+  ...r, byDay: sorted(r.byDay), byMonthDay: sorted(r.byMonthDay), byMonth: sorted(r.byMonth), bySetPos: sorted(r.bySetPos),
+  byDayN: r.byDayN?.length ? [...r.byDayN].sort((x, y) => x.n - y.n || x.day - y.day) : undefined,
+});
 
 export function formatIcsDate(d: Date, dateOnly = false): string {
   const iso = d.toISOString().replace(/[-:]/g, "").replace(/\.\d{3}/, "");

@@ -71,6 +71,7 @@ export function AliasesModal({ user, onClose, onChanged }: { user: AliasUser; on
     } catch (err) { toast({ text: errText(err), kind: "error" }); }
   }
 
+  useAdminDirty(Boolean(f.localPart.trim()) && !busy);
   return (
     <Modal title={t("Email aliases for {name}", { name: user.displayName })} onClose={onClose} dirty={Boolean(f.localPart.trim()) && !busy}>
       <div className="muted" style={{ fontSize: 12 }}>{t("Mail sent to an alias arrives in {email}. {name} can also choose the alias in the From field when writing mail.", { email: user.email, name: user.displayName.split(" ")[0] ?? "" })}</div>
@@ -115,7 +116,7 @@ export function AliasesSection() {
       <TableScroll><table className="table">
         <thead><tr><th>{t("User")}</th><th>{t("Aliases")}</th><th /></tr></thead>
         <tbody>
-          {filtered.length === 0 && <tr><td colSpan={3}><EmptyState compact kind="search" text={t("No one matches the search or filters.")} /></td></tr>}
+          {filtered.length === 0 && <tr><td colSpan={3}>{needle || only !== "all" ? <EmptyState compact kind="search" text={t("No one matches the search or filters.")} /> : <EmptyState compact text={t("No one has a mailbox yet.")} />}</td></tr>}
           {rows.map((u) => (
             <tr key={u.id}>
               <td><div>{u.displayName}</div><div className="muted" style={{ fontSize: 11.5 }}>{u.email}</div></td>
@@ -208,6 +209,7 @@ function CreateGroupModal({ onClose, onCreated }: { onClose: () => void; onCreat
   const [busy, setBusy] = useState(false);
   const patch = useCallback((v: { localPart?: string; domainId?: string }) => setF((x) => ({ ...x, ...v })), []);
   const dirty = Boolean(f.name.trim() || f.localPart.trim() || f.description.trim()) || f.access !== "org" || members.size > 0;
+  useAdminDirty(dirty && !busy);
   return (
     <Modal title={t("Create group")} onClose={onClose} dirty={dirty && !busy}>
       <form style={{ display: "grid", gap: 10 }} onSubmit={async (e) => {

@@ -309,22 +309,54 @@ async function smimeRecipients(envelope: Envelope, opts: IngestOptions): Promise
  * Whether an ingest failure is about our side being unreachable (scanner or database connection down)
  * rather than the message itself. Importers (account sync, migration) retry such a message later instead
  * of skipping it for good; anything else (a message we can't store) is skipped so it can't block the rest.
- * Failures that one particular message can cause (the scanner choking on or timing out over a huge
- * attachment, a statement timeout while storing it) are not transient: retrying would hit them again.
+ * Failures that one particular message can cause (clamd's error reply about an attachment, a statement
+ * timeout while storing it) are not transient: retrying would hit them again.
+ *
+ * drizzle wraps a failed query in DrizzleQueryError (no code, message "Failed query: …") with the pg error
+ * in `.cause`, so the whole cause chain is checked, not just the outer error.
  */
 export function isTransientIngestError(e: unknown): boolean {
-  if (e instanceof ScannerUnavailableError) {
-    // clamd answered with an error, or took too long, for this file: about the file, not the scanner.
-    return !/unexpected reply|no reply within/i.test(e.message);
+  let cur: unknown = e;
+  // Bounded: a cause chain is a few levels deep; a cycle must not loop forever.
+  for (let depth = 0; depth < 8 && cur != null; depth++) {
+    if (cur instanceof ScannerUnavailableError) {
+      // clamd answered with an error for this file: about the file, not the scanner. A timeout ("no reply
+      // within") is not: the socket timeout also covers connecting, so an unreachable or stalled clamd looks
+      // the same. It counts as transient; a file that really hangs clamd is given up on after
+      // MAX_MESSAGE_ATTEMPTS runs (importers count an attempt only when the scanner answers a probe).
+      return !/unexpected reply/i.test(cur.message);
+    }
+    const err = cur as { code?: unknown; message?: unknown; query?: unknown; cause?: unknown };
+    const code = typeof err.code === "string" ? err.code : "";
+    // Postgres: connection (08), serialization failure / deadlock (40001, 40P01), resources (53), server
+    // shutting down (57P0x), system error (58). Not 57014 (statement timeout): one huge message causes that.
+    if (/^(08[0-9A-Z]{3}|40001|40P01|53[0-9A-Z]{3}|57P0[0-9]|58[0-9A-Z]{3})$/.test(code)) return true;
+    if (/^(ECONNRESET|ECONNREFUSED|ETIMEDOUT|EPIPE|EAI_AGAIN|EHOSTUNREACH|ENETUNREACH|ENOSPC|EMFILE|EBUSY)$/.test(code)) return true;
+    // A DrizzleQueryError's message carries the query and its parameters (the message's own text), which must
+    // not decide this: only the driver's own messages are matched.
+    const message = typeof err.message === "string" && typeof err.query !== "string" ? err.message : "";
+    if (/Connection terminated|connection.*(closed|ended|refused)|timeout exceeded when trying to connect/i.test(message)) return true;
+    if (typeof cur !== "object" || !("cause" in cur) || err.cause === cur) break;
+    cur = err.cause;
   }
-  const err = e as { code?: unknown; message?: unknown } | null;
-  const code = typeof err?.code === "string" ? err.code : "";
-  // Postgres: connection (08), serialization failure / deadlock (40001, 40P01), resources (53), server
-  // shutting down (57P0x), system error (58). Not 57014 (statement timeout): one huge message causes that.
-  if (/^(08[0-9A-Z]{3}|40001|40P01|53[0-9A-Z]{3}|57P0[0-9]|58[0-9A-Z]{3})$/.test(code)) return true;
-  if (/^(ECONNRESET|ECONNREFUSED|ETIMEDOUT|EPIPE|EAI_AGAIN|EHOSTUNREACH|ENETUNREACH|ENOSPC|EMFILE|EBUSY)$/.test(code)) return true;
-  const message = typeof err?.message === "string" ? err.message : "";
-  return /Connection terminated|connection.*(closed|ended|refused)|timeout exceeded when trying to connect/i.test(message);
+  return false;
+}
+
+/**
+ * Right after a transient ingest failure: whether our side is working (database answers `select 1`, and
+ * the virus scanner, if configured, scans a tiny file). Importers count the failure against the message only
+ * when it is, so an outage (database down, clamd unreachable or stalled) never uses up a message's
+ * MAX_MESSAGE_ATTEMPTS and gets good mail skipped for good; a message that fails while everything else works
+ * (e.g. an attachment that hangs clamd) still is given up on after the cap.
+ */
+export async function importInfrastructureWorking(): Promise<boolean> {
+  try {
+    await getDb().execute(sql`select 1`);
+    await scanFile(Buffer.from("relaymail health probe\r\n"));
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**

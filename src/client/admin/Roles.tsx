@@ -5,7 +5,7 @@ import { api, ApiError } from "../api";
 import { Modal, useToast, LoadingMail } from "../mail/ui";
 import { askConfirm } from "../apps/dialogs";
 import { LoadError } from "./LoadError";
-import { snapshot } from "./dirty";
+import { snapshot, useAdminDirty } from "./dirty";
 import { t } from "../i18n";
 import { EmptyState } from "./EmptyState";
 
@@ -79,6 +79,7 @@ function RoleModal({ catalog, role, onClose, onSaved }: { catalog: Perm[]; role:
   const [busy, setBusy] = useState(false);
   const isSuper = accessNow().isSuper;
   const [start] = useState(() => snapshot([f, perms, readOnly, scopeDomains, scopeGroups]));
+  useAdminDirty(snapshot([f, perms, readOnly, scopeDomains, scopeGroups]) !== start && !busy);
   return (
     <Modal title={role ? t("Edit admin role") : t("Create admin role")} onClose={onClose} dirty={snapshot([f, perms, readOnly, scopeDomains, scopeGroups]) !== start && !busy}>
       <form style={{ display: "grid", gap: 10 }} onSubmit={async (e) => {

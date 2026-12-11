@@ -36,6 +36,16 @@ export function fromAllDayInput(v: string): Date | null {
 /** Whole days between two all-day instants (b − a). */
 export const allDayDiff = (a: Date | string | number, b: Date | string | number): number => Math.round((allDayInstant(b).getTime() - allDayInstant(a).getTime()) / DAY);
 
+/**
+ * Whole days between the dates two timed instants fall on in the user's zone (b − a), with `toWall` giving an
+ * instant's wall clock there. For a timed event turned all-day: rounding its times to the nearest UTC midnight
+ * (allDayDiff) would be a day off for events after midday UTC.
+ */
+export function wallDayDiff(a: Date | string, b: Date | string, toWall: (d: Date | string) => Date): number {
+  const date = (x: Date | string) => { const w = toWall(x); return Date.UTC(w.getFullYear(), w.getMonth(), w.getDate()); };
+  return Math.round((date(b) - date(a)) / DAY);
+}
+
 /** An all-day instant moved by whole days. */
 export const addAllDays = (d: Date | string | number, n: number): Date => new Date(allDayInstant(d).getTime() + n * DAY);
 

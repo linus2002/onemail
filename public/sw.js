@@ -90,10 +90,12 @@ async function readOwner() {
  * an idle timeout that moves on while the person is active, so the saved owner's `until` follows it.
  */
 async function noteSessionUntil(res) {
-  const until = res.headers.get("X-Session-Valid-Until");
+  // "<ISO time>; user=<id>": only the account whose mail is saved here extends how long it stays readable offline.
+  const [until, ...rest] = (res.headers.get("X-Session-Valid-Until") || "").split(";").map((x) => x.trim());
   if (!until || Number.isNaN(Date.parse(until))) return;
+  const forUser = rest.find((x) => x.startsWith("user="))?.slice(5) || null;
   const owner = await readOwner();
-  if (!owner.id || owner.until === until) return;
+  if (!owner.id || owner.until === until || (forUser && forUser !== owner.id)) return;
   await (await caches.open(MAIL)).put(OWNER, new Response(JSON.stringify({ id: owner.id, until })));
 }
 

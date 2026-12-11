@@ -97,8 +97,6 @@
   .setting > div:first-child, .setting > label:first-child { color: var(--fg); font-weight: 500; }
 }
 @media (max-width: 900px) {
-  /* The bottom notices (offline, announcement) sit just above the app bar: Send stays clear of them. */
-  .composer > .foot { margin-bottom: var(--notices-offset, 0px); }
   .settings { grid-template-rows: auto minmax(0, 1fr); }
   /* The search gets its own full-width line; the sections scroll sideways below it, one line each. */
   .settings aside { display: block; overflow: visible; border-right: 0; border-bottom: 1px solid var(--border); padding: 8px 0 0; }
@@ -113,6 +111,11 @@
 /* Save / Discard for form sections, kept in view at the bottom while scrolling. */
 .save-bar { position: sticky; bottom: 0; z-index: 2; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 16px; padding: 10px 12px; background: var(--bg); border: 1px solid var(--border); border-radius: 10px; box-shadow: 0 -4px 16px rgba(16, 24, 40, .06); }
 .save-bar.dirty { border-color: color-mix(in srgb, var(--accent) 45%, var(--border)); }
+/* The bottom notices (offline, announcement) float 18px above the bottom (and the phone's app bar), at every width:
+   Send and Save stay clear of them. --notices-offset is their height + 8px, or 0 with no notice; the min() adds the
+   rest of the gap only when there is a notice (0 × 100 = 0). */
+.composer > .foot { margin-bottom: calc(var(--notices-offset, 0px) + min(16px, var(--notices-offset, 0px) * 100)); }
+.settings .save-bar { bottom: calc(var(--notices-offset, 0px) + min(16px, var(--notices-offset, 0px) * 100)); }
 
 /* Filter conditions and actions wrap on small screens instead of running off the edge. */
 .settings .filter-line { flex-wrap: wrap; }

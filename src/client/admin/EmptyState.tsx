@@ -2,11 +2,12 @@
 /**
  * What an empty list shows in the admin console: a small illustration (drawn in the theme's colours, so it works in
  * light and dark), the message, and an optional hint. `kind="search"` is for "nothing matches" after filtering;
- * `compact` fits inside a table row.
+ * `compact` fits inside a table row. Only "nothing matches" is announced (it appears after the admin types or filters);
+ * an empty list on a page that just opened is ordinary content, not a live region.
  */
 export function EmptyState({ text, hint, kind = "empty", compact = false }: { text: string; hint?: React.ReactNode; kind?: "empty" | "search"; compact?: boolean }) {
   return (
-    <div className={`empty-state${compact ? " compact" : ""}`} role="status">
+    <div className={`empty-state${compact ? " compact" : ""}`} role={kind === "search" ? "status" : undefined}>
       {kind === "search" ? <SearchArt /> : <TrayArt />}
       <div className="empty-state-text">{text}</div>
       {hint && <div className="empty-state-hint">{hint}</div>}

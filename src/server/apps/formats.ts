@@ -68,9 +68,9 @@ function onset1970(r: TzRule): string {
   const day = r.week >= 5 ? days[days.length - 1]! : days[r.week - 1]!;
   return `1970${pad2(r.month)}${pad2(day)}T${pad2(r.hour)}${pad2(r.minute)}00`;
 }
-/** A VTIMEZONE for a zone, with this year's daylight-saving rules (from Intl, as for ActiveSync). */
-function vtimezone(zone: string): string[] {
-  const r = rulesFor(zone);
+/** A VTIMEZONE for a zone, with this year's (or `year`'s) daylight-saving rules (from Intl, as for ActiveSync). */
+function vtimezone(zone: string, year?: number): string[] {
+  const r = rulesFor(zone, year);
   const lines = ["BEGIN:VTIMEZONE", `TZID:${zone}`];
   if (!r.std || !r.dst) {
     lines.push("BEGIN:STANDARD", "DTSTART:19700101T000000", `TZOFFSETFROM:${icsOffset(r.stdBias)}`, `TZOFFSETTO:${icsOffset(r.stdBias)}`, "END:STANDARD");
@@ -82,7 +82,7 @@ function vtimezone(zone: string): string[] {
   lines.push("END:VTIMEZONE");
   return lines;
 }
-const vtimezones = (zones: (string | null)[]) => [...new Set(zones.filter((z): z is string => Boolean(z)))].flatMap(vtimezone);
+const vtimezones = (zones: (string | null)[], year?: number) => [...new Set(zones.filter((z): z is string => Boolean(z)))].flatMap((z) => vtimezone(z, year));
 
 export function toIcs(events: IcsEvent[], calName = "Relaymail"): string {
   const lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Relaymail//Calendar//EN", "CALSCALE:GREGORIAN", `X-WR-CALNAME:${esc(calName)}`, ...vtimezones(events.map(icsZone))];
@@ -104,15 +104,27 @@ export function toIcs(events: IcsEvent[], calName = "Relaymail"): string {
 
 /** Events of an iCalendar file. Times with a TZID are read in that zone; floating times in `floatingZone`. */
 export function parseIcs(text: string, floatingZone = "UTC"): IcsEvent[] {
-  const out: IcsEvent[] = [];
+  return icsVevents(text, floatingZone).filter((v) => v.complete).map((v) => v.event);
+}
+
+/**
+ * Every VEVENT of a file, in order: `complete` when it has a start and a SUMMARY (what parseIcs keeps); others are
+ * filled in (no title, a start of 1970) for iTIP, where a REPLY may carry just UID, ATTENDEE and SEQUENCE.
+ */
+function icsVevents(text: string, floatingZone = "UTC"): { event: IcsEvent; complete: boolean; hasUid: boolean }[] {
+  const out: { event: IcsEvent; complete: boolean; hasUid: boolean }[] = [];
   let cur: Partial<IcsEvent> | null = null;
   for (const raw of unfold(text)) {
     const { name, params, value } = parseLine(raw);
     if (name === "BEGIN" && value.toUpperCase() === "VEVENT") { cur = { description: "", location: "", rrule: null, allDay: false }; continue; }
     if (name === "END" && value.toUpperCase() === "VEVENT") {
-      if (cur?.startsAt && cur.title !== undefined) {
-        const end = cur.endsAt ?? new Date(cur.startsAt.getTime() + (cur.allDay ? 86400_000 : 3600_000));
-        out.push({ uid: cur.uid ?? crypto.randomUUID(), title: cur.title || "(no title)", description: cur.description ?? "", location: cur.location ?? "", startsAt: cur.startsAt, endsAt: end, allDay: Boolean(cur.allDay), rrule: cur.rrule ?? null, recurrenceId: cur.recurrenceId ?? null, exdates: cur.exdates ?? [], timeZone: cur.timeZone ?? null });
+      if (cur) {
+        const start = cur.startsAt ?? new Date(0);
+        const end = cur.endsAt ?? new Date(start.getTime() + (cur.allDay ? 86400_000 : 3600_000));
+        out.push({
+          event: { uid: cur.uid ?? crypto.randomUUID(), title: cur.title || "(no title)", description: cur.description ?? "", location: cur.location ?? "", startsAt: start, endsAt: end, allDay: Boolean(cur.allDay), rrule: cur.rrule ?? null, recurrenceId: cur.recurrenceId ?? null, exdates: cur.exdates ?? [], timeZone: cur.timeZone ?? null },
+          complete: Boolean(cur.startsAt && cur.title !== undefined), hasUid: Boolean(cur.uid),
+        });
       }
       cur = null;
       continue;
@@ -299,7 +311,7 @@ const cn = (name?: string) => (name ? `;CN="${name.replace(/["\\r\n;:]/g, "")}"`
 
 export function buildItip(method: ItipMethod, e: ItipEvent): string {
   const zone = icsZone(e);
-  const lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Relaymail//Calendar//EN", "CALSCALE:GREGORIAN", `METHOD:${method}`, ...vtimezones([zone]), "BEGIN:VEVENT",
+  const lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Relaymail//Calendar//EN", "CALSCALE:GREGORIAN", `METHOD:${method}`, ...vtimezones([zone], Math.max(new Date().getUTCFullYear(), e.startsAt.getUTCFullYear())), "BEGIN:VEVENT",
     `UID:${e.uid}`, `SEQUENCE:${e.sequence}`, `DTSTAMP:${formatIcsDate(new Date())}`,
     dateLine("DTSTART", e.startsAt, e.allDay, zone), dateLine("DTEND", e.endsAt, e.allDay, zone),
     `SUMMARY:${esc(e.title)}`];
@@ -317,17 +329,22 @@ export function buildItip(method: ItipMethod, e: ItipEvent): string {
 
 export function parseItip(text: string): ItipMessage {
   let method: ItipMethod | null = null;
-  const events: ItipEvent[] = [];
-  const base = parseIcs(text);
+  // Each VEVENT read once, so its ORGANIZER / ATTENDEE / SEQUENCE lines land on that same event.
+  const base = icsVevents(text);
+  const all: (ItipEvent & { complete: boolean; hasUid: boolean })[] = [];
+  let ev: (typeof all)[number] | undefined;
   let i = -1;
-  let inEvent = false;
   for (const raw of unfold(text)) {
     const { name, params, value } = parseLine(raw);
     if (name === "METHOD") { const m = value.trim().toUpperCase(); if (m === "REQUEST" || m === "REPLY" || m === "CANCEL" || m === "COUNTER" || m === "DECLINECOUNTER") method = m; continue; }
-    if (name === "BEGIN" && value.toUpperCase() === "VEVENT") { inEvent = true; i++; const b = base[i]; if (b) events.push({ ...b, sequence: 0, organizer: null, attendees: [] }); continue; }
-    if (name === "END" && value.toUpperCase() === "VEVENT") { inEvent = false; continue; }
-    const ev = events[i];
-    if (!inEvent || !ev) continue;
+    if (name === "BEGIN" && value.toUpperCase() === "VEVENT") {
+      const b = base[++i];
+      ev = b ? { ...b.event, complete: b.complete, hasUid: b.hasUid, sequence: 0, organizer: null, attendees: [] } : undefined;
+      if (ev) all.push(ev);
+      continue;
+    }
+    if (name === "END" && value.toUpperCase() === "VEVENT") { ev = undefined; continue; }
+    if (!ev) continue;
     const cnName = params.CN?.replace(/^"|"$/g, "") || undefined;
     if (name === "SEQUENCE") ev.sequence = Number(value) || 0;
     else if (name === "COMMENT") ev.comment = unesc(value).slice(0, 1000);
@@ -337,6 +354,8 @@ export function parseItip(text: string): ItipMessage {
       ev.attendees.push({ email: mailto(value), name: cnName, partstat: (["ACCEPTED", "DECLINED", "TENTATIVE"].includes(ps) ? ps : "NEEDS-ACTION") as PartStat });
     }
   }
+  // A REPLY needs only its UID and the answering ATTENDEE (RFC 5546 3.2.3): no SUMMARY or DTSTART required.
+  const events = all.filter((e) => e.complete || (method === "REPLY" && e.hasUid)).map(({ complete: _c, hasUid: _h, ...e }) => e);
   return { method, events };
 }
 

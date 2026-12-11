@@ -3,5 +3,10 @@
  * any whitespace or control character, which browsers drop when reading a URL ("/\t/evil.com" becomes
  * "//evil.com"). Shared by the sign-in page, its form and SAML single sign-on.
  */
-export const safeReturnTo = (p: string | null | undefined): string =>
-  p && /^\/(?![/\\])[\x21-\x7e]*$/.test(p) && !p.startsWith("/api/") ? p : "/mail";
+export const safeReturnTo = (p: string | null | undefined): string => {
+  if (!p || !/^\/(?![/\\])[\x21-\x7e]*$/.test(p)) return "/mail";
+  // Judge the path the browser will actually open ("/mail/../api/x" and "/API/x" are API paths too).
+  let path: string;
+  try { path = new URL(p, "http://local").pathname.toLowerCase(); } catch { return "/mail"; }
+  return path === "/api" || path.startsWith("/api/") ? "/mail" : p;
+};

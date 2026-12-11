@@ -1,6 +1,6 @@
 "use client";
 import { t } from "../i18n";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Pause, Play, Plug, Plus, RefreshCw, Trash2 } from "lucide-react";
 import { api, ApiError } from "../api";
 import { Modal, useToast, LoadingMail } from "./ui";
@@ -30,14 +30,28 @@ const PROVIDERS: { match: RegExp; label: string; host: string; pop: string | nul
 ];
 const STATUS = { active: ["Fetching", "accepted"], paused: ["Paused", ""], error: ["Needs attention", "declined"] } as const;
 
-export function ExternalAccounts({ mailboxId }: { mailboxId: string }) {
+/** `visible`: whether the Settings tab showing this is the one in front (it stays mounted behind other tabs). */
+export function ExternalAccounts({ mailboxId, visible = true }: { mailboxId: string; visible?: boolean }) {
   const toast = useToast();
   const [d, setD] = useState<List | null>(null);
   const [adding, setAdding] = useState(false);
   const base = `mailboxes/${mailboxId}/external-accounts`;
   const load = useCallback(() => { void api<List>(base).then(setD, (e) => toast({ text: errText(e), kind: "error" })); }, [base, toast]);
   useEffect(load, [load]);
-  useEffect(() => { const t = setInterval(load, 15_000); return () => clearInterval(t); }, [load]);
+  // Sync status refreshes every 15 s, only while it can be seen (not behind another tab or in a hidden browser tab);
+  // coming back into view refreshes at once.
+  useEffect(() => {
+    if (!visible) return;
+    let timer: ReturnType<typeof setInterval> | undefined;
+    const start = () => { if (!timer && document.visibilityState === "visible") timer = setInterval(load, 15_000); };
+    const stop = () => { clearInterval(timer); timer = undefined; };
+    const onVis = () => { if (document.visibilityState === "visible") { load(); start(); } else stop(); };
+    start();
+    document.addEventListener("visibilitychange", onVis);
+    return () => { stop(); document.removeEventListener("visibilitychange", onVis); };
+  }, [load, visible]);
+  const wasVisible = useRef(visible);
+  useEffect(() => { if (visible && !wasVisible.current) load(); wasVisible.current = visible; }, [visible, load]);
   const run = async (fn: () => Promise<unknown>, ok: string) => { try { await fn(); toast({ text: ok }); load(); } catch (e) { toast({ text: errText(e), kind: "error" }); } };
   if (!d) return <LoadingMail compact />;
 

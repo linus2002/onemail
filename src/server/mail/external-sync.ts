@@ -25,7 +25,7 @@ import { enqueue, type JobHandler } from "../platform/jobs";
 import { publish } from "../platform/realtime";
 import { decryptSecret, encryptSecret } from "../security/crypto";
 import { folderByKind } from "../org/provisioning";
-import { ingestRaw, isTransientIngestError, MAX_MESSAGE_ATTEMPTS } from "./ingest";
+import { importInfrastructureWorking, ingestRaw, isTransientIngestError, MAX_MESSAGE_ATTEMPTS } from "./ingest";
 import { policyForMailbox } from "./policy";
 import { normalizeEmail } from "./address";
 import { HOST_RE, SourceAuthError, sourceFactory, vetHost, type MailSource } from "../migration/source";
@@ -39,6 +39,8 @@ export const INTERVALS = [5, 10, 15, 30, 60] as const;
 const CHUNK = 25;
 const MAX_MESSAGE_BYTES = 50 * 1024 * 1024;
 const RECENT_DAYS = 30;
+/** POP3: longest time between progress saves (see syncPop3). */
+const SAVE_EVERY_MS = 5_000;
 let BUDGET_MS = 2 * 60_000;
 /** Tests: shorten the per-run time budget. */
 export function setSyncBudgetMs(ms: number) { BUDGET_MS = ms; }
@@ -281,13 +283,16 @@ export const syncJob: JobHandler = async (payload) => {
             // Received mail gets spam scoring, sender lists and filters like mail delivered here; sent mail doesn't.
             importRules: t.direction === "inbound",
             importMeta: { receivedAt: m.internalDate, isRead: m.flags.has("\\Seen"), flagged: m.flags.has("\\Flagged"), answered: m.flags.has("\\Answered"), direction: t.direction, silent: initial },
-          }).catch((e: unknown) => {
+          }).catch(async (e: unknown) => {
             // Our side failed (scanner or database unreachable): stop before moving lastUid past this message, so
-            // the next run starts with it again; the failures are counted per message (see giveUp). A message that
-            // can't be stored at all is skipped, so it can't hold up the rest.
+            // the next run starts with it again; the failures are counted per message (see giveUp), but only while
+            // the rest of our side works, so an outage never gets good mail skipped. A message that can't be
+            // stored at all is skipped, so it can't hold up the rest.
             if (isTransientIngestError(e)) {
-              fs.failCount = fs.failUid === m.uid ? (fs.failCount ?? 0) + 1 : 1;
-              fs.failUid = m.uid;
+              if (await importInfrastructureWorking()) {
+                fs.failCount = fs.failUid === m.uid ? (fs.failCount ?? 0) + 1 : 1;
+                fs.failUid = m.uid;
+              }
               throw e;
             }
             console.error(`[external.sync] ${a.id}: skipped a message that couldn't be imported`, e);
@@ -301,7 +306,8 @@ export const syncJob: JobHandler = async (payload) => {
           if (status === "delivered" || status === "spam") { imported++; if (!initial) newMail++; }
           // Saved after every message: a retry resumes after the last one copied rather than fetching the chunk
           // again. Imports a filter moved elsewhere (or into Spam), and mail without a Message-ID, aren't
-          // recognised as duplicates, so fetching them twice would copy them twice.
+          // recognised as duplicates, so fetching them twice would copy them twice. (IMAP state is a few numbers per
+          // folder, so this write stays small; POP3, whose state lists every UIDL, saves in batches instead.)
           fs.lastUid = Math.max(fs.lastUid, m.uid);
           if (fs.failUid !== undefined && fs.failUid <= m.uid) { delete fs.failUid; delete fs.failCount; }
           await save();
@@ -372,13 +378,22 @@ async function syncPop3(
     const fresh = initial;
     const folderId = a.targetFolderId && (await db.query.folders.findFirst({ where: and(eq(schema.folders.id, a.targetFolderId), eq(schema.folders.mailboxId, a.mailboxId)) }))
       ? a.targetFolderId : (await folderByKind(db, a.mailboxId, "inbox")).id;
+    // Progress is saved in batches (every CHUNK messages or SAVE_EVERY_MS), not after every message: the
+    // state holds every UIDL still on the server, which for a large leave-on-server mailbox is megabytes of
+    // JSON, and rewriting it per message bloats the table and WAL. The job saves on every exit (done, more,
+    // over quota, error), so only a crash can lose the last batch, and those few messages are fetched again.
+    let unsaved = 0, savedAt = Date.now();
+    const progress = async () => {
+      if (++unsaved < CHUNK && Date.now() - savedAt < SAVE_EVERY_MS) return;
+      await save(); unsaved = 0; savedAt = Date.now();
+    };
     for (const [i, m] of todo.entries()) {
-      if (i > 0 && i % CHUNK === 0) { await save(); if (Date.now() - started > BUDGET_MS) return "more"; }
+      if (i > 0 && i % CHUNK === 0 && Date.now() - started > BUDGET_MS) return "more"; // the job saves
       if ((sizes.get(m.n) ?? 0) > MAX_MESSAGE_BYTES) { seen.add(m.uid); keep(); continue; }
       // Failed on our side several runs in a row: given up on, so it can't hold up the rest.
       if (fail?.uidl === m.uid && fail.count >= MAX_MESSAGE_ATTEMPTS) {
         console.error(`[external.sync] ${a.id}: skipped POP3 message ${m.uid} after ${fail.count} failed attempts`);
-        seen.add(m.uid); keep(); await save(); continue;
+        seen.add(m.uid); keep(); await progress(); continue;
       }
       if (since) {
         const head = await pop.headers(m.n);
@@ -395,11 +410,11 @@ async function syncPop3(
       const r = await ingestRaw(raw, { mailFrom: "", rcptTo: [] }, {
         importToFolderId: folderId, importMailboxId: a.mailboxId, importRules: true,
         importMeta: { receivedAt: headerDate(raw) ?? undefined, isRead: false, direction: "inbound", silent: fresh },
-      }).catch((e: unknown) => {
+      }).catch(async (e: unknown) => {
         // Our side failed: stop before marking this UIDL as seen, so the next run fetches it again (the job saves
-        // the state, failure count included).
+        // the state, failure count included). Counted only while the rest of our side works (see the IMAP loop).
         if (isTransientIngestError(e)) {
-          fail = { uidl: m.uid, count: fail?.uidl === m.uid ? fail.count + 1 : 1 };
+          if (await importInfrastructureWorking()) fail = { uidl: m.uid, count: fail?.uidl === m.uid ? fail.count + 1 : 1 };
           keep();
           throw e;
         }
@@ -409,8 +424,7 @@ async function syncPop3(
       const status = r[0]?.status;
       if (status === "over_quota") return "over_quota";
       if (status === "delivered" || status === "spam") counted(fresh);
-      // Saved after every message, so a run that stops (failure, crash) resumes after the last one copied.
-      seen.add(m.uid); keep(); await save();
+      seen.add(m.uid); keep(); await progress();
     }
     keep(true);
     return "done";

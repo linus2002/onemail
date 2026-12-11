@@ -280,9 +280,11 @@ export function registerAppRoutes(route: RouteRegistrar) {
     const c = await ownCalendar(user.userId, uuid.parse(params.id));
     const { text } = z.object({ text: z.string().max(MAX_IMPORT) }).parse(body);
     // Floating times (no zone in the file) are the importing person's local time.
-    const parsed = parseIcs(text, (await regionFor(user.userId)).timeZone).filter((e) => { if (!e.rrule) return true; try { parseRRule(e.rrule); return true; } catch { return false; } });
+    const region = (await regionFor(user.userId)).timeZone;
+    const parsed = parseIcs(text, region).filter((e) => { if (!e.rrule) return true; try { parseRRule(e.rrule); return true; } catch { return false; } });
     if (!parsed.length) throw new AppError("invalid_input", "No events found in this file");
-    const rows = importRows(parsed).map(({ recurrenceId: _r, timeZone, ...e }) => ({ ...e, exdates: e.exdates ?? [], timezone: timeZone ?? "UTC", calendarId: c.id }));
+    // All-day dates carry no zone: they're the importer's days (busy times and reminders follow their local midnight).
+    const rows = importRows(parsed).map(({ recurrenceId: _r, timeZone, ...e }) => ({ ...e, exdates: e.exdates ?? [], timezone: timeZone ?? region, calendarId: c.id }));
     // In batches: one INSERT of thousands of rows would pass Postgres's 65,535-parameter limit.
     await db().transaction(async (tx) => {
       for (let i = 0; i < rows.length; i += IMPORT_BATCH) await tx.insert(schema.events).values(rows.slice(i, i + IMPORT_BATCH)).onConflictDoNothing();

@@ -99,9 +99,9 @@ export async function sessionUser(req: NextRequest, opts: { allowRestricted?: bo
  * saved mail may still be shown. Only for cookie sessions (a user with validUntil).
  */
 export const SESSION_VALID_UNTIL_HEADER = "X-Session-Valid-Until";
-export function withSessionValidUntil<R extends NextResponse>(res: R, user: Pick<SessionUser, "validUntil"> | undefined): R {
+export function withSessionValidUntil<R extends NextResponse>(res: R, user: Pick<SessionUser, "validUntil" | "userId"> | undefined): R {
   const until = user?.validUntil;
-  if (until && !Number.isNaN(until.getTime()) && !res.headers.has(SESSION_VALID_UNTIL_HEADER)) res.headers.set(SESSION_VALID_UNTIL_HEADER, until.toISOString());
+  if (until && !Number.isNaN(until.getTime()) && !res.headers.has(SESSION_VALID_UNTIL_HEADER)) res.headers.set(SESSION_VALID_UNTIL_HEADER, user?.userId ? `${until.toISOString()}; user=${user.userId}` : until.toISOString());
   return res;
 }
 

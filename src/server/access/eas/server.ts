@@ -21,6 +21,7 @@ import { submitRaw } from "../submission";
 import { composeMime } from "../../mail/system-send";
 import { applyAction, createFolder, deleteFolder, emptyFolder, searchConditions, updateFolder } from "../../mail/mailbox-service";
 import { createEvent, deleteEvent, detachOccurrence, respondFromEvent, rsvp, updateEvent } from "../../apps/calendar-service";
+import { occurrenceZone, sameRecurrence } from "../../apps/recurrence";
 import { decode, encode, el, opt, child, kids, textOf, bytesOf, type WNode } from "./wbxml";
 import {
   CONTACTS_ID, contactChangeFromData, contactFromData, currentItemsSql, easCanRepeat, eventFromData, folderList, folderVersion, itemData, loadItems, mailChange, parseEasDate,
@@ -461,12 +462,17 @@ async function applyClientCommand(ctx: Ctx, f: EasFolder, cmd: WNode, deletesAsM
         const existing = /^[0-9a-f-]{36}$/i.test(serverId) ? await getDb().query.events.findFirst({ where: and(eq(schema.events.id, serverId), eq(schema.events.calendarId, f.id!)) }) : undefined;
         if (!existing) return { response: status("AirSync:Change", 8, [el("AirSync:ServerId", serverId)]) };
         const v = eventFromData(data, existing.timezone);
+        const startsAt = v.startsAt ?? existing.startsAt;
+        // A rule the device was never given (easCanRepeat) can't come back from it: kept, whatever it sends (a phone
+        // may still hold an approximation sent before). One it sends back giving the same dates (written its own
+        // way, e.g. "FREQ=WEEKLY;BYDAY=TU" for "FREQ=WEEKLY") keeps the stored text too.
+        const rrule = existing.rrule && !easCanRepeat(existing.rrule, existing) ? existing.rrule
+          : v.rrule && existing.rrule && sameRecurrence(existing.rrule, v.rrule, startsAt, occurrenceZone({ allDay: v.allDay, timezone: v.timezone })) ? existing.rrule
+          : v.rrule;
         await updateEvent(u.userId, serverId, {
           calendarId: f.id!, title: v.title, description: untruncated(existing.description, v.description), location: child(data, "Calendar:Location") ? v.location : existing.location,
-          startsAt: v.startsAt ?? existing.startsAt, endsAt: v.endsAt ?? existing.endsAt,
-          allDay: v.allDay, timezone: v.timezone, reminderMinutes: v.reminderMinutes, attendees: existing.attendees, showAs: v.showAs,
-          // A rule the device was never given (easCanRepeat) can't come back from it: kept.
-          rrule: v.rrule ?? (existing.rrule && !easCanRepeat(existing.rrule) ? existing.rrule : null),
+          startsAt, endsAt: v.endsAt ?? existing.endsAt,
+          allDay: v.allDay, timezone: v.timezone, reminderMinutes: v.reminderMinutes, attendees: existing.attendees, showAs: v.showAs, rrule,
         });
         if (await applyExceptions(u.userId, f, serverId, v.exceptions)) return { id: serverId, resend: true };
       }

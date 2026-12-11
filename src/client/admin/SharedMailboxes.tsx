@@ -7,7 +7,7 @@ import { formatSize } from "../mail/types";
 import { AddressInput, PeoplePicker, toggleIn, useDomains, usePeople } from "./GroupsAliases";
 import { askConfirm, askPrompt } from "../apps/dialogs";
 import { LoadError } from "./LoadError";
-import { snapshot } from "./dirty";
+import { snapshot, useAdminDirty } from "./dirty";
 import { useUrlParam } from "./urlParam";
 import { t } from "../i18n";
 import { EmptyState } from "./EmptyState";
@@ -72,6 +72,7 @@ function CreateShared({ onClose, onCreated }: { onClose: () => void; onCreated: 
   const [busy, setBusy] = useState(false);
   const onAddr = useCallback((v: { localPart?: string; domainId?: string }) => setF((x) => ({ ...x, ...v })), []);
   const [start] = useState(() => snapshot([f.displayName, f.localPart, f.access, selected]));
+  useAdminDirty(snapshot([f.displayName, f.localPart, f.access, selected]) !== start && !busy);
   return (
     <Modal title={t("Create shared mailbox")} onClose={onClose} dirty={snapshot([f.displayName, f.localPart, f.access, selected]) !== start && !busy}>
       <form style={{ display: "grid", gap: 10 }} onSubmit={async (e) => {

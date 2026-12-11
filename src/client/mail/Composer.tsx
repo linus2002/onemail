@@ -16,7 +16,7 @@ import { useToast } from "./ui";
 import { fmt as fmtDate, fromInput, toInput, zone } from "../time";
 import { templateFolderIds } from "./folders";
 import { AiWriteButton } from "./AiHelp";
-import { plainSignatureAt, plainSignatureBlock, withPlainSignature } from "./plain-signature";
+import { plainQuoteOf, plainSignatureAt, plainSignatureBlock, withPlainSignature } from "./plain-signature";
 
 /** The organization signature for a From address: "default" can be changed, "locked" is shown read-only, "auto" is added unseen. */
 type OrgSig = { templateId: string; name: string; mode: "default" | "auto" | "locked"; html: string } | null;
@@ -154,6 +154,8 @@ export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTit
   const [plain, setPlain] = useState(init.plainText ?? prefs.compose.editor === "plain");
   // Set here rather than after mounting, so opening a plain-text message doesn't count as an edit.
   const [plainBody, setPlainBody] = useState(() => ((init.plainText ?? prefs.compose.editor === "plain") && init.html && typeof document !== "undefined" ? htmlToPlain(init.html) : ""));
+  /** Plain text: the quoted message as a new reply or forward starts (so a signature below it is never looked for inside it). */
+  const [plainQuote] = useState(() => (init.draftId ? null : plainQuoteOf(plainBody)));
   const [priority, setPriority] = useState<"high" | "normal" | "low">("normal");
   const [receipt, setReceipt] = useState(false);
   const [mergeOpen, setMergeOpen] = useState(false);
@@ -303,7 +305,7 @@ export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTit
    * signature takes the current one out.
    */
   const putPlainSignature = (body: string, sig: string) => {
-    const next = withPlainSignature(body, sig, { aboveQuote: Boolean(init.replyMode) && prefs.compose.signaturePlacement !== "below_quote", own: plainSig.current });
+    const next = withPlainSignature(body, sig, { aboveQuote: Boolean(init.replyMode) && prefs.compose.signaturePlacement !== "below_quote", own: plainSig.current, quote: plainQuote });
     plainSig.current = plainSignatureBlock(sig) || null;
     return next;
   };
@@ -342,7 +344,7 @@ export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTit
         const sig = htmlToPlain(def.html).trim();
         quietPlain.current = true;
         setPlainBody((cur) => {
-          const next = plainSignatureAt(cur, plainSig.current) >= 0 ? cur : putPlainSignature(cur, sig);
+          const next = plainSignatureAt(cur, plainSig.current, plainQuote) >= 0 ? cur : putPlainSignature(cur, sig);
           // Unchanged, the fields effect doesn't run to clear the flag: the next real edit must still count.
           if (next === cur) quietPlain.current = false;
           return next;
@@ -486,8 +488,10 @@ export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTit
   }, [mailboxId, payload, toast, init, uploads]);
 
   // Autosave every 5s while there are unsaved changes; not while sending (that would leave a stray draft behind).
+  // Nor while it is being discarded.
+  const discarding = useRef(false);
   useEffect(() => {
-    const t = setInterval(() => { if (dirty.current && !sending.current) void saveDraft(); }, 5000);
+    const t = setInterval(() => { if (dirty.current && !sending.current && !discarding.current) void saveDraft(); }, 5000);
     return () => clearInterval(t);
   }, [saveDraft]);
   // A field changed since the last render (not just mounted, also when effects run twice): there is something to save.
@@ -890,14 +894,21 @@ ${tr("Send it as a download link instead? Anyone with the link can download it f
   }
 
   async function discard() {
-    if ((draftIdRef.current || unsaved.current()) && !(await askConfirm(tr("Discard this message? The draft will be deleted."), { title: "Discard draft", ok: "Discard", danger: true }))) return;
-    if (draftIdRef.current) {
-      try { await api(`mailboxes/${mailboxId}/drafts/${draftIdRef.current}`, { method: "DELETE" }); }
-      catch (e) { if (!(e instanceof ApiError && e.status === 404)) { toast({ text: tr("Couldn't delete the draft: {error}", { error: (e as Error).message }), kind: "error" }); return; } }
-    }
-    dirty.current = false;
-    onClose();
-    toast({ text: tr("Draft discarded") });
+    if (discarding.current) return;
+    // No autosave from here on (while the question is open, too): it could otherwise (re)create the draft after it is deleted.
+    discarding.current = true;
+    try {
+      if ((draftIdRef.current || unsaved.current() || saving.current) && !(await askConfirm(tr("Discard this message? The draft will be deleted."), { title: "Discard draft", ok: "Discard", danger: true }))) return;
+      // A save already on its way finishes first: its draft id is the one to delete.
+      if (saving.current) await saving.current.catch(() => undefined);
+      if (draftIdRef.current) {
+        try { await api(`mailboxes/${mailboxId}/drafts/${draftIdRef.current}`, { method: "DELETE" }); }
+        catch (e) { if (!(e instanceof ApiError && e.status === 404)) { toast({ text: tr("Couldn't delete the draft: {error}", { error: (e as Error).message }), kind: "error" }); return; } }
+      }
+      dirty.current = false;
+      onClose();
+      toast({ text: tr("Draft discarded") });
+    } finally { discarding.current = false; }
   }
 
   return (

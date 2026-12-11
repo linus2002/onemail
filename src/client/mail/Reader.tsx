@@ -184,7 +184,19 @@ export function MessageBody({ mailboxId, m, prefs, hl, attachmentBase }: { mailb
     ro.observe(doc.documentElement);
     ro.observe(doc.body);
     doc.addEventListener("load", grow, true); // an <img> finished loading (load doesn't bubble; capture sees it)
-    stopWatching.current = () => { ro.disconnect(); doc.removeEventListener("load", grow, true); stopWatching.current = null; };
+    // Keys pressed after clicking into the message stay in the frame's document and never reach the app's
+    // shortcuts (Delete, #, j / k, r, Esc…): hand them on as if pressed on the reader. Not while typing in a
+    // field of the message itself.
+    const onKey = (e: KeyboardEvent) => {
+      const t = e.target as HTMLElement | null; // from the frame's realm: tagName, not instanceof
+      if (e.defaultPrevented || e.isComposing || !t || t.isContentEditable || ["INPUT", "TEXTAREA", "SELECT", "BUTTON"].includes(t.tagName)) return;
+      const host = f.closest<HTMLElement>(".reader") ?? f;
+      const copy = new KeyboardEvent("keydown", { key: e.key, code: e.code, ctrlKey: e.ctrlKey, shiftKey: e.shiftKey, altKey: e.altKey, metaKey: e.metaKey, repeat: e.repeat, bubbles: true, cancelable: true });
+      host.dispatchEvent(copy);
+      if (copy.defaultPrevented) e.preventDefault();
+    };
+    doc.addEventListener("keydown", onKey);
+    stopWatching.current = () => { ro.disconnect(); doc.removeEventListener("load", grow, true); doc.removeEventListener("keydown", onKey); stopWatching.current = null; };
   };
   useEffect(() => () => stopWatching.current?.(), []);
 

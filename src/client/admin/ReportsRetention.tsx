@@ -8,7 +8,7 @@ import { PeoplePicker, toggleIn, usePeople } from "./GroupsAliases";
 import { fmt as fmtDate, num, regionNow } from "../time";
 import { askConfirm } from "../apps/dialogs";
 import { LoadError } from "./LoadError";
-import { snapshot } from "./dirty";
+import { snapshot, useAdminDirty } from "./dirty";
 import { folderLabel, t as tr } from "../i18n";
 import { EmptyState } from "./EmptyState";
 
@@ -449,6 +449,7 @@ function RuleModal({ rule, people, minimumDays, onClose, onSaved }: { rule: Rule
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [start] = useState(() => snapshot([f, members]));
+  useAdminDirty(snapshot([f, members]) !== start && !busy);
   return (
     <Modal title={rule ? tr("Edit retention rule") : tr("Create retention rule")} onClose={onClose} dirty={snapshot([f, members]) !== start && !busy}>
       <form style={{ display: "grid", gap: 10 }} onSubmit={async (e) => {

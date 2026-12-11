@@ -5,7 +5,7 @@ import { api, ApiError } from "../api";
 import { Modal, useMenu, useToast, pressable } from "../mail/ui";
 import { fmt as fmtDate, fromInput, fromWallDate, hourLabel, overrideZone, toInput, toWallDate, weekStart, zone } from "../time";
 import { askChoice, askConfirm, askPrompt, errText } from "./dialogs";
-import { addAllDays, allDayDiff, allDayInput, allDayInstant, allDayWall, fromAllDayInput, wallMinutes, wallToAllDay } from "./allDay";
+import { addAllDays, allDayDiff, allDayInput, allDayInstant, allDayWall, fromAllDayInput, wallDayDiff, wallMinutes, wallToAllDay } from "./allDay";
 import { t as tr } from "../i18n";
 
 interface Calendar { id: string; name: string; color: string; isDefault: boolean; visible: boolean; access?: "owner" | "edit" | "view" | "free_busy"; owner?: { name: string; email: string }; group?: boolean; feed?: { detail: "full" | "busy" } | null }
@@ -332,7 +332,12 @@ function TimeGrid({ days, events, onSlot, onAllDay, onOpen }: { days: Date[]; ev
   const now = toWallDate(new Date());
   // One hour slot is in the Tab order (today's or the first day, 9:00); the arrow keys move between slots
   // (up/down an hour, left/right a day) and Enter or Space creates an event there.
-  const [slot, setSlot] = useState<{ d: number; h: number }>(() => ({ d: Math.max(0, days.findIndex((d) => sameDay(d, now))), h: 9 }));
+  const firstSlot = () => ({ d: Math.max(0, days.findIndex((d) => sameDay(d, toWallDate(new Date())))), h: 9 });
+  const [slot, setSlot] = useState<{ d: number; h: number }>(firstSlot);
+  // Another week or view: start again at today's (or the first day's) 9:00.
+  const shown = `${days[0]?.getTime() ?? 0}|${days.length}`;
+  const [slotFor, setSlotFor] = useState(shown);
+  if (slotFor !== shown) { setSlotFor(shown); setSlot(firstSlot()); }
   const cur = { d: Math.min(slot.d, days.length - 1), h: slot.h };
   const grid = useRef<HTMLDivElement>(null);
   const onSlotKey = (ev: React.KeyboardEvent, di: number, h: number) => {
@@ -441,7 +446,9 @@ function EventEditor({ calendars, initial, onClose, onSaved }: { calendars: Cale
         // The editor shows this occurrence; move the series by the same change (whole days for all-day events).
         const back = (iso: string) => {
           if (!f.allDay) return new Date(new Date(iso).getTime() - (new Date(initial.startsAt).getTime() - new Date(initial.seriesStartsAt!).getTime())).toISOString();
-          return addAllDays(iso, -allDayDiff(initial.seriesStartsAt!, initial.startsAt)).toISOString();
+          // Still timed (being made all-day): count the days between the dates on the user's own clock, not UTC.
+          const days = initial.allDay ? allDayDiff(initial.seriesStartsAt!, initial.startsAt) : wallDayDiff(initial.seriesStartsAt!, initial.startsAt, toWallDate);
+          return addAllDays(iso, -days).toISOString();
         };
         body.startsAt = back(body.startsAt);
         body.endsAt = back(body.endsAt);
@@ -625,7 +632,7 @@ function ShareCalendar({ calendar, onClose }: { calendar: Calendar; onClose: () 
         <select className="input" style={{ width: "auto" }} value={permission} onChange={(e) => setPermission(e.target.value as typeof permission)}>
           {(Object.keys(LABEL) as (keyof typeof LABEL)[]).map((k) => <option key={k} value={k}>{tr(LABEL[k])}</option>)}
         </select>
-        <button className="btn btn-primary" disabled={busy}>{busy ? tr("Sharing…") : tr("Share")}</button>
+        <button className="btn btn-primary" disabled={busy}>{busy ? tr("Sharing now…") : tr("Share")}</button>
       </form>
       <div style={{ display: "grid", gap: 6, marginTop: 12 }}>
         {list.length === 0 && <div className="muted">{tr("Not shared with anyone.")}</div>}

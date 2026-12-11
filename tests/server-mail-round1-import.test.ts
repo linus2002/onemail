@@ -78,9 +78,10 @@ describe("transient ingest failures", () => {
   it("counts only connection-level failures as transient", () => {
     expect(isTransientIngestError(new ScannerUnavailableError("Virus scanner: connect ECONNREFUSED 127.0.0.1:3310"))).toBe(true);
     expect(isTransientIngestError(new ScannerUnavailableError("Virus scanner: connection closed without a reply"))).toBe(true);
-    // About one file: clamd's error reply, or a scan that took too long.
+    // About one file: clamd's error reply.
     expect(isTransientIngestError(new ScannerUnavailableError(`Virus scanner: unexpected reply "stream: INSTREAM size limit ERROR"`))).toBe(false);
-    expect(isTransientIngestError(new ScannerUnavailableError("Virus scanner: no reply within 30000 ms"))).toBe(false);
+    // A timeout may be an unreachable or stalled clamd (round 2): transient, capped per message by the importers.
+    expect(isTransientIngestError(new ScannerUnavailableError("Virus scanner: no reply within 30000 ms"))).toBe(true);
     expect(isTransientIngestError(Object.assign(new Error("canceling statement due to statement timeout"), { code: "57014" }))).toBe(false);
     expect(isTransientIngestError(new Error("Query read timeout"))).toBe(false);
     expect(isTransientIngestError(Object.assign(new Error("terminating connection due to administrator command"), { code: "57P01" }))).toBe(true);

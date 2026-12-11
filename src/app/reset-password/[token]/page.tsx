@@ -16,7 +16,14 @@ export default function ResetPasswordPage({ params }: { params: Promise<{ token:
   const [error, setError] = useState<string | null>(null);
   const [done, setDone] = useState(false);
   const [busy, setBusy] = useState(false);
-  useEffect(() => { api<Info>(`auth/password/reset/${encodeURIComponent(token)}`).then(setInfo, () => setInfo({ state: "invalid" })); }, [token]);
+  // Couldn't check the link (offline, server error): it may well be fine, so offer to try again instead of a new link
+  // (asking for one would make this one stop working). Only "not found" means the link itself is bad.
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+  useEffect(() => {
+    api<Info>(`auth/password/reset/${encodeURIComponent(token)}`).then((r) => { setInfo(r); setLoadFailed(false); },
+      (e) => { if (e instanceof ApiError && e.status === 404) setInfo({ state: "invalid" }); else setLoadFailed(true); });
+  }, [token, attempt]);
 
   async function submit(e: React.FormEvent) {
     e.preventDefault();
@@ -32,7 +39,9 @@ export default function ResetPasswordPage({ params }: { params: Promise<{ token:
     <main className="auth-wrap">
       <form className="auth-card" onSubmit={submit}>
         <div className="brand"><Logo size={24} />Relaymail</div>
-        {!info && <div className="muted">{t("Checking your link…")}</div>}
+        {!info && !loadFailed && <div className="muted">{t("Checking your link…")}</div>}
+        {!info && loadFailed && <><h1>{t("Couldn't check your link")}</h1><div className="muted" role="alert">{t("Check your connection and try again.")}</div>
+          <button type="button" className="btn btn-primary" onClick={() => { setLoadFailed(false); setAttempt((n) => n + 1); }}>{t("Try again")}</button></>}
         {done && (
           <>
             <h1>{t("Password changed")}</h1>

@@ -197,7 +197,7 @@ function ShareCollection({ collection, onClose }: { collection: string; onClose:
         <form className="row" onSubmit={add} style={{ flexWrap: "wrap" }}>
           <input className="input" type="email" required placeholder="colleague@example.com" value={email} onChange={(e) => setEmail(e.target.value)} style={{ flex: 1, minWidth: 200 }} />
           <select className="input" style={{ width: "auto" }} value={canEdit ? "edit" : "view"} onChange={(e) => setCanEdit(e.target.value === "edit")}><option value="view">{tr("Can view")}</option><option value="edit">{tr("Can add and change")}</option></select>
-          <button className="btn btn-primary" disabled={busy}>{busy ? tr("Sharing…") : tr("Share")}</button>
+          <button className="btn btn-primary" disabled={busy}>{busy ? tr("Sharing now…") : tr("Share")}</button>
         </form>
         {list.length === 0 ? <div className="muted">{tr("Not shared with anyone.")}</div> : list.map((x) => (
           <div key={x.id} className="row" style={{ justifyContent: "space-between" }}>

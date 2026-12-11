@@ -457,7 +457,7 @@ export function ShareToStreams({ mailboxId, messageId, subject, onClose }: { mai
           <select className="input" value={groupId} onChange={(e) => setGroupId(e.target.value)}>{groups.map((g) => <option key={g.id} value={g.id}>{g.name}</option>)}</select>
           <textarea className="input" rows={3} placeholder={tr("Add a note for the group (optional)")} value={text} onChange={(e) => setText(e.target.value)} />
           <div className="muted" style={{ fontSize: 11 }}>{tr("Group members will see a copy of this email. Remote images stay blocked.")}</div>
-          <div className="row" style={{ justifyContent: "flex-end" }}><button type="button" className="btn" onClick={onClose}>{tr("Cancel")}</button><button className="btn btn-primary" disabled={busy}>{busy ? tr("Sharing…") : tr("Share")}</button></div>
+          <div className="row" style={{ justifyContent: "flex-end" }}><button type="button" className="btn" onClick={onClose}>{tr("Cancel")}</button><button className="btn btn-primary" disabled={busy}>{busy ? tr("Sharing now…") : tr("Share")}</button></div>
         </form>
       )}
     </Modal>

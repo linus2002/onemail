@@ -81,7 +81,7 @@ export function MailPoliciesSection() {
           <tbody>
             {policies.map((p) => (
               <tr key={p.id}>
-                <td><div>{p.name}{p.isDefault && <span className="tag-pill" style={{ marginLeft: 8 }}>{t("Default")}</span>}</div>{p.description && <div className="muted" style={{ fontSize: 11.5 }}>{p.description}</div>}</td>
+                <td><div>{p.name}{p.isDefault && <span className="tag-pill" style={{ marginLeft: 8 }}>{t("Default policy")}</span>}</div>{p.description && <div className="muted" style={{ fontSize: 11.5 }}>{p.description}</div>}</td>
                 <td>{summary(p.rules).map((s) => <span key={s} className="tag-pill">{s}</span>)}</td>
                 <td>{p.users}</td>
                 <td style={{ width: 1 }}><button className="btn" onClick={() => setOpenId(p.id)}>{t("Manage")}</button></td>
@@ -99,6 +99,7 @@ function CreatePolicyModal({ onClose, onCreated }: { onClose: () => void; onCrea
   const [f, setF] = useState({ name: "", description: "" });
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  useAdminDirty(Boolean(f.name.trim() || f.description.trim()) && !busy);
   return (
     <Modal title={t("Create mail policy")} onClose={onClose} dirty={Boolean(f.name.trim() || f.description.trim()) && !busy}>
       <form style={{ display: "grid", gap: 10 }} onSubmit={async (e) => {
@@ -206,7 +207,7 @@ function PolicyDetail({ id, defaultId, onBack, onDeleted }: { id: string; defaul
     <div className="admin-page">
       <div className="row"><button className="btn btn-ghost" onClick={onBack}><ArrowLeft {...I} />{t("All policies")}</button></div>
       <div className="row" style={{ justifyContent: "space-between" }}>
-        <div><h2>{p.name}{p.isDefault && <span className="tag-pill" style={{ marginLeft: 8 }}>{t("Default")}</span>}</h2>{p.description && <div className="muted">{p.description}</div>}</div>
+        <div><h2>{p.name}{p.isDefault && <span className="tag-pill" style={{ marginLeft: 8 }}>{t("Default policy")}</span>}</h2>{p.description && <div className="muted">{p.description}</div>}</div>
         {!p.isDefault && (
           <div className="row">
             <button className="btn" onClick={async () => { if (await askConfirm(t("Make {name} the default policy? Everyone without another policy will follow it.", { name: p.name }), { ok: "Make default" })) void run(() => api(`admin/mail-policies/${p.id}/default`, { method: "POST" }), t("Default policy changed")); }}><Star {...I} />{t("Make default")}</button>
@@ -282,6 +283,7 @@ function PolicyDetail({ id, defaultId, onBack, onDeleted }: { id: string; defaul
 
 function AssignModal({ people, exclude, policyName, onClose, onAssign }: { people: ReturnType<typeof usePeople>; exclude: Set<string>; policyName: string; onClose: () => void; onAssign: (ids: string[]) => void }) {
   const [selected, setSelected] = useState<Set<string>>(new Set());
+  useAdminDirty(selected.size > 0);
   return (
     <Modal title={t("Assign users to {name}", { name: policyName })} onClose={onClose} dirty={selected.size > 0}>
       <div className="muted" style={{ fontSize: 11.5 }}>{t("Each person follows one policy. Assigning someone here moves them from their current policy.")}</div>
@@ -543,11 +545,13 @@ function QuarantineList({ onChanged }: { onChanged: () => void }) {
         <div className="muted" style={{ fontSize: 11.5 }}>{t("Messages held by spam control wait here and are not shown to the recipient. Release a message to deliver it, or delete it.")}</div>
         <button className="btn" disabled={bulkBusy} onClick={load}><RefreshCw {...I} />{t("Refresh")}</button>
       </div>
+      {/* Screen readers hear the start of a bulk action (its text stays the same while it runs) and, from the toast, how it ended; not every item. */}
+      <span className="sr-only" role="status">{bulkProgress ? t("Working… {done} of {total}", { done: 0, total: bulkProgress.total }) : ""}</span>
       {error ? <LoadError error={error} onRetry={load} what="the quarantine" /> : !rows ? <LoadingMail /> : rows.length === 0 ? <EmptyState text={t("No messages in quarantine.")} /> : (
         <>
         {selected.size > 0 && (
           <div className="row admin-bulkbar" role="region" aria-label={t("Selected messages")}>
-            <span role="status">{bulkProgress ? t("Working… {done} of {total}", { done: bulkProgress.done, total: bulkProgress.total })
+            <span>{bulkProgress ? t("Working… {done} of {total}", { done: bulkProgress.done, total: bulkProgress.total })
               : offPage > 0 ? t("{n} selected ({k} on other pages)", { n: selected.size, k: offPage }) : t("{n} selected", { n: selected.size })}</span>
             <button className="btn btn-primary" disabled={bulkBusy} onClick={() => void bulk("release")}><ShieldCheck {...I} />{t("Release to inbox")}</button>
             <button className="btn btn-danger" disabled={bulkBusy} onClick={() => void bulk("delete")}><Trash2 {...I} />{t("Delete")}</button>

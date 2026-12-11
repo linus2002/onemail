@@ -26,6 +26,12 @@ const ROWS: [string, string, string, string, string, string][] = [
   ["Pages", "Páginas", "Pages", "Seiten", "Páginas", "Mga page"],
   ["{from}–{to} of {n}", "{from}–{to} de {n}", "{from}–{to} sur {n}", "{from}–{to} von {n}", "{from}–{to} de {n}", "{from}–{to} sa {n}"],
 
+  // Admin: wording that needs its own context (round 2)
+  ["Default policy", "Política predeterminada", "Stratégie par défaut", "Standardrichtlinie", "Política padrão", "Default na policy"],
+  ["Finished: sending at full volume", "Terminado: envío a volumen completo", "Terminée : envoi à plein volume", "Abgeschlossen: Versand in vollem Umfang", "Concluído: envio em volume total", "Tapos na: buong dami na ang pagpapadala"],
+  ["Sharing now…", "Compartiendo…", "Partage en cours…", "Wird freigegeben…", "Compartilhando…", "Ibinabahagi…"],
+  ["No one has a mailbox yet.", "Todavía nadie tiene buzón.", "Personne n'a encore de boîte aux lettres.", "Noch niemand hat ein Postfach.", "Ninguém tem caixa de correio ainda.", "Wala pang may mailbox."],
+
   // Admin: users
   ["Can be restored under Backups", "Se puede restaurar en Copias de seguridad", "Peut être restauré dans Sauvegardes", "Kann unter Sicherungen wiederhergestellt werden", "Pode ser restaurado em Backups", "Maibabalik ito sa Mga backup"],
   ["You can restore them later under Backups → Deleted people.", "Puedes restaurarlo más tarde en Copias de seguridad → Personas eliminadas.", "Vous pourrez restaurer cette personne plus tard dans Sauvegardes → Personnes supprimées.", "Sie können die Person später unter Sicherungen → Gelöschte Personen wiederherstellen.", "Você pode restaurá-la depois em Backups → Pessoas excluídas.", "Maibabalik mo siya mamaya sa Mga backup → Mga taong binura."],
@@ -66,6 +72,7 @@ const ROWS: [string, string, string, string, string, string][] = [
 
   // Invitation and password reset pages
   ["Couldn't load the invitation", "No se pudo cargar la invitación", "Impossible de charger l'invitation", "Die Einladung konnte nicht geladen werden", "Não foi possível carregar o convite", "Hindi ma-load ang imbitasyon"],
+  ["Couldn't check your link", "No se pudo comprobar el enlace", "Impossible de vérifier votre lien", "Ihr Link konnte nicht geprüft werden", "Não foi possível verificar seu link", "Hindi ma-check ang iyong link"],
   ["Check your connection and try again.", "Comprueba tu conexión e inténtalo de nuevo.", "Vérifiez votre connexion et réessayez.", "Prüfen Sie Ihre Verbindung und versuchen Sie es erneut.", "Verifique sua conexão e tente novamente.", "Tingnan ang iyong koneksyon at subukan ulit."],
   ["Choose a password", "Elige una contraseña", "Choisissez un mot de passe", "Passwort wählen", "Escolha uma senha", "Pumili ng password"],
   ["Password requirements", "Requisitos de la contraseña", "Exigences du mot de passe", "Anforderungen an das Passwort", "Requisitos da senha", "Mga kailangan sa password"],

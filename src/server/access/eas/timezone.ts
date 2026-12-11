@@ -57,11 +57,23 @@ export function rulesFor(zone: string, year = new Date().getUTCFullYear()): TzRu
     const o = offsetMinutes(new Date(), zone);
     r = { stdBias: -o || 0, dstBias: -o || 0, std: null, dst: null, stdName: name, dstName: name };
   } else {
-    const rule = (x: { at: number; from: number }): TzRule => {
-      const w = new Date(x.at + x.from * MIN); // the local time just before the change
-      return { month: w.getUTCMonth() + 1, dow: w.getUTCDay(), week: weekOf(w.getUTCFullYear(), w.getUTCMonth() + 1, w.getUTCDate()), hour: w.getUTCHours(), minute: w.getUTCMinutes() };
+    /** The local time just before a change. */
+    const local = (x: { at: number; from: number }) => new Date(x.at + x.from * MIN);
+    // "The last" (week 5) only when the change falls on the last such weekday this year and the next few: a rule
+    // like Israel's "the Friday before the last Sunday" is the last Friday in some years only (then the 4th).
+    const lastEveryYear = (dst: boolean) => [0, 1, 2, 3].every((k) => {
+      const x = transitions(zone, year + k).find((t) => (dst ? t.to > t.from : t.to < t.from));
+      if (!x) return true;
+      const w = local(x);
+      return weekOf(w.getUTCFullYear(), w.getUTCMonth() + 1, w.getUTCDate()) === 5;
+    });
+    const rule = (x: { at: number; from: number }, dst: boolean): TzRule => {
+      const w = local(x);
+      const d = w.getUTCDate();
+      const week = weekOf(w.getUTCFullYear(), w.getUTCMonth() + 1, d) === 5 && lastEveryYear(dst) ? 5 : Math.min(4, Math.ceil(d / 7));
+      return { month: w.getUTCMonth() + 1, dow: w.getUTCDay(), week, hour: w.getUTCHours(), minute: w.getUTCMinutes() };
     };
-    r = { stdBias: -toStd.to, dstBias: -toDst.to, std: rule(toStd), dst: rule(toDst), stdName: name, dstName: name };
+    r = { stdBias: -toStd.to, dstBias: -toDst.to, std: rule(toStd, false), dst: rule(toDst, true), stdName: name, dstName: name };
   }
   if (cache.size > 2000) cache.clear();
   cache.set(key, r);
@@ -108,7 +120,13 @@ export function decodeTimeZone(b64: string | undefined): TzRules | null {
   return { stdBias, dstBias: both ? dstBias : stdBias, std: both ? std : null, dst: both ? dst : null, stdName: name(4), dstName: name(88) };
 }
 
-const sameRule = (a: TzRule | null, b: TzRule | null) => (!a || !b ? a === b : a.month === b.month && a.week === b.week && a.dow === b.dow);
+/**
+ * Week 4 and "the last" (5) are taken as the same: they're the same day in most years, and a rule like Israel's
+ * ("the Friday before the last Sunday") is written either way (Windows: the last; rulesFor: the 4th when it isn't
+ * the last in every coming year).
+ */
+const sameWeek = (a: number, b: number) => a === b || (a >= 4 && b >= 4);
+const sameRule = (a: TzRule | null, b: TzRule | null) => (!a || !b ? a === b : a.month === b.month && sameWeek(a.week, b.week) && a.dow === b.dow);
 function sameRules(a: TzRules, b: TzRules) {
   return a.stdBias === b.stdBias && a.dstBias === b.dstBias && sameRule(a.std, b.std) && sameRule(a.dst, b.dst);
 }

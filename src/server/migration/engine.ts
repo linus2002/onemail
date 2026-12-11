@@ -19,7 +19,7 @@ import { publish } from "../platform/realtime";
 import { audit } from "../platform/audit";
 import { decryptSecret } from "../security/crypto";
 import { folderByKind } from "../org/provisioning";
-import { ingestRaw, isTransientIngestError, MAX_MESSAGE_ATTEMPTS } from "../mail/ingest";
+import { importInfrastructureWorking, ingestRaw, isTransientIngestError, MAX_MESSAGE_ATTEMPTS } from "../mail/ingest";
 import { SourceAuthError, sourceFactory, type MailSource, type SourceFolder } from "./source";
 
 export const MIGRATION_QUEUE = "migration.account";
@@ -182,13 +182,16 @@ export const migrationJob: JobHandler = async (payload, { attempt }) => {
           const r = await ingestRaw(msg.source, { mailFrom: "", rcptTo: [] }, {
             importToFolderId: fs.localFolderId, importMailboxId: acct.mailboxId,
             importMeta: { receivedAt: msg.internalDate, isRead: msg.flags.has("\\Seen"), flagged: msg.flags.has("\\Flagged"), answered: msg.flags.has("\\Answered"), direction: plan.direction, silent: true },
-          }).catch((e: unknown) => {
+          }).catch(async (e: unknown) => {
             // Our side failed (scanner or database unreachable): stop before moving lastUid past this message, so
-            // the retry starts with it again; failures are counted per message (see giveUp). Only a message
-            // that can't be stored at all is skipped.
+            // the retry starts with it again; failures are counted per message (see giveUp), but only while the
+            // rest of our side works, so an outage never gets good mail skipped. Only a message that can't be
+            // stored at all is skipped.
             if (isTransientIngestError(e)) {
-              fs.failCount = fs.failUid === msg.uid ? (fs.failCount ?? 0) + 1 : 1;
-              fs.failUid = msg.uid;
+              if (await importInfrastructureWorking()) {
+                fs.failCount = fs.failUid === msg.uid ? (fs.failCount ?? 0) + 1 : 1;
+                fs.failUid = msg.uid;
+              }
               throw e;
             }
             return [{ status: "rejected" as const, reason: (e as Error).message }];

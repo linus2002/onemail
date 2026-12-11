@@ -116,24 +116,30 @@ const actionLabel = (code: string) => {
   return words ? words[0]!.toUpperCase() + words.slice(1) : code;
 };
 
+type Overview = { role: string; access: { full: boolean; permissions: string[]; roleName: string | null } };
+const applyAccess = (r: Overview) => setAccess({ ...r.access, isSuper: r.role === "super_admin" });
+
 export default function AdminApp() {
   // Dates in the console follow the admin's own Language & region settings.
   const [ready, setReady] = useState(false);
+  // Whether this person's admin access loaded; if not, the dashboard's Retry loads it again.
+  const [accessLoaded, setAccessLoaded] = useState(false);
+  const onAccess = useCallback((r: Overview) => { applyAccess(r); setAccessLoaded(true); }, []);
   useEffect(() => {
     // Region settings and this person's admin access (which sections and actions they get).
     void Promise.all([
       // The person's theme, accent colour and font size, as in Mail.
       api<{ preferences: Parameters<typeof configureRegion>[0] & { appearance?: AppearancePrefs } }>("me").then((r) => { configureRegion(r.preferences); applyAppearance(r.preferences?.appearance); }, () => undefined),
-      api<{ role: string; access: { full: boolean; permissions: string[]; roleName: string | null } }>("admin/overview").then((r) => setAccess({ ...r.access, isSuper: r.role === "super_admin" }), () => undefined),
+      api<Overview>("admin/overview").then(onAccess, () => undefined),
     ]).finally(() => setReady(true));
-  }, []);
+  }, [onAccess]);
   if (!ready) return <LoadingMail />;
-  return <ToastProvider><Suspense fallback={<LoadingMail />}><Console /></Suspense></ToastProvider>;
+  return <ToastProvider><Suspense fallback={<LoadingMail />}><Console accessLoaded={accessLoaded} onAccess={onAccess} /></Suspense></ToastProvider>;
 }
 
 const SECTIONS: Section[] = ["signatures", "resources", "status", "backups", "directory", "sso", "roles", "dashboard", "users", "groups", "shared", "aliases", "policies", "spam", "security", "reports", "retention", "ediscovery", "migration", "domains", "audit", "org"];
 
-function Console() {
+function Console({ accessLoaded, onAccess }: { accessLoaded: boolean; onAccess: (r: Overview) => void }) {
   // The open section lives in the URL (?section=users), so a refresh keeps it and Back/Forward move between sections.
   const params = useSearchParams();
   const fromUrl = params.get("section");
@@ -145,6 +151,13 @@ function Console() {
   // A section this admin can't use (an old link, or a scoped role) opens the dashboard instead of a page of errors.
   const section: Section = SECTIONS.includes(fromUrl as Section) && NAV.some(([k]) => k === fromUrl) ? (fromUrl as Section) : "dashboard";
   useAdminHistoryGuard();
+  // ...and the address says so too, so the Dashboard button isn't a no-op. Not while access failed to load: a Retry may bring the section back.
+  useEffect(() => {
+    if (!fromUrl || section === fromUrl || !accessLoaded) return;
+    const q = new URLSearchParams(window.location.search);
+    q.delete("section"); q.delete("id");
+    navigateAdmin(`${window.location.pathname}${q.size ? `?${q}` : ""}`, { replace: true });
+  }, [fromUrl, section, accessLoaded]);
   const setSection = useCallback((s: Section) => {
     const q = new URLSearchParams(window.location.search);
     q.delete("id"); // a section's open item (urlParam.ts) belongs to that section
@@ -229,7 +242,7 @@ function Console() {
           </nav>
         </aside>
         <div className="app-main"><div className="app-body" ref={bodyRef}>
-          {section === "dashboard" && <Dashboard onName={setOrgName} go={go} />}
+          {section === "dashboard" && <Dashboard onName={setOrgName} onAccess={onAccess} go={go} />}
           {section === "users" && <UsersSection />}
           {section === "groups" && <GroupsSection />}
           {section === "shared" && <SharedMailboxesSection />}
@@ -257,10 +270,11 @@ function Console() {
   );
 }
 
-function Dashboard({ onName, go }: { onName: (n: string) => void; go: (s: Section) => void }) {
-  const [d, setD] = useState<{ org: { name: string }; users: { active: number; suspended: number; admins: number; invited: number }; storage: { used: number; quota: number; n: number }; domains: { id: string; name: string; verified: boolean; dkim: "none" | "waiting" | "signing"; isPrimary: boolean }[]; recent: AuditRow[] } | null>(null);
+function Dashboard({ onName, onAccess, go }: { onName: (n: string) => void; onAccess: (r: Overview) => void; go: (s: Section) => void }) {
+  const [d, setD] = useState<Overview & { org: { name: string }; users: { active: number; suspended: number; admins: number; invited: number }; storage: { used: number; quota: number; n: number }; domains: { id: string; name: string; verified: boolean; dkim: "none" | "waiting" | "signing"; isPrimary: boolean }[]; recent: AuditRow[] } | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const load = useCallback(() => { setError(null); api<NonNullable<typeof d>>("admin/overview").then((r) => { setD(r); onName(r.org.name); }, (e) => setError(errText(e))); }, [onName]);
+  // The same request carries this person's access: a Retry after a failed start also brings back their sections.
+  const load = useCallback(() => { setError(null); api<NonNullable<typeof d>>("admin/overview").then((r) => { setD(r); onName(r.org.name); onAccess(r); }, (e) => setError(errText(e))); }, [onName, onAccess]);
   useEffect(load, [load]);
   if (error) return <div className="admin-page"><h2>{tr("Dashboard")}</h2><LoadError error={error} onRetry={load} what="the dashboard" /></div>;
   if (!d) return <LoadingMail />;
@@ -428,6 +442,7 @@ function InviteModal({ onClose, onCreated }: { onClose: () => void; onCreated: (
   useEffect(() => { api<Domain[]>("admin/domains").then((d) => { setDomains(d); setF((x) => ({ ...x, domainId: d.find((y) => y.isPrimary)?.id ?? d[0]?.id ?? "" })); }, (e) => setError(tr("Couldn't load domains: {error}", { error: errText(e) }))); }, []);
   const domain = domains.find((d) => d.id === f.domainId);
   const dirty = Boolean(f.displayName.trim() || f.localPart.trim() || f.notifyEmail.trim()) || f.role !== "user";
+  useAdminDirty(dirty && !busy);
   return (
     <Modal title={tr("Invite user")} onClose={onClose} dirty={dirty && !busy}>
       <form style={{ display: "grid", gap: 10 }} onSubmit={async (e) => {
@@ -571,7 +586,7 @@ function Warmup({ d, busy, run }: { d: Domain; busy: boolean; run: (fn: () => Pr
   return (
     <div className="row muted" style={{ fontSize: 12.5, margin: "6px 0", flexWrap: "wrap" }}>
       <span style={{ minWidth: 92 }}>{tr("Warm-up")}</span>
-      <span>{on ? tr("On: up to {n} outside recipients today, doubling every day", { n: d.warmup!.capToday!.toLocaleString() }) : d.warmup ? tr("Finished") : tr("Off")}</span>
+      <span>{on ? tr("On: up to {n} outside recipients today, doubling every day", { n: d.warmup!.capToday!.toLocaleString() }) : d.warmup ? tr("Finished: sending at full volume") : tr("Off")}</span>
       <button className="btn" disabled={busy} onClick={() => run(() => api(`admin/domains/${d.id}/warmup`, { method: "PUT", body: { on: !on } }), () => (on ? tr("Warm-up turned off") : tr("Warm-up started: 50 outside recipients today, doubling daily")))}>{on ? tr("Stop") : tr("Start warm-up")}</button>
       {!on && <span style={{ fontSize: 11.5 }}>{tr("For a new domain or a new sending server: starts at 50 outside recipients a day and doubles daily, so receivers learn to trust it.")}</span>}
     </div>

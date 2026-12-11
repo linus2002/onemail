@@ -22,13 +22,13 @@ import { blobStore } from "../platform/storage";
 import { env } from "../env";
 import { composeMime, sendSystemMessage } from "../mail/system-send";
 import { ingestRaw } from "../mail/ingest";
-import { allDayUtc, expand, occurrenceZone, overrideUid, parseRRule } from "./recurrence";
+import { allDayUtc, expand, occurrenceZone, overrideUid, parseRRule, sameClock, sameRecurrence } from "./recurrence";
 import { buildItip, parseItip, type ItipEvent, type ItipMethod, type PartStat } from "./formats";
-import { formatForUser } from "../settings/preferences";
+import { formatForUser, regionFor } from "../settings/preferences";
 import { writableCalendar } from "./calendar-sharing";
 import { bookResources } from "./resources";
 import { requireMailbox } from "../auth/authz";
-import { fromWall, isValidTimeZone, offsetMinutes } from "../../lib/time";
+import { fromWall, isValidTimeZone } from "../../lib/time";
 
 type EventRow = typeof schema.events.$inferSelect;
 export interface EventInput {
@@ -188,20 +188,12 @@ export async function updateEvent(userId: string, id: string, given: EventInput)
 export function meaningfulChange(e: Pick<EventRow, "title" | "description" | "location" | "startsAt" | "endsAt" | "allDay" | "rrule" | "timezone">, input: Pick<EventInput, "title" | "description" | "location" | "startsAt" | "endsAt" | "allDay" | "rrule" | "timezone">): boolean {
   return e.title !== input.title || e.description !== input.description || e.location !== input.location
     || e.startsAt.getTime() !== input.startsAt.getTime() || e.endsAt.getTime() !== input.endsAt.getTime() || e.allDay !== input.allDay
-    || (e.rrule ?? null) !== (input.rrule ?? null)
+    // The same dates written another way (a phone sends "FREQ=WEEKLY" back as "FREQ=WEEKLY;BYDAY=TU") is no change.
+    || !sameRecurrence(e.rrule, input.rrule, input.startsAt, occurrenceZone(input))
     // The zone decides where a repeating event's later dates fall (a zone keeping the same clock, e.g. Paris for
-    // Berlin, doesn't move any; all-day dates don't depend on it).
-    || (Boolean(input.rrule) && !input.allDay && e.timezone !== input.timezone && !sameClock(e.timezone, input.timezone, input.startsAt));
-}
-
-/** Whether two zones show the same time over the year from `from` (checked daily, at the start's time of day). */
-function sameClock(a: string | null | undefined, b: string | null | undefined, from: Date): boolean {
-  if (!a || !b || !isValidTimeZone(a) || !isValidTimeZone(b)) return false;
-  for (let i = 0; i <= 366; i++) {
-    const t = new Date(from.getTime() + i * 86_400_000);
-    if (offsetMinutes(t, a) !== offsetMinutes(t, b)) return false;
-  }
-  return true;
+    // Berlin, doesn't move any; all-day dates don't depend on it). Checked over the coming year, not the past.
+    || (Boolean(input.rrule) && !input.allDay && e.timezone !== input.timezone
+      && !sameClock(e.timezone, input.timezone, new Date(Math.max(Date.now(), input.startsAt.getTime()))));
 }
 
 const snapshot = (e: EventRow) => ({ ...e, startsAt: e.startsAt.toISOString(), endsAt: e.endsAt.toISOString(), createdAt: e.createdAt.toISOString(), updatedAt: e.updatedAt.toISOString() });
@@ -228,17 +220,26 @@ export function nextReminderOccurrence(e: Pick<EventRow, "startsAt" | "endsAt" |
   if (e.reminderMinutes === null) return null;
   const lead = e.reminderMinutes * 60_000;
   const earliestStart = new Date(after.getTime() + lead);
-  if (!e.rrule) return e.startsAt.getTime() > earliestStart.getTime() - 30_000 ? e.startsAt : null;
-  const occ = expand(e.startsAt, parseRRule(e.rrule), earliestStart, new Date(earliestStart.getTime() + 800 * 86400_000), 0, e.exdates, 1, occurrenceZone(e));
-  return occ[0] ?? null;
+  // An all-day date (a UTC midnight) starts at local midnight in the event's zone (as scheduleReminder fires it),
+  // up to a day after or before its UTC midnight: compared at that instant.
+  const realStart = (occ: Date) => reminderStart(e, occ).getTime();
+  if (!e.rrule) return realStart(e.startsAt) > earliestStart.getTime() - 30_000 ? e.startsAt : null;
+  const from = e.allDay ? new Date(earliestStart.getTime() - 86400_000) : earliestStart;
+  const occ = expand(e.startsAt, parseRRule(e.rrule), from, new Date(from.getTime() + 800 * 86400_000), 0, e.exdates, e.allDay ? 4 : 1, occurrenceZone(e));
+  return occ.find((o) => !e.allDay || realStart(o) > earliestStart.getTime()) ?? null;
+}
+
+/** When an occurrence starts: a timed one as it is; an all-day date at midnight of that date in the event's zone, where its owner is. */
+function reminderStart(e: { allDay?: boolean | null; timezone?: string | null }, occ: Date): Date {
+  if (!e.allDay) return occ;
+  const zone = e.timezone && isValidTimeZone(e.timezone) ? e.timezone : "UTC";
+  return fromWall(zone, occ.getUTCFullYear(), occ.getUTCMonth() + 1, occ.getUTCDate());
 }
 
 export async function scheduleReminder(e: EventRow, after = new Date()) {
   const occ = nextReminderOccurrence(e, after);
   if (!occ) return;
-  // An all-day date (a UTC midnight) starts at midnight of that date in the event's zone, where its owner is.
-  const zone = e.timezone && isValidTimeZone(e.timezone) ? e.timezone : "UTC";
-  const startsAt = e.allDay ? fromWall(zone, occ.getUTCFullYear(), occ.getUTCMonth() + 1, occ.getUTCDate()) : occ;
+  const startsAt = reminderStart(e, occ);
   const runAt = new Date(Math.max(Date.now(), startsAt.getTime() - e.reminderMinutes! * 60_000));
   await enqueue("calendar.reminder", { eventId: e.id, occurrence: occ.toISOString(), version: e.updatedAt.toISOString() },
     { runAt, dedupeKey: `rem:${e.id}:${occ.toISOString()}:${e.updatedAt.toISOString()}`, maxAttempts: 5 });
@@ -277,7 +278,7 @@ export const reminderJob: JobHandler = async (p) => {
     });
     await ingestRaw(raw, { mailFrom: `calendar@${host}`, rcptTo: [mb.address] }, { trustedLocal: true });
   }
-  if (e.rrule) await scheduleReminder(e, new Date(occurrence.getTime() - e.reminderMinutes * 60_000 + 1000));
+  if (e.rrule) await scheduleReminder(e, new Date(reminderStart(e, occurrence).getTime() - e.reminderMinutes * 60_000 + 1000));
 };
 
 // ================================================================ outgoing invitations
@@ -351,6 +352,8 @@ async function saveOverride(calendarId: string, seriesId: string | null, ov: Iti
   const rid = ov.recurrenceId!;
   const ridIso = rid.toISOString();
   const uid = overrideUid(ov.uid, rid);
+  // All-day dates carry no zone: they're the calendar owner's days.
+  const allDayZone = ov.allDay && !ov.timeZone ? await calendarOwnerZone(calendarId) : null;
   const saved = await getDb().transaction(async (tx) => {
     const series = seriesId ? await tx.query.events.findFirst({ where: eq(schema.events.id, seriesId) }) : undefined;
     const existing = await tx.query.events.findFirst({ where: and(eq(schema.events.calendarId, calendarId), eq(schema.events.uid, uid)) });
@@ -361,7 +364,7 @@ async function saveOverride(calendarId: string, seriesId: string | null, ov: Iti
     }
     const fields = {
       title: ov.title, description: ov.description, location: ov.location, ...allDayDates(ov), allDay: ov.allDay, rrule: null,
-      timezone: ov.timeZone ?? series?.timezone ?? "UTC", attendees, organizer: ov.organizer!.email, sequence: ov.sequence, updatedAt: new Date(),
+      timezone: ov.timeZone ?? allDayZone ?? series?.timezone ?? "UTC", attendees, organizer: ov.organizer!.email, sequence: ov.sequence, updatedAt: new Date(),
     };
     const [row] = existing
       ? await tx.update(schema.events).set(fields).where(eq(schema.events.id, existing.id)).returning()
@@ -372,6 +375,16 @@ async function saveOverride(calendarId: string, seriesId: string | null, ov: Iti
   if (saved.seriesRow) await scheduleReminder(saved.seriesRow);
   await scheduleReminder(saved.row);
   return saved.row;
+}
+
+/** The person's zone (their region setting). */
+async function userZone(userId: string | null | undefined) {
+  const z = (await regionFor(userId)).timeZone;
+  return z && isValidTimeZone(z) ? z : "UTC";
+}
+async function calendarOwnerZone(calendarId: string) {
+  const cal = await getDb().query.calendars.findFirst({ where: eq(schema.calendars.id, calendarId), columns: { userId: true } });
+  return userZone(cal?.userId);
 }
 
 async function myAddresses(mailboxId: string) {
@@ -437,7 +450,8 @@ export async function rsvp(userId: string, mailboxId: string, messageId: string,
   } else {
     const fields = {
       title: ev.title, description: ev.description, location: ev.location, ...allDayDates(ev), allDay: ev.allDay, rrule: ev.rrule,
-      timezone: ev.timeZone ?? existing?.timezone ?? "UTC", attendees, organizer: ev.organizer.email, sequence: ev.sequence, updatedAt: new Date(),
+      // All-day dates carry no zone: they're this person's days (busy times and reminders follow their local midnight).
+      timezone: ev.timeZone ?? (ev.allDay ? await userZone(userId) : existing?.timezone) ?? "UTC", attendees, organizer: ev.organizer.email, sequence: ev.sequence, updatedAt: new Date(),
     };
     const [row] = existing
       ? await db.update(schema.events).set(fields).where(eq(schema.events.id, existing.id)).returning()

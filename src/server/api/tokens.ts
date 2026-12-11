@@ -69,6 +69,8 @@ const TOKEN_DENIED_WRITES = [
   /^webhooks(\/|$)/, /^mailboxes\/:mb\/vacation$/,
   // Calendar feeds publish a calendar at a public URL; calendar, note and bookmark shares hand data to others.
   /^calendars\/:id\/feed$/, /^calendars\/:id\/shares$/, /^notes\/:id\/shares$/, /^bookmarks\/collection-shares$/,
+  // Booking pages are public scheduling links: outsiders see free/busy and add events.
+  /^calendar\/booking-pages(\/|$)/,
 ];
 export const tokenAllowedRoute = (pattern: string, method = "GET") =>
   !TOKEN_DENIED.some((re) => re.test(pattern))

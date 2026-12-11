@@ -243,7 +243,7 @@ function PeopleSecurity({ people }: { people: Person[] }) {
       <TableScroll><table className="table">
         <thead><tr><th>{tr("Name")}</th><th>{tr("Role")}</th><th>{tr("Two-factor")}</th><th>{tr("Password last changed")}</th></tr></thead>
         <tbody>
-          {filtered.length === 0 && <tr><td colSpan={4}><EmptyState compact kind="search" text={tr("No one matches the search or filters.")} /></td></tr>}
+          {filtered.length === 0 && <tr><td colSpan={4}>{needle || only !== "all" ? <EmptyState compact kind="search" text={tr("No one matches the search or filters.")} /> : <EmptyState compact text={tr("No one has a mailbox yet.")} />}</td></tr>}
           {rows.map((p) => {
             const changed = fmtDate(p.passwordChangedAt, "dateLong");
             return (

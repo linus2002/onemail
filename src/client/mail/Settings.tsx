@@ -74,6 +74,8 @@ interface Props {
   /** The open section, when the parent keeps it (otherwise Settings keeps it itself). */
   section?: string | null;
   onSection?: (section: string) => void;
+  /** Whether Settings is the tab in front (it stays mounted, hidden, behind other tabs). Default true. */
+  visible?: boolean;
 }
 
 /** Runs an action and shows a toast if it fails (so a click never fails silently). */
@@ -168,6 +170,8 @@ export function Settings(p: Props) {
 
   // Unsaved changes in a form section: asked about before switching section, going Back or leaving the page.
   const dirtyKeys = useRef(new Set<string>());
+  /** Bumped after unsaved changes are discarded from Back/Forward: remounts the section's forms. */
+  const [formEpoch, setFormEpoch] = useState(0);
   const reportDirty = useCallback((key: string, dirty: boolean) => { if (dirty) dirtyKeys.current.add(key); else dirtyKeys.current.delete(key); }, []);
   const go = async (s: Section) => {
     if (s === section) return;
@@ -201,7 +205,9 @@ export function Settings(p: Props) {
       const to = historyIndexOf(state), from = currentHistoryIndex();
       const delta = to !== from ? to - from : -1;
       void askDiscard().then((leave) => {
-        if (leave) { dirtyKeys.current.clear(); passThrough = true; window.dispatchEvent(new PopStateEvent("popstate", { state })); }
+        // Discarded: the edited form starts again from what is saved (it may stay on screen, e.g. when the
+        // move doesn't change the section), rather than keeping the edits with nothing marked unsaved.
+        if (leave) { dirtyKeys.current.clear(); setFormEpoch((n) => n + 1); passThrough = true; window.dispatchEvent(new PopStateEvent("popstate", { state })); }
         else { swallowReturn = true; window.history.go(-delta); }
       });
     };
@@ -227,7 +233,7 @@ export function Settings(p: Props) {
           {shown.length === 0 && <div className="muted" style={{ padding: "4px 16px", fontSize: 12 }}>{t("No settings match “{query}”.", { query: find })}</div>}
         </nav>
       </aside>
-      <section>
+      <section key={formEpoch}>
         {p.sharedMailbox && ["filters", "vacation", "antispam", "sendas", "forwarding", "external"].includes(section) && (
           <div className="banner" style={{ marginBottom: 12 }}>
             {section === "external" ? t("External accounts can only be connected to your own mailbox. Switch to My mailbox to manage them.")
@@ -283,7 +289,7 @@ export function Settings(p: Props) {
         {section === "antispam" && <AntiSpam mailboxId={p.mailboxId} />}
         {section === "sendas" && <SendAs mailboxId={p.mailboxId} defaultName={p.mailboxName ?? ""} canChange={!p.sharedMailbox || p.sharedMailbox.canChange} />}
         {section === "forwarding" && <Forwarding mailboxId={p.mailboxId} canChange={!p.sharedMailbox || p.sharedMailbox.canChange} />}
-        {section === "external" && !p.sharedMailbox && <ExternalAccounts mailboxId={p.mailboxId} />}
+        {section === "external" && !p.sharedMailbox && <ExternalAccounts mailboxId={p.mailboxId} visible={p.visible ?? true} />}
         {section === "mailapps" && <MailApps />}
         {section === "api" && <ApiSettings />}
         {section === "smime" && <SmimeSettings />}

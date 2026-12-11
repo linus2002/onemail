@@ -6,10 +6,10 @@
 import { createHash } from "node:crypto";
 import { and, asc, eq, inArray, notInArray, sql, type SQL } from "drizzle-orm";
 import { getDb, schema } from "../../db";
-import { formatRRule, parseRRule, type RRule } from "../../apps/recurrence";
-import { fromWall, isValidTimeZone, offsetMinutes, wallOf } from "../../../lib/time";
+import { formatRRule, occurrenceZone, parseRRule, sameClock, sameRecurrence, type RRule } from "../../apps/recurrence";
+import { fromWall, isValidTimeZone, wallOf } from "../../../lib/time";
 import { el, opt, child, kids, textOf, type WNode } from "./wbxml";
-import { encodeTimeZone, zoneFromDevice } from "./timezone";
+import { decodeTimeZone, encodeTimeZone, zoneFromDevice } from "./timezone";
 
 const M = schema.messages, F = schema.folders;
 export type EasUser = { userId: string; email: string; displayName: string; mailboxId: string; orgId: string };
@@ -277,21 +277,32 @@ export function nthRule(rrule: string | null): { week: number; mask: number; mon
   return w ? { week: w, mask: dayMask(days.map((m) => DAY_CODES.indexOf(m[2]!))), month } : false;
 }
 
+type RepeatingEvent = Pick<EventRow, "startsAt" | "allDay" | "timezone">;
+/** A start to check a rule against when no event is given. */
+const SAMPLE_START = new Date(Date.UTC(2026, 0, 5, 9));
+
 /**
- * Whether a device can be given this rule (Calendar:Recurrence). Rules it can't hold ("the 5th Friday", "the
- * 2nd-to-last Monday") are sent without one: the phone shows the first date only, rather than repeating on
- * wrong dates ("last" for both), and a change from the phone keeps the rule (see the Change in server.ts).
+ * Whether a device can be given this rule (Calendar:Recurrence) for event `e`: only when what the device sends
+ * back (rule → ActiveSync fields → recurrenceFromData) gives the same dates. Rules it can't hold ("the 5th
+ * Friday", "the 2nd-to-last day", "the 1st and 15th", "every other day, weekdays only") are sent without one:
+ * the phone shows the first date only, rather than repeating on wrong dates, and a change from the phone keeps
+ * the rule (see the Change in server.ts).
  */
-export function easCanRepeat(rrule: string | null): boolean {
+export function easCanRepeat(rrule: string | null, e?: RepeatingEvent): boolean {
   if (!rrule) return true;
+  let rule: RRule;
+  try { rule = parseRRule(rrule); } catch { return false; }
+  if ((rule.freq === "MONTHLY" || rule.freq === "YEARLY") && nthRule(rrule) === false) return false;
+  const ev = { startsAt: e?.startsAt ?? SAMPLE_START, allDay: e?.allDay ?? false, timezone: e?.timezone ?? "UTC", rrule };
+  const zone = zoneOf(ev.timezone);
   try {
-    const r = parseRRule(rrule);
-    return !(r.freq === "MONTHLY" || r.freq === "YEARLY") || nthRule(rrule) !== false;
+    const back = recurrenceFromData(el("Calendar:Recurrence", recurrenceData(ev, rule, zone)), ev.allDay ? zone : undefined);
+    return sameRecurrence(rrule, back, ev.startsAt, occurrenceZone(ev));
   } catch { return false; }
 }
 
 /** Calendar:Recurrence (MS-ASCMD 2.2.3.141) for a rule, read on the event's own calendar (its zone, or the date of an all-day event). */
-function recurrenceData(e: EventRow, rule: RRule, zone: string): (WNode | null)[] {
+function recurrenceData(e: Pick<EventRow, "startsAt" | "allDay" | "rrule">, rule: RRule, zone: string): (WNode | null)[] {
   const w = e.allDay ? { mo: e.startsAt.getUTCMonth() + 1, d: e.startsAt.getUTCDate(), dow: e.startsAt.getUTCDay() } : wallOf(e.startsAt, zone);
   const nth = rule.freq === "MONTHLY" || rule.freq === "YEARLY" ? nthRule(e.rrule) || null : null;
   // 0 daily, 1 weekly, 2 monthly on a date, 3 monthly on the nth day, 5 yearly on a date, 6 yearly on the nth day.
@@ -317,7 +328,7 @@ function recurrenceData(e: EventRow, rule: RRule, zone: string): (WNode | null)[
  */
 export function eventData(e: EventRow, ownerEmail: string, o: ItemOptions): WNode[] {
   let rule: RRule | null = null;
-  try { rule = e.rrule && easCanRepeat(e.rrule) ? parseRRule(e.rrule) : null; } catch { rule = null; }
+  try { rule = e.rrule && easCanRepeat(e.rrule, e) ? parseRRule(e.rrule) : null; } catch { rule = null; }
   const pref = o.bodyPrefs[0];
   const organizer = e.organizer ?? ownerEmail;
   const zone = zoneOf(e.timezone);
@@ -401,20 +412,22 @@ export type EventException = { occurrence: Date; deleted: boolean; changes: Part
  * means (sent as midnight there, kept as that date). `current`: the event's zone now, preferred when the device's
  * has the same rules, and kept when the device sends none.
  *
- * A device may still hold an older TimeZone for an event (UTC, as events were once sent) and send it back with any
- * change, so a zoned event keeps its zone when the device's is UTC (or matches no zone) or has the same offset at
- * the event's start: only a zone whose clock really differs there replaces it.
+ * A device may still hold an older TimeZone for an event (the all-zero one, as events were once sent as UTC) and
+ * send it back with any change, so a zoned event keeps its zone when the device sends that, or a zone showing the
+ * same clock over the coming year: only a zone whose clock really differs replaces it (a real UTC zone included,
+ * e.g. Iceland's).
  */
 export function eventFromData(d: WNode | undefined, current?: string | null) {
-  const sent = zoneFromDevice(textOf(d, "Calendar:TimeZone"), [current]);
+  const rawZone = textOf(d, "Calendar:TimeZone");
+  const sent = zoneFromDevice(rawZone, [current]);
   // The zone the device's times are in (all-day midnights), and the zone to keep.
   const zone = sent ?? zoneOf(current);
   const allDay = textOf(d, "Calendar:AllDayEvent") === "1";
   const f = eventFields(d, allDay, zone);
   const cur = zoneOf(current);
-  const at = f.startsAt ?? new Date();
+  const from = new Date(Math.max(Date.now(), f.startsAt?.getTime() ?? 0));
   const keep = cur !== "UTC" && cur !== "Etc/UTC" && sent !== cur
-    && (!sent || sent === "UTC" || sent === "Etc/UTC" || offsetMinutes(at, sent) === offsetMinutes(at, cur));
+    && (!sent || legacyUtcZone(rawZone) || sameClock(sent, cur, from));
   const rec = child(d, "Calendar:Recurrence");
   const exceptions: EventException[] = [];
   for (const x of kids(child(d, "Calendar:Exceptions"), "Calendar:Exception")) {
@@ -435,6 +448,12 @@ export function eventFromData(d: WNode | undefined, current?: string | null) {
     exceptions,
     attendees: kids(child(d, "Calendar:Attendees"), "Calendar:Attendee").map((a) => ({ email: bareEmail(textOf(a, "Calendar:Email") ?? ""), name: textOf(a, "Calendar:Name") || undefined, status: "needs_action" as const })).filter((a) => a.email.includes("@")),
   };
+}
+
+/** The all-zero Calendar:TimeZone events were once sent with (UTC, no names), as a device sends it back. */
+function legacyUtcZone(b64: string | undefined) {
+  const r = decodeTimeZone(b64);
+  return Boolean(r && r.stdBias === 0 && r.dstBias === 0 && !r.std && !r.dst && !r.stdName && !r.dstName);
 }
 
 /** Rows for a batch of ids of one collection (in the order asked). */

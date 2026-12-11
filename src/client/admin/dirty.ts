@@ -58,24 +58,32 @@ export function useAdminHistoryGuard() {
   useEffect(() => {
     currentIdx = idxOf(window.history.state);
     let passThrough = false, undoing = false, asking = false;
+    let undoTimer: ReturnType<typeof setTimeout> | undefined;
     const onPop = (e: PopStateEvent) => {
       const idx = idxOf(e.state);
       if (passThrough) { passThrough = false; currentIdx = idx; return; }
-      if (undoing) { undoing = false; currentIdx = idx; e.stopImmediatePropagation(); return; } // our own step back to where the edits are
+      if (undoing) { undoing = false; clearTimeout(undoTimer); currentIdx = idx; e.stopImmediatePropagation(); return; } // our own step back to where the edits are
       if (!dirty.size && !asking) { currentIdx = idx; return; }
       e.stopImmediatePropagation();
-      if (asking) return;
+      if (asking) return; // further Back/Forward while asking: the answer below looks at where the browser ended up
       asking = true;
-      // How far the browser moved; an entry without a position (not added by the console) counts as one step back.
-      const delta = idx !== currentIdx ? idx - currentIdx : -1;
-      const state = e.state as unknown;
       void confirmLeave().then((ok) => {
         asking = false;
-        if (ok) { passThrough = true; window.dispatchEvent(new PopStateEvent("popstate", { state })); }
-        else { undoing = true; window.history.go(-delta); }
+        // Where the browser is now, which may be several entries away if Back/Forward was pressed again meanwhile.
+        const state = window.history.state as unknown;
+        if (ok) { passThrough = true; window.dispatchEvent(new PopStateEvent("popstate", { state })); return; }
+        // How far to step to get back; an entry without a position (not added by the console) counts as one step back.
+        const known = typeof (state as Record<string, unknown> | null)?.[IDX] === "number";
+        const delta = known ? currentIdx - idxOf(state) : 1;
+        if (!delta) return; // already back where the edits are
+        undoing = true;
+        window.history.go(delta);
+        // If the step goes nowhere (no such entry), no popstate comes: don't let the flag swallow the next Back.
+        clearTimeout(undoTimer);
+        undoTimer = setTimeout(() => { undoing = false; }, 1000);
       });
     };
     window.addEventListener("popstate", onPop, { capture: true });
-    return () => window.removeEventListener("popstate", onPop, { capture: true });
+    return () => { clearTimeout(undoTimer); window.removeEventListener("popstate", onPop, { capture: true }); };
   }, []);
 }
