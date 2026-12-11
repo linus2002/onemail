@@ -97,6 +97,8 @@
   .setting > div:first-child, .setting > label:first-child { color: var(--fg); font-weight: 500; }
 }
 @media (max-width: 900px) {
+  /* The bottom notices (offline, announcement) sit just above the app bar: Send stays clear of them. */
+  .composer > .foot { margin-bottom: var(--notices-offset, 0px); }
   .settings { grid-template-rows: auto minmax(0, 1fr); }
   /* The search gets its own full-width line; the sections scroll sideways below it, one line each. */
   .settings aside { display: block; overflow: visible; border-right: 0; border-bottom: 1px solid var(--border); padding: 8px 0 0; }
@@ -119,7 +121,11 @@
 /* Change password: the organization's rules, ticked as they are met. */
 .pw-rules { list-style: none; margin: 0; padding: 0; display: grid; gap: 2px; font-size: 12px; color: var(--fg-muted); }
 .pw-rules li { display: flex; align-items: center; gap: 6px; }
-.pw-rules li.ok { color: #16a34a; }
+.pw-rules li.ok { color: #15803d; } /* 5:1 on white at 12px; the dark themes get a lighter green */
+:root[data-theme="dark"] .pw-rules li.ok { color: #4cc77a; }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme]) .pw-rules li.ok { color: #4cc77a; }
+}
 .pw-rules .pw-dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; margin: 0 3.5px; flex: none; }
 
 /* Authenticator app setup: QR code (always dark on white, so it scans in the dark theme too) beside the key. */

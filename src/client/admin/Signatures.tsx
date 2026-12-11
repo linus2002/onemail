@@ -7,8 +7,9 @@ import { Modal, useMenu, useToast, LoadingMail } from "../mail/ui";
 import { askConfirm } from "../apps/dialogs";
 import { t } from "../i18n";
 import { LoadError } from "./LoadError";
-import { snapshot } from "./dirty";
+import { snapshot, useAdminDirty } from "./dirty";
 import { useUrlParam } from "./urlParam";
+import { EmptyState } from "./EmptyState";
 
 const I = { size: 16, strokeWidth: 1.6 } as const;
 const errText = (e: unknown) => (e instanceof ApiError ? e.message : String(e));
@@ -92,7 +93,7 @@ export function SignaturesSection() {
                   <td style={{ width: 1 }}><button className="btn" onClick={() => setOpenId(tpl.id)}>{t("Edit")}</button></td>
                 </tr>
               ))}
-              {data.templates.length === 0 && <tr><td colSpan={4} className="muted">{t("No signature templates yet.")}</td></tr>}
+              {data.templates.length === 0 && <tr><td colSpan={4}><EmptyState compact text={t("No signature templates yet.")} /></td></tr>}
             </tbody>
           </table>
           <label className="row" style={{ marginTop: 16 }}>
@@ -152,31 +153,13 @@ function TemplateEditor({ draft, domains, groups, onSaved, onBack }: { draft: Dr
   const baseline = useRef<string | null>(null);
   useEffect(() => { if (baseline.current === null) baseline.current = JSON.stringify(bodyOf(d)); });
   const isDirty = () => baseline.current !== null && JSON.stringify(bodyOf(d)) !== baseline.current;
-  const isDirtyNow = useRef(isDirty);
-  useEffect(() => { isDirtyNow.current = isDirty; });
+  // Switching sections, the browser's Back/Forward (dirty.ts) and closing the tab ask before dropping the edits.
+  useAdminDirty(isDirty());
   useEffect(() => {
     const warn = (e: BeforeUnloadEvent) => { if (isDirty()) e.preventDefault(); };
     window.addEventListener("beforeunload", warn);
     return () => window.removeEventListener("beforeunload", warn);
   });
-  // The browser's Back/Forward with unsaved edits: this capture listener runs before the Next.js router's own
-  // (which would close the editor and lose them), asks, and then either hands the move on or undoes it.
-  useEffect(() => {
-    let passThrough = false, swallowReturn = false;
-    const onPop = (e: PopStateEvent) => {
-      if (passThrough) { passThrough = false; return; }
-      if (swallowReturn) { swallowReturn = false; e.stopImmediatePropagation(); return; } // our own step back to the editor
-      if (!isDirtyNow.current()) return;
-      e.stopImmediatePropagation();
-      const state = e.state as unknown;
-      void askConfirm(t("You have unsaved changes. Close without saving them?"), { title: "Discard changes?", ok: "Discard changes", danger: true }).then((discard) => {
-        if (discard) { baseline.current = null; passThrough = true; window.dispatchEvent(new PopStateEvent("popstate", { state })); }
-        else { swallowReturn = true; window.history.forward(); }
-      });
-    };
-    window.addEventListener("popstate", onPop, { capture: true });
-    return () => window.removeEventListener("popstate", onPop, { capture: true });
-  }, []); // eslint-disable-line react-hooks/exhaustive-deps -- reads the latest draft through isDirtyNow
   const back = async () => {
     if (isDirty() && !await askConfirm(t("You have unsaved changes. Close without saving them?"), { title: "Discard changes?", ok: "Discard changes", danger: true })) return;
     onBack();

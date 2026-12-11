@@ -50,7 +50,7 @@ export default function ResetPasswordPage({ params }: { params: Promise<{ token:
         {!done && info?.state === "valid" && (
           <>
             <h1>{t("Choose a new password")}</h1>
-            <div className="muted">{t("For")} <strong style={{ color: "var(--fg)" }}>{info.email}</strong></div>
+            <div className="muted">{withBold(t("For {email}", { email: "\u0000" }), info.email)}</div>
             <label>{t("New password")}<input className="input" type="password" autoComplete="new-password" required value={pw} onChange={(e) => setPw(e.target.value)} autoFocus /></label>
             <PasswordStrength password={pw} />
             <label>{t("Confirm new password")}<input className="input" type="password" autoComplete="new-password" required value={pw2} onChange={(e) => setPw2(e.target.value)} /></label>
@@ -63,4 +63,10 @@ export default function ResetPasswordPage({ params }: { params: Promise<{ token:
       </form>
     </main>
   );
+}
+
+/** A translated sentence whose placeholder (filled with "\u0000") shows `value` in bold, wherever the language puts it. */
+function withBold(text: string, value: string) {
+  const [before, after = ""] = text.split("\u0000");
+  return <>{before}<strong style={{ color: "var(--fg)" }}>{value}</strong>{after}</>;
 }

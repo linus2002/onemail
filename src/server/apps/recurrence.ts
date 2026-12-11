@@ -156,6 +156,34 @@ export const overrideUid = (uid: string, recurrenceId: Date) => `${uid}#${recurr
  */
 export const occurrenceZone = (e: { allDay?: boolean | null; timezone?: string | null }) => (e.allDay ? "UTC" : e.timezone ?? "UTC");
 
+const DAY_MS = 86_400_000;
+const isUtcMidnight = (d: Date) => ((d.getTime() % DAY_MS) + DAY_MS) % DAY_MS === 0;
+/**
+ * An all-day event's start and end as Relaymail keeps them: UTC midnights of its dates (end exclusive, at least a
+ * day later). Times that aren't midnights (e.g. local midnight in the event's zone, as the web calendar once sent)
+ * are read as dates in `zone`, the way migration 0094 moved existing rows. Timed events are returned as they are.
+ */
+export function allDayUtc<T extends { allDay: boolean; startsAt: Date; endsAt: Date }>(e: T, zone?: string | null): T {
+  if (!e.allDay || (isUtcMidnight(e.startsAt) && isUtcMidnight(e.endsAt) && e.endsAt > e.startsAt)) return e;
+  const z = !isUtcMidnight(e.startsAt) && zone && isValidTimeZone(zone) ? zone : "UTC";
+  const day = (d: Date) => { const w = wallOf(d, z); return Date.UTC(w.y, w.mo - 1, w.d); };
+  const wallMs = (d: Date) => { const w = wallOf(d, z); return Date.UTC(w.y, w.mo - 1, w.d, w.h, w.mi, w.s); };
+  const start = day(e.startsAt);
+  const days = Math.max(1, Math.round((wallMs(e.endsAt) - wallMs(e.startsAt)) / DAY_MS));
+  return { ...e, startsAt: new Date(start), endsAt: new Date(start + days * DAY_MS) };
+}
+
+/**
+ * The time an occurrence keeps busy, as instants: a timed one as it is; an all-day one (UTC midnights, `durationMs`
+ * whole days) from midnight to midnight of those dates in the event's zone, where its owner is.
+ */
+export function busySpan(e: { allDay?: boolean | null; timezone?: string | null }, start: Date, durationMs: number): [number, number] {
+  if (!e.allDay) return [start.getTime(), start.getTime() + durationMs];
+  const z = e.timezone && isValidTimeZone(e.timezone) ? e.timezone : "UTC";
+  const at = (t: number) => { const d = new Date(t); return fromWall(z, d.getUTCFullYear(), d.getUTCMonth() + 1, d.getUTCDate()).getTime(); };
+  return [at(start.getTime()), at(start.getTime() + durationMs)];
+}
+
 export function formatIcsDate(d: Date, dateOnly = false): string {
   const iso = d.toISOString().replace(/[-:]/g, "").replace(/\.\d{3}/, "");
   return dateOnly ? iso.slice(0, 8) : iso;
@@ -234,7 +262,11 @@ export function expand(start: Date, rule: RRule, from: Date, to: Date, durationM
   for (let i = 0; i < 100_000; i++) {
     let d: Date | null;
     const n = i * rule.interval;
-    if (rule.freq === "DAILY") { d = new Date(wallStart); d.setUTCDate(wallStart.getUTCDate() + n); }
+    if (rule.freq === "DAILY") {
+      d = new Date(wallStart); d.setUTCDate(wallStart.getUTCDate() + n);
+      // FREQ=DAILY;BYDAY=MO,TU,WE,TH,FR: only those days (and only they count towards COUNT).
+      if (rule.byDay?.length && !rule.byDay.includes(d.getUTCDay())) continue;
+    }
     else if (rule.freq === "WEEKLY") { d = new Date(wallStart); d.setUTCDate(wallStart.getUTCDate() + n * 7); }
     else if (rule.freq === "MONTHLY") d = addMonths(wallStart, n);
     else d = addMonths(wallStart, n * 12);

@@ -26,15 +26,19 @@ import { isInternalAddress } from "../migration/source";
  * Where to connect for an MX host: refused (null) when ANY address it resolves to is internal (an MX record can
  * point anywhere, and a name with one public and one private address would let the connection land inside).
  * The connection then goes to the vetted address itself, so a second DNS answer can't swap in another one.
- * `address` is undefined when the name doesn't resolve (the connection attempt reports it) or for lab setups.
+ * `address` is undefined only for lab setups (ALLOW_PRIVATE_MX=1). A name that doesn't resolve is a temporary
+ * failure (`problem`), never a connection by name: that would look the name up again, unchecked, and a second
+ * answer (DNS rebinding: a failure first, an internal address next) could land inside.
  */
-async function vetMxHost(host: string): Promise<{ address?: string } | null> {
+async function vetMxHost(host: string): Promise<{ address?: string; problem?: string } | null> {
   if (process.env.ALLOW_PRIVATE_MX === "1") return {};
   let addrs: { address: string; family: number }[];
   try {
     addrs = await lookup(host.replace(/\.$/, ""), { all: true });
-  } catch { return {}; }
-  if (!addrs.length) return {};
+  } catch (err) {
+    return { problem: `451 4.4.3 DNS lookup for ${host} failed (${(err as { code?: string }).code ?? (err as Error).message})` };
+  }
+  if (!addrs.length) return { problem: `451 4.4.3 DNS lookup for ${host} returned no addresses` };
   if (addrs.some((a) => isInternalAddress(a.address))) return null;
   // IPv4 first: many senders have no IPv6 route.
   return { address: (addrs.find((a) => a.family === 4) ?? addrs[0]!).address };
@@ -133,6 +137,7 @@ export class NodemailerTransport implements Transport {
         // Never to an internal address (an MX record can point anywhere); ALLOW_PRIVATE_MX=1 for lab setups.
         const vetted = await vetMxHost(host.exchange);
         if (!vetted) { last = { response: `451 4.4.4 ${host.exchange} resolves to an internal address`, permanent: false }; continue; }
+        if (vetted.problem) { last = { response: vetted.problem, permanent: false }; continue; }
         let dane: Awaited<ReturnType<typeof daneFor>>;
         try { dane = await daneFor(domain, host.exchange); } catch (err) {
           last = { response: `451 4.7.5 ${(err as Error).message}`, permanent: false };

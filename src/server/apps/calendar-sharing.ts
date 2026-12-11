@@ -9,7 +9,7 @@ import { and, eq, gte, inArray, lt, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { getDb, schema } from "../db";
 import { AppError, notFound } from "../platform/errors";
-import { expand, occurrenceZone, parseRRule } from "./recurrence";
+import { busySpan, expand, occurrenceZone, parseRRule } from "./recurrence";
 import { groupCalendarLevel, groupCalendarsFor, setGroupCalendarHidden } from "./group-calendar";
 
 export type CalendarLevel = "owner" | "edit" | "view" | "free_busy";
@@ -109,8 +109,13 @@ export async function freeBusy(viewerId: string, emails: string[], from: Date, t
       // Invitations they declined don't make them busy.
       if (ev.organizer && ev.attendees.find((a) => a.email.toLowerCase() === p.email.toLowerCase())?.status === "declined") continue;
       const dur = ev.endsAt.getTime() - ev.startsAt.getTime();
-      const starts = ev.rrule ? expand(ev.startsAt, parseRRule(ev.rrule), from, to, dur, ev.exdates, 500, occurrenceZone(ev)) : [ev.startsAt];
-      for (const s of starts) if (s < to && s.getTime() + dur > from.getTime()) busy.push({ start: s.toISOString(), end: new Date(s.getTime() + dur).toISOString() });
+      // All-day dates cover the person's local day (busySpan), up to a day either side of their UTC dates.
+      const pad = ev.allDay ? 86_400_000 : 0;
+      const starts = ev.rrule ? expand(ev.startsAt, parseRRule(ev.rrule), new Date(from.getTime() - pad), new Date(to.getTime() + pad), dur, ev.exdates, 500, occurrenceZone(ev)) : [ev.startsAt];
+      for (const s of starts) {
+        const [a, b] = busySpan(ev, s, dur);
+        if (a < to.getTime() && b > from.getTime()) busy.push({ start: new Date(a).toISOString(), end: new Date(b).toISOString() });
+      }
     }
     out[p.email] = busy.sort((a, b) => a.start.localeCompare(b.start));
   }

@@ -32,7 +32,7 @@ import * as ai from "../mail/ai";
 import * as jmap from "../access/jmap";
 import * as bookingPagesApi from "../apps/booking-pages";
 import { membershipOf, securityForOrg } from "../auth/security-policy";
-import { assertSameOrigin, clientInfo, readBodyLimited, readFormLimited, sessionUser, setSessionCookie, SESSION_COOKIE } from "./http";
+import { assertSameOrigin, clientInfo, readBodyLimited, readFormLimited, sessionUser, setSessionCookie, SESSION_COOKIE, withSessionValidUntil } from "./http";
 import type { SessionUser } from "../auth/service";
 import { registerAppRoutes } from "../apps/routes";
 import { registerStreamRoutes } from "../apps/streams";
@@ -1138,8 +1138,10 @@ export async function dispatch(req: NextRequest, segments: string[]): Promise<Ne
     const isJson = req.headers.get("content-type")?.includes("application/json");
     const body = ["POST", "PUT", "PATCH", "DELETE"].includes(req.method) && isJson && !found.r.rawBody ? await readJson(req, found.r.public ? MAX_PUBLIC_JSON_BYTES : MAX_JSON_BYTES) : undefined;
     const result = await found.r.handler({ req, params: found.params, user, body, query: req.nextUrl.searchParams });
-    if (result instanceof NextResponse) return result;
-    return NextResponse.json(result ?? { ok: true }, { headers: { "Cache-Control": "private, no-store" } });
+    // Browser sessions: until when this sign-in can still be good (the offline copy of mail follows it, public/sw.js).
+    const session = found.r.public || viaToken ? undefined : user;
+    if (result instanceof NextResponse) return withSessionValidUntil(result, session);
+    return withSessionValidUntil(NextResponse.json(result ?? { ok: true }, { headers: { "Cache-Control": "private, no-store" } }), session);
   } catch (err) {
     return errorResponse(err);
   }

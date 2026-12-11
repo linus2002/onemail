@@ -107,7 +107,7 @@ function Dialog({ req, done }: { req: Req; done: () => void }) {
         <div className="row" style={{ justifyContent: "flex-end" }}>
           {/* A destructive confirm starts on Cancel, so a stray Enter doesn't delete anything. */}
           {req.kind === "confirm" && <button type="button" className="btn" autoFocus={req.danger} onClick={cancel}>{t("Cancel")}</button>}
-          <button type="button" autoFocus={!(req.kind === "confirm" && req.danger)} className={req.kind === "confirm" && req.danger ? "btn btn-danger" : "btn btn-primary"} onClick={() => finish(req.kind === "confirm" ? true : undefined)}>{req.kind === "confirm" ? req.ok : t("OK")}</button>
+          <button type="button" autoFocus={!(req.kind === "confirm" && req.danger)} className={req.kind === "confirm" && req.danger ? "btn btn-danger-solid" : "btn btn-primary"} onClick={() => finish(req.kind === "confirm" ? true : undefined)}>{req.kind === "confirm" ? req.ok : t("OK")}</button>
         </div>
       </div>
     </Modal>

@@ -7,7 +7,7 @@ import { createHash } from "node:crypto";
 import { and, asc, eq, inArray, notInArray, sql, type SQL } from "drizzle-orm";
 import { getDb, schema } from "../../db";
 import { formatRRule, parseRRule, type RRule } from "../../apps/recurrence";
-import { fromWall, isValidTimeZone, wallOf } from "../../../lib/time";
+import { fromWall, isValidTimeZone, offsetMinutes, wallOf } from "../../../lib/time";
 import { el, opt, child, kids, textOf, type WNode } from "./wbxml";
 import { encodeTimeZone, zoneFromDevice } from "./timezone";
 
@@ -249,8 +249,10 @@ const dayMask = (days: number[]) => days.reduce((s, d) => s | (1 << d), 0);
 /**
  * The "nth day" part of a monthly or yearly RRULE, which RRule doesn't keep: BYDAY=2TU / -1FR,
  * BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-1, BYMONTHDAY=-1 (the last day), and BYMONTH. week: 1-4, 5 for the last.
+ * false: an nth day ActiveSync can't say (the 5th, or the 2nd-to-last and earlier from the end: its week 5 is
+ * always "the last").
  */
-export function nthRule(rrule: string | null): { week: number; mask: number; month: number | null } | null {
+export function nthRule(rrule: string | null): { week: number; mask: number; month: number | null } | null | false {
   if (!rrule) return null;
   const p: Record<string, string> = {};
   for (const part of rrule.replace(/^RRULE:/i, "").split(";")) {
@@ -258,23 +260,40 @@ export function nthRule(rrule: string | null): { week: number; mask: number; mon
     if (k) p[k.trim().toUpperCase()] = (v ?? "").trim().toUpperCase();
   }
   const month = p.BYMONTH ? Number(p.BYMONTH.split(",")[0]) || null : null;
-  const week = (n: number) => (n < 0 ? 5 : Math.min(5, n));
+  const week = (n: number) => (n === -1 ? 5 : n >= 1 && n <= 4 ? n : null);
   if (p.BYMONTHDAY === "-1") return { week: 5, mask: 127, month };
   if (!p.BYDAY) return null;
   const days = p.BYDAY.split(",").map((t) => /^([+-]?\d)?(SU|MO|TU|WE|TH|FR|SA)$/.exec(t)).filter((m): m is RegExpExecArray => Boolean(m));
   const ordinal = days.find((m) => m[1]);
   if (ordinal) {
     const n = Number(ordinal[1]);
-    return n ? { week: week(n), mask: dayMask(days.filter((m) => Number(m[1]) === n).map((m) => DAY_CODES.indexOf(m[2]!))), month } : null;
+    if (!n) return null;
+    const w = week(n);
+    return w ? { week: w, mask: dayMask(days.filter((m) => Number(m[1]) === n).map((m) => DAY_CODES.indexOf(m[2]!))), month } : false;
   }
   const pos = Number(p.BYSETPOS ?? 0);
-  return pos && days.length ? { week: week(pos), mask: dayMask(days.map((m) => DAY_CODES.indexOf(m[2]!))), month } : null;
+  if (!pos || !days.length) return null;
+  const w = week(pos);
+  return w ? { week: w, mask: dayMask(days.map((m) => DAY_CODES.indexOf(m[2]!))), month } : false;
+}
+
+/**
+ * Whether a device can be given this rule (Calendar:Recurrence). Rules it can't hold ("the 5th Friday", "the
+ * 2nd-to-last Monday") are sent without one: the phone shows the first date only, rather than repeating on
+ * wrong dates ("last" for both), and a change from the phone keeps the rule (see the Change in server.ts).
+ */
+export function easCanRepeat(rrule: string | null): boolean {
+  if (!rrule) return true;
+  try {
+    const r = parseRRule(rrule);
+    return !(r.freq === "MONTHLY" || r.freq === "YEARLY") || nthRule(rrule) !== false;
+  } catch { return false; }
 }
 
 /** Calendar:Recurrence (MS-ASCMD 2.2.3.141) for a rule, read on the event's own calendar (its zone, or the date of an all-day event). */
 function recurrenceData(e: EventRow, rule: RRule, zone: string): (WNode | null)[] {
   const w = e.allDay ? { mo: e.startsAt.getUTCMonth() + 1, d: e.startsAt.getUTCDate(), dow: e.startsAt.getUTCDay() } : wallOf(e.startsAt, zone);
-  const nth = rule.freq === "MONTHLY" || rule.freq === "YEARLY" ? nthRule(e.rrule) : null;
+  const nth = rule.freq === "MONTHLY" || rule.freq === "YEARLY" ? nthRule(e.rrule) || null : null;
   // 0 daily, 1 weekly, 2 monthly on a date, 3 monthly on the nth day, 5 yearly on a date, 6 yearly on the nth day.
   const type = rule.freq === "DAILY" ? 0 : rule.freq === "WEEKLY" ? 1 : rule.freq === "MONTHLY" ? (nth ? 3 : 2) : nth ? 6 : 5;
   return [
@@ -282,10 +301,12 @@ function recurrenceData(e: EventRow, rule: RRule, zone: string): (WNode | null)[
     rule.count ? el("Calendar:Occurrences", rule.count) : null,
     el("Calendar:Interval", rule.interval),
     nth ? el("Calendar:WeekOfMonth", nth.week) : null,
-    // Weekly needs its days (the start's weekday when the rule names none).
-    type === 1 ? el("Calendar:DayOfWeek", rule.byDay?.length ? dayMask(rule.byDay) : 1 << w.dow) : nth ? el("Calendar:DayOfWeek", nth.mask) : null,
+    // Weekly needs its days (the start's weekday when the rule names none); daily ones may name days ("every weekday").
+    type === 1 ? el("Calendar:DayOfWeek", rule.byDay?.length ? dayMask(rule.byDay) : 1 << w.dow)
+      : type === 0 && rule.byDay?.length ? el("Calendar:DayOfWeek", dayMask(rule.byDay)) : nth ? el("Calendar:DayOfWeek", nth.mask) : null,
     type === 5 || type === 6 ? el("Calendar:MonthOfYear", nth?.month ?? w.mo) : null,
-    rule.until ? el("Calendar:Until", compact(rule.until)) : null,
+    // An all-day series' last date as the device has its dates: midnight in the zone sent with it (as StartTime).
+    rule.until ? el("Calendar:Until", compact(e.allDay ? localMidnight(rule.until, zone) : rule.until)) : null,
     type === 2 || type === 5 ? el("Calendar:DayOfMonth", w.d) : null,
   ];
 }
@@ -296,7 +317,7 @@ function recurrenceData(e: EventRow, rule: RRule, zone: string): (WNode | null)[
  */
 export function eventData(e: EventRow, ownerEmail: string, o: ItemOptions): WNode[] {
   let rule: RRule | null = null;
-  try { rule = e.rrule ? parseRRule(e.rrule) : null; } catch { rule = null; }
+  try { rule = e.rrule && easCanRepeat(e.rrule) ? parseRRule(e.rrule) : null; } catch { rule = null; }
   const pref = o.bodyPrefs[0];
   const organizer = e.organizer ?? ownerEmail;
   const zone = zoneOf(e.timezone);
@@ -320,16 +341,20 @@ export function eventData(e: EventRow, ownerEmail: string, o: ItemOptions): WNod
       el("Calendar:Email", a.email), el("Calendar:Name", a.name || a.email), el("Calendar:AttendeeStatus", ATT_STATUS[a.status] ?? 0), el("Calendar:AttendeeType", 1),
     ]))) : null,
     rule ? el("Calendar:Recurrence", recurrenceData(e, rule, zone)) : null,
-    e.exdates.length ? el("Calendar:Exceptions", e.exdates.map((x) => el("Calendar:Exception", [el("Calendar:Deleted", 1), el("Calendar:ExceptionStartTime", at(new Date(x)))]))) : null,
+    rule && e.exdates.length ? el("Calendar:Exceptions", e.exdates.map((x) => el("Calendar:Exception", [el("Calendar:Deleted", 1), el("Calendar:ExceptionStartTime", at(new Date(x)))]))) : null,
   ].filter((n): n is WNode => Boolean(n));
 }
 
-/** A device's Calendar:Recurrence as an RRULE. */
-export function recurrenceFromData(rec: WNode): string {
+/**
+ * A device's Calendar:Recurrence as an RRULE. `allDayZone`: an all-day series' zone, in which the device gives
+ * Until as midnight (like its start times); kept as that date (UTC midnight, as the series' dates are).
+ */
+export function recurrenceFromData(rec: WNode, allDayZone?: string): string {
   const type = Number(textOf(rec, "Calendar:Type") ?? 0);
   const mask = Number(textOf(rec, "Calendar:DayOfWeek") ?? 0) & 127;
   const days = [0, 1, 2, 3, 4, 5, 6].filter((i) => mask & (1 << i));
-  const until = parseEasDate(textOf(rec, "Calendar:Until"));
+  const sentUntil = parseEasDate(textOf(rec, "Calendar:Until"));
+  const until = sentUntil && allDayZone ? dateOf(sentUntil, allDayZone) : sentUntil;
   const count = Number(textOf(rec, "Calendar:Occurrences") ?? 0);
   // Daily with days ("every weekday") is weekly on those days.
   const freq: RRule["freq"] = type === 0 ? (days.length ? "WEEKLY" : "DAILY") : type === 1 ? "WEEKLY" : type === 2 || type === 3 ? "MONTHLY" : "YEARLY";
@@ -375,12 +400,21 @@ export type EventException = { occurrence: Date; deleted: boolean; changes: Part
  * the event's zone (repeats keep their local time across daylight saving), and tells the date an all-day event
  * means (sent as midnight there, kept as that date). `current`: the event's zone now, preferred when the device's
  * has the same rules, and kept when the device sends none.
+ *
+ * A device may still hold an older TimeZone for an event (UTC, as events were once sent) and send it back with any
+ * change, so a zoned event keeps its zone when the device's is UTC (or matches no zone) or has the same offset at
+ * the event's start: only a zone whose clock really differs there replaces it.
  */
 export function eventFromData(d: WNode | undefined, current?: string | null) {
   const sent = zoneFromDevice(textOf(d, "Calendar:TimeZone"), [current]);
+  // The zone the device's times are in (all-day midnights), and the zone to keep.
   const zone = sent ?? zoneOf(current);
   const allDay = textOf(d, "Calendar:AllDayEvent") === "1";
   const f = eventFields(d, allDay, zone);
+  const cur = zoneOf(current);
+  const at = f.startsAt ?? new Date();
+  const keep = cur !== "UTC" && cur !== "Etc/UTC" && sent !== cur
+    && (!sent || sent === "UTC" || sent === "Etc/UTC" || offsetMinutes(at, sent) === offsetMinutes(at, cur));
   const rec = child(d, "Calendar:Recurrence");
   const exceptions: EventException[] = [];
   for (const x of kids(child(d, "Calendar:Exceptions"), "Calendar:Exception")) {
@@ -394,10 +428,10 @@ export function eventFromData(d: WNode | undefined, current?: string | null) {
   }
   return {
     title: f.title ?? "(no title)", location: f.location ?? "", description: f.description,
-    startsAt: f.startsAt, endsAt: f.endsAt, allDay, rrule: rec ? recurrenceFromData(rec) : null,
+    startsAt: f.startsAt, endsAt: f.endsAt, allDay, rrule: rec ? recurrenceFromData(rec, allDay ? zone : undefined) : null,
     reminderMinutes: f.reminderMinutes ?? null, showAs: f.showAs ?? "busy",
     /** The zone to keep; whether the device said (else the event's current one). */
-    timezone: zone, timezoneSent: sent !== null,
+    timezone: keep ? cur : zone, timezoneSent: sent !== null,
     exceptions,
     attendees: kids(child(d, "Calendar:Attendees"), "Calendar:Attendee").map((a) => ({ email: bareEmail(textOf(a, "Calendar:Email") ?? ""), name: textOf(a, "Calendar:Name") || undefined, status: "needs_action" as const })).filter((a) => a.email.includes("@")),
   };

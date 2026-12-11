@@ -63,6 +63,15 @@ export async function adminContext(userId: string) {
 }
 export type AdminCtx = Awaited<ReturnType<typeof adminContext>>;
 
+/**
+ * Actions on another administrator's account (signing them out, forcing a password change, …) are for the super
+ * administrator only; the super administrator's own account is off limits to everyone else.
+ */
+export function assertMayActOnAdmin(ctx: AdminCtx, target: { userId: string; role: string }, what: string) {
+  if (target.userId === ctx.userId) return;
+  if (target.role === "super_admin" || (target.role === "admin" && ctx.role !== "super_admin")) throw new AppError("forbidden", `Only the super administrator can ${what} another administrator`);
+}
+
 export async function memberOf(ctx: AdminCtx, userId: string) {
   const m = await getDb().query.orgMembers.findFirst({ where: and(eq(schema.orgMembers.orgId, ctx.orgId), eq(schema.orgMembers.userId, userId)) });
   if (!m) throw notFound("User");
@@ -330,7 +339,7 @@ export function registerAdminRoutes(baseRoute: RouteRegistrar) {
   route("POST", "admin/users/:id/sign-out", async ({ user, params }) => {
     const ctx = await adminContext(user.userId);
     const id = uuid.parse(params.id);
-    await memberOf(ctx, id);
+    assertMayActOnAdmin(ctx, { userId: id, role: (await memberOf(ctx, id)).role }, "sign out");
     await db().update(schema.sessions).set({ revokedAt: new Date() }).where(and(eq(schema.sessions.userId, id), isNull(schema.sessions.revokedAt)));
     await audit({ orgId: ctx.orgId, actorUserId: ctx.userId, action: "admin.user.sign_out", targetType: "user", targetId: id });
     return { ok: true };

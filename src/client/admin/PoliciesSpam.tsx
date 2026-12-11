@@ -1,6 +1,6 @@
 "use client";
 import { useCallback, useEffect, useState } from "react";
-import { ArrowLeft, Ban, CheckCircle2, Inbox, Plus, RefreshCw, ShieldCheck, Star, Trash2, UserPlus } from "lucide-react";
+import { ArrowLeft, Ban, CheckCircle2, Plus, RefreshCw, ShieldCheck, Star, Trash2, UserPlus } from "lucide-react";
 import { api, ApiError } from "../api";
 import { Modal, useMenu, useToast, LoadingMail } from "../mail/ui";
 import { formatSize } from "../mail/types";
@@ -12,6 +12,7 @@ import { useUrlParam } from "./urlParam";
 import { confirmLeave, useAdminDirty } from "./dirty";
 import { TableScroll, usePaged } from "./listTools";
 import { t } from "../i18n";
+import { EmptyState } from "./EmptyState";
 
 const I = { size: 16, strokeWidth: 1.6 } as const;
 const errText = (e: unknown) => (e instanceof ApiError ? e.message : String(e));
@@ -263,7 +264,7 @@ function PolicyDetail({ id, defaultId, onBack, onDeleted }: { id: string; defaul
 
       <div className="row" style={{ justifyContent: "space-between" }}><h3>{t("Users ({n})", { n: p.users.length })}</h3><button className="btn" onClick={() => setAssigning(true)}><UserPlus {...I} />{t("Assign users")}</button></div>
       {p.isDefault && <div className="muted" style={{ fontSize: 11.5 }}>{t("Everyone who has not been given another policy follows this one.")}</div>}
-      {p.users.length === 0 ? <div className="muted">{t("No one follows this policy yet.")}</div> : (
+      {p.users.length === 0 ? <EmptyState compact text={t("No one follows this policy yet.")} /> : (
         <TableScroll><table className="table"><tbody>
           {p.users.map((u) => (
             <tr key={u.mailboxId}>
@@ -487,29 +488,36 @@ function QuarantineList({ onChanged }: { onChanged: () => void }) {
   const [error, setError] = useState<string | null>(null);
   const [open, setOpen] = useState<Quarantined | null>(null);
   const [selected, setSelected] = useState<Set<string>>(new Set());
-  const [bulkBusy, setBulkBusy] = useState(false);
+  // While a bulk action runs: how many of how many are done (row actions wait for it).
+  const [bulkProgress, setBulkProgress] = useState<{ done: number; total: number } | null>(null);
+  const bulkBusy = bulkProgress !== null;
   const load = useCallback(() => { setError(null); void api<Quarantined[]>("admin/quarantine").then((r) => { setRows(r); setSelected((s) => new Set(r.filter((x) => s.has(x.id)).map((x) => x.id))); }, (e) => setError(errText(e))); }, []);
   useEffect(load, [load]);
   const { rows: pageRows, pager } = usePaged(rows ?? [], "quarantine");
   const allOnPage = pageRows.length > 0 && pageRows.every((q) => selected.has(q.id));
+  const offPage = selected.size - pageRows.filter((q) => selected.has(q.id)).length;
   /** Release or delete every selected message, one request each (there is no bulk endpoint). */
   const bulk = async (kind: "release" | "delete") => {
     const list = (rows ?? []).filter((q) => selected.has(q.id));
     if (!list.length || bulkBusy) return;
     if (kind === "delete" && !await askConfirm(t(list.length === 1 ? "Delete {n} message? It cannot be recovered." : "Delete {n} messages? They cannot be recovered.", { n: list.length }), { ok: "Delete", danger: true })) return;
-    setBulkBusy(true);
-    let ok = 0, failed = 0;
+    setBulkProgress({ done: 0, total: list.length });
+    let ok = 0;
+    const failedIds: string[] = [];
     for (const q of list) {
       try {
         if (kind === "delete") await api(`admin/quarantine/${q.id}`, { method: "DELETE" });
         else await api(`admin/quarantine/${q.id}/release`, { body: { allowSender: false } });
         ok++;
-      } catch { failed++; }
+      } catch { failedIds.push(q.id); }
+      setBulkProgress({ done: ok + failedIds.length, total: list.length });
     }
-    setBulkBusy(false);
-    setSelected(new Set());
+    setBulkProgress(null);
+    // Only the messages that failed stay selected, so trying again covers just those.
+    setSelected(new Set(failedIds));
+    const failed = failedIds.length;
     toast(failed
-      ? { text: t("{ok} done, {failed} failed. Refresh and try the rest again.", { ok, failed }), kind: "error" }
+      ? { text: t(failed === 1 ? "{ok} done, {failed} failed. The failed message is still selected; try it again." : "{ok} done, {failed} failed. The failed messages are still selected; try them again.", { ok, failed }), kind: "error" }
       : { text: kind === "delete" ? t(ok === 1 ? "{n} message deleted" : "{n} messages deleted", { n: ok }) : t(ok === 1 ? "{n} message released" : "{n} messages released", { n: ok }) });
     load(); onChanged();
   };
@@ -533,30 +541,31 @@ function QuarantineList({ onChanged }: { onChanged: () => void }) {
     <div style={{ display: "grid", gap: 10 }}>
       <div className="row" style={{ justifyContent: "space-between" }}>
         <div className="muted" style={{ fontSize: 11.5 }}>{t("Messages held by spam control wait here and are not shown to the recipient. Release a message to deliver it, or delete it.")}</div>
-        <button className="btn" onClick={load}><RefreshCw {...I} />{t("Refresh")}</button>
+        <button className="btn" disabled={bulkBusy} onClick={load}><RefreshCw {...I} />{t("Refresh")}</button>
       </div>
-      {error ? <LoadError error={error} onRetry={load} what="the quarantine" /> : !rows ? <LoadingMail /> : rows.length === 0 ? <div className="empty"><Inbox size={28} strokeWidth={1.3} /><div>{t("No messages in quarantine.")}</div></div> : (
+      {error ? <LoadError error={error} onRetry={load} what="the quarantine" /> : !rows ? <LoadingMail /> : rows.length === 0 ? <EmptyState text={t("No messages in quarantine.")} /> : (
         <>
         {selected.size > 0 && (
           <div className="row admin-bulkbar" role="region" aria-label={t("Selected messages")}>
-            <span>{t("{n} selected", { n: selected.size })}</span>
+            <span role="status">{bulkProgress ? t("Working… {done} of {total}", { done: bulkProgress.done, total: bulkProgress.total })
+              : offPage > 0 ? t("{n} selected ({k} on other pages)", { n: selected.size, k: offPage }) : t("{n} selected", { n: selected.size })}</span>
             <button className="btn btn-primary" disabled={bulkBusy} onClick={() => void bulk("release")}><ShieldCheck {...I} />{t("Release to inbox")}</button>
             <button className="btn btn-danger" disabled={bulkBusy} onClick={() => void bulk("delete")}><Trash2 {...I} />{t("Delete")}</button>
             <button className="btn btn-ghost" disabled={bulkBusy} onClick={() => setSelected(new Set())}>{t("Clear selection")}</button>
           </div>
         )}
         <TableScroll><table className="table">
-          <thead><tr><th style={{ width: 1 }}><input type="checkbox" className="check" aria-label={t("Select all on this page")} checked={allOnPage} onChange={(e) => setSelected((s) => { const n = new Set(s); for (const q of pageRows) { if (e.target.checked) n.add(q.id); else n.delete(q.id); } return n; })} /></th><th>{t("From")}</th><th>{t("To")}</th><th>{t("Subject")}</th><th>{t("Reason")}</th><th>{t("Received")}</th><th /></tr></thead>
+          <thead><tr><th style={{ width: 1 }}><input type="checkbox" className="check" aria-label={t("Select all on this page")} checked={allOnPage} disabled={bulkBusy} onChange={(e) => setSelected((s) => { const n = new Set(s); for (const q of pageRows) { if (e.target.checked) n.add(q.id); else n.delete(q.id); } return n; })} /></th><th>{t("From")}</th><th>{t("To")}</th><th>{t("Subject")}</th><th>{t("Reason")}</th><th>{t("Received")}</th><th /></tr></thead>
           <tbody>
             {pageRows.map((q) => (
               <tr key={q.id}>
-                <td><input type="checkbox" className="check" aria-label={t("Select {subject}", { subject: q.subject || t("(no subject)") })} checked={selected.has(q.id)} onChange={() => setSelected((s) => { const n = new Set(s); if (n.has(q.id)) n.delete(q.id); else n.add(q.id); return n; })} /></td>
+                <td><input type="checkbox" className="check" aria-label={t("Select {subject}", { subject: q.subject || t("(no subject)") })} checked={selected.has(q.id)} disabled={bulkBusy} onChange={() => setSelected((s) => { const n = new Set(s); if (n.has(q.id)) n.delete(q.id); else n.add(q.id); return n; })} /></td>
                 <td><div>{q.fromName ?? q.fromAddress ?? t("Unknown sender")}</div>{q.fromName && <div className="muted" style={{ fontSize: 11.5 }}>{q.fromAddress}</div>}</td>
                 <td className="muted">{q.recipient}</td>
-                <td><button className="link-btn" style={{ textAlign: "left" }} onClick={() => setOpen(q)}>{q.subject || t("(no subject)")}</button></td>
+                <td><button className="link-btn" style={{ textAlign: "left" }} disabled={bulkBusy} onClick={() => setOpen(q)}>{q.subject || t("(no subject)")}</button></td>
                 <td className="muted" style={{ fontSize: 11.5, maxWidth: 260 }}>{q.reason}</td>
                 <td className="muted" style={{ whiteSpace: "nowrap" }}>{when(q.createdAt)}</td>
-                <td style={{ width: 1 }}><button className="btn" onClick={(e) => menu.openAt(e.currentTarget, actions(q))}>{t("Manage")}</button></td>
+                <td style={{ width: 1 }}><button className="btn" disabled={bulkBusy} onClick={(e) => menu.openAt(e.currentTarget, actions(q))}>{t("Manage")}</button></td>
               </tr>
             ))}
           </tbody>

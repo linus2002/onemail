@@ -315,16 +315,29 @@ const vacation: JobHandler = async (p) => {
   const due = v.intervalDays > 0
     ? sql`${lastAt} < ${new Date(now.getTime() - v.intervalDays * 86400_000).toISOString()}::timestamptz`
     : periodStart ? sql`${lastAt} < ${periodStart.toISOString()}::timestamptz` : sql`false`;
+  // The previous reply time, put back if sending fails (below).
+  const before = await db.query.vacationLog.findFirst({ where: and(eq(schema.vacationLog.mailboxId, mailboxId), eq(schema.vacationLog.sender, sender)) });
   const claimed = await db.insert(schema.vacationLog).values({ mailboxId, sender, lastSentAt: now })
     .onConflictDoUpdate({ target: [schema.vacationLog.mailboxId, schema.vacationLog.sender], set: { lastSentAt: now }, setWhere: due })
     .returning({ at: schema.vacationLog.lastSentAt });
   if (!claimed.length) return;
-  const body = !isInternal && v.externalBody ? v.externalBody : v.body;
-  const raw = await compose({
-    from: mailbox.address, to: sender, subject: v.subject || `Out of office: ${msg.subject}`, html: body,
-    inReplyTo: msg.messageIdHeader ?? undefined, references: msg.messageIdHeader ?? undefined, headers: { "Auto-Submitted": "auto-replied" },
-  });
-  await sendSystemMessage(mailbox.id, raw, mailbox.address, [sender]);
+  try {
+    const body = !isInternal && v.externalBody ? v.externalBody : v.body;
+    const raw = await compose({
+      from: mailbox.address, to: sender, subject: v.subject || `Out of office: ${msg.subject}`, html: body,
+      inReplyTo: msg.messageIdHeader ?? undefined, references: msg.messageIdHeader ?? undefined, headers: { "Auto-Submitted": "auto-replied" },
+    });
+    await sendSystemMessage(mailbox.id, raw, mailbox.address, [sender]);
+  } catch (e) {
+    // Not sent: undo the claim (only if it is still ours), so the job's retry sends the reply instead of
+    // finding it already "sent" and skipping it for the rest of the period.
+    const ours = and(eq(schema.vacationLog.mailboxId, mailboxId), eq(schema.vacationLog.sender, sender), eq(schema.vacationLog.lastSentAt, now));
+    await (before
+      ? db.update(schema.vacationLog).set({ lastSentAt: before.lastSentAt }).where(ours)
+      : db.delete(schema.vacationLog).where(ours)
+    ).catch((err: unknown) => console.error("[vacation] couldn't undo the reply claim", err));
+    throw e;
+  }
 };
 
 /** "Delete after N days" filter action. */

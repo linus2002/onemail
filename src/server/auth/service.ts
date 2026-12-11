@@ -162,12 +162,15 @@ export async function resolveSession(token: string | undefined, opts: { touch?: 
     await db.update(schema.sessions).set({ revokedAt: new Date() }).where(eq(schema.sessions.id, r.sessionId));
     return null;
   }
-  if (opts.touch !== false && now - r.lastSeenAt.getTime() > 5 * 60_000) {
+  // The idle clock runs from the last recorded activity (refreshed at most every 5 minutes).
+  let lastSeen = r.lastSeenAt.getTime();
+  if (opts.touch !== false && now - lastSeen > 5 * 60_000) {
     await db.update(schema.sessions).set({ lastSeenAt: new Date() }).where(eq(schema.sessions.id, r.sessionId));
+    lastSeen = now;
   }
   // The latest moment this session can still be good without being used again: its expiry, the organization's
   // maximum lifetime and idle timeout. The offline copy of mail isn't shown past it (public/sw.js).
-  const validUntil = new Date(Math.min(r.expiresAt.getTime(), life ? r.sessionCreatedAt.getTime() + life * 3600_000 : Infinity, idle ? now + idle * 60_000 : Infinity));
+  const validUntil = new Date(Math.min(r.expiresAt.getTime(), life ? r.sessionCreatedAt.getTime() + life * 3600_000 : Infinity, idle ? lastSeen + idle * 60_000 : Infinity));
   return {
     sessionId: r.sessionId, userId: r.userId, email: r.email, displayName: r.displayName, orgId: r.orgId, security, validUntil,
     requiredActions: requiredActions(security, {

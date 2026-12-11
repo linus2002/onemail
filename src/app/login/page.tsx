@@ -3,11 +3,10 @@ import { redirect } from "next/navigation";
 import { resolveSession } from "@/server/auth/service";
 import { SESSION_COOKIE } from "@/server/api/http";
 import LoginForm from "./LoginForm";
+import { safeReturnTo } from "../../lib/safe-return";
 
 export const dynamic = "force-dynamic";
 
-/** Same-site paths only (as in LoginForm). */
-const safeReturnTo = (p: string | undefined) => (p && /^\/(?![/\\])/.test(p) && !p.startsWith("/api/") ? p : "/mail");
 const one = (v: string | string[] | undefined) => (Array.isArray(v) ? v[0] : v);
 
 /** Someone already signed in goes on to Mail (or where they were headed), unless they're adding another account (?add=1). */

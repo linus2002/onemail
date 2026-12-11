@@ -8,6 +8,8 @@
 /* Wide tables scroll sideways inside the page instead of stretching it (phones, narrow windows). */
 .table-scroll { max-width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; }
 .table-scroll > .table { min-width: 560px; }
+/* Inside a dialog (at most ~520px wide, e.g. a domain's reports) the table fits the dialog and only scrolls on phones. */
+.modal .table-scroll > .table { min-width: 400px; }
 .table-scroll:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
 
 @media (max-width: 700px) {
@@ -32,7 +34,8 @@
 .unsaved-note { font-size: 12px; font-style: italic; margin-right: 4px; }
 
 /* Navigation headings (People, Mail, …). */
-.admin-nav .admin-nav-head { padding: 12px 14px 4px 22px; font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--fg-muted); }
+/* Group titles: sentence case, a little darker than muted text. */
+.admin-nav .admin-nav-head { padding: 14px 14px 4px 22px; font-size: 12.5px; font-weight: 500; color: color-mix(in srgb, var(--fg) 72%, var(--bg)); }
 .admin-nav [role="group"] + [role="group"] { margin-top: 2px; }
 
 /* A section's heading gets focus when the section opens; no ring unless the keyboard is in use. */
@@ -66,3 +69,32 @@
 /* Colour swatches are buttons. */
 .swatches button.swatch { padding: 0; appearance: none; -webkit-appearance: none; flex: none; }
 .swatches button.swatch:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+/* Dropdowns in the admin console: our own arrow, inset from the right edge like the text is from the left. */
+.admin-page select.input, .admin-page select:not([multiple]):not([size]) {
+  appearance: none; -webkit-appearance: none;
+  padding-right: 34px;
+  background-image: var(--select-arrow);
+  background-repeat: no-repeat; background-position: right 12px center; background-size: 14px 14px;
+}
+:root { --select-arrow: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%236b7280' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E"); }
+:root[data-theme="dark"] { --select-arrow: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%239aa3af' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E"); }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme]) { --select-arrow: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%239aa3af' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E"); }
+}
+
+/* Empty lists: illustration, message, optional hint (EmptyState.tsx). Colours follow the theme. */
+.empty-state { display: grid; justify-items: center; gap: 6px; padding: 28px 16px 24px; text-align: center; color: var(--fg-muted); }
+.empty-state.compact { padding: 16px 12px; }
+.empty-state.compact .empty-state-art { width: 84px; height: 68px; }
+.empty-state-text { color: var(--fg); font-weight: 500; max-width: 46ch; }
+.empty-state-hint { font-size: 12.5px; max-width: 52ch; }
+.empty-state-art .es-disc { fill: var(--accent-soft); }
+.empty-state-art .es-shadow { fill: color-mix(in srgb, var(--fg) 7%, transparent); }
+.empty-state-art .es-card { fill: var(--bg); stroke: color-mix(in srgb, var(--accent) 70%, var(--fg-muted)); stroke-width: 2; stroke-linejoin: round; }
+.empty-state-art .es-line { stroke: color-mix(in srgb, var(--accent) 70%, var(--fg-muted)); stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.empty-state-art .es-soft-line { stroke: color-mix(in srgb, var(--fg-muted) 45%, transparent); stroke-width: 3; stroke-linecap: round; }
+.empty-state-art .es-spark { stroke: var(--accent); stroke-width: 2; stroke-linecap: round; }
+.empty-state-art .es-dot { fill: var(--accent); }
+.empty-state-art .es-lens { fill: color-mix(in srgb, var(--bg) 70%, transparent); stroke: var(--accent); stroke-width: 3; }
+.empty-state-art .es-handle { stroke: var(--accent); stroke-width: 4; stroke-linecap: round; }

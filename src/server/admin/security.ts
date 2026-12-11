@@ -11,7 +11,7 @@ import { AppError, notFound } from "../platform/errors";
 import { audit } from "../platform/audit";
 import { clientInfo } from "../api/http";
 import { ipAllowed, mfaRequired, passwordExpired, securityForOrg, securitySchema, type SecuritySettings } from "../auth/security-policy";
-import { adminContext, memberOf, type AdminCtx } from "./admin";
+import { adminContext, assertMayActOnAdmin, memberOf, type AdminCtx } from "./admin";
 import type { RouteRegistrar } from "../api/router";
 
 export async function securityOverview(ctx: AdminCtx, currentIp: string | null) {
@@ -60,7 +60,7 @@ export async function orgSignIns(ctx: AdminCtx, opts: { failedOnly?: boolean; li
 }
 
 export async function requirePasswordChange(ctx: AdminCtx, userId: string) {
-  await memberOf(ctx, userId);
+  assertMayActOnAdmin(ctx, { userId, role: (await memberOf(ctx, userId)).role }, "require a new password from");
   await getDb().update(schema.users).set({ mustChangePassword: true }).where(eq(schema.users.id, userId));
   await audit({ orgId: ctx.orgId, actorUserId: ctx.userId, action: "admin.user.require_password_change", targetType: "user", targetId: userId });
 }

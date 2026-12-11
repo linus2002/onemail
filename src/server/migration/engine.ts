@@ -19,7 +19,7 @@ import { publish } from "../platform/realtime";
 import { audit } from "../platform/audit";
 import { decryptSecret } from "../security/crypto";
 import { folderByKind } from "../org/provisioning";
-import { ingestRaw, isTransientIngestError } from "../mail/ingest";
+import { ingestRaw, isTransientIngestError, MAX_MESSAGE_ATTEMPTS } from "../mail/ingest";
 import { SourceAuthError, sourceFactory, type MailSource, type SourceFolder } from "./source";
 
 export const MIGRATION_QUEUE = "migration.account";
@@ -94,6 +94,8 @@ async function localFolder(mailboxId: string, plan: Extract<FolderPlan, { kind: 
 }
 
 const A = schema.migrationAccounts;
+/** `failUid`/`failCount`: the message that failed on our side, and how many runs in a row (stored in folder_state). */
+type FolderState = MigrationFolderState & { failUid?: number; failCount?: number };
 
 async function claim(accountId: string) {
   // Also reclaim a run whose worker died (no heartbeat for 10 minutes).
@@ -130,7 +132,7 @@ export const migrationJob: JobHandler = async (payload, { attempt }) => {
   const started = Date.now();
   let chunksThisSlice = 0; // a slice always copies at least one chunk, so slow servers still make progress
   let source: MailSource | null = null;
-  const state: Record<string, MigrationFolderState> = { ...acct.folderState };
+  const state: Record<string, FolderState> = { ...acct.folderState };
   let imported = acct.messagesImported, skipped = acct.messagesSkipped, bytes = acct.bytesImported;
   const totals = () => Object.values(state).reduce((s, f) => s + f.total, 0);
 
@@ -146,7 +148,7 @@ export const migrationJob: JobHandler = async (payload, { attempt }) => {
         const resume = prev && prev.uidValidity === all.uidValidity ? prev.lastUid : 0;
         return { uidValidity: all.uidValidity, uids: all.uids.filter((u) => u > resume), resume, count: all.uids.length };
       });
-      const fs: MigrationFolderState = prev && prev.uidValidity === opened.uidValidity
+      const fs: FolderState = prev && prev.uidValidity === opened.uidValidity
         ? { ...prev, total: Math.max(prev.total, prev.imported + prev.skipped + opened.uids.length, opened.count) }
         : { uidValidity: opened.uidValidity, lastUid: 0, total: opened.count, imported: 0, skipped: 0 };
       fs.localFolderId = await localFolder(acct.mailboxId, plan);
@@ -162,22 +164,31 @@ export const migrationJob: JobHandler = async (payload, { attempt }) => {
         const chunk = opened.uids.slice(i, i + CHUNK);
         chunksThisSlice++;
         const sizes = await source.sizes(chunk);
-        const wanted = chunk.filter((u) => (sizes.get(u) ?? 0) <= MAX_MESSAGE_BYTES);
-        const tooBig = chunk.length - wanted.length;
-        // Counters as they were before this chunk, put back when the chunk is retried (below).
-        const before = { fsImported: fs.imported, fsSkipped: fs.skipped, imported, skipped, bytes };
-        fs.skipped += tooBig; skipped += tooBig;
+        // Too big, or failed on our side several runs in a row: skipped, so it can't hold up the rest.
+        const giveUp = (u: number) => fs.failUid === u && (fs.failCount ?? 0) >= MAX_MESSAGE_ATTEMPTS;
+        for (const u of chunk) if (giveUp(u)) console.error(`[migration] ${accountId}: skipped message UID ${u} in ${plan.path} after ${fs.failCount} failed attempts`);
+        const left = new Set(chunk.filter((u) => (sizes.get(u) ?? 0) > MAX_MESSAGE_BYTES || giveUp(u)));
+        const wanted = chunk.filter((u) => !left.has(u));
+        // Moves lastUid up to `uid`, counting the skipped messages passed on the way. Progress is saved after
+        // every message, so a retry resumes after the last one copied rather than copying the chunk again
+        // (imports a filter moved, and mail without a Message-ID, aren't recognised as duplicates).
+        const advance = (uid: number) => {
+          for (const u of left) if (u <= uid) { fs.skipped++; skipped++; left.delete(u); }
+          fs.lastUid = Math.max(fs.lastUid, uid);
+          if (fs.failUid !== undefined && fs.failUid <= fs.lastUid) { delete fs.failUid; delete fs.failCount; }
+        };
+        const progress = () => saveProgress(accountId, { folderState: state, messagesTotal: totals(), messagesImported: imported, messagesSkipped: skipped, bytesImported: bytes });
         for await (const msg of source.fetch(wanted)) {
           const r = await ingestRaw(msg.source, { mailFrom: "", rcptTo: [] }, {
             importToFolderId: fs.localFolderId, importMailboxId: acct.mailboxId,
             importMeta: { receivedAt: msg.internalDate, isRead: msg.flags.has("\\Seen"), flagged: msg.flags.has("\\Flagged"), answered: msg.flags.has("\\Answered"), direction: plan.direction, silent: true },
           }).catch((e: unknown) => {
-            // Our side failed (scanner down, database timeout): stop here without moving lastUid past this chunk,
-            // so the retry copies it again (already-copied messages are recognised as duplicates). Only a message
+            // Our side failed (scanner or database unreachable): stop before moving lastUid past this message, so
+            // the retry starts with it again; failures are counted per message (see giveUp). Only a message
             // that can't be stored at all is skipped.
             if (isTransientIngestError(e)) {
-              fs.imported = before.fsImported; fs.skipped = before.fsSkipped;
-              imported = before.imported; skipped = before.skipped; bytes = before.bytes;
+              fs.failCount = fs.failUid === msg.uid ? (fs.failCount ?? 0) + 1 : 1;
+              fs.failUid = msg.uid;
               throw e;
             }
             return [{ status: "rejected" as const, reason: (e as Error).message }];
@@ -189,9 +200,11 @@ export const migrationJob: JobHandler = async (payload, { attempt }) => {
             return;
           }
           if (status === "delivered") { fs.imported++; imported++; bytes += msg.source.length; } else { fs.skipped++; skipped++; }
+          advance(msg.uid);
+          if (!(await progress())) return;
         }
-        fs.lastUid = chunk[chunk.length - 1]!;
-        if (!(await saveProgress(accountId, { folderState: state, messagesTotal: totals(), messagesImported: imported, messagesSkipped: skipped, bytesImported: bytes }))) return;
+        advance(chunk[chunk.length - 1]!);
+        if (!(await progress())) return;
       }
     }
     await saveProgress(accountId, { folderState: state, messagesTotal: totals(), messagesImported: imported, messagesSkipped: skipped, bytesImported: bytes });

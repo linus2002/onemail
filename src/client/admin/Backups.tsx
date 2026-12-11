@@ -9,6 +9,7 @@ import { askConfirm, errText } from "../apps/dialogs";
 import { LoadError } from "./LoadError";
 import { can } from "./Roles";
 import { t as tr } from "../i18n";
+import { EmptyState } from "./EmptyState";
 
 type Overview = {
   enabled: boolean; keepDays: number; lastRun: string | null;
@@ -71,7 +72,7 @@ export function BackupsSection() {
         </>}
 
         <h3 style={{ marginTop: 18 }}>{tr("Mailboxes")}</h3>
-        {d.mailboxes.length === 0 ? <div className="muted">{tr("No backups yet.")}</div> : (
+        {d.mailboxes.length === 0 ? <EmptyState text={tr("No backups yet.")} /> : (
           <table className="table">
             <thead><tr><th>{tr("Mailbox")}</th><th>{tr("Latest backup")}</th><th>{tr("Messages")}</th><th>{tr("Backups")}</th><th /></tr></thead>
             <tbody>{d.mailboxes.map((m) => (

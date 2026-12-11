@@ -48,7 +48,7 @@ export function ShareFolderDialog({ mailboxId, folder, onClose, onChanged }: { m
     try {
       await api(`mailboxes/${mailboxId}/folders/${folder.id}/shares`, { body: { email: email.trim(), permission } });
       setEmail("");
-      toast({ text: "Shared; they've been notified" });
+      toast({ text: tr("Shared; they've been notified") });
       await load(); onChanged();
     } catch (err) { toast({ text: errText(err), kind: "error" }); } finally { setBusy(false); }
   };
@@ -60,24 +60,24 @@ export function ShareFolderDialog({ mailboxId, folder, onClose, onChanged }: { m
   };
 
   return (
-    <Modal title={`Share “${folder.name}”`} onClose={onClose}>
+    <Modal title={tr("Share “{name}”", { name: folder.name })} onClose={onClose}>
       <div style={{ display: "grid", gap: 12, minWidth: "min(480px, 80vw)" }}>
-        <p className="muted" style={{ margin: 0 }}>People in your organization see this folder under “Shared with me”. Subfolders, tags and the rest of your mailbox stay private.</p>
+        <p className="muted" style={{ margin: 0 }}>{tr("People in your organization see this folder under “Shared with me”. Subfolders, tags and the rest of your mailbox stay private.")}</p>
         <form onSubmit={add} style={{ display: "grid", gap: 8 }}>
-          <label className="muted">Colleague’s email address
+          <label className="muted">{tr("Colleague’s email address")}
             <input className="input" type="email" value={email} onChange={(e) => setEmail(e.target.value)} placeholder="name@yourcompany.com" autoFocus />
           </label>
-          <label className="muted">Permission
+          <label className="muted">{tr("Permission")}
             <select className="input" value={permission} onChange={(e) => setPermission(e.target.value as FolderSharePermission)}>
-              {(Object.keys(PERMISSION_LABEL) as FolderSharePermission[]).map((p) => <option key={p} value={p}>{PERMISSION_LABEL[p]}</option>)}
+              {(Object.keys(PERMISSION_LABEL) as FolderSharePermission[]).map((p) => <option key={p} value={p}>{tr(PERMISSION_LABEL[p])}</option>)}
             </select>
           </label>
-          <div className="muted" style={{ fontSize: 11.5 }}>{PERMISSION_HELP[permission]}</div>
-          <div><button className="btn btn-primary" disabled={busy || !email.trim()}>Share</button></div>
+          <div className="muted" style={{ fontSize: 11.5 }}>{tr(PERMISSION_HELP[permission])}</div>
+          <div><button className="btn btn-primary" disabled={busy || !email.trim()}>{tr("Share")}</button></div>
         </form>
         <div>
-          <div style={{ fontWeight: 500, marginBottom: 6 }}>Shared with</div>
-          {rows === null ? <LoadingMail compact /> : rows.length === 0 ? <div className="muted">Nobody yet.</div> : (
+          <div style={{ fontWeight: 500, marginBottom: 6 }}>{tr("Shared with")}</div>
+          {rows === null ? <LoadingMail compact /> : rows.length === 0 ? <div className="muted">{tr("Nobody yet.")}</div> : (
             <div style={{ display: "grid", gap: 6 }}>
               {rows.map((r) => (
                 <div key={r.id} className="row" style={{ justifyContent: "space-between" }}>
@@ -86,10 +86,10 @@ export function ShareFolderDialog({ mailboxId, folder, onClose, onChanged }: { m
                     <div className="muted" style={{ fontSize: 11.5 }}>{r.email}</div>
                   </div>
                   <div className="row">
-                    <select className="input" style={{ width: "auto" }} value={r.permission} aria-label={`Permission for ${r.name}`} onChange={(e) => void change(r, e.target.value as FolderSharePermission)}>
-                      {(Object.keys(PERMISSION_LABEL) as FolderSharePermission[]).map((p) => <option key={p} value={p}>{PERMISSION_LABEL[p]}</option>)}
+                    <select className="input" style={{ width: "auto" }} value={r.permission} aria-label={tr("Permission for {name}", { name: r.name })} onChange={(e) => void change(r, e.target.value as FolderSharePermission)}>
+                      {(Object.keys(PERMISSION_LABEL) as FolderSharePermission[]).map((p) => <option key={p} value={p}>{tr(PERMISSION_LABEL[p])}</option>)}
                     </select>
-                    <button className="icon-btn sm" title={`Stop sharing with ${r.name}`} aria-label={`Stop sharing with ${r.name}`} onClick={() => void remove(r)}><X size={15} /></button>
+                    <button className="icon-btn sm" title={tr("Stop sharing with {name}", { name: r.name })} aria-label={tr("Stop sharing with {name}", { name: r.name })} onClick={() => void remove(r)}><X size={15} /></button>
                   </div>
                 </div>
               ))}
@@ -167,21 +167,21 @@ export function SharedFolderView({ share, prefs, onLeave, onChanged, liveTick = 
     } catch (e) { toast({ text: errText(e), kind: "error" }); }
   };
   const flagItems = (ids: string[]): MenuItem[] => [
-    { label: "Flag: Important", onClick: () => void act(ids, { op: "flag", flag: "important" }, "Flagged") },
-    { label: "Flag: Info", onClick: () => void act(ids, { op: "flag", flag: "info" }, "Flagged") },
-    { label: "Flag: Follow-up", onClick: () => void act(ids, { op: "flag", flag: "followup" }, "Flagged") },
-    { label: "Clear flag", onClick: () => void act(ids, { op: "flag", flag: "none" }, "Flag cleared") },
+    { label: tr("Flag: Important"), onClick: () => void act(ids, { op: "flag", flag: "important" }, tr("Flagged")) },
+    { label: tr("Flag: Info"), onClick: () => void act(ids, { op: "flag", flag: "info" }, tr("Flagged")) },
+    { label: tr("Flag: Follow-up"), onClick: () => void act(ids, { op: "flag", flag: "followup" }, tr("Flagged")) },
+    { label: tr("Clear flag"), onClick: () => void act(ids, { op: "flag", flag: "none" }, tr("Flag cleared")) },
   ];
   const rowMenu = (e: React.MouseEvent, item: ListItem) => {
     const ids = selected.has(item.id) ? [...selected] : [item.id];
     menu.open(e, [
-      { label: "Open", onClick: () => setOpenId(item.id) },
+      { label: tr("Open"), onClick: () => setOpenId(item.id) },
       ...(canWrite ? [
-        { label: "Mark as read", onClick: () => void act(ids, { op: "mark_read" }, "Marked as read") },
-        { label: "Mark as unread", onClick: () => void act(ids, { op: "mark_unread" }, "Marked as unread") },
+        { label: tr("Mark as read"), onClick: () => void act(ids, { op: "mark_read" }, tr("Marked as read")) },
+        { label: tr("Mark as unread"), onClick: () => void act(ids, { op: "mark_unread" }, tr("Marked as unread")) },
         ...flagItems(ids),
       ] : []),
-      ...(canDelete ? [{ label: "Delete", danger: true, onClick: () => void act(ids, { op: "trash" }, `Moved to ${share.ownerName}'s Trash`) }] : []),
+      ...(canDelete ? [{ label: tr("Delete"), danger: true, onClick: () => void act(ids, { op: "trash" }, tr("Moved to {name}'s Trash", { name: share.ownerName })) }] : []),
     ]);
   };
   const sel = [...selected];
@@ -193,49 +193,49 @@ export function SharedFolderView({ share, prefs, onLeave, onChanged, liveTick = 
           <div className="title" title={share.ownerAddress}>{share.folderName} <span className="muted" style={{ fontSize: 12, fontWeight: 400 }}>· {share.ownerName}</span></div>
           <div className="tools">
             <form role="search" onSubmit={(e) => { e.preventDefault(); setActiveQ(q.trim()); }} style={{ display: "flex", alignItems: "center", gap: 4 }}>
-              <input className="input" style={{ width: 180, height: 30 }} placeholder={`Search ${share.folderName}`} aria-label={`Search ${share.folderName}`} value={q} onChange={(e) => setQ(e.target.value)} />
-              {activeQ && <button type="button" className="icon-btn sm" title="Clear search" onClick={() => { setQ(""); setActiveQ(""); }}><X size={15} /></button>}
+              <input className="input" style={{ width: 180, height: 30 }} placeholder={tr("Search {name}", { name: share.folderName })} aria-label={tr("Search {name}", { name: share.folderName })} value={q} onChange={(e) => setQ(e.target.value)} />
+              {activeQ && <button type="button" className="icon-btn sm" title={tr("Clear search")} aria-label={tr("Clear search")} onClick={() => { setQ(""); setActiveQ(""); }}><X size={15} /></button>}
             </form>
-            <button className="icon-btn" title="Refresh" onClick={() => void load()}><RefreshCw {...I} /></button>
-            <button className="icon-btn" title="Remove from my list" onClick={async () => { if (await askConfirm(`Remove “${share.folderName}” from your list? ${share.ownerName} can share it with you again.`)) void api(base, { method: "DELETE" }).then(onLeave, (e) => toast({ text: errText(e), kind: "error" })); }}><X {...I} /></button>
+            <button className="icon-btn" title={tr("Refresh")} aria-label={tr("Refresh")} onClick={() => void load()}><RefreshCw {...I} /></button>
+            <button className="icon-btn" title={tr("Remove from my list")} aria-label={tr("Remove from my list")} onClick={async () => { if (await askConfirm(tr("Remove “{folder}” from your list? {name} can share it with you again.", { folder: share.folderName, name: share.ownerName }), { title: "Remove from my list", ok: "Remove" })) void api(base, { method: "DELETE" }).then(onLeave, (e) => toast({ text: errText(e), kind: "error" })); }}><X {...I} /></button>
           </div>
         </div>
         <div className="listtools">
-          <span className="muted" style={{ fontSize: 12 }}>{PERMISSION_LABEL[share.permission]}</span>
+          <span className="muted" style={{ fontSize: 12 }}>{tr(PERMISSION_LABEL[share.permission])}</span>
           {selected.size > 0 && (
             <>
-              {canWrite && <button className="tool" onClick={() => void act(sel, { op: "mark_read" }, "Marked as read")}><MailOpen size={16} strokeWidth={1.6} />Read</button>}
-              {canWrite && <button className="tool" onClick={() => void act(sel, { op: "mark_unread" }, "Marked as unread")}><Mail size={16} strokeWidth={1.6} />Unread</button>}
-              {canWrite && <button className="tool" onClick={(e) => menu.openAt(e.currentTarget, flagItems(sel))}><Flag size={16} strokeWidth={1.6} />Flag</button>}
-              {canDelete && <button className="tool" onClick={() => void act(sel, { op: "trash" }, `Moved to ${share.ownerName}'s Trash`)}><Trash2 size={16} strokeWidth={1.6} />Delete</button>}
+              {canWrite && <button className="tool" onClick={() => void act(sel, { op: "mark_read" }, tr("Marked as read"))}><MailOpen size={16} strokeWidth={1.6} />{tr("Read")}</button>}
+              {canWrite && <button className="tool" onClick={() => void act(sel, { op: "mark_unread" }, tr("Marked as unread"))}><Mail size={16} strokeWidth={1.6} />{tr("Unread")}</button>}
+              {canWrite && <button className="tool" onClick={(e) => menu.openAt(e.currentTarget, flagItems(sel))}><Flag size={16} strokeWidth={1.6} />{tr("Flag")}</button>}
+              {canDelete && <button className="tool" onClick={() => void act(sel, { op: "trash" }, tr("Moved to {name}'s Trash", { name: share.ownerName }))}><Trash2 size={16} strokeWidth={1.6} />{tr("Delete")}</button>}
             </>
           )}
         </div>
         {error && <div className="banner error" style={{ margin: "8px 24px" }}>{error}</div>}
         <MessageList items={items} loading={loading} hasMore={Boolean(cursor)} loadMore={() => void load(true)} selected={selected} openId={openId} tags={[]} prefs={prefs}
-          emptyText={activeQ ? `Nothing in ${share.folderName} matches “${activeQ}”.` : `No messages in ${share.folderName}.`}
+          emptyText={activeQ ? tr("Nothing in {folder} matches “{query}”.", { folder: share.folderName, query: activeQ }) : tr("No messages in {name}.", { name: share.folderName })}
           onSelect={(s) => setSelected(s)} onOpen={(item) => setOpenId(item.id)} onContextMenu={rowMenu}
-          onToggleFlag={(item, e) => { if (!canWrite) { toast({ text: "You can read this folder but not flag messages in it" }); return; } if (item.flag === "none") menu.open(e, flagItems([item.id])); else void act([item.id], { op: "flag", flag: "none" }, ""); }}
-          onQuickAction={(item, op) => { if (op === "trash" && canDelete) void act([item.id], { op: "trash" }, `Moved to ${share.ownerName}'s Trash`); else toast({ text: op === "trash" ? "You can't delete messages in this folder" : "Archiving isn't available in a shared folder" }); }} />
+          onToggleFlag={(item, e) => { if (!canWrite) { toast({ text: tr("You can read this folder but not flag messages in it") }); return; } if (item.flag === "none") menu.open(e, flagItems([item.id])); else void act([item.id], { op: "flag", flag: "none" }, ""); }}
+          onQuickAction={(item, op) => { if (op === "trash" && canDelete) void act([item.id], { op: "trash" }, tr("Moved to {name}'s Trash", { name: share.ownerName })); else toast({ text: op === "trash" ? tr("You can't delete messages in this folder") : tr("Archiving isn't available in a shared folder") }); }} />
       </div>
       {openId && detail ? (
         <div className="reader">
           <div className="reader-toolbar">
-            <button className="icon-btn" onClick={() => setOpenId(null)} title="Close"><X size={16} strokeWidth={1.6} /></button>
-            {canWrite && <button className="btn" onClick={() => void act([detail.id], detail.isRead ? { op: "mark_unread" } : { op: "mark_read" }, detail.isRead ? "Marked as unread" : "Marked as read")}>{detail.isRead ? <><Mail {...I} />Mark unread</> : <><MailOpen {...I} />Mark read</>}</button>}
-            {canWrite && <button className="btn" onClick={(e) => menu.openAt(e.currentTarget, flagItems([detail.id]))}><Flag {...I} />Flag</button>}
-            {canDelete && <button className="btn" onClick={() => void act([detail.id], { op: "trash" }, `Moved to ${share.ownerName}'s Trash`)}><Trash2 {...I} />Delete</button>}
-            <span className="muted" style={{ marginLeft: "auto", fontSize: 11.5, display: "flex", alignItems: "center", gap: 4 }}><CornerUpRight size={14} />Shared by {share.ownerName}</span>
+            <button className="icon-btn" onClick={() => setOpenId(null)} title={tr("Close")} aria-label={tr("Close")}><X size={16} strokeWidth={1.6} /></button>
+            {canWrite && <button className="btn" onClick={() => void act([detail.id], detail.isRead ? { op: "mark_unread" } : { op: "mark_read" }, detail.isRead ? tr("Marked as unread") : tr("Marked as read"))}>{detail.isRead ? <><Mail {...I} />{tr("Mark unread")}</> : <><MailOpen {...I} />{tr("Mark read")}</>}</button>}
+            {canWrite && <button className="btn" onClick={(e) => menu.openAt(e.currentTarget, flagItems([detail.id]))}><Flag {...I} />{tr("Flag")}</button>}
+            {canDelete && <button className="btn" onClick={() => void act([detail.id], { op: "trash" }, tr("Moved to {name}'s Trash", { name: share.ownerName }))}><Trash2 {...I} />{tr("Delete")}</button>}
+            <span className="muted" style={{ marginLeft: "auto", fontSize: 11.5, display: "flex", alignItems: "center", gap: 4 }}><CornerUpRight size={14} />{tr("Shared by {name}", { name: share.ownerName })}</span>
           </div>
-          <div className="msg" style={{ borderBottom: 0, paddingBottom: 0 }}><h2>{detail.subject || "(no subject)"}</h2></div>
+          <div className="msg" style={{ borderBottom: 0, paddingBottom: 0 }}><h2>{detail.subject || tr("(no subject)")}</h2></div>
           <article className="msg">
             <div className="hdr">
               <div className="avatar" aria-hidden style={{ width: 40, height: 40 }}>{displayFrom(detail).slice(0, 1).toUpperCase()}</div>
               <div style={{ flex: 1, minWidth: 0 }}>
                 <div><strong>{displayFrom(detail)}</strong> {detail.fromName && <span className="muted">&lt;{detail.fromAddress}&gt;</span>}</div>
                 <div className="muted" style={{ fontSize: 12 }}>
-                  To: {detail.toList.map((a) => a.name || a.address).join(", ") || "—"}
-                  {detail.ccList.length > 0 && <> · Cc: {detail.ccList.map((a) => a.name || a.address).join(", ")}</>}
+                  {tr("To:")} {detail.toList.map((a) => a.name || a.address).join(", ") || "—"}
+                  {detail.ccList.length > 0 && <> · {tr("Cc:")} {detail.ccList.map((a) => a.name || a.address).join(", ")}</>}
                 </div>
               </div>
               <div className="muted" style={{ fontSize: 11, whiteSpace: "nowrap" }}>{fmtDate(detail.sentAt ?? detail.receivedAt)}</div>

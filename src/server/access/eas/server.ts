@@ -23,7 +23,7 @@ import { applyAction, createFolder, deleteFolder, emptyFolder, searchConditions,
 import { createEvent, deleteEvent, detachOccurrence, respondFromEvent, rsvp, updateEvent } from "../../apps/calendar-service";
 import { decode, encode, el, opt, child, kids, textOf, bytesOf, type WNode } from "./wbxml";
 import {
-  CONTACTS_ID, contactChangeFromData, contactFromData, currentItemsSql, eventFromData, folderList, folderVersion, itemData, loadItems, mailChange, parseEasDate,
+  CONTACTS_ID, contactChangeFromData, contactFromData, currentItemsSql, easCanRepeat, eventFromData, folderList, folderVersion, itemData, loadItems, mailChange, parseEasDate,
   type BodyPref, type EasFolder, type EasUser, type EventException, type ItemOptions,
 } from "./items";
 
@@ -464,7 +464,9 @@ async function applyClientCommand(ctx: Ctx, f: EasFolder, cmd: WNode, deletesAsM
         await updateEvent(u.userId, serverId, {
           calendarId: f.id!, title: v.title, description: untruncated(existing.description, v.description), location: child(data, "Calendar:Location") ? v.location : existing.location,
           startsAt: v.startsAt ?? existing.startsAt, endsAt: v.endsAt ?? existing.endsAt,
-          allDay: v.allDay, timezone: v.timezone, rrule: v.rrule, reminderMinutes: v.reminderMinutes, attendees: existing.attendees, showAs: v.showAs,
+          allDay: v.allDay, timezone: v.timezone, reminderMinutes: v.reminderMinutes, attendees: existing.attendees, showAs: v.showAs,
+          // A rule the device was never given (easCanRepeat) can't come back from it: kept.
+          rrule: v.rrule ?? (existing.rrule && !easCanRepeat(existing.rrule) ? existing.rrule : null),
         });
         if (await applyExceptions(u.userId, f, serverId, v.exceptions)) return { id: serverId, resend: true };
       }

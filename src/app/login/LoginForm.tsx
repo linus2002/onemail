@@ -5,9 +5,8 @@ import { Fingerprint, KeyRound } from "lucide-react";
 import { api, ApiError } from "@/client/api";
 import { Logo } from "@/client/Logo";
 import { useT } from "@/client/i18n";
+import { safeReturnTo } from "../../lib/safe-return";
 
-/** Same-site paths only. */
-const safeReturnTo = (p: string | null) => (p && /^\/(?![/\\])/.test(p) && !p.startsWith("/api/") ? p : "/mail");
 
 type Methods = { totp: boolean; passkey: boolean; recoveryCode: boolean };
 type Step = "password" | "mfa" | "sso";

@@ -5,6 +5,7 @@
  */
 import { useCallback } from "react";
 import { useSearchParams } from "next/navigation";
+import { navigateAdmin } from "./dirty";
 
 export function useUrlParam(name = "id"): [string | null, (value: string | null, opts?: { replace?: boolean }) => void] {
   const value = useSearchParams().get(name);
@@ -13,7 +14,7 @@ export function useUrlParam(name = "id"): [string | null, (value: string | null,
     if (next === null) q.delete(name); else q.set(name, next);
     if (q.toString() === new URLSearchParams(window.location.search).toString()) return;
     const url = `${window.location.pathname}${q.size ? `?${q}` : ""}`;
-    if (opts.replace) window.history.replaceState(null, "", url); else window.history.pushState(null, "", url);
+    navigateAdmin(url, opts);
   }, [name]);
   return [value, set];
 }

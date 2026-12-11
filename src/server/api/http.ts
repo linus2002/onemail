@@ -93,6 +93,18 @@ export async function sessionUser(req: NextRequest, opts: { allowRestricted?: bo
   return user;
 }
 
+/**
+ * Until when the request's session is good, as a response header: under an idle timeout it moves on while the
+ * person is active, and the service worker (public/sw.js) keeps the latest for deciding offline whether the
+ * saved mail may still be shown. Only for cookie sessions (a user with validUntil).
+ */
+export const SESSION_VALID_UNTIL_HEADER = "X-Session-Valid-Until";
+export function withSessionValidUntil<R extends NextResponse>(res: R, user: Pick<SessionUser, "validUntil"> | undefined): R {
+  const until = user?.validUntil;
+  if (until && !Number.isNaN(until.getTime()) && !res.headers.has(SESSION_VALID_UNTIL_HEADER)) res.headers.set(SESSION_VALID_UNTIL_HEADER, until.toISOString());
+  return res;
+}
+
 export function setSessionCookie(res: NextResponse, token: string) {
   res.cookies.set(SESSION_COOKIE, token, {
     httpOnly: true, sameSite: "lax", secure: env().NODE_ENV === "production", path: "/", maxAge: 30 * 24 * 3600,

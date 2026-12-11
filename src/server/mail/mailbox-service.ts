@@ -375,7 +375,7 @@ export async function applyAction(mailboxId: string, ids: string[], action: Mess
   if (ids.length > 1000) throw new AppError("invalid_input", "Too many messages in one request");
   const db = getDb();
   const result = await db.transaction(async (tx): Promise<ActionResult> => {
-    const owned = await tx.select({ id: m.id, folderId: m.folderId, isRead: m.isRead, flag: m.flag, fromAddress: m.fromAddress, sizeBytes: m.sizeBytes, trashedFromFolderId: m.trashedFromFolderId, snoozeReturnFolderId: m.snoozeReturnFolderId, receivedAt: m.receivedAt })
+    const owned = await tx.select({ id: m.id, folderId: m.folderId, isRead: m.isRead, flag: m.flag, fromAddress: m.fromAddress, sizeBytes: m.sizeBytes, trashedFromFolderId: m.trashedFromFolderId, snoozeReturnFolderId: m.snoozeReturnFolderId, snoozedUntil: m.snoozedUntil, receivedAt: m.receivedAt })
       .from(m).where(and(eq(m.mailboxId, mailboxId), inArray(m.id, ids)));
     if (owned.length === 0) throw notFound("Messages");
     const ownedIds = owned.map((o) => o.id);
@@ -474,8 +474,11 @@ export async function applyAction(mailboxId: string, ids: string[], action: Mess
       case "unsnooze": {
         const inbox = await folderByKind(tx, mailboxId, "inbox");
         const snoozed = await folderByKind(tx, mailboxId, "snoozed");
-        for (const o of owned) await tx.update(m).set({ folderId: o.snoozeReturnFolderId ?? inbox.id, snoozedUntil: null, snoozeReturnFolderId: null, ...(o.folderId === snoozed.id ? { returnedAt: new Date() } : {}) }).where(eq(m.id, o.id));
-        return { affected: n };
+        // Only messages that are snoozed: anything else selected along with them stays where it is (it would
+        // otherwise go to the Inbox, having no return folder).
+        const isSnoozed = owned.filter((o) => o.folderId === snoozed.id || o.snoozedUntil !== null);
+        for (const o of isSnoozed) await tx.update(m).set({ folderId: o.snoozeReturnFolderId ?? inbox.id, snoozedUntil: null, snoozeReturnFolderId: null, ...(o.folderId === snoozed.id ? { returnedAt: new Date() } : {}) }).where(eq(m.id, o.id));
+        return { affected: isSnoozed.length };
       }
       case "tag_add": {
         const tag = await tx.query.tags.findFirst({ where: and(eq(schema.tags.id, action.tagId), eq(schema.tags.mailboxId, mailboxId)) });

@@ -12,6 +12,7 @@ import { LoadError } from "./LoadError";
 import { snapshot } from "./dirty";
 import { useUrlParam } from "./urlParam";
 import { t as tr } from "../i18n";
+import { EmptyState } from "./EmptyState";
 
 const I = { size: 16, strokeWidth: 1.6 } as const;
 const errText = (e: unknown) => (e instanceof ApiError ? e.message : String(e));
@@ -63,7 +64,7 @@ export function MigrationSection() {
       <div className="muted">{tr("Copy existing mail into people's mailboxes from another provider over IMAP (Gmail, Microsoft 365, Yahoo, another Relaymail or any IMAP server). Folders, read and flagged state, and original dates are kept. You can run it again before switching over; it only copies mail that arrived since.")}</div>
       {error && <LoadError error={error} onRetry={load} what="the migrations" />}
       {!rows ? (error ? null : <LoadingMail />) : rows.length === 0 ? (
-        <div className="admin-card"><strong>{tr("No migrations yet")}</strong><div className="muted">{tr("Create a migration for the server you're moving from, add each person's sign-in for that server, then start it. Mail is copied in the background; people can keep working.")}</div></div>
+        <div className="admin-card"><EmptyState text={tr("No migrations yet")} hint={tr("Create a migration for the server you're moving from, add each person's sign-in for that server, then start it. Mail is copied in the background; people can keep working.")} /></div>
       ) : (
         <table className="table">
           <thead><tr><th>{tr("Migration")}</th><th>{tr("Server")}</th><th className="num">{tr("Accounts")}</th><th>{tr("Progress")}</th><th>{tr("Status")}</th></tr></thead>
@@ -315,7 +316,7 @@ export function EdiscoverySection() {
       <div className="row" style={{ justifyContent: "space-between" }}><h2>{tr("eDiscovery")}</h2><button className="btn btn-primary" onClick={() => setCreating(true)}><Plus {...I} />{tr("New case")}</button></div>
       <div className="muted">{tr("Search everyone's mail for legal, HR or compliance requests, review what you find, and export it. Each case keeps its searches and exports together, and every message you open or download is recorded in the audit log.")}</div>
       {!cases ? <LoadingMail /> : cases.length === 0 ? (
-        <div className="admin-card"><strong>{tr("No cases yet")}</strong><div className="muted">{tr("Create a case for each matter, then add searches to it.")}</div></div>
+        <div className="admin-card"><EmptyState text={tr("No cases yet")} hint={tr("Create a case for each matter, then add searches to it.")} /></div>
       ) : (
         <table className="table">
           <thead><tr><th>{tr("Case")}</th><th className="num">{tr("Searches")}</th><th>{tr("Created")}</th><th>{tr("Status")}</th></tr></thead>
@@ -432,7 +433,7 @@ function CaseView({ id, onBack }: { id: string; onBack: () => void }) {
       {!isOpen && <div className="banner">{c.closedAt ? tr("This case is closed since {date}. Reopen it to search, view or export mail.", { date: fmtDate(c.closedAt, "dateLong") }) : tr("This case is closed. Reopen it to search, view or export mail.")}</div>}
 
       <div className="row" style={{ justifyContent: "space-between" }}><h3>{tr("Searches")}</h3>{isOpen && <button className="btn btn-primary" onClick={() => setEditingSearch("new")}><Plus {...I} />{tr("New search")}</button>}</div>
-      {d.searches.length === 0 ? <div className="muted">{tr("No searches yet.")}</div> : (
+      {d.searches.length === 0 ? <EmptyState compact text={tr("No searches yet.")} /> : (
         <table className="table">
           <thead><tr><th>{tr("Search")}</th><th>{tr("Mailboxes")}</th><th className="num">{tr("Matches")}</th><th /></tr></thead>
           <tbody>{d.searches.map((s) => (
@@ -551,7 +552,7 @@ function Results({ caseId, search, onRan }: { caseId: string; search: SavedSearc
           {total && <span className="muted">{tr(total.count === 1 ? "{n} message" : "{n} messages", { n: fmt(total.count) })} · {formatSize(total.bytes)}</span>}
         </span>
       </div>
-      {!items ? <div className="muted">{tr("Searching…")}</div> : items.length === 0 ? <div className="muted">{tr("No mail matches this search.")}</div> : (
+      {!items ? <div className="muted">{tr("Searching…")}</div> : items.length === 0 ? <EmptyState compact kind="search" text={tr("No mail matches this search.")} /> : (
         <>
           <table className="table" style={{ fontSize: 12.5 }}>
             <thead><tr><th>{tr("Date")}</th><th>{tr("Mailbox")}</th><th>{tr("From")}</th><th>{tr("Subject")}</th><th>{tr("Folder")}</th><th>{tr("Review")}</th></tr></thead>

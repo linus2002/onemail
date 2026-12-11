@@ -29,7 +29,8 @@ describe("undo send keeps no send-time additions", () => {
 describe("importers retry our own failures", () => {
   it("tells transient failures from bad messages", () => {
     expect(isTransientIngestError(new ScannerUnavailableError("down"))).toBe(true);
-    expect(isTransientIngestError(Object.assign(new Error("canceling statement due to statement timeout"), { code: "57014" }))).toBe(true);
+    // A statement timeout is about one (huge) message, not the connection: not retried forever.
+    expect(isTransientIngestError(Object.assign(new Error("canceling statement due to statement timeout"), { code: "57014" }))).toBe(false);
     expect(isTransientIngestError(Object.assign(new Error("deadlock"), { code: "40P01" }))).toBe(true);
     expect(isTransientIngestError(Object.assign(new Error("reset"), { code: "ECONNRESET" }))).toBe(true);
     expect(isTransientIngestError(new Error("Connection terminated unexpectedly"))).toBe(true);

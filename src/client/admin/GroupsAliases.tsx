@@ -9,6 +9,7 @@ import { useUrlParam } from "./urlParam";
 import { confirmLeave, useAdminDirty } from "./dirty";
 import { TableScroll, usePaged } from "./listTools";
 import { t } from "../i18n";
+import { EmptyState } from "./EmptyState";
 
 const I = { size: 16, strokeWidth: 1.6 } as const;
 interface DomainOpt { id: string; name: string; isPrimary: boolean; verifiedAt: string | null }
@@ -73,7 +74,7 @@ export function AliasesModal({ user, onClose, onChanged }: { user: AliasUser; on
   return (
     <Modal title={t("Email aliases for {name}", { name: user.displayName })} onClose={onClose} dirty={Boolean(f.localPart.trim()) && !busy}>
       <div className="muted" style={{ fontSize: 12 }}>{t("Mail sent to an alias arrives in {email}. {name} can also choose the alias in the From field when writing mail.", { email: user.email, name: user.displayName.split(" ")[0] ?? "" })}</div>
-      {aliases.length === 0 ? <div className="muted">{t("No aliases yet.")}</div> : (
+      {aliases.length === 0 ? <EmptyState text={t("No aliases yet.")} /> : (
         <table className="table"><tbody>
           {aliases.map((a) => <tr key={a}><td>{a}</td><td style={{ width: 1 }}><button className="icon-btn sm" title={t("Remove alias")} aria-label={t("Remove {address}", { address: a })} onClick={() => void remove(a)}><Trash2 {...I} /></button></td></tr>)}
         </tbody></table>
@@ -114,7 +115,7 @@ export function AliasesSection() {
       <TableScroll><table className="table">
         <thead><tr><th>{t("User")}</th><th>{t("Aliases")}</th><th /></tr></thead>
         <tbody>
-          {filtered.length === 0 && <tr><td colSpan={3} className="muted">{t("No one matches the search or filters.")}</td></tr>}
+          {filtered.length === 0 && <tr><td colSpan={3}><EmptyState compact kind="search" text={t("No one matches the search or filters.")} /></td></tr>}
           {rows.map((u) => (
             <tr key={u.id}>
               <td><div>{u.displayName}</div><div className="muted" style={{ fontSize: 11.5 }}>{u.email}</div></td>
@@ -146,7 +147,7 @@ export function GroupsSection() {
     <div className="admin-page">
       <div className="row" style={{ justifyContent: "space-between" }}><h2>{t("Groups")}</h2><button className="btn btn-primary" onClick={() => setCreating(true)}><Plus {...I} />{t("Create group")}</button></div>
       <div className="muted">{t("A group has one email address, such as team@, that delivers each message to every member.")}</div>
-      {error ? <LoadError error={error} onRetry={load} what="the groups" /> : !groups ? <LoadingMail /> : groups.length === 0 ? <div className="empty">{t("No groups yet.")}</div> : (
+      {error ? <LoadError error={error} onRetry={load} what="the groups" /> : !groups ? <LoadingMail /> : groups.length === 0 ? <EmptyState text={t("No groups yet.")} /> : (
         <TableScroll><table className="table">
           <thead><tr><th>{t("Group")}</th><th>{t("Who can send")}</th><th>{t("Members")}</th><th /></tr></thead>
           <tbody>

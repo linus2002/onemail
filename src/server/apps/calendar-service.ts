@@ -22,12 +22,13 @@ import { blobStore } from "../platform/storage";
 import { env } from "../env";
 import { composeMime, sendSystemMessage } from "../mail/system-send";
 import { ingestRaw } from "../mail/ingest";
-import { expand, occurrenceZone, overrideUid, parseRRule } from "./recurrence";
+import { allDayUtc, expand, occurrenceZone, overrideUid, parseRRule } from "./recurrence";
 import { buildItip, parseItip, type ItipEvent, type ItipMethod, type PartStat } from "./formats";
 import { formatForUser } from "../settings/preferences";
 import { writableCalendar } from "./calendar-sharing";
 import { bookResources } from "./resources";
 import { requireMailbox } from "../auth/authz";
+import { fromWall, isValidTimeZone, offsetMinutes } from "../../lib/time";
 
 type EventRow = typeof schema.events.$inferSelect;
 export interface EventInput {
@@ -64,12 +65,15 @@ export async function primaryMailbox(userId: string) {
   return rows[0] ?? null;
 }
 
-const dedupeAttendees = (list: Attendee[], organizer?: string) =>
+/** An invitation's start and end as stored (all-day: UTC midnights, see allDayUtc). */
+const allDayDates = (e: ItipEvent) => { const t = allDayUtc(e, e.timeZone); return { startsAt: t.startsAt, endsAt: t.endsAt }; };
+
+const dedupeAttendees =(list: Attendee[], organizer?: string) =>
   [...new Map(list.filter((a) => a.email.toLowerCase() !== organizer?.toLowerCase()).map((a) => [a.email.toLowerCase(), { ...a, email: a.email.toLowerCase() }])).values()];
 
 function toItip(e: EventRow, organizer: { email: string; name?: string } | null, recurrenceId: Date | null = null): ItipEvent {
   return {
-    uid: e.uid, title: e.title, description: e.description, location: e.location, startsAt: e.startsAt, endsAt: e.endsAt, allDay: e.allDay, rrule: e.rrule, recurrenceId,
+    uid: e.uid, title: e.title, description: e.description, location: e.location, startsAt: e.startsAt, endsAt: e.endsAt, allDay: e.allDay, rrule: e.rrule, recurrenceId, timeZone: e.timezone,
     sequence: e.sequence, organizer, attendees: e.attendees.map((a) => ({ email: a.email, name: a.name, partstat: STATUS_TO_PARTSTAT[a.status] })),
   };
 }
@@ -82,7 +86,8 @@ function toItip(e: EventRow, organizer: { email: string; name?: string } | null,
  */
 export type PreparedEvent = { input: EventInput; attendees: Attendee[]; orgId: string | null };
 
-export async function prepareEvent(userId: string, input: EventInput): Promise<PreparedEvent> {
+export async function prepareEvent(userId: string, given: EventInput): Promise<PreparedEvent> {
+  const input = allDayUtc(given, given.timezone);
   const { level } = await writableCalendar(userId, input.calendarId);
   if (level !== "owner" && input.attendees.length) throw guestsNeedOwner();
   const me = await primaryMailbox(userId);
@@ -144,7 +149,8 @@ async function cancelOccurrenceForGuests(userId: string, event: EventRow, occ: D
     snapshot: snapshot({ ...event, sequence, startsAt: occ, endsAt: new Date(occ.getTime() + dur) }) });
 }
 
-export async function updateEvent(userId: string, id: string, input: EventInput) {
+export async function updateEvent(userId: string, id: string, given: EventInput) {
+  const input = allDayUtc(given, given.timezone);
   const { event, level } = await ownEvent(userId, id);
   const target = await writableCalendar(userId, input.calendarId);
   if ((level !== "owner" || target.level !== "owner") && (event.attendees.length || input.attendees.length)) throw guestsNeedOwner();
@@ -183,8 +189,19 @@ export function meaningfulChange(e: Pick<EventRow, "title" | "description" | "lo
   return e.title !== input.title || e.description !== input.description || e.location !== input.location
     || e.startsAt.getTime() !== input.startsAt.getTime() || e.endsAt.getTime() !== input.endsAt.getTime() || e.allDay !== input.allDay
     || (e.rrule ?? null) !== (input.rrule ?? null)
-    // The zone decides where a repeating event's later dates fall.
-    || (Boolean(input.rrule) && e.timezone !== input.timezone);
+    // The zone decides where a repeating event's later dates fall (a zone keeping the same clock, e.g. Paris for
+    // Berlin, doesn't move any; all-day dates don't depend on it).
+    || (Boolean(input.rrule) && !input.allDay && e.timezone !== input.timezone && !sameClock(e.timezone, input.timezone, input.startsAt));
+}
+
+/** Whether two zones show the same time over the year from `from` (checked daily, at the start's time of day). */
+function sameClock(a: string | null | undefined, b: string | null | undefined, from: Date): boolean {
+  if (!a || !b || !isValidTimeZone(a) || !isValidTimeZone(b)) return false;
+  for (let i = 0; i <= 366; i++) {
+    const t = new Date(from.getTime() + i * 86_400_000);
+    if (offsetMinutes(t, a) !== offsetMinutes(t, b)) return false;
+  }
+  return true;
 }
 
 const snapshot = (e: EventRow) => ({ ...e, startsAt: e.startsAt.toISOString(), endsAt: e.endsAt.toISOString(), createdAt: e.createdAt.toISOString(), updatedAt: e.updatedAt.toISOString() });
@@ -219,13 +236,17 @@ export function nextReminderOccurrence(e: Pick<EventRow, "startsAt" | "endsAt" |
 export async function scheduleReminder(e: EventRow, after = new Date()) {
   const occ = nextReminderOccurrence(e, after);
   if (!occ) return;
-  const runAt = new Date(Math.max(Date.now(), occ.getTime() - e.reminderMinutes! * 60_000));
+  // An all-day date (a UTC midnight) starts at midnight of that date in the event's zone, where its owner is.
+  const zone = e.timezone && isValidTimeZone(e.timezone) ? e.timezone : "UTC";
+  const startsAt = e.allDay ? fromWall(zone, occ.getUTCFullYear(), occ.getUTCMonth() + 1, occ.getUTCDate()) : occ;
+  const runAt = new Date(Math.max(Date.now(), startsAt.getTime() - e.reminderMinutes! * 60_000));
   await enqueue("calendar.reminder", { eventId: e.id, occurrence: occ.toISOString(), version: e.updatedAt.toISOString() },
     { runAt, dedupeKey: `rem:${e.id}:${occ.toISOString()}:${e.updatedAt.toISOString()}`, maxAttempts: 5 });
 }
 
 const fmtWhen = (start: Date, end: Date, allDay: boolean, tz: string) => {
-  const o: Intl.DateTimeFormatOptions = allDay ? { dateStyle: "full", timeZone: tz } : { dateStyle: "full", timeStyle: "short", timeZone: tz };
+  // All-day dates are UTC midnights: read in UTC (in a zone west of it they'd show the day before).
+  const o: Intl.DateTimeFormatOptions = allDay ? { dateStyle: "full", timeZone: "UTC" } : { dateStyle: "full", timeStyle: "short", timeZone: tz };
   try {
     return allDay ? new Intl.DateTimeFormat("en", o).format(start)
       : `${new Intl.DateTimeFormat("en", o).format(start)} – ${new Intl.DateTimeFormat("en", { timeStyle: "short", timeZone: tz }).format(end)} (${tz})`;
@@ -339,7 +360,7 @@ async function saveOverride(calendarId: string, seriesId: string | null, ov: Iti
       [seriesRow] = await tx.update(schema.events).set({ exdates: [...series.exdates, ridIso], updatedAt: new Date() }).where(eq(schema.events.id, series.id)).returning();
     }
     const fields = {
-      title: ov.title, description: ov.description, location: ov.location, startsAt: ov.startsAt, endsAt: ov.endsAt, allDay: ov.allDay, rrule: null,
+      title: ov.title, description: ov.description, location: ov.location, ...allDayDates(ov), allDay: ov.allDay, rrule: null,
       timezone: ov.timeZone ?? series?.timezone ?? "UTC", attendees, organizer: ov.organizer!.email, sequence: ov.sequence, updatedAt: new Date(),
     };
     const [row] = existing
@@ -415,7 +436,7 @@ export async function rsvp(userId: string, mailboxId: string, messageId: string,
     for (const o of (await userOverrides(userId, ev.uid)).filter((e) => e.organizer)) await db.delete(schema.events).where(eq(schema.events.id, o.id));
   } else {
     const fields = {
-      title: ev.title, description: ev.description, location: ev.location, startsAt: ev.startsAt, endsAt: ev.endsAt, allDay: ev.allDay, rrule: ev.rrule,
+      title: ev.title, description: ev.description, location: ev.location, ...allDayDates(ev), allDay: ev.allDay, rrule: ev.rrule,
       timezone: ev.timeZone ?? existing?.timezone ?? "UTC", attendees, organizer: ev.organizer.email, sequence: ev.sequence, updatedAt: new Date(),
     };
     const [row] = existing
@@ -611,7 +632,7 @@ export const itipJob: JobHandler = async (p) => {
     if (master) {
       for (const e of copies.filter((x) => master.sequence > x.sequence)) {
         const [row] = await db.update(schema.events).set({
-          title: master.title, description: master.description, location: master.location, startsAt: master.startsAt, endsAt: master.endsAt,
+          title: master.title, description: master.description, location: master.location, ...allDayDates(master),
           allDay: master.allDay, rrule: master.rrule, timezone: master.timeZone ?? e.timezone, sequence: master.sequence, updatedAt: new Date(),
           attendees: withMyStatus(master, e.attendees),
         }).where(eq(schema.events.id, e.id)).returning();

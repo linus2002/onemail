@@ -306,21 +306,32 @@ async function smimeRecipients(envelope: Envelope, opts: IngestOptions): Promise
 }
 
 /**
- * Whether an ingest failure is about our side (scanner down, database or storage unreachable, timeouts)
+ * Whether an ingest failure is about our side being unreachable (scanner or database connection down)
  * rather than the message itself. Importers (account sync, migration) retry such a message later instead
  * of skipping it for good; anything else (a message we can't store) is skipped so it can't block the rest.
+ * Failures that one particular message can cause (the scanner choking on or timing out over a huge
+ * attachment, a statement timeout while storing it) are not transient: retrying would hit them again.
  */
 export function isTransientIngestError(e: unknown): boolean {
-  if (e instanceof ScannerUnavailableError) return true;
+  if (e instanceof ScannerUnavailableError) {
+    // clamd answered with an error, or took too long, for this file: about the file, not the scanner.
+    return !/unexpected reply|no reply within/i.test(e.message);
+  }
   const err = e as { code?: unknown; message?: unknown } | null;
   const code = typeof err?.code === "string" ? err.code : "";
-  // Postgres: connection (08), transaction rollback / deadlock (40), resources (53), operator intervention
-  // incl. statement timeout (57), system error (58).
-  if (/^(08|40|53|57|58)[0-9A-Z]{3}$/.test(code)) return true;
+  // Postgres: connection (08), serialization failure / deadlock (40001, 40P01), resources (53), server
+  // shutting down (57P0x), system error (58). Not 57014 (statement timeout): one huge message causes that.
+  if (/^(08[0-9A-Z]{3}|40001|40P01|53[0-9A-Z]{3}|57P0[0-9]|58[0-9A-Z]{3})$/.test(code)) return true;
   if (/^(ECONNRESET|ECONNREFUSED|ETIMEDOUT|EPIPE|EAI_AGAIN|EHOSTUNREACH|ENETUNREACH|ENOSPC|EMFILE|EBUSY)$/.test(code)) return true;
   const message = typeof err?.message === "string" ? err.message : "";
-  return /timeout|timed out|Connection terminated|connection.*(closed|ended|refused)/i.test(message);
+  return /Connection terminated|connection.*(closed|ended|refused)|timeout exceeded when trying to connect/i.test(message);
 }
+
+/**
+ * How many runs in a row importers retry the same message after transient failures before giving up on it
+ * (logged and counted as skipped), so one message that keeps failing can't stop an import for good.
+ */
+export const MAX_MESSAGE_ATTEMPTS = 3;
 
 export async function ingestRaw(raw: Buffer, envelope: Envelope, opts: IngestOptions = {}): Promise<RecipientResult[]> {
   // S/MIME (mail/smime.ts): decrypt with the recipients' keys and check signatures, then parse the inner message.

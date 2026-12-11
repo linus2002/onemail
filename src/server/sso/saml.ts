@@ -259,8 +259,9 @@ export async function spMetadata(orgId: string) {
   return saml.generateServiceProviderMetadata(keys?.cert ?? null, keys && c!.signRequests ? keys.cert : null);
 }
 
-/** Only same-site paths, so a sign-in link can't send people elsewhere. */
-export const safeReturnTo = (p: string | null | undefined) => (p && /^\/(?![/\\])[\x21-\x7e]*$/.test(p) && !p.startsWith("/api/") ? p : "/mail");
+/** Only same-site paths, so a sign-in link can't send people elsewhere (shared with the sign-in page). */
+import { safeReturnTo } from "../../lib/safe-return";
+export { safeReturnTo };
 
 // ---------------------------------------------------------------- sign-in
 async function configForEmail(email: string) {

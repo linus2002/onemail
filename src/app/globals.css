@@ -254,6 +254,8 @@ mark.hit { background: var(--hit-bg); color: inherit; border-radius: 2px; }
   --bg: var(--rail); --bg-pane: var(--rail); --bg-soft: #23262d; --bg-group: #1f2228;
   --fg: #e6e9ee; --fg-muted: #a3a8b3; --fg-soft: #7d8693; --border: #2b2f37; --hover: #23272e; --selected: #2c313a;
   --unread: #ffffff; --hit-bg: #6b5410; color-scheme: dark;
+  /* A dark accent tint (the light theme's pale one would carry the light text above at about 1.1:1). */
+  --accent-soft: color-mix(in srgb, var(--accent) 28%, #1b1e24);
   background: var(--rail); color: var(--fg);
 }
 :root:not([data-theme]) :is(.ws-brand, .ws-head) { border-bottom-color: #000; }
@@ -725,7 +727,8 @@ button.notif-item, .notif-open { display: grid; grid-template-columns: 12px 1fr 
 
 /* Organization announcement (Admin → Organization) */
 /* The offline notice and the announcement, stacked in one place at the bottom (above the phone's app bar). */
-.bottom-notices { position: fixed; left: 50%; bottom: calc(18px + var(--appbar-offset, 0px)); transform: translateX(-50%); z-index: 70; display: grid; gap: 8px; width: min(640px, calc(100vw - 32px)); }
+/* Under dialogs, menus, the attachment viewer and the phone's drawers and sheets (45 and up), above the page. */
+.bottom-notices { position: fixed; left: 50%; bottom: calc(18px + var(--appbar-offset, 0px)); transform: translateX(-50%); z-index: 44; display: grid; gap: 8px; width: min(640px, calc(100vw - 32px)); }
 .bottom-notices:empty { display: none; }
 .bottom-notices .org-notice { position: static; transform: none; width: auto; }
 .org-notice { position: fixed; left: 50%; bottom: 18px; transform: translateX(-50%); z-index: 70; display: flex; align-items: center; gap: 10px; width: min(640px, calc(100vw - 32px)); padding: 10px 12px 10px 16px; border-radius: 10px; border: 1px solid var(--border); background: var(--bg); box-shadow: var(--shadow); font-size: 13px; }

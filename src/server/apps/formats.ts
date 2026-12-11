@@ -2,6 +2,8 @@
  * Interchange formats (pure): iCalendar (RFC 5545) VEVENT import/export,
  * vCard 3.0 (RFC 2426) and CSV for contacts.
  */
+import { isValidTimeZone, pad2, wallOf } from "../../lib/time";
+import { rulesFor, type TzRule } from "../access/eas/timezone";
 import { formatIcsDate, parseIcsDateTime } from "./recurrence";
 
 // ---------------------------------------------------------------- shared line folding
@@ -37,19 +39,62 @@ export interface IcsEvent {
   showAs?: string;
   /** IANA zone DTSTART was written in (TZID; "UTC" for Z times), so repeats keep their local time; null for all-day. */
   timeZone?: string | null;
+  /** A stored event's zone (events.timezone), when exporting rows: the same as timeZone. */
+  timezone?: string | null;
 }
 
+/**
+ * The zone a timed event's times are written in (DTSTART;TZID=…), so repeats keep their local time for whoever
+ * reads the file; null (UTC "Z" times) for UTC events and all-day ones (dates).
+ */
+function icsZone(e: IcsEvent): string | null {
+  const z = e.timeZone ?? e.timezone ?? null;
+  return !e.allDay && z && z !== "UTC" && z !== "Etc/UTC" && isValidTimeZone(z) ? z : null;
+}
+/** A DTSTART / DTEND / RECURRENCE-ID / EXDATE line: a date, a local time in `zone`, or a UTC time. */
+function dateLine(name: string, d: Date, allDay: boolean, zone: string | null): string {
+  if (allDay) return `${name};VALUE=DATE:${formatIcsDate(d, true)}`;
+  if (!zone) return `${name}:${formatIcsDate(d)}`;
+  const w = wallOf(d, zone);
+  return `${name};TZID=${zone}:${String(w.y).padStart(4, "0")}${pad2(w.mo)}${pad2(w.d)}T${pad2(w.h)}${pad2(w.mi)}${pad2(w.s)}`;
+}
+
+const ICS_DAYS = ["SU", "MO", "TU", "WE", "TH", "FR", "SA"];
+const icsOffset = (bias: number) => { const o = -bias, a = Math.abs(o); return `${o < 0 ? "-" : "+"}${pad2(Math.floor(a / 60))}${pad2(a % 60)}`; };
+/** The first change by a yearly rule, in 1970 (VTIMEZONE DTSTART, local time before the change). */
+function onset1970(r: TzRule): string {
+  const days: number[] = [];
+  for (let d = 1; d <= new Date(Date.UTC(1970, r.month, 0)).getUTCDate(); d++) if (new Date(Date.UTC(1970, r.month - 1, d)).getUTCDay() === r.dow) days.push(d);
+  const day = r.week >= 5 ? days[days.length - 1]! : days[r.week - 1]!;
+  return `1970${pad2(r.month)}${pad2(day)}T${pad2(r.hour)}${pad2(r.minute)}00`;
+}
+/** A VTIMEZONE for a zone, with this year's daylight-saving rules (from Intl, as for ActiveSync). */
+function vtimezone(zone: string): string[] {
+  const r = rulesFor(zone);
+  const lines = ["BEGIN:VTIMEZONE", `TZID:${zone}`];
+  if (!r.std || !r.dst) {
+    lines.push("BEGIN:STANDARD", "DTSTART:19700101T000000", `TZOFFSETFROM:${icsOffset(r.stdBias)}`, `TZOFFSETTO:${icsOffset(r.stdBias)}`, "END:STANDARD");
+  } else {
+    const part = (kind: string, t: TzRule, from: number, to: number) => [`BEGIN:${kind}`, `DTSTART:${onset1970(t)}`,
+      `RRULE:FREQ=YEARLY;BYMONTH=${t.month};BYDAY=${t.week >= 5 ? -1 : t.week}${ICS_DAYS[t.dow]}`, `TZOFFSETFROM:${icsOffset(from)}`, `TZOFFSETTO:${icsOffset(to)}`, `END:${kind}`];
+    lines.push(...part("DAYLIGHT", r.dst, r.stdBias, r.dstBias), ...part("STANDARD", r.std, r.dstBias, r.stdBias));
+  }
+  lines.push("END:VTIMEZONE");
+  return lines;
+}
+const vtimezones = (zones: (string | null)[]) => [...new Set(zones.filter((z): z is string => Boolean(z)))].flatMap(vtimezone);
+
 export function toIcs(events: IcsEvent[], calName = "Relaymail"): string {
-  const lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Relaymail//Calendar//EN", "CALSCALE:GREGORIAN", `X-WR-CALNAME:${esc(calName)}`];
+  const lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Relaymail//Calendar//EN", "CALSCALE:GREGORIAN", `X-WR-CALNAME:${esc(calName)}`, ...vtimezones(events.map(icsZone))];
   for (const e of events) {
+    const zone = icsZone(e);
     lines.push("BEGIN:VEVENT", `UID:${e.uid}`, `DTSTAMP:${formatIcsDate(new Date())}`,
-      e.allDay ? `DTSTART;VALUE=DATE:${formatIcsDate(e.startsAt, true)}` : `DTSTART:${formatIcsDate(e.startsAt)}`,
-      e.allDay ? `DTEND;VALUE=DATE:${formatIcsDate(e.endsAt, true)}` : `DTEND:${formatIcsDate(e.endsAt)}`,
+      dateLine("DTSTART", e.startsAt, e.allDay, zone), dateLine("DTEND", e.endsAt, e.allDay, zone),
       `SUMMARY:${esc(e.title)}`);
     if (e.description) lines.push(`DESCRIPTION:${esc(e.description)}`);
     if (e.location) lines.push(`LOCATION:${esc(e.location)}`);
     if (e.rrule) lines.push(`RRULE:${e.rrule}`);
-    if (e.rrule) for (const x of e.exdates ?? []) { const d = new Date(x); if (!Number.isNaN(d.getTime())) lines.push(e.allDay ? `EXDATE;VALUE=DATE:${formatIcsDate(d, true)}` : `EXDATE:${formatIcsDate(d)}`); }
+    if (e.rrule) for (const x of e.exdates ?? []) { const d = new Date(x); if (!Number.isNaN(d.getTime())) lines.push(dateLine("EXDATE", d, e.allDay, zone)); }
     if (e.showAs === "free") lines.push("TRANSP:TRANSPARENT");
     lines.push("END:VEVENT");
   }
@@ -253,14 +298,14 @@ const mailto = (v: string) => v.replace(/^mailto:/i, "").trim().toLowerCase();
 const cn = (name?: string) => (name ? `;CN="${name.replace(/["\\r\n;:]/g, "")}"` : "");
 
 export function buildItip(method: ItipMethod, e: ItipEvent): string {
-  const lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Relaymail//Calendar//EN", "CALSCALE:GREGORIAN", `METHOD:${method}`, "BEGIN:VEVENT",
+  const zone = icsZone(e);
+  const lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Relaymail//Calendar//EN", "CALSCALE:GREGORIAN", `METHOD:${method}`, ...vtimezones([zone]), "BEGIN:VEVENT",
     `UID:${e.uid}`, `SEQUENCE:${e.sequence}`, `DTSTAMP:${formatIcsDate(new Date())}`,
-    e.allDay ? `DTSTART;VALUE=DATE:${formatIcsDate(e.startsAt, true)}` : `DTSTART:${formatIcsDate(e.startsAt)}`,
-    e.allDay ? `DTEND;VALUE=DATE:${formatIcsDate(e.endsAt, true)}` : `DTEND:${formatIcsDate(e.endsAt)}`,
+    dateLine("DTSTART", e.startsAt, e.allDay, zone), dateLine("DTEND", e.endsAt, e.allDay, zone),
     `SUMMARY:${esc(e.title)}`];
   if (e.description) lines.push(`DESCRIPTION:${esc(e.description)}`);
   if (e.location) lines.push(`LOCATION:${esc(e.location)}`);
-  if (e.recurrenceId) lines.push(e.allDay ? `RECURRENCE-ID;VALUE=DATE:${formatIcsDate(e.recurrenceId, true)}` : `RECURRENCE-ID:${formatIcsDate(e.recurrenceId)}`);
+  if (e.recurrenceId) lines.push(dateLine("RECURRENCE-ID", e.recurrenceId, e.allDay, zone));
   else if (e.rrule) lines.push(`RRULE:${e.rrule}`);
   if (method === "CANCEL") lines.push("STATUS:CANCELLED");
   if (e.comment) lines.push(`COMMENT:${esc(e.comment)}`);

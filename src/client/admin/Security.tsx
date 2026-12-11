@@ -9,6 +9,7 @@ import { askConfirm } from "../apps/dialogs";
 import { useAdminDirty } from "./dirty";
 import { TableScroll, usePaged } from "./listTools";
 import { t as tr } from "../i18n";
+import { EmptyState } from "./EmptyState";
 
 const I = { size: 16, strokeWidth: 1.6 } as const;
 const errText = (e: unknown) => (e instanceof ApiError ? e.message : String(e));
@@ -242,7 +243,7 @@ function PeopleSecurity({ people }: { people: Person[] }) {
       <TableScroll><table className="table">
         <thead><tr><th>{tr("Name")}</th><th>{tr("Role")}</th><th>{tr("Two-factor")}</th><th>{tr("Password last changed")}</th></tr></thead>
         <tbody>
-          {filtered.length === 0 && <tr><td colSpan={4} className="muted">{tr("No one matches the search or filters.")}</td></tr>}
+          {filtered.length === 0 && <tr><td colSpan={4}><EmptyState compact kind="search" text={tr("No one matches the search or filters.")} /></td></tr>}
           {rows.map((p) => {
             const changed = fmtDate(p.passwordChangedAt, "dateLong");
             return (
@@ -270,7 +271,7 @@ function VirusDetections() {
   return (
     <>
       <h3 style={{ marginTop: 24 }}>{tr("Virus detections")}</h3>
-      {error ? <LoadError error={error} onRetry={load} what="the virus detections" /> : !rows ? <LoadingMail /> : rows.length === 0 ? <div className="muted">{tr("No viruses found. (Scanning runs when the ClamAV scanner is configured.)")}</div> : (
+      {error ? <LoadError error={error} onRetry={load} what="the virus detections" /> : !rows ? <LoadingMail /> : rows.length === 0 ? <EmptyState text={tr("No viruses found. (Scanning runs when the ClamAV scanner is configured.)")} /> : (
         <TableScroll><table className="table" style={{ fontSize: 12 }}>
           <thead><tr><th>{tr("When")}</th><th>{tr("Where")}</th><th>{tr("Virus")}</th><th>{tr("File")}</th><th>{tr("Mailbox")}</th><th>{tr("Sender / subject")}</th></tr></thead>
           <tbody>
@@ -307,7 +308,7 @@ function SignInActivity() {
           <button className="btn" onClick={load}><RefreshCw {...I} />{tr("Refresh")}</button>
         </div>
       </div>
-      {error ? <LoadError error={error} onRetry={load} what="the sign-in activity" /> : !rows ? <LoadingMail /> : rows.length === 0 ? <div className="muted">{tr("No sign-ins to show.")}</div> : (
+      {error ? <LoadError error={error} onRetry={load} what="the sign-in activity" /> : !rows ? <LoadingMail /> : rows.length === 0 ? <EmptyState compact text={tr("No sign-ins to show.")} /> : (
         <TableScroll><table className="table">
           <thead><tr><th>{tr("When")}</th><th>{tr("Person")}</th><th>{tr("IP address")}</th><th>{tr("Result")}</th></tr></thead>
           <tbody>

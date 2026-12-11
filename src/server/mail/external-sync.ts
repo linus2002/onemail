@@ -25,7 +25,7 @@ import { enqueue, type JobHandler } from "../platform/jobs";
 import { publish } from "../platform/realtime";
 import { decryptSecret, encryptSecret } from "../security/crypto";
 import { folderByKind } from "../org/provisioning";
-import { ingestRaw, isTransientIngestError } from "./ingest";
+import { ingestRaw, isTransientIngestError, MAX_MESSAGE_ATTEMPTS } from "./ingest";
 import { policyForMailbox } from "./policy";
 import { normalizeEmail } from "./address";
 import { HOST_RE, SourceAuthError, sourceFactory, vetHost, type MailSource } from "../migration/source";
@@ -187,6 +187,12 @@ export async function ensureSyncScheduled() {
 
 // ================================================================ the sync job
 type Target = { path: string; folderId: () => Promise<string>; direction: "inbound" | "outbound" };
+/**
+ * Per source folder. `initial`/`since`: the first pass hasn't finished, and its "last 30 days" cutoff (ms).
+ * `failUid`/`failCount` (`failUidl` for POP3): the message that failed on our side and how many runs in a row.
+ */
+type SyncEntry = (typeof X.$inferSelect)["syncState"][string];
+type ImapFolderState = SyncEntry & { failUid?: number; failCount?: number };
 
 export const syncJob: JobHandler = async (payload) => {
   const db = getDb();
@@ -233,41 +239,57 @@ export const syncJob: JobHandler = async (payload) => {
     }
 
     for (const t of targets) {
-      const prev = state[t.path];
+      const prev = state[t.path] as ImapFolderState | undefined;
       const all = await source.openFolder(t.path, 0, undefined).catch(() => null);
       if (!all) continue; // folder vanished between LIST and SELECT
       const fresh = !prev || prev.uidValidity !== all.uidValidity;
       let uids: number[];
-      if (!fresh) uids = all.uids.filter((u) => u > prev.lastUid);
-      else if (!prev && a.initialSync === "new") {
+      if (!fresh) {
+        // A first pass cut short (time budget, a failure) continues with the same "last 30 days" cutoff.
+        const since = prev.initial && prev.since ? new Date(prev.since) : undefined;
+        uids = (since ? (await source.openFolder(t.path, 0, since)).uids : all.uids).filter((u) => u > prev.lastUid);
+      } else if (!prev && a.initialSync === "new") {
         state[t.path] = { uidValidity: all.uidValidity, lastUid: all.uids[all.uids.length - 1] ?? 0 };
         continue;
       } else if (prev || a.initialSync === "recent") {
         uids = (await source.openFolder(t.path, 0, new Date(Date.now() - RECENT_DAYS * 86400_000))).uids;
       } else uids = all.uids;
       // Just below the first message picked, so a run cut short (time budget, a failure) continues from the
-      // "last 30 days" selection instead of from UID 0, which would copy the whole folder.
-      if (fresh) state[t.path] = { uidValidity: all.uidValidity, lastUid: Math.max(0, (uids[0] ?? 1) - 1) };
-      const fs = state[t.path]!;
-      if (!uids.length) { fs.lastUid = Math.max(fs.lastUid, all.uids[all.uids.length - 1] ?? 0); continue; }
+      // "last 30 days" selection instead of from UID 0, which would copy the whole folder. `initial` stays until
+      // the first pass is done, so the rest of the backlog is copied silently (not announced as new mail) too.
+      if (fresh) {
+        const since = prev || a.initialSync === "recent" ? Date.now() - RECENT_DAYS * 86400_000 : null;
+        state[t.path] = { uidValidity: all.uidValidity, lastUid: Math.max(0, (uids[0] ?? 1) - 1), initial: true, since };
+      }
+      const fs = state[t.path]! as ImapFolderState;
+      const initial = fs.initial === true;
+      const firstPassDone = () => { delete fs.initial; delete fs.since; };
+      if (!uids.length) { fs.lastUid = Math.max(fs.lastUid, all.uids[all.uids.length - 1] ?? 0); firstPassDone(); continue; }
       const folderId = await t.folderId();
 
       for (let i = 0; i < uids.length; i += CHUNK) {
         if (i > 0 && Date.now() - started > BUDGET_MS) { await save(); return { requeueAt: new Date() }; } // more to do: continue right away
         const chunk = uids.slice(i, i + CHUNK);
         const sizes = await source.sizes(chunk);
-        const wanted = chunk.filter((u) => (sizes.get(u) ?? 0) <= MAX_MESSAGE_BYTES);
+        // A message that failed on our side several runs in a row is given up on, so it can't hold up the rest.
+        const giveUp = (u: number) => fs.failUid === u && (fs.failCount ?? 0) >= MAX_MESSAGE_ATTEMPTS;
+        for (const u of chunk) if (giveUp(u)) console.error(`[external.sync] ${a.id}: skipped message UID ${u} in ${t.path} after ${fs.failCount} failed attempts`);
+        const wanted = chunk.filter((u) => (sizes.get(u) ?? 0) <= MAX_MESSAGE_BYTES && !giveUp(u));
         for await (const m of source.fetch(wanted)) {
           const r = await ingestRaw(m.source, { mailFrom: "", rcptTo: [] }, {
             importToFolderId: folderId, importMailboxId: a.mailboxId,
             // Received mail gets spam scoring, sender lists and filters like mail delivered here; sent mail doesn't.
             importRules: t.direction === "inbound",
-            importMeta: { receivedAt: m.internalDate, isRead: m.flags.has("\\Seen"), flagged: m.flags.has("\\Flagged"), answered: m.flags.has("\\Answered"), direction: t.direction, silent: fresh },
+            importMeta: { receivedAt: m.internalDate, isRead: m.flags.has("\\Seen"), flagged: m.flags.has("\\Flagged"), answered: m.flags.has("\\Answered"), direction: t.direction, silent: initial },
           }).catch((e: unknown) => {
-            // Our side failed (scanner down, database timeout): stop without moving lastUid past this chunk, so the
-            // next run fetches it again (what was already copied is recognised as a duplicate). A message that
+            // Our side failed (scanner or database unreachable): stop before moving lastUid past this message, so
+            // the next run starts with it again; the failures are counted per message (see giveUp). A message that
             // can't be stored at all is skipped, so it can't hold up the rest.
-            if (isTransientIngestError(e)) throw e;
+            if (isTransientIngestError(e)) {
+              fs.failCount = fs.failUid === m.uid ? (fs.failCount ?? 0) + 1 : 1;
+              fs.failUid = m.uid;
+              throw e;
+            }
             console.error(`[external.sync] ${a.id}: skipped a message that couldn't be imported`, e);
             return [];
           });
@@ -276,11 +298,19 @@ export const syncJob: JobHandler = async (payload) => {
             await save({ lastError: "Your mailbox is full, so new mail from this account can't be copied. Free up space and it will continue." });
             return next();
           }
-          if (status === "delivered" || status === "spam") { imported++; if (!fresh) newMail++; }
+          if (status === "delivered" || status === "spam") { imported++; if (!initial) newMail++; }
+          // Saved after every message: a retry resumes after the last one copied rather than fetching the chunk
+          // again. Imports a filter moved elsewhere (or into Spam), and mail without a Message-ID, aren't
+          // recognised as duplicates, so fetching them twice would copy them twice.
+          fs.lastUid = Math.max(fs.lastUid, m.uid);
+          if (fs.failUid !== undefined && fs.failUid <= m.uid) { delete fs.failUid; delete fs.failCount; }
+          await save();
         }
-        fs.lastUid = chunk[chunk.length - 1]!;
+        fs.lastUid = Math.max(fs.lastUid, chunk[chunk.length - 1]!);
+        if (fs.failUid !== undefined && fs.failUid <= fs.lastUid) { delete fs.failUid; delete fs.failCount; }
         await save();
       }
+      firstPassDone();
     }
     await save({ lastError: null, lastSuccessAt: new Date() });
     if (newMail) await publish({ type: "folders.changed", mailboxId: a.mailboxId });
@@ -320,15 +350,18 @@ async function syncPop3(
   try {
     // While the first pass is still running (it can take several runs) the state carries `initial` and the
     // "last 30 days" cutoff, so a continuation applies the same cutoff and stays silent; both go once it is done.
-    type Pop3State = NonNullable<typeof state.pop3> & { initial?: boolean; since?: number | null };
+    type Pop3State = NonNullable<typeof state.pop3> & { initial?: boolean; since?: number | null; failUidl?: string; failCount?: number };
     const prev = state.pop3 as Pop3State | undefined;
     const initial = !prev || prev.initial === true;
     const since = !prev ? (a.initialSync === "recent" ? Date.now() - RECENT_DAYS * 86400_000 : null) : initial ? prev.since ?? null : null;
     const list = await pop.uidl();
     const onServer = new Set(list.map((m) => m.uid));
     const seen = new Set((prev?.uidls ?? []).filter((u) => onServer.has(u)));
+    // The message that failed on our side in earlier runs, and how many runs in a row (see giving up below).
+    let fail = prev?.failUidl && onServer.has(prev.failUidl) ? { uidl: prev.failUidl, count: prev.failCount ?? 0 } : null;
     const keep = (done = false) => {
-      const next: Pop3State = { uidValidity: "pop3", lastUid: 0, uidls: [...seen], ...(initial && !done ? { initial: true, since } : {}) };
+      const next: Pop3State = { uidValidity: "pop3", lastUid: 0, uidls: [...seen], ...(initial && !done ? { initial: true, since } : {}),
+        ...(fail && !seen.has(fail.uidl) ? { failUidl: fail.uidl, failCount: fail.count } : {}) };
       state.pop3 = next;
     };
     if (!prev && a.initialSync === "new") { list.forEach((m) => seen.add(m.uid)); keep(true); return "done"; }
@@ -342,6 +375,11 @@ async function syncPop3(
     for (const [i, m] of todo.entries()) {
       if (i > 0 && i % CHUNK === 0) { await save(); if (Date.now() - started > BUDGET_MS) return "more"; }
       if ((sizes.get(m.n) ?? 0) > MAX_MESSAGE_BYTES) { seen.add(m.uid); keep(); continue; }
+      // Failed on our side several runs in a row: given up on, so it can't hold up the rest.
+      if (fail?.uidl === m.uid && fail.count >= MAX_MESSAGE_ATTEMPTS) {
+        console.error(`[external.sync] ${a.id}: skipped POP3 message ${m.uid} after ${fail.count} failed attempts`);
+        seen.add(m.uid); keep(); await save(); continue;
+      }
       if (since) {
         const head = await pop.headers(m.n);
         const date = head && headerDate(head);
@@ -358,15 +396,21 @@ async function syncPop3(
         importToFolderId: folderId, importMailboxId: a.mailboxId, importRules: true,
         importMeta: { receivedAt: headerDate(raw) ?? undefined, isRead: false, direction: "inbound", silent: fresh },
       }).catch((e: unknown) => {
-        // Our side failed: stop before marking this UIDL as seen, so the next run fetches it again.
-        if (isTransientIngestError(e)) throw e;
+        // Our side failed: stop before marking this UIDL as seen, so the next run fetches it again (the job saves
+        // the state, failure count included).
+        if (isTransientIngestError(e)) {
+          fail = { uidl: m.uid, count: fail?.uidl === m.uid ? fail.count + 1 : 1 };
+          keep();
+          throw e;
+        }
         console.error(`[external.sync] ${a.id}: skipped a message that couldn't be imported`, e);
         return [];
       });
       const status = r[0]?.status;
       if (status === "over_quota") return "over_quota";
       if (status === "delivered" || status === "spam") counted(fresh);
-      seen.add(m.uid); keep();
+      // Saved after every message, so a run that stops (failure, crash) resumes after the last one copied.
+      seen.add(m.uid); keep(); await save();
     }
     keep(true);
     return "done";

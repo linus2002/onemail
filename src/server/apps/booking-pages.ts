@@ -20,7 +20,7 @@ import { getDb, schema, type DBOrTx } from "../db";
 import { env } from "../env";
 import { AppError, notFound } from "../platform/errors";
 import { fromWall, isValidTimeZone, wallOf } from "../../lib/time";
-import { expand, occurrenceZone, parseRRule } from "./recurrence";
+import { busySpan, expand, occurrenceZone, parseRRule } from "./recurrence";
 import { announceEvent, insertEvent, prepareEvent } from "./calendar-service";
 import { publish } from "../platform/realtime";
 import { keyedHash } from "../security/crypto";
@@ -94,8 +94,10 @@ async function busyTimes(userId: string, from: Date, to: Date, db: DBOrTx = getD
     if (ev.organizer && ev.attendees.find((a) => a.email.toLowerCase() === me?.email.toLowerCase())?.status === "declined") continue;
     const dur = ev.endsAt.getTime() - ev.startsAt.getTime();
     let starts: Date[];
-    try { starts = ev.rrule ? expand(ev.startsAt, parseRRule(ev.rrule), from, to, dur, ev.exdates, 1000, occurrenceZone(ev)) : [ev.startsAt]; } catch { starts = [ev.startsAt]; }
-    for (const s of starts) if (s < to && s.getTime() + dur > from.getTime()) out.push([s.getTime(), s.getTime() + dur]);
+    // All-day dates cover the owner's local day (busySpan), up to a day either side of their UTC dates.
+    const pad = ev.allDay ? 86_400_000 : 0;
+    try { starts = ev.rrule ? expand(ev.startsAt, parseRRule(ev.rrule), new Date(from.getTime() - pad), new Date(to.getTime() + pad), dur, ev.exdates, 1000, occurrenceZone(ev)) : [ev.startsAt]; } catch { starts = [ev.startsAt]; }
+    for (const s of starts) { const [a, b] = busySpan(ev, s, dur); if (a < to.getTime() && b > from.getTime()) out.push([a, b]); }
   }
   return out;
 }

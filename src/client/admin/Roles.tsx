@@ -7,6 +7,7 @@ import { askConfirm } from "../apps/dialogs";
 import { LoadError } from "./LoadError";
 import { snapshot } from "./dirty";
 import { t } from "../i18n";
+import { EmptyState } from "./EmptyState";
 
 const I = { size: 16, strokeWidth: 1.6 } as const;
 const errText = (e: unknown) => (e instanceof ApiError ? e.message : String(e));
@@ -40,7 +41,7 @@ export function RolesSection() {
         <div><strong>{t("Super admin")}</strong> <span className="muted">· {t("built in · everything, including eDiscovery and admin roles")}</span></div>
         <div><strong>{t("Admin")}</strong> <span className="muted">· {t("built in · everything except eDiscovery")}</span></div>
       </div>
-      {d.roles.length === 0 ? <div className="muted">{t("No custom roles yet.")}</div> : (
+      {d.roles.length === 0 ? <EmptyState text={t("No custom roles yet.")} /> : (
         <table className="table">
           <thead><tr><th>{t("Role")}</th><th>{t("Can")}</th><th className="num">{t("People")}</th><th /></tr></thead>
           <tbody>{d.roles.map((r) => (

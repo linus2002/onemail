@@ -10,6 +10,7 @@ import { askConfirm } from "../apps/dialogs";
 import { LoadError } from "./LoadError";
 import { snapshot } from "./dirty";
 import { folderLabel, t as tr } from "../i18n";
+import { EmptyState } from "./EmptyState";
 
 const I = { size: 16, strokeWidth: 1.6 } as const;
 const errText = (e: unknown) => (e instanceof ApiError ? e.message : String(e));
@@ -209,7 +210,7 @@ function TopList({ title, rows, empty, unit }: { title: string; rows: { address:
   return (
     <div className="admin-card">
       <h3 style={{ margin: 0 }}>{title}</h3>
-      {rows.length === 0 ? <div className="muted">{empty}</div> : (
+      {rows.length === 0 ? <EmptyState compact text={empty} /> : (
         <table className="table"><thead><tr><th>{tr("Address")}</th><th className="num">{unit}</th></tr></thead>
           <tbody>{rows.map((x) => <tr key={x.address}><td style={{ wordBreak: "break-all" }}>{x.address}</td><td className="num">{fmt(x.n)}</td></tr>)}</tbody></table>
       )}
@@ -392,7 +393,7 @@ export function RetentionSection() {
         </div>
       </div>
       <div className="muted" style={{ fontSize: 11.5 }}>{tr("Rules run automatically every hour. Mailboxes on legal hold are always skipped.")}</div>
-      {data.rules.length === 0 ? <div className="muted">{tr("No retention rules. Mail is kept until people delete it (Trash is emptied after 30 days).")}</div> : (
+      {data.rules.length === 0 ? <EmptyState text={tr("No retention rules. Mail is kept until people delete it (Trash is emptied after 30 days).")} /> : (
         <table className="table">
           <thead><tr><th>{tr("Rule")}</th><th>{tr("Deletes mail")}</th><th>{tr("Applies to")}</th><th className="num">{tr("Matching now")}</th><th>{tr("Last run")}</th><th /></tr></thead>
           <tbody>

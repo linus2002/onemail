@@ -86,6 +86,18 @@ async function readOwner() {
 }
 
 /**
+ * An API answer carries until when the session is good now (X-Session-Valid-Until, src/server/api/http.ts): under
+ * an idle timeout that moves on while the person is active, so the saved owner's `until` follows it.
+ */
+async function noteSessionUntil(res) {
+  const until = res.headers.get("X-Session-Valid-Until");
+  if (!until || Number.isNaN(Date.parse(until))) return;
+  const owner = await readOwner();
+  if (!owner.id || owner.until === until) return;
+  await (await caches.open(MAIL)).put(OWNER, new Response(JSON.stringify({ id: owner.id, until })));
+}
+
+/**
  * Offline, the server can't say whether the sign-in still holds. Past the latest moment it could (its expiry,
  * idle timeout or maximum lifetime), the saved mail and pages are removed instead of shown to whoever opens the
  * browser next.
@@ -172,6 +184,7 @@ self.addEventListener("fetch", (event) => {
       if (res.status === 401) await forgetMail().catch(() => undefined);
       else if (res.ok && (res.headers.get("content-type") || "").includes("application/json")) {
         if (url.pathname === "/api/me") await checkOwner(res).catch(() => undefined);
+        else await noteSessionUntil(res).catch(() => undefined);
         const cache = await caches.open(MAIL);
         await cache.put(req, res.clone());
         if (Math.random() < 0.05) await trim(cache);

@@ -144,10 +144,11 @@ const setError = (e: unknown) => {
 
 /**
  * Highest change of the account's mail (messages and deletions) and the time of its newest message or deletion,
- * as one string "<modseq>.<ms>[.<xid>]". Both parts only move when the account's mail changes, so the state stays
- * the same while nothing does (ifInState, and push sending nothing then). The time tells changes after this state
- * that are new messages (made after it) from ones that changed (Email/changes), and how old the state is (the
- * deletion log is kept 30 days); no message or deletion of the account was made after it while it was current.
+ * as one string "<day>-<modseq>.<ms>[.<xid>]". Both parts only move when the account's mail changes, so the state
+ * stays the same while nothing does (ifInState, and push sending nothing then). The time tells changes after this
+ * state that are new messages (made after it) from ones that changed (Email/changes); no message or deletion of
+ * the account was made after it while it was current. The day the state was taken tells how old it is (the
+ * deletion log is kept 30 days); it isn't part of the comparison of states (emailUnchangedSince).
  *
  * Mod-sequences come from one global sequence and are taken when a transaction writes, not when it commits:
  * a slow transaction can hold modseq 100 and commit after this state already says 105, so "changes after 105"
@@ -158,18 +159,23 @@ const setError = (e: unknown) => {
  * ids again as updated, which JMAP allows; it never misses one.
  */
 async function emailState(accountId: string) {
-  // t: when the newest message came into view (see enteredView), never later than now (an imported message can carry a future date).
-  const { rows } = await getDb().execute(sql`with msg as (select max(imap_modseq) as m, least(max(${enteredView(accountId)}), now()) as t from messages where mailbox_id = ${accountId}),
+  // t: when the newest message came into view (see enteredView: future times, e.g. an imported message's date, don't count yet).
+  const { rows } = await getDb().execute(sql`with msg as (select max(imap_modseq) as m, max(${enteredView(accountId)}) as t from messages where mailbox_id = ${accountId}),
       gone as (select max(modseq) as m, max(created_at) as t from jmap_destroyed where mailbox_id = ${accountId})
     select greatest(coalesce((select m from msg), 0), coalesce((select m from gone), 0))::bigint as m,
     coalesce((extract(epoch from greatest((select t from msg), (select t from gone))) * 1000)::bigint, 0) as t,
     case when exists (select 1 from pg_snapshot_xip(pg_current_snapshot())) then pg_snapshot_xmin(pg_current_snapshot())::text end as x`);
   const r = rows[0] as { m: string | number; t: string | number; x: string | null };
-  return { modseq: Number(r.m), at: Number(r.t), state: r.x ? `${r.m}.${r.t}.${r.x}` : `${r.m}.${r.t}` };
+  // "<day>-": the day the state was taken (days since 1970, UTC), for the deletion log's age check only (see
+  // changedSince); a day rather than the time, so the string of unchanged mail stays the same all day.
+  const day = Math.floor(Date.now() / DAY_MS);
+  return { modseq: Number(r.m), at: Number(r.t), state: `${day}-${r.x ? `${r.m}.${r.t}.${r.x}` : `${r.m}.${r.t}`}` };
 }
+const DAY_MS = 86_400_000;
+/** A state given back by a client; older states have no "<day>-" part (their taken time is then the newest change's). */
 const parseEmailState = (s: unknown) => {
-  const m = typeof s === "string" ? /^(\d+)\.(\d+)(?:\.(\d+))?$/.exec(s) : null;
-  return m ? { modseq: Number(m[1]), at: Number(m[2]), xid: m[3] ?? null } : null;
+  const m = typeof s === "string" ? /^(?:(\d+)-)?(\d+)\.(\d+)(?:\.(\d+))?$/.exec(s) : null;
+  return m ? { modseq: Number(m[2]), at: Number(m[3]), xid: m[4] ?? null, taken: m[1] ? Number(m[1]) * DAY_MS : Number(m[3]) } : null;
 };
 /** Rows (of `table`) last written by a transaction with id >= xid (an xid8 as text): see emailState. */
 const writtenSince = (table: typeof M | typeof schema.jmapDestroyed, xid: string) =>
@@ -179,9 +185,9 @@ const writtenSince = (table: typeof M | typeof schema.jmapDestroyed, xid: string
  * (out of the Outbox).
  * A draft's received time moves on every save, which isn't coming into view.
  */
-const enteredView = (accountId: string) => sql`greatest(${M.createdAt}, ${M.returnedAt},
-  case when ${M.folderId} not in (select id from folders where mailbox_id = ${accountId} and kind = 'drafts') then ${M.receivedAt} end,
-  case when ${M.direction} = 'outbound' then ${M.sentAt} end)`;
+const enteredView = (accountId: string) => sql`greatest(${M.createdAt}, case when ${M.returnedAt} <= now() then ${M.returnedAt} end,
+  case when ${M.folderId} not in (select id from folders where mailbox_id = ${accountId} and kind = 'drafts') and ${M.receivedAt} <= now() then ${M.receivedAt} end,
+  case when ${M.direction} = 'outbound' and ${M.sentAt} <= now() then ${M.sentAt} end)`;
 /** How long before a state a late-committing transaction's new message may have been made (to call it created). */
 const LATE_CREATE_MS = 15 * 60_000;
 
@@ -630,8 +636,9 @@ async function changedSince(acc: Account, sinceState: unknown) {
   if (await emailUnchangedSince(acc.id, sinceState, now)) return { since, now, created: [], updated: [], destroyed: [] };
   const D = schema.jmapDestroyed;
   // The deletion log is kept 30 days (and each mailbox's newest entry for good). Entries after a state can only
-  // have been pruned when its newest change is older than that and the mailbox has had deletions since.
-  if (Date.now() - since.at > KEEP_DESTROYED_DAYS * 86_400_000
+  // have been pruned when it was taken longer ago than that (less a margin for transactions in flight then) and
+  // the mailbox has had deletions since.
+  if (Date.now() - (since.taken - LATE_CREATE_MS) > KEEP_DESTROYED_DAYS * DAY_MS
     && (await getDb().select({ one: sql`1` }).from(D).where(and(eq(D.mailboxId, acc.id), gt(D.modseq, since.modseq))).limit(1)).length) throw new MethodError("cannotCalculateChanges");
   const entered = sql<Date>`${enteredView(acc.id)}`;
   const changed = await getDb().select({ id: M.id, createdAt: entered, modseq: M.imapModseq, hidden: sql<boolean>`not (${visibleFolders(acc.id)})`, thread: sql<string>`coalesce(${M.conversationId}, ${M.id})` })

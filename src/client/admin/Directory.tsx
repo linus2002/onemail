@@ -8,6 +8,7 @@ import { askConfirm, askPrompt } from "../apps/dialogs";
 import { LoadError } from "./LoadError";
 import { snapshot, useAdminDirty } from "./dirty";
 import { t as tr } from "../i18n";
+import { EmptyState } from "./EmptyState";
 
 const I = { size: 16, strokeWidth: 1.6 } as const;
 const errText = (e: unknown) => (e instanceof ApiError ? e.message : String(e));
@@ -205,7 +206,7 @@ function ScimSection() {
       <table className="table">
         <thead><tr><th>{tr("Token")}</th><th>{tr("Created")}</th><th>{tr("Last used")}</th><th /></tr></thead>
         <tbody>
-          {tokens.length === 0 && <tr><td colSpan={4} className="muted">{tr("No tokens yet.")}</td></tr>}
+          {tokens.length === 0 && <tr><td colSpan={4}><EmptyState compact text={tr("No tokens yet.")} /></td></tr>}
           {tokens.map((t) => (
             <tr key={t.id}><td>{t.name}</td><td className="muted">{fmtDate(t.createdAt)}</td><td className="muted">{t.lastUsedAt ? fmtDate(t.lastUsedAt) : tr("Never")}</td>
               <td><button className="btn" onClick={() => void revoke(t)}><Trash2 size={15} strokeWidth={1.6} />{tr("Revoke")}</button></td></tr>

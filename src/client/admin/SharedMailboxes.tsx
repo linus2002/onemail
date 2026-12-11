@@ -10,6 +10,7 @@ import { LoadError } from "./LoadError";
 import { snapshot } from "./dirty";
 import { useUrlParam } from "./urlParam";
 import { t } from "../i18n";
+import { EmptyState } from "./EmptyState";
 
 const I = { size: 16, strokeWidth: 1.6 } as const;
 const errText = (e: unknown) => (e instanceof ApiError ? e.message : String(e));
@@ -44,7 +45,7 @@ export function SharedMailboxesSection() {
     <div className="admin-page">
       <div className="row" style={{ justifyContent: "space-between" }}><h2>{t("Shared mailboxes")}</h2><button className="btn btn-primary" onClick={() => setCreating(true)}><Plus {...I} />{t("Create shared mailbox")}</button></div>
       <div className="muted">{t("A shared mailbox, such as support@ or sales@, has its own address, folders and storage. No one signs in to it; members open it from their own Mail, under Mailboxes. Unlike a group, which sends a copy to each member, everyone works on the same messages.")}</div>
-      {error ? <LoadError error={error} onRetry={load} what="the shared mailboxes" /> : !rows ? <LoadingMail /> : rows.length === 0 ? <div className="muted">{t("No shared mailboxes yet.")}</div> : (
+      {error ? <LoadError error={error} onRetry={load} what="the shared mailboxes" /> : !rows ? <LoadingMail /> : rows.length === 0 ? <EmptyState text={t("No shared mailboxes yet.")} /> : (
         <table className="table">
           <thead><tr><th>{t("Mailbox")}</th><th className="num">{t("Members")}</th><th>{t("Storage")}</th><th>{t("Status")}</th></tr></thead>
           <tbody>{rows.map((r) => (
@@ -129,7 +130,7 @@ function SharedDetail({ id, onBack }: { id: string; onBack: () => void }) {
       </label>
 
       <div className="row" style={{ justifyContent: "space-between" }}><h3>{t("Members ({n})", { n: d.members.length })}</h3><button className="btn btn-primary" onClick={() => setAdding(true)}><UserPlus {...I} />{t("Add members")}</button></div>
-      {d.members.length === 0 ? <div className="muted">{t("No one can open this mailbox yet. Add members to give them access.")}</div> : (
+      {d.members.length === 0 ? <EmptyState compact text={t("No one can open this mailbox yet. Add members to give them access.")} /> : (
         <table className="table">
           <thead><tr><th>{t("Person")}</th><th>{t("Access")}</th><th /></tr></thead>
           <tbody>{d.members.map((m) => (

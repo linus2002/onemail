@@ -1,7 +1,8 @@
 "use client";
 /**
  * Unsaved changes in the admin console. A section (or a form inside it) calls useAdminDirty(isDirty);
- * switching sections, going back from a detail view or leaving the page first asks before those edits are lost.
+ * switching sections, going back from a detail view, the browser's Back/Forward or leaving the page
+ * first asks before those edits are lost.
  */
 import { useEffect, useId } from "react";
 import { askConfirm } from "../apps/dialogs";
@@ -30,3 +31,51 @@ export async function confirmLeave(): Promise<boolean> {
 
 /** A form's values as text, for telling whether they changed since it opened (Sets compare by their items). */
 export const snapshot = (v: unknown) => JSON.stringify(v, (_k, x: unknown) => (x instanceof Set ? [...x].sort() : x));
+
+// ---------------------------------------------------------------- Back/Forward
+// Each history entry the console adds carries its position (history.state.__adminIdx), so a popstate tells
+// which way the browser moved and how far: cancelling a Back steps forward again, cancelling a Forward steps back.
+const IDX = "__adminIdx";
+const idxOf = (state: unknown): number => {
+  const v = (state as Record<string, unknown> | null)?.[IDX];
+  return typeof v === "number" ? v : 0;
+};
+let currentIdx = typeof window === "undefined" ? 0 : idxOf(window.history.state);
+
+/** Moves the console to `url` (same page, new query), as a new history entry or in place of the current one. */
+export function navigateAdmin(url: string, opts: { replace?: boolean } = {}) {
+  if (opts.replace) { window.history.replaceState({ [IDX]: currentIdx }, "", url); return; }
+  currentIdx += 1;
+  window.history.pushState({ [IDX]: currentIdx }, "", url);
+}
+
+/**
+ * Installed once by the console: with unsaved changes, the browser's Back/Forward first asks. This capture
+ * listener runs before the Next.js router's own (which would show the other view and lose the edits), then
+ * either hands the move on or undoes it.
+ */
+export function useAdminHistoryGuard() {
+  useEffect(() => {
+    currentIdx = idxOf(window.history.state);
+    let passThrough = false, undoing = false, asking = false;
+    const onPop = (e: PopStateEvent) => {
+      const idx = idxOf(e.state);
+      if (passThrough) { passThrough = false; currentIdx = idx; return; }
+      if (undoing) { undoing = false; currentIdx = idx; e.stopImmediatePropagation(); return; } // our own step back to where the edits are
+      if (!dirty.size && !asking) { currentIdx = idx; return; }
+      e.stopImmediatePropagation();
+      if (asking) return;
+      asking = true;
+      // How far the browser moved; an entry without a position (not added by the console) counts as one step back.
+      const delta = idx !== currentIdx ? idx - currentIdx : -1;
+      const state = e.state as unknown;
+      void confirmLeave().then((ok) => {
+        asking = false;
+        if (ok) { passThrough = true; window.dispatchEvent(new PopStateEvent("popstate", { state })); }
+        else { undoing = true; window.history.go(-delta); }
+      });
+    };
+    window.addEventListener("popstate", onPop, { capture: true });
+    return () => window.removeEventListener("popstate", onPop, { capture: true });
+  }, []);
+}

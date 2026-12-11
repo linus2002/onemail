@@ -5,6 +5,7 @@ import { api, ApiError } from "../api";
 import { Modal, useMenu, useToast, pressable } from "../mail/ui";
 import { fmt as fmtDate, fromInput, fromWallDate, hourLabel, overrideZone, toInput, toWallDate, weekStart, zone } from "../time";
 import { askChoice, askConfirm, askPrompt, errText } from "./dialogs";
+import { addAllDays, allDayDiff, allDayInput, allDayInstant, allDayWall, fromAllDayInput, wallMinutes, wallToAllDay } from "./allDay";
 import { t as tr } from "../i18n";
 
 interface Calendar { id: string; name: string; color: string; isDefault: boolean; visible: boolean; access?: "owner" | "edit" | "view" | "free_busy"; owner?: { name: string; email: string }; group?: boolean; feed?: { detail: "full" | "busy" } | null }
@@ -17,7 +18,8 @@ interface Occ {
 /**
  * Layout works on "wall dates": browser-local Date objects whose fields show
  * the clock in the chosen time zone (Settings → Language & region). ws/we are
- * an occurrence's start/end as wall dates; API calls convert back.
+ * an occurrence's start/end as wall dates; API calls convert back. All-day events are stored as UTC midnights
+ * (allDay.ts), so their wall dates are their UTC dates in every time zone.
  */
 type WOcc = Occ & { ws: Date; we: Date };
 type ViewKind = "day" | "workweek" | "week" | "month" | "year" | "agenda";
@@ -32,6 +34,10 @@ const weekdayNames = () => Array.from({ length: 7 }, (_, i) => fmtDate(new Date(
 const dowName = (d: Date) => fmtDate(new Date(Date.UTC(2023, 0, 1 + d.getDay(), 12)), "weekdayShort");
 /** Format a wall date (convert to the real instant first). */
 const fmtWall = (w: Date, style: Parameters<typeof fmtDate>[1]) => fmtDate(fromWallDate(w), style);
+/** An occurrence's start and end as wall dates: timed events on the chosen zone's clock, all-day events by their UTC date. */
+const occWall = (e: Pick<Occ, "startsAt" | "endsAt" | "allDay">) => (e.allDay
+  ? { ws: allDayWall(e.startsAt), we: allDayWall(e.endsAt) }
+  : { ws: toWallDate(e.startsAt), we: toWallDate(e.endsAt) });
 
 function range(view: ViewKind, cursor: Date): { from: Date; to: Date; days: Date[] } {
   if (view === "day") { const f = startOfDay(cursor); return { from: f, to: addDays(f, 1), days: [f] }; }
@@ -52,8 +58,12 @@ const ATTENDEE_STATUS: Record<string, string> = { accepted: "Going", tentative: 
 const VIEW_LABEL: Record<ViewKind, string> = { day: "Day", workweek: "Work week", week: "Week", month: "Month", year: "Year", agenda: "Agenda" };
 const VIEWS: ViewKind[] = ["day", "workweek", "week", "month", "year", "agenda"];
 
-/** A timed event's part on one day: events past midnight are cut into one piece per day. */
-type Seg = { e: WOcc; s: number; en: number; col: number; cols: number; first: boolean };
+/**
+ * A timed event's part on one day: events past midnight are cut into one piece per day. `s`/`en` are minutes on
+ * that day's clock (0–1440), so a day with a daylight saving change (23 or 25 hours) still lines up with the hour rows.
+ * `last`: the event ends on this day.
+ */
+type Seg = { e: WOcc; s: number; en: number; col: number; cols: number; first: boolean; last: boolean };
 /**
  * Timed events of one day, laid out side by side where they overlap: events that overlap (directly or through
  * a chain) form a cluster; each gets the first free column, and every event of a cluster shares its column count.
@@ -65,11 +75,14 @@ function daySegments(events: WOcc[], d: Date): Seg[] {
     if (e.allDay) continue;
     const s = e.ws.getTime(), en = e.we.getTime();
     if (s >= day1 || (en <= day0 && !(s === en && s >= day0))) continue;
-    segs.push({ e, s: Math.max(s, day0), en: Math.min(Math.max(en, s), day1), col: 0, cols: 1, first: s >= day0 });
+    const first = s >= day0, last = en <= day1;
+    const sm = first ? wallMinutes(e.ws) : 0;
+    const em = !last ? 1440 : en <= s ? sm : en === day1 ? 1440 : wallMinutes(e.we);
+    segs.push({ e, s: sm, en: Math.max(em, sm), col: 0, cols: 1, first, last });
   }
   // Short events are drawn at least 22px tall, so they take that much room when placed.
-  const minMs = (22 / HOUR_H) * 3600_000;
-  const visEnd = (g: Seg) => Math.max(g.en, g.s + minMs);
+  const minMin = (22 / HOUR_H) * 60;
+  const visEnd = (g: Seg) => Math.max(g.en, g.s + minMin);
   segs.sort((a, b) => a.s - b.s || b.en - a.en);
   let cluster: Seg[] = [], colEnds: number[] = [], clusterEnd = -Infinity;
   const flush = () => { for (const g of cluster) g.cols = colEnds.length; cluster = []; colEnds = []; };
@@ -127,8 +140,9 @@ export function CalendarApp({ openEventId, openAt, onOpenedEvent }: { openEventI
   const loadVersion = useRef(0);
   const load = useCallback(() => {
     const v = ++loadVersion.current;
-    api<Occ[]>(`calendar/events?from=${fromWallDate(from).toISOString()}&to=${fromWallDate(to).toISOString()}`)
-      .then((list) => { if (v === loadVersion.current) setEvents(list.map((e) => ({ ...e, ws: toWallDate(e.startsAt), we: toWallDate(e.endsAt) }))); }, (e: Error) => { if (v === loadVersion.current) toast({ text: e.message, kind: "error" }); });
+    // A day more on each side: all-day events (UTC dates) can sit up to a day off the zone's midnights; the views place them by day.
+    api<Occ[]>(`calendar/events?from=${new Date(fromWallDate(from).getTime() - 86400_000).toISOString()}&to=${new Date(fromWallDate(to).getTime() + 86400_000).toISOString()}`)
+      .then((list) => { if (v === loadVersion.current) setEvents(list.map((e) => ({ ...e, ...occWall(e) }))); }, (e: Error) => { if (v === loadVersion.current) toast({ text: e.message, kind: "error" }); });
   }, [from, to, toast]);
   useEffect(() => { void loadCalendars(); }, [loadCalendars]);
   useEffect(() => { load(); }, [load, calendars]);
@@ -147,7 +161,7 @@ export function CalendarApp({ openEventId, openAt, onOpenedEvent }: { openEventI
       const pick = openAt ? mine.find((e) => e.occurrence === openAt || e.startsAt === openAt) ?? mine[0]
         : mine.find((e) => new Date(e.endsAt).getTime() >= Date.now()) ?? mine[mine.length - 1];
       if (!pick) { toast({ text: tr("That event wasn't found. It may have been deleted.") }); return; }
-      setCursor(toWallDate(pick.startsAt));
+      setCursor(occWall(pick).ws);
       setEdit(pick);
     }, (e: Error) => toast({ text: e.message, kind: "error" })).finally(() => {
       onOpenedEvent?.();
@@ -165,10 +179,10 @@ export function CalendarApp({ openEventId, openAt, onOpenedEvent }: { openEventI
 
   /** `start` is a wall date. */
   const newEvent = (start: Date, allDay = false) => {
-    const s = allDay ? startOfDay(start) : start;
-    const e = allDay ? addDays(s, 1) : new Date(s.getTime() + 3600_000);
+    const s = allDay ? wallToAllDay(start) : fromWallDate(start);
+    const e = allDay ? addAllDays(s, 1) : new Date(s.getTime() + 3600_000);
     setEdit({ calendarId: calendars.find((c) => c.isDefault && c.access !== "view" && c.access !== "free_busy")?.id ?? calendars.find((c) => !c.access || c.access === "owner")?.id ?? calendars[0]?.id, title: "", description: "", location: "", allDay, rrule: null, reminderMinutes: 15, attendees: [],
-      startsAt: fromWallDate(s).toISOString(), endsAt: fromWallDate(e).toISOString() });
+      startsAt: s.toISOString(), endsAt: e.toISOString() });
   };
 
   const dayEvents = (d: Date) => events.filter((e) => {
@@ -301,7 +315,7 @@ export function CalendarApp({ openEventId, openAt, onOpenedEvent }: { openEventI
                   </div>
                 );
               })}
-              {events.length === 0 && <div className="empty">{tr("No events in the next 60 days.")}</div>}
+              {!Array.from({ length: 60 }, (_, i) => addDays(from, i)).some((d) => dayEvents(d).length) && <div className="empty">{tr("No events in the next 60 days.")}</div>}
             </div>
           )}
         </div>
@@ -316,6 +330,20 @@ function TimeGrid({ days, events, onSlot, onAllDay, onOpen }: { days: Date[]; ev
   const scroller = useRef<HTMLDivElement>(null);
   useEffect(() => { if (scroller.current) scroller.current.scrollTop = HOUR_H * 7.5; }, []);
   const now = toWallDate(new Date());
+  // One hour slot is in the Tab order (today's or the first day, 9:00); the arrow keys move between slots
+  // (up/down an hour, left/right a day) and Enter or Space creates an event there.
+  const [slot, setSlot] = useState<{ d: number; h: number }>(() => ({ d: Math.max(0, days.findIndex((d) => sameDay(d, now))), h: 9 }));
+  const cur = { d: Math.min(slot.d, days.length - 1), h: slot.h };
+  const grid = useRef<HTMLDivElement>(null);
+  const onSlotKey = (ev: React.KeyboardEvent, di: number, h: number) => {
+    const move: Record<string, [number, number]> = { ArrowUp: [0, -1], ArrowDown: [0, 1], ArrowLeft: [-1, 0], ArrowRight: [1, 0], Home: [0, -h], End: [0, 23 - h] };
+    const m = move[ev.key];
+    if (!m) return;
+    ev.preventDefault();
+    const next = { d: Math.min(days.length - 1, Math.max(0, di + m[0])), h: Math.min(23, Math.max(0, h + m[1])) };
+    setSlot(next);
+    grid.current?.querySelector<HTMLButtonElement>(`[data-slot="${next.d}-${next.h}"]`)?.focus();
+  };
   return (
     <div style={{ display: "flex", flexDirection: "column", height: "100%" }}>
       <div className="cal-week-head" style={{ ["--days" as string]: days.length }}>
@@ -333,19 +361,24 @@ function TimeGrid({ days, events, onSlot, onAllDay, onOpen }: { days: Date[]; ev
         ))}
       </div>
       <div ref={scroller} style={{ flex: 1, overflowY: "auto" }}>
-        <div className="cal-week" style={{ ["--days" as string]: days.length }}>
+        <div className="cal-week" ref={grid} style={{ ["--days" as string]: days.length }}>
           <div>{Array.from({ length: 24 }, (_, h) => <div key={h} className="hour">{h === 0 ? "" : hourLabel(h)}</div>)}</div>
-          {days.map((d) => (
+          {days.map((d, di) => (
             <div key={d.toISOString()} className="col">
-              {Array.from({ length: 24 }, (_, h) => <button type="button" key={h} className="slot" aria-label={tr("New event on {date} at {time}", { date: fmtWall(d, "dateLong"), time: hourLabel(h) })} onClick={() => onSlot(new Date(d.getFullYear(), d.getMonth(), d.getDate(), h))} />)}
+              {Array.from({ length: 24 }, (_, h) => <button type="button" key={h} className="slot" data-slot={`${di}-${h}`} tabIndex={cur.d === di && cur.h === h ? 0 : -1}
+                aria-label={tr("New event on {date} at {time}", { date: fmtWall(d, "dateLong"), time: hourLabel(h) })}
+                onFocus={() => { if (cur.d !== di || cur.h !== h) setSlot({ d: di, h }); }} onKeyDown={(ev) => onSlotKey(ev, di, h)}
+                onClick={() => onSlot(new Date(d.getFullYear(), d.getMonth(), d.getDate(), h))} />)}
               {sameDay(d, now) && <div className="now-line" style={{ top: (now.getHours() + now.getMinutes() / 60) * HOUR_H }} />}
-              {daySegments(events, d).map(({ e, s, en, col, cols, first }) => {
-                const top = ((s - startOfDay(d).getTime()) / 3600_000) * HOUR_H;
-                const h = Math.max(22, ((en - s) / 3600_000) * HOUR_H - 2);
+              {daySegments(events, d).map(({ e, s, en, col, cols, first, last }) => {
+                const top = (s / 60) * HOUR_H;
+                const h = Math.max(22, ((en - s) / 60) * HOUR_H - 2);
+                // A later day of a long event: when it ends, or the date and time it ends if that's on a later day still.
+                const when = first ? fmtDate(e.startsAt, "time") : last ? `→ ${fmtDate(e.endsAt, "time")}` : `→ ${fmtDate(e.endsAt, "dayMonth")} ${fmtDate(e.endsAt, "time")}`;
                 return (
                   <button key={e.id + e.occurrence} className="ev" style={{ top, height: h, ["--ev" as string]: e.color, left: `calc(${(col / cols) * 100}% + 2px)`, width: `calc(${100 / cols}% - 4px)`, right: "auto" }} onClick={() => onOpen(e)}>
                     <div style={{ fontWeight: 500 }}>{e.title}</div>
-                    <div>{first ? fmtDate(e.startsAt, "time") : `→ ${fmtDate(e.endsAt, "time")}`}{e.location ? ` · ${e.location}` : ""}</div>
+                    <div>{when}{e.location ? ` · ${e.location}` : ""}</div>
                   </button>
                 );
               })}
@@ -365,10 +398,11 @@ function EventEditor({ calendars, initial, onClose, onSaved }: { calendars: Cale
   const ro = Boolean(initial.organizer) || viewOnly;
   const writable = calendars.filter((c) => !c.access || c.access === "owner" || c.access === "edit");
   // The editor shows the clicked occurrence's dates; saving for the whole series moves the series by the same change.
-  // All-day events end at midnight after the last day (exclusive); the form shows and edits the last day itself.
+  // All-day events are UTC midnights (allDay.ts) and end at the midnight after the last day (exclusive); the form
+  // shows and edits the last day itself.
   const [f0] = useState(() => ({
     calendarId: initial.calendarId ?? calendars[0]?.id ?? "", title: initial.title ?? "", description: initial.description ?? "", location: initial.location ?? "",
-    allDay: Boolean(initial.allDay), start: new Date(initial.startsAt), end: new Date(initial.endsAt), rrule: initial.rrule ?? "",
+    allDay: Boolean(initial.allDay), start: initial.allDay ? allDayInstant(initial.startsAt) : new Date(initial.startsAt), end: initial.allDay ? allDayInstant(initial.endsAt) : new Date(initial.endsAt), rrule: initial.rrule ?? "",
     reminder: initial.reminderMinutes === null || initial.reminderMinutes === undefined ? "" : String(initial.reminderMinutes),
     attendees: (initial.attendees ?? []).map((a) => a.email).join(", "),
     showAs: initial.showAs ?? "busy",
@@ -382,10 +416,9 @@ function EventEditor({ calendars, initial, onClose, onSaved }: { calendars: Cale
   async function save() {
     if (busy) return;
     setError(null);
-    // All-day events run from midnight to midnight on the wall clock of the chosen zone.
-    const ws = toWallDate(f.start), we = toWallDate(f.end);
-    const start = f.allDay ? fromWallDate(startOfDay(ws)) : f.start;
-    const end = f.allDay ? fromWallDate(startOfDay(we) > startOfDay(ws) ? startOfDay(we) : addDays(startOfDay(ws), 1)) : f.end;
+    // All-day events run from UTC midnight to UTC midnight of their dates, whatever the time zone (allDay.ts).
+    const start = f.allDay ? allDayInstant(f.start) : f.start;
+    const end = f.allDay ? (allDayDiff(start, f.end) > 0 ? allDayInstant(f.end) : addAllDays(start, 1)) : f.end;
     const body = {
       calendarId: f.calendarId, title: f.title, description: f.description, location: f.location, allDay: f.allDay,
       startsAt: start.toISOString(), endsAt: end.toISOString(),
@@ -408,8 +441,7 @@ function EventEditor({ calendars, initial, onClose, onSaved }: { calendars: Cale
         // The editor shows this occurrence; move the series by the same change (whole days for all-day events).
         const back = (iso: string) => {
           if (!f.allDay) return new Date(new Date(iso).getTime() - (new Date(initial.startsAt).getTime() - new Date(initial.seriesStartsAt!).getTime())).toISOString();
-          const days = Math.round((startOfDay(toWallDate(initial.startsAt)).getTime() - startOfDay(toWallDate(initial.seriesStartsAt!)).getTime()) / 86400_000);
-          return fromWallDate(addDays(toWallDate(iso), -days)).toISOString();
+          return addAllDays(iso, -allDayDiff(initial.seriesStartsAt!, initial.startsAt)).toISOString();
         };
         body.startsAt = back(body.startsAt);
         body.endsAt = back(body.endsAt);
@@ -439,20 +471,26 @@ function EventEditor({ calendars, initial, onClose, onSaved }: { calendars: Cale
     finally { setBusy(false); }
   }
   // All-day: the end field shows the last day, stored as the midnight after it.
-  const nextDay = (d: Date) => fromWallDate(addDays(startOfDay(toWallDate(d)), 1));
   const setDate = (key: "start" | "end", v: string) => {
-    const picked = fromInput(f.allDay ? `${v}T00:00` : v);
+    const picked = f.allDay ? fromAllDayInput(v) : fromInput(v);
     if (!picked) return;
-    const d = f.allDay && key === "end" ? nextDay(picked) : picked;
-    setF((x) => ({ ...x, [key]: d, ...(key === "start" && d >= x.end ? { end: x.allDay ? nextDay(d) : new Date(d.getTime() + 3600_000) } : {}) }));
+    const d = f.allDay && key === "end" ? addAllDays(picked, 1) : picked;
+    setF((x) => ({ ...x, [key]: d, ...(key === "start" && d >= x.end ? { end: x.allDay ? addAllDays(d, 1) : new Date(d.getTime() + 3600_000) } : {}) }));
   };
   const setAllDay = (on: boolean) => setF((x) => {
-    if (!on) return { ...x, allDay: false, end: x.end > x.start && x.end.getTime() - x.start.getTime() <= 86400_000 ? new Date(x.start.getTime() + 3600_000) : x.end };
+    if (!on) {
+      // Back to a timed event: midnight of the first day on the zone's clock, an hour long unless it spanned several days.
+      const start = fromWallDate(allDayWall(x.start));
+      return { ...x, allDay: false, start, end: allDayDiff(x.start, x.end) <= 1 ? new Date(start.getTime() + 3600_000) : fromWallDate(allDayWall(x.end)) };
+    }
     const ws = startOfDay(toWallDate(x.start)), we = toWallDate(x.end);
     const last = we.getHours() || we.getMinutes() ? startOfDay(we) : addDays(startOfDay(we), -1);
-    return { ...x, allDay: true, start: fromWallDate(ws), end: fromWallDate(addDays(last < ws ? ws : last, 1)) };
+    return { ...x, allDay: true, start: wallToAllDay(ws), end: addAllDays(wallToAllDay(last < ws ? ws : last), 1) };
   });
-  const shownEnd = f.allDay ? fromWallDate(addDays(startOfDay(toWallDate(f.end)), -1)) : f.end;
+  const shownEnd = f.allDay ? addAllDays(f.end, -1) : f.end;
+  const dateValue = (d: Date) => (f.allDay ? allDayInput(d) : toInput(d, true));
+  // The time the event takes on the zone's clock (all-day: the zone's midnights of its dates), for busy checks.
+  const span = f.allDay ? { start: fromWallDate(allDayWall(f.start)), end: fromWallDate(allDayWall(f.end)) } : { start: f.start, end: f.end };
 
   return (
     <Modal title={isNew ? tr("New event") : tr("Edit event")} onClose={onClose} dirty={dirty && !busy}>
@@ -461,9 +499,9 @@ function EventEditor({ calendars, initial, onClose, onSaved }: { calendars: Cale
         <input className="input" disabled={ro} placeholder={tr("Add title")} value={f.title} onChange={(e) => setF({ ...f, title: e.target.value })} autoFocus style={{ fontSize: 14 }} />
         <label className="row muted"><input type="checkbox" disabled={ro} className="check" checked={f.allDay} onChange={(e) => setAllDay(e.target.checked)} /> {tr("All day")}</label>
         <div className="row" style={{ flexWrap: "wrap" }}>
-          <input className="input" disabled={ro} type={f.allDay ? "date" : "datetime-local"} value={toInput(f.start, !f.allDay)} onChange={(e) => setDate("start", e.target.value)} />
+          <input className="input" disabled={ro} type={f.allDay ? "date" : "datetime-local"} value={dateValue(f.start)} onChange={(e) => setDate("start", e.target.value)} />
           <span className="muted">{tr("to")}</span>
-          <input className="input" disabled={ro} type={f.allDay ? "date" : "datetime-local"} value={toInput(shownEnd, !f.allDay)} min={f.allDay ? toInput(f.start, false) : undefined} onChange={(e) => setDate("end", e.target.value)} />
+          <input className="input" disabled={ro} type={f.allDay ? "date" : "datetime-local"} value={dateValue(shownEnd)} min={f.allDay ? allDayInput(f.start) : undefined} onChange={(e) => setDate("end", e.target.value)} />
         </div>
         {!isNew && initial.rrule && <div className="muted" style={{ fontSize: 11 }}>{tr("This event repeats. The dates shown are this occurrence; when you save, you choose whether to change only it or the whole series.")}</div>}
         <div className="row" style={{ flexWrap: "wrap" }}>
@@ -484,8 +522,8 @@ function EventEditor({ calendars, initial, onClose, onSaved }: { calendars: Cale
           : calendars.find((c) => c.id === f.calendarId)?.access === "edit"
           ? <div className="muted" style={{ fontSize: 11.5 }}>{tr("Guests can only be invited by the calendar's owner.")}</div>
           : <input className="input" disabled={ro} placeholder={tr("Invite guests (email addresses) — they receive an email invitation")} value={f.attendees} onChange={(e) => setF({ ...f, attendees: e.target.value })} />}
-        {!ro && f.attendees.trim() && <Availability emails={f.attendees.split(/[,;\s]+/).filter(Boolean)} start={f.start} end={f.end} />}
-        <ResourcePicker selected={f.resourceIds} start={f.start} end={f.end} eventId={initial.id} disabled={ro} onChange={(resourceIds) => setF({ ...f, resourceIds })} />
+        {!ro && f.attendees.trim() && <Availability emails={f.attendees.split(/[,;\s]+/).filter(Boolean)} start={span.start} end={span.end} />}
+        <ResourcePicker selected={f.resourceIds} start={span.start} end={span.end} eventId={initial.id} disabled={ro} onChange={(resourceIds) => setF({ ...f, resourceIds })} />
         <textarea className="input" disabled={ro} rows={4} placeholder={tr("Description")} value={f.description} onChange={(e) => setF({ ...f, description: e.target.value })} />
         {!isNew && (initial.attendees ?? []).length > 0 && (
           <div style={{ display: "grid", gap: 4 }}>

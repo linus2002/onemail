@@ -75,12 +75,12 @@ export function RecoveryCodes({ codes, onDone }: { codes: string[]; onDone: () =
   const [saved, setSaved] = useState(false);
   return (
     <div style={{ display: "grid", gap: 10, maxWidth: 420 }}>
-      <div className="muted" style={{ fontSize: 12 }}>If you lose your phone or security key, sign in with one of these codes instead. Each works once. This is the only time they are shown, so save them now.</div>
+      <div className="muted" style={{ fontSize: 12 }}>{tr("If you lose your phone or security key, sign in with one of these codes instead. Each works once. This is the only time they are shown, so save them now.")}</div>
       <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "4px 18px", fontFamily: "monospace", fontSize: 14, padding: "10px 14px", background: "var(--bg-soft)", borderRadius: 8 }}>
         {codes.map((c) => <span key={c}>{c}</span>)}
       </div>
       <div className="row" style={{ flexWrap: "wrap" }}>
-        <button type="button" className="btn" onClick={() => void navigator.clipboard.writeText(text).then(() => { setSaved(true); toast({ text: "Copied" }); }, () => toast({ text: "Couldn't copy; select the codes and copy them yourself" }))}><Copy {...I} />Copy</button>
+        <button type="button" className="btn" onClick={() => void navigator.clipboard.writeText(text).then(() => { setSaved(true); toast({ text: tr("Copied") }); }, () => toast({ text: tr("Couldn't copy; select the codes and copy them yourself") }))}><Copy {...I} />{tr("Copy")}</button>
         <button type="button" className="btn" onClick={() => {
           const a = document.createElement("a");
           a.href = URL.createObjectURL(new Blob([text], { type: "text/plain" }));
@@ -88,10 +88,10 @@ export function RecoveryCodes({ codes, onDone }: { codes: string[]; onDone: () =
           a.click();
           setTimeout(() => URL.revokeObjectURL(a.href), 1000);
           setSaved(true);
-        }}><Download {...I} />Download</button>
+        }}><Download {...I} />{tr("Download")}</button>
       </div>
-      <label className="row" style={{ display: "flex" }}><input type="checkbox" className="check" checked={saved} onChange={(e) => setSaved(e.target.checked)} />I saved these codes</label>
-      <button type="button" className="btn btn-primary" disabled={!saved} onClick={onDone}>Done</button>
+      <label className="row" style={{ display: "flex" }}><input type="checkbox" className="check" checked={saved} onChange={(e) => setSaved(e.target.checked)} />{tr("I saved these codes")}</label>
+      <button type="button" className="btn btn-primary" disabled={!saved} onClick={onDone}>{tr("Done")}</button>
     </div>
   );
 }
@@ -107,10 +107,10 @@ function PasswordModal({ title, text, confirm, danger, onSubmit, onClose }: { ti
         try { await onSubmit(pw); } catch (err) { setError(errText(err)); } finally { setBusy(false); }
       }}>
         <div className="muted">{text}</div>
-        <label className="muted">Password<input className="input" type="password" autoComplete="current-password" autoFocus required value={pw} onChange={(e) => setPw(e.target.value)} /></label>
+        <label className="muted">{tr("Password")}<input className="input" type="password" autoComplete="current-password" autoFocus required value={pw} onChange={(e) => setPw(e.target.value)} /></label>
         {error && <div className="error">{error}</div>}
         <div className="row" style={{ justifyContent: "flex-end" }}>
-          <button type="button" className="btn" onClick={onClose}>Cancel</button>
+          <button type="button" className="btn" onClick={onClose}>{tr("Cancel")}</button>
           <button className={`btn ${danger ? "btn-danger" : "btn-primary"}`} disabled={busy}>{confirm}</button>
         </div>
       </form>
@@ -140,42 +140,42 @@ export function TwoFactorSettings() {
     void a.run(undefined).then(() => { toast({ text: a.ok }); load(); }, (e) => toast({ text: errText(e), kind: "error" }));
   };
   const lastOne = (st.totp ? 1 : 0) + st.passkeys.length === 1;
-  const lastWarning = lastOne ? (st.required ? " Your organization requires two-factor, so add another method first." : " This is your last method: two-factor turns off and your recovery codes stop working.") : "";
+  const lastWarning = lastOne ? ` ${st.required ? tr("Your organization requires two-factor, so add another method first.") : tr("This is your last method: two-factor turns off and your recovery codes stop working.")}` : "";
 
   const onAddPasskey = async () => {
-    const name = await askPrompt("Name this passkey or security key", deviceName(navigator.userAgent));
+    const name = await askPrompt(tr("Name this passkey or security key"), deviceName(navigator.userAgent));
     if (!name?.trim()) return;
-    const password = await askPassword("Your password", { title: "Confirm it's you", ok: "Continue" });
+    const password = await askPassword(tr("Your password"), { title: "Confirm it's you", ok: "Continue" });
     if (password === null) return;
     setBusy(true);
-    try { withCodes(await addPasskey(name.trim(), password)); toast({ text: "Passkey added" }); load(); } catch (e) { toast({ text: errText(e), kind: "error" }); } finally { setBusy(false); }
+    try { withCodes(await addPasskey(name.trim(), password)); toast({ text: tr("Passkey added") }); load(); } catch (e) { toast({ text: errText(e), kind: "error" }); } finally { setBusy(false); }
   };
 
   return (
     <div style={{ display: "grid", gap: 14, maxWidth: 560 }}>
       <div className="row" style={{ gap: 8 }}>
         <ShieldCheck {...I} color={st.enabled ? "#16a34a" : undefined} />
-        <span>{st.enabled ? "Two-factor authentication is on." : "Two-factor authentication is off."}</span>
-        {st.required && <span className="muted">Required by your organization.</span>}
+        <span>{st.enabled ? tr("Two-factor authentication is on.") : tr("Two-factor authentication is off.")}</span>
+        {st.required && <span className="muted">{tr("Required by your organization.")}</span>}
       </div>
-      {!st.enabled && <div className="muted" style={{ fontSize: 12 }}>Add a passkey or an authenticator app. Then signing in needs your password and that second step, so a stolen password alone isn&apos;t enough.</div>}
+      {!st.enabled && <div className="muted" style={{ fontSize: 12 }}>{tr("Add a passkey or an authenticator app. Then signing in needs your password and that second step, so a stolen password alone isn't enough.")}</div>}
 
       {/* passkeys and security keys */}
       <div className="admin-card" style={{ margin: 0 }}>
         <div className="row" style={{ justifyContent: "space-between", flexWrap: "wrap" }}>
-          <strong className="row" style={{ gap: 6 }}><Fingerprint {...I} />Passkeys and security keys</strong>
-          {webauthn ? <button className="btn" disabled={busy} onClick={() => void onAddPasskey()}>{busy ? "Waiting for your device…" : "Add a passkey"}</button>
-            : <span className="muted" style={{ fontSize: 12 }}>This browser can&apos;t use passkeys</span>}
+          <strong className="row" style={{ gap: 6 }}><Fingerprint {...I} />{tr("Passkeys and security keys")}</strong>
+          {webauthn ? <button className="btn" disabled={busy} onClick={() => void onAddPasskey()}>{busy ? tr("Waiting for your device…") : tr("Add a passkey")}</button>
+            : <span className="muted" style={{ fontSize: 12 }}>{tr("This browser can't use passkeys")}</span>}
         </div>
-        <div className="muted" style={{ fontSize: 12 }}>Use your fingerprint, face, screen lock or a USB/NFC security key. Nothing to type, and it can&apos;t be phished. A passkey also signs you in on its own: choose “Sign in with a passkey” on the sign-in page, no password needed.</div>
-        {st.passkeys.length === 0 ? <div className="muted" style={{ fontSize: 12 }}>None added.</div> : (
+        <div className="muted" style={{ fontSize: 12 }}>{tr("Use your fingerprint, face, screen lock or a USB/NFC security key. Nothing to type, and it can't be phished. A passkey also signs you in on its own: choose “Sign in with a passkey” on the sign-in page, no password needed.")}</div>
+        {st.passkeys.length === 0 ? <div className="muted" style={{ fontSize: 12 }}>{tr("None added.")}</div> : (
           <table className="table"><tbody>
             {st.passkeys.map((p) => (
               <tr key={p.id}>
-                <td>{p.name}<div className="muted" style={{ fontSize: 11.5 }}>{p.deviceType === "multiDevice" ? "Synced passkey" : "Security key or single-device passkey"} · added {fmtDate(p.createdAt)}{p.lastUsedAt ? ` · last used ${fmtDate(p.lastUsedAt)}` : " · not used yet"}</div></td>
+                <td>{p.name}<div className="muted" style={{ fontSize: 11.5 }}>{p.deviceType === "multiDevice" ? tr("Synced passkey") : tr("Security key or single-device passkey")} · {tr("added {date}", { date: fmtDate(p.createdAt) })} · {p.lastUsedAt ? tr("last used {date}", { date: fmtDate(p.lastUsedAt) }) : tr("not used yet")}</div></td>
                 <td style={{ whiteSpace: "nowrap", textAlign: "right" }}>
-                  <button className="icon-btn sm" title="Rename" onClick={async () => { const name = await askPrompt("Name", p.name); if (name?.trim()) void api(`me/passkeys/${p.id}`, { method: "PATCH", body: { name } }).then(load, (e) => toast({ text: errText(e), kind: "error" })); }}><Pencil size={15} /></button>
-                  <button className="icon-btn sm" title="Remove" onClick={() => guarded({ title: `Remove “${p.name}”`, text: `You won't be able to sign in with it any more.${lastWarning}`, confirm: "Remove", danger: true, ok: "Passkey removed",
+                  <button className="icon-btn sm" title={tr("Rename")} aria-label={tr("Rename")} onClick={async () => { const name = await askPrompt(tr("Name"), p.name); if (name?.trim()) void api(`me/passkeys/${p.id}`, { method: "PATCH", body: { name } }).then(load, (e) => toast({ text: errText(e), kind: "error" })); }}><Pencil size={15} /></button>
+                  <button className="icon-btn sm" title={tr("Remove")} aria-label={tr("Remove")} onClick={() => guarded({ title: tr("Remove “{name}”", { name: p.name }), text: `${tr("You won't be able to sign in with it any more.")}${lastWarning}`, confirm: tr("Remove"), danger: true, ok: tr("Passkey removed"),
                     run: (password) => api(`me/passkeys/${p.id}`, { method: "DELETE", body: { password } }) })}><Trash2 size={15} /></button>
                 </td>
               </tr>
@@ -187,26 +187,26 @@ export function TwoFactorSettings() {
       {/* authenticator app */}
       <div className="admin-card" style={{ margin: 0 }}>
         <div className="row" style={{ justifyContent: "space-between", flexWrap: "wrap" }}>
-          <strong className="row" style={{ gap: 6 }}><Smartphone {...I} />Authenticator app</strong>
-          {st.totp ? <button className="btn btn-danger" onClick={() => guarded({ title: "Remove the authenticator app", text: `Codes from the app will no longer be accepted.${lastWarning}`, confirm: "Remove", danger: true, ok: "Authenticator app removed",
-              run: (password) => api("me/mfa/disable", { body: { password } }) })}>Remove</button>
-            : !totpSetup && <button className="btn" onClick={() => void api<{ secret: string; uri: string }>("me/mfa/setup", { method: "POST" }).then(setTotpSetup, (e) => toast({ text: errText(e), kind: "error" }))}>Set up</button>}
+          <strong className="row" style={{ gap: 6 }}><Smartphone {...I} />{tr("Authenticator app")}</strong>
+          {st.totp ? <button className="btn btn-danger" onClick={() => guarded({ title: tr("Remove the authenticator app"), text: `${tr("Codes from the app will no longer be accepted.")}${lastWarning}`, confirm: tr("Remove"), danger: true, ok: tr("Authenticator app removed"),
+              run: (password) => api("me/mfa/disable", { body: { password } }) })}>{tr("Remove")}</button>
+            : !totpSetup && <button className="btn" onClick={() => void api<{ secret: string; uri: string }>("me/mfa/setup", { method: "POST" }).then(setTotpSetup, (e) => toast({ text: errText(e), kind: "error" }))}>{tr("Set up")}</button>}
         </div>
-        <div className="muted" style={{ fontSize: 12 }}>{st.totp ? "On. Enter the 6-digit code from the app when you sign in." : "A 6-digit code from Google Authenticator, Microsoft Authenticator, 1Password or similar."}</div>
+        <div className="muted" style={{ fontSize: 12 }}>{st.totp ? tr("On. Enter the 6-digit code from the app when you sign in.") : tr("A 6-digit code from Google Authenticator, Microsoft Authenticator, 1Password or similar.")}</div>
         {totpSetup && (
           <form style={{ display: "grid", gap: 6 }} onSubmit={async (e) => {
             e.preventDefault();
             if (busy) return;
             setBusy(true);
-            try { withCodes(await api<{ recoveryCodes?: string[] }>("me/mfa/confirm", { body: { code } })); setTotpSetup(null); setCode(""); toast({ text: "Authenticator app set up" }); load(); } catch (err) { toast({ text: errText(err), kind: "error" }); }
+            try { withCodes(await api<{ recoveryCodes?: string[] }>("me/mfa/confirm", { body: { code } })); setTotpSetup(null); setCode(""); toast({ text: tr("Authenticator app set up") }); load(); } catch (err) { toast({ text: errText(err), kind: "error" }); }
             finally { setBusy(false); }
           }}>
             <div>{tr("Scan this QR code with your authenticator app (or enter the key), then enter the 6-digit code it shows:")}</div>
             <TotpKey secret={totpSetup.secret} uri={totpSetup.uri} />
             <div className="row" style={{ flexWrap: "wrap" }}>
               <input className="input" inputMode="numeric" autoComplete="one-time-code" maxLength={6} required value={code} onChange={(e) => setCode(e.target.value.replace(/\D/g, ""))} placeholder="123456" aria-label={tr("6-digit code")} style={{ maxWidth: 140 }} />
-              <button className="btn btn-primary" disabled={busy}>Verify and turn on</button>
-              <button type="button" className="btn" onClick={() => { setTotpSetup(null); setCode(""); }}>Cancel</button>
+              <button className="btn btn-primary" disabled={busy}>{tr("Verify and turn on")}</button>
+              <button type="button" className="btn" onClick={() => { setTotpSetup(null); setCode(""); }}>{tr("Cancel")}</button>
             </div>
           </form>
         )}
@@ -216,13 +216,13 @@ export function TwoFactorSettings() {
       {st.enabled && (
         <div className="admin-card" style={{ margin: 0 }}>
           <div className="row" style={{ justifyContent: "space-between", flexWrap: "wrap" }}>
-            <strong className="row" style={{ gap: 6 }}><KeyRound {...I} />Recovery codes</strong>
-            <button className="btn" onClick={() => guarded({ title: "Make new recovery codes", text: "Your current codes stop working and 10 new ones are shown once.", confirm: "Make new codes", ok: "New recovery codes made",
-              run: async (password) => withCodes(await api<{ recoveryCodes: string[] }>("me/recovery-codes", { body: { password } })) })}>{st.recoveryCodesLeft ? "Make new codes" : "Make codes"}</button>
+            <strong className="row" style={{ gap: 6 }}><KeyRound {...I} />{tr("Recovery codes")}</strong>
+            <button className="btn" onClick={() => guarded({ title: tr("Make new recovery codes"), text: tr("Your current codes stop working and 10 new ones are shown once."), confirm: tr("Make new codes"), ok: tr("New recovery codes made"),
+              run: async (password) => withCodes(await api<{ recoveryCodes: string[] }>("me/recovery-codes", { body: { password } })) })}>{st.recoveryCodesLeft ? tr("Make new codes") : tr("Make codes")}</button>
           </div>
           <div className={st.recoveryCodesLeft <= 3 ? "error" : "muted"} style={{ fontSize: 12 }}>
-            {st.recoveryCodesLeft ? `${st.recoveryCodesLeft} unused code${st.recoveryCodesLeft === 1 ? "" : "s"} left.` : "You have no recovery codes."}
-            {st.recoveryCodesLeft <= 3 && " Make a new set so you can still sign in if you lose your device."}
+            {st.recoveryCodesLeft ? tr(st.recoveryCodesLeft === 1 ? "{n} unused code left." : "{n} unused codes left.", { n: st.recoveryCodesLeft }) : tr("You have no recovery codes.")}
+            {st.recoveryCodesLeft <= 3 && ` ${tr("Make a new set so you can still sign in if you lose your device.")}`}
           </div>
         </div>
       )}
@@ -231,7 +231,7 @@ export function TwoFactorSettings() {
         <PasswordModal title={confirmAction.title} text={confirmAction.text} confirm={confirmAction.confirm} danger={confirmAction.danger} onClose={() => setConfirmAction(null)}
           onSubmit={async (pw) => { await confirmAction.run(pw); toast({ text: confirmAction.ok }); setConfirmAction(null); load(); }} />
       )}
-      {codes && <Modal title="Save your recovery codes" onClose={() => undefined}><RecoveryCodes codes={codes} onDone={() => { setCodes(null); load(); }} /></Modal>}
+      {codes && <Modal title={tr("Save your recovery codes")} onClose={() => undefined}><RecoveryCodes codes={codes} onDone={() => { setCodes(null); load(); }} /></Modal>}
     </div>
   );
 }

@@ -29,6 +29,7 @@ import { configureRegion, deviceTimeZone, fmt as fmtDate, fromInput, toInput } f
 import { folderLabel, t as tr, useT } from "../i18n";
 import { matchers, type SearchHighlight } from "./highlight";
 import { addToHistory, clearAllHistory, clearHistory, loadHistory, removeFromHistory } from "./search-history";
+import { notePop, pushPlace, replacePlace } from "./history-index";
 import { mailMoveTargets, templateFolderIds } from "./folders";
 import { NotificationPanel, type Note } from "./Notifications";
 import { AppLauncher } from "./AppLauncher";
@@ -212,10 +213,14 @@ function Workspace() {
   const desktopPaneOpen = useRef(true);
   useEffect(() => { try { desktopPaneOpen.current = localStorage.getItem("rm.paneOpen") !== "0"; } catch { /* storage unavailable */ } }, []);
   const toggleDesktopPane = () => setPaneOpen((v) => { desktopPaneOpen.current = !v; try { localStorage.setItem("rm.paneOpen", v ? "0" : "1"); } catch { /* storage unavailable */ } return !v; });
-  // Folder pane collapsed to a narrow rail of folder icons (wide screens; remembered on this device). null: not chosen,
-  // so it follows the window (the rail between 901 and 1100 px, where the list and the reader need the room).
-  const [paneMiniPref, setPaneMiniPref] = useState<boolean | null>(null);
-  useEffect(() => { try { const v = localStorage.getItem("rm.paneMini"); setPaneMiniPref(v === "1" ? true : v === "0" ? false : null); } catch { /* storage unavailable */ } }, []);
+  // Folder pane collapsed to a narrow rail of folder icons (remembered on this device, separately for wide windows and
+  // for those between 901 and 1100 px). null: not chosen there, so it follows the window (the rail between 901 and
+  // 1100 px, where the list and the reader need the room; the full pane when wider).
+  const [paneMiniPrefs, setPaneMiniPrefs] = useState<{ wide: boolean | null; mid: boolean | null }>({ wide: null, mid: null });
+  useEffect(() => {
+    const read = (k: string) => { const v = localStorage.getItem(k); return v === "1" ? true : v === "0" ? false : null; };
+    try { setPaneMiniPrefs({ wide: read("rm.paneMini"), mid: read("rm.paneMini.mid") }); } catch { /* storage unavailable */ }
+  }, []);
   /** Narrow screen (same breakpoint as globals.css): the folder pane is an off-canvas drawer. */
   const [isMobile, setIsMobile] = useState(false);
   /** A window too narrow for the full folder pane, the list and the reader side by side. */
@@ -231,8 +236,12 @@ function Workspace() {
   }, []);
   // The drawer starts closed on narrow screens; when the window gets wide again the pane is as the person left it there.
   useEffect(() => { setPaneOpen(isMobile ? false : desktopPaneOpen.current); }, [isMobile]);
-  const paneMini = paneMiniPref ?? isMid;
-  const togglePaneMini = () => { const next = !paneMini; setPaneMiniPref(next); try { localStorage.setItem("rm.paneMini", next ? "1" : "0"); } catch { /* storage unavailable */ } };
+  const paneMini = (isMid ? paneMiniPrefs.mid : paneMiniPrefs.wide) ?? isMid;
+  const togglePaneMini = () => {
+    const next = !paneMini;
+    setPaneMiniPrefs((p) => (isMid ? { ...p, mid: next } : { ...p, wide: next }));
+    try { localStorage.setItem(isMid ? "rm.paneMini.mid" : "rm.paneMini", next ? "1" : "0"); } catch { /* storage unavailable */ }
+  };
   /** The rail only on wide screens; on phones the folder pane is a drawer. */
   const mini = paneMini && !isMobile && paneOpen;
   /** Compose tabs asked to close from their tab's X (the composer saves the draft first). */
@@ -763,6 +772,18 @@ function Workspace() {
     }
     return set;
   }, [titleSetters]);
+  /**
+   * What each compose tab last saved as a draft (its id and contents). Should the composer be mounted again, it
+   * starts from this instead of the tab's original contents, so it carries on with the same draft. Kept outside
+   * React state: saving mustn't re-render the app.
+   */
+  const [composeSaved] = useState(() => new Map<string, ComposeInit>());
+  const [composeSavers] = useState(() => new Map<string, (init: ComposeInit) => void>());
+  const composeSavedSetter = useCallback((id: string) => {
+    let set = composeSavers.get(id);
+    if (!set) { set = (init: ComposeInit) => { composeSaved.set(id, init); }; composeSavers.set(id, set); }
+    return set;
+  }, [composeSaved, composeSavers]);
   const newMessage = useCallback(() => mailbox && openCompose({ from: mailbox.address }), [mailbox, openCompose]);
   const reply = useCallback(async (messageId: string, mode: "reply" | "reply_all" | "forward", text?: string) => {
     if (!mailboxId) return;
@@ -822,6 +843,8 @@ function Workspace() {
   }
   const closeTab = (id: string) => {
     titleSetters.delete(id);
+    composeSavers.delete(id);
+    composeSaved.delete(id);
     setTabs((t) => t.filter((x) => x.id !== id));
     setActiveTab((cur) => (cur === id ? "mail" : cur));
   };
@@ -858,13 +881,14 @@ function Workspace() {
     if (url === window.location.pathname + window.location.search) return;
     // Opening or closing Settings and moving between its sections are places too (Back returns to them), and so are shared folders.
     const push = prev !== null && (prev.app !== st.app || prev.mb !== st.mb || encodeView(prev.view) !== encodeView(st.view) || prev.q !== st.q || Boolean(prev.msg) !== Boolean(st.msg) || prev.settings !== st.settings || prev.share !== st.share);
-    if (push) window.history.pushState(null, "", url); else window.history.replaceState(null, "", url);
+    if (push) pushPlace(url); else replacePlace(url);
   }, [app, mailboxId, view, activeQuery, open?.id, pendingMsg, activeTab, settingsSection, activeShare]);
   // Back / Forward: move within the app instead of leaving it.
   const live = useRef({ mailboxId, view, activeQuery, openId: open?.id ?? null, folders, mailboxes: me?.mailboxes ?? [], switchMailbox, share: activeShare });
   live.current = { mailboxId, view, activeQuery, openId: open?.id ?? null, folders, mailboxes: me?.mailboxes ?? [], switchMailbox, share: activeShare };
   useEffect(() => {
-    const onPop = () => {
+    const onPop = (e: PopStateEvent) => {
+      notePop(e.state);
       const u = readUrl();
       const cur = live.current;
       lastUrlState.current = { app: u.app, mb: u.mb ?? cur.mailboxId, view: u.view ?? cur.view, q: u.q, msg: u.msg, settings: u.settings, share: u.share };
@@ -909,6 +933,8 @@ function Workspace() {
       if (app !== "mail" || (activeTab !== "mail" && activeTab !== "search" && !activeTab.startsWith("msg-"))) return;
       // A dialog or a dropdown menu has the keyboard (and its own Esc).
       if (e.defaultPrevented || isModalOpen() || document.querySelector(".menu[role='menu']")) return;
+      // The phone's folder drawer covers the list: nothing may act on messages behind it.
+      if (isMobile && paneOpen) return;
       const idx = open ? items.findIndex((i) => i.id === open.id) : -1;
       const target = selected.size ? [...selected] : open ? [open.id] : [];
       const box = me?.mailboxes.find((m) => m.id === mailboxId);
@@ -935,7 +961,11 @@ function Workspace() {
         case "r": if (open) void reply(open.id, "reply"); break;
         case "a": if (open) void reply(open.id, "reply_all"); break;
         case "f": if (open) void reply(open.id, "forward"); break;
-        case "#": case "Delete": if (deletesForever) void deleteForever(target); else void act(target, { op: "trash" }, tr("Moved to Trash")); break;
+        case "#": case "Delete":
+          // Only from the list, the reader or nowhere in particular: Delete on a tab, a folder's "…" or the
+          // pane resizer means that control, not the open message.
+          if (t !== document.body && !t.closest(".list, .listtools, .reader")) break;
+          if (deletesForever) void deleteForever(target); else void act(target, { op: "trash" }, tr("Moved to Trash")); break;
         case "e": void act(target, { op: "archive" }, tr("Archived")); break;
         case "!": void act(target, { op: "spam" }, tr("Marked as spam; sender blocked")); break;
         case "U": void act(target, { op: "mark_unread" }, tr("Marked as unread")); break;
@@ -951,12 +981,13 @@ function Workspace() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [prefs, app, activeTab, items, open, selected, folders, newMessage, openItem, reply, act, deleteForever, me, mailboxId, view, activeQuery]);
+  }, [prefs, app, activeTab, items, open, selected, folders, newMessage, openItem, reply, act, deleteForever, me, mailboxId, view, activeQuery, isMobile, paneOpen]);
 
-  // Narrow screens: Esc closes the folder drawer (before anything else handles Esc).
+  // Narrow screens: Esc closes the folder drawer (before anything else handles Esc), unless a dialog or a
+  // menu (a folder's "…") is open: that closes first.
   useEffect(() => {
     if (!isMobile || !paneOpen || app !== "mail") return;
-    const k = (e: KeyboardEvent) => { if (e.key === "Escape" && !isModalOpen()) { e.stopPropagation(); setPaneOpen(false); } };
+    const k = (e: KeyboardEvent) => { if (e.key === "Escape" && !isModalOpen() && !document.querySelector(".menu[role='menu']")) { e.stopPropagation(); setPaneOpen(false); } };
     window.addEventListener("keydown", k, true);
     return () => window.removeEventListener("keydown", k, true);
   }, [isMobile, paneOpen, app]);
@@ -1213,10 +1244,12 @@ function Workspace() {
     void updatePrefs({ appearance: { theme: day } });
   };
   const ic = { size: 20, strokeWidth: 1.6 } as const;
-  /** Before signing out or switching account: a message still being written (not saved yet) would be lost, so ask first. */
+  /** Before signing out or switching account: a message still being written or settings not saved yet would be lost, so ask first. */
   const leaveUnsaved = async () => {
     if (!hasUnsavedWork()) return true;
-    const go = await askConfirm(tr("A message you're writing hasn't been saved yet. Leave anyway and lose it?"), { title: "Unsaved message", ok: "Leave anyway", danger: true });
+    const settings = settingsHaveUnsavedChanges();
+    const go = await askConfirm(settings ? tr("You have unsaved changes (a message or settings). Leave anyway and lose them?") : tr("A message you're writing hasn't been saved yet. Leave anyway and lose it?"),
+      { title: settings ? "Unsaved changes" : "Unsaved message", ok: "Leave anyway", danger: true });
     if (go) confirmLeave();
     return go;
   };
@@ -1547,23 +1580,26 @@ function Workspace() {
         </div>
       </aside>}
 
-      {app === "mail" && <main className="main">
+      {/* Kept mounted (hidden and inert) while another app is shown, so messages being written and unsaved
+          settings survive a visit to Calendar or Contacts; the list and the reader are only there in Mail. */}
+      <main className="main" style={app !== "mail" ? { display: "none" } : undefined} {...(app !== "mail" ? { inert: true } : {})}>
         {tabs.map((t) => { if (t.kind !== "compose") return null; const box = me.mailboxes.find((m) => m.id === t.mailboxId) ?? mailbox; return (
           <div key={t.id} style={{ display: activeTab === t.id ? "flex" : "none", flex: 1, minHeight: 0, flexDirection: "column" }}>
-            <Composer init={t.init} mailboxId={box.id} ai={Boolean(me?.ai)} fromAddresses={[box.address, ...(box.aliases ?? []), ...(box.domainAliasAddresses ?? []), ...(box.sendAs ?? [])]} prefs={prefs} closeSignal={closeSignals[t.id] ?? 0} onClose={() => { closeTab(t.id); refresh(); }}
-              onTitle={composeTitleSetter(t.id)} />
+            <Composer init={composeSaved.get(t.id) ?? t.init} mailboxId={box.id} ai={Boolean(me?.ai)} fromAddresses={[box.address, ...(box.aliases ?? []), ...(box.domainAliasAddresses ?? []), ...(box.sendAs ?? [])]} prefs={prefs} closeSignal={closeSignals[t.id] ?? 0} onClose={() => { closeTab(t.id); refresh(); }}
+              onTitle={composeTitleSetter(t.id)} onSaved={composeSavedSetter(t.id)} />
           </div>
         ); })}
-        {activeTab === "settings" && <div style={{ flex: 1, minHeight: 0 }}><Settings section={settingsSection} onSection={setSettingsSection} onShowFolder={(folderId) => goView({ kind: "folder", folderId }, "size_desc")} mailboxId={mailbox.id} mailboxAddress={mailbox.address} mailboxName={mailbox.displayName} sharedMailbox={mailbox.permission === "owner" ? undefined : { displayName: mailbox.displayName, canChange: canSend }} prefs={prefs} folders={folders} tags={tags} onPrefs={setPrefs} /></div>}
-        {messageTab && readerFor(messageTab.messageId, messageTab.conversationId, () => closeMessageTab(messageTab), matchers(messageTab.highlight))}
+        {/* Mounted while its tab is open (hidden on other tabs), so switching tab, folder or app keeps unsaved edits. */}
+        {tabs.some((t) => t.kind === "settings") && <div style={{ flex: 1, minHeight: 0, display: activeTab === "settings" ? undefined : "none" }}><Settings section={settingsSection} onSection={setSettingsSection} onShowFolder={(folderId) => goView({ kind: "folder", folderId }, "size_desc")} mailboxId={mailbox.id} mailboxAddress={mailbox.address} mailboxName={mailbox.displayName} sharedMailbox={mailbox.permission === "owner" ? undefined : { displayName: mailbox.displayName, canChange: canSend }} prefs={prefs} folders={folders} tags={tags} onPrefs={setPrefs} /></div>}
+        {app === "mail" && messageTab && readerFor(messageTab.messageId, messageTab.conversationId, () => closeMessageTab(messageTab), matchers(messageTab.highlight))}
 
-        {activeTab === "mail" && activeShare && (() => {
+        {app === "mail" && activeTab === "mail" && activeShare && (() => {
           const s = sharedWithMe.find((x) => x.id === activeShare);
           return s ? <SharedFolderView key={`${s.id}:${shareQuery}`} share={s} prefs={prefs} liveTick={sharedTick} initialQuery={shareQuery} onChanged={() => void loadSharedWithMe()} onLeave={() => { setActiveShare(null); void loadSharedWithMe(); }} />
             : !sharesLoaded ? <div className="reader"><LoadingMail compact /></div>
             : <div className="reader"><EmptyState kind="reader" text={tr("This folder is no longer shared with you.")} /></div>;
         })()}
-        {(activeTab === "search" || (activeTab === "mail" && !activeShare)) && (
+        {app === "mail" && (activeTab === "search" || (activeTab === "mail" && !activeShare)) && (
           <div ref={setMailviewRef} className={`mailview ${prefs.appearance.readingPane}${open ? " has-open" : ""}`}
             style={paneFrac[prefs.appearance.readingPane as "vertical" | "horizontal"] ? { ["--list-frac" as string]: paneFrac[prefs.appearance.readingPane as "vertical" | "horizontal"], ["--list-size" as string]: `${(paneFrac[prefs.appearance.readingPane as "vertical" | "horizontal"]! * 100).toFixed(2)}%` } : undefined}>
             {prefs.appearance.readingPane !== "off" && (
@@ -1649,7 +1685,7 @@ function Workspace() {
               : <div className="reader"><EmptyState kind="reader" text={tr("Select a message to read it.")} /></div>)}
           </div>
         )}
-      </main>}
+      </main>
 
       <aside className="rrail" aria-label={tr("Utilities")}>
         <button className="icon-btn" title={tr("Settings")} onClick={() => { setApp("mail"); openSettings(); }}><SettingsIcon {...ic} /></button>

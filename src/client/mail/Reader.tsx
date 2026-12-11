@@ -170,7 +170,16 @@ export function MessageBody({ mailboxId, m, prefs, hl, attachmentBase }: { mailb
     stopWatching.current?.();
     const f = frame.current, doc = f?.contentDocument;
     if (!f || !doc?.body) return;
-    const grow = () => { const h = doc.documentElement.scrollHeight; if (h > f.clientHeight) setHeight(Math.max(60, h + 8)); };
+    // Content sized from the frame itself (html, body { height: 100% } plus padding) is always taller than the
+    // frame by the same amount, however tall it gets: once growing only repeats that overshoot, stop (and never
+    // more than 50 times, whatever the message does).
+    let lastOver = -1, rounds = 0;
+    const grow = () => {
+      const h = doc.documentElement.scrollHeight, over = h - f.clientHeight;
+      if (over <= 0 || over === lastOver || rounds >= 50) return;
+      lastOver = over; rounds++;
+      setHeight(Math.max(60, h + 8));
+    };
     const ro = new ResizeObserver(grow);
     ro.observe(doc.documentElement);
     ro.observe(doc.body);

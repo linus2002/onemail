@@ -1,5 +1,5 @@
 "use client";
-import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { t as tr } from "../i18n";
 import { queueOfflineSend } from "../pwa";
 import {
@@ -16,6 +16,7 @@ import { useToast } from "./ui";
 import { fmt as fmtDate, fromInput, toInput, zone } from "../time";
 import { templateFolderIds } from "./folders";
 import { AiWriteButton } from "./AiHelp";
+import { plainSignatureAt, plainSignatureBlock, withPlainSignature } from "./plain-signature";
 
 /** The organization signature for a From address: "default" can be changed, "locked" is shown read-only, "auto" is added unseen. */
 type OrgSig = { templateId: string; name: string; mode: "default" | "auto" | "locked"; html: string } | null;
@@ -47,11 +48,14 @@ interface Props {
   closeSignal?: number;
   /** AI writing help is available (server set up, organization allows it). */
   ai?: boolean;
+  /** After each draft save: the message as saved (with its draft id), to start from should the composer be mounted again. */
+  onSaved?: (init: ComposeInit) => void;
 }
 
 type Upload = {
   id?: string; filename: string; sizeBytes: number; progress: number; error?: string; /** Sent as a download link (large file id), not attached. */ linkId?: string;
   /** Stops an upload still in progress (removing it from the list). */ cancel?: () => void;
+  /** Inline images: the cid the message refers to them by. */ contentId?: string | null;
 };
 /** Toolbar buttons that show whether their formatting is on at the caret. */
 const FORMAT_STATES = ["bold", "italic", "underline", "strikeThrough", "subscript", "superscript", "insertUnorderedList", "insertOrderedList", "justifyLeft", "justifyCenter", "justifyRight"] as const;
@@ -61,8 +65,11 @@ const LINK_DAYS = 14;
 
 /** The addresses in a To/Cc/Bcc field (commas inside a quoted name don't split). */
 const splitAddresses = (v: string) => (v.match(/(?:"[^"]*"|[^,;])+/g) ?? []).map((s) => s.trim()).filter(Boolean);
-/** Entries that aren't a usable address, as typed. */
-export const invalidAddresses = (v: string) => splitAddresses(v).filter((s) => !/^[^\s@<>"]+@[^\s@<>"]+\.[^\s@<>"]{2,}$/.test((/<([^>]*)>\s*$/.exec(s)?.[1] ?? s).trim()));
+/**
+ * Entries that aren't a usable address, as typed. The domain may be a single name (user@intranet on an internal
+ * mail system); empty labels (user@, user@.com, user@host.) and spaces or brackets are still refused.
+ */
+export const invalidAddresses = (v: string) => splitAddresses(v).filter((s) => !/^[^\s@<>"]+@[^\s@<>".]+(?:\.[^\s@<>".]+)*$/.test((/<([^>]*)>\s*$/.exec(s)?.[1] ?? s).trim()));
 
 function RecipientField({ label, value, onChange, autoFocus, showErrors }: { label: string; value: string; onChange: (v: string) => void; autoFocus?: boolean; showErrors?: boolean }) {
   const [sugs, setSugs] = useState<{ address: string; name: string | null }[]>([]);
@@ -133,8 +140,10 @@ function RecipientField({ label, value, onChange, autoFocus, showErrors }: { lab
   );
 }
 
-export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTitle, canPopOut = true, closeSignal = 0, ai = false }: Props) {
+export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTitle, canPopOut = true, closeSignal = 0, ai = false, onSaved }: Props) {
   const toast = useToast();
+  const onSavedRef = useRef(onSaved);
+  onSavedRef.current = onSaved;
   const [from, setFrom] = useState(init.from);
   const [orgSig, setOrgSig] = useState<OrgSig>(null);
   const [to, setTo] = useState(init.to ?? "");
@@ -286,31 +295,24 @@ export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTit
   };
   /** Set before the composer itself changes the plain-text body (default signature), so it doesn't count as an edit. */
   const quietPlain = useRef(false);
+  /** Plain text: the signature block this composer put in (so one placed below the quoted message is found again). */
+  const plainSig = useRef<string | null>(null);
   /**
-   * Plain text: puts the signature ("-- " and the text) in place of the one already there, or else above the quoted
-   * message (replies, unless it goes below) or at the end. An empty signature takes the current one out.
+   * Plain text: puts the signature ("-- " and the text) in place of the composer's own one (never the quoted
+   * message's), or else above the quoted message (replies, unless it goes below) or at the end. An empty
+   * signature takes the current one out.
    */
-  const withPlainSignature = (body: string, sig: string) => {
-    const block = sig ? `-- \n${sig}\n` : "";
-    const quote = /\n(?:On .{4,200} wrote:\n|>|-{5,} Forwarded message)/;
-    const at = body.search(/(^|\n)-- \n/);
-    if (at >= 0) {
-      const start = body[at] === "\n" ? at + 1 : at;
-      const q = body.slice(start).search(quote);
-      const end = q < 0 ? body.length : start + q + 1;
-      return body.slice(0, start) + block + (q < 0 ? "" : "\n") + body.slice(end);
-    }
-    if (!block) return body;
-    const q = init.replyMode && prefs.compose.signaturePlacement !== "below_quote" ? body.search(quote) : -1;
-    if (q >= 0) return `${body.slice(0, q).replace(/\s+$/, "")}\n\n${block}\n${body.slice(q + 1)}`;
-    return `${body.replace(/\s+$/, "")}\n\n${block}`;
+  const putPlainSignature = (body: string, sig: string) => {
+    const next = withPlainSignature(body, sig, { aboveQuote: Boolean(init.replyMode) && prefs.compose.signaturePlacement !== "below_quote", own: plainSig.current });
+    plainSig.current = plainSignatureBlock(sig) || null;
+    return next;
   };
   /** The Signature menu: swaps the signature in the message (or takes it out) instead of adding a second one. */
   const chooseSignature = (value: string) => {
     const s = value === "org" && orgSig ? orgSig : signatures.find((x) => x.id === value);
     if (value !== "none" && !s) return;
     dirty.current = true;
-    if (plain) { setPlainBody((cur) => withPlainSignature(cur, s ? htmlToPlain(s.html).trim() : "")); return; }
+    if (plain) { const sig = s ? htmlToPlain(s.html).trim() : ""; setPlainBody((cur) => putPlainSignature(cur, sig)); return; }
     const root = editor.current;
     if (!root) return;
     const current = root.querySelector<HTMLElement>("[data-signature]");
@@ -337,8 +339,14 @@ export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTit
       if (def && !init.draftId && root && !plain && !root.querySelector("[data-signature]")) placeSignature(root, signatureEl(def.html));
       // Plain text gets the default signature as text (not counted as an edit, like the rich editor's).
       if (def && !init.draftId && plain) {
+        const sig = htmlToPlain(def.html).trim();
         quietPlain.current = true;
-        setPlainBody((cur) => (/(^|\n)-- \n/.test(cur) ? cur : withPlainSignature(cur, htmlToPlain(def.html).trim())));
+        setPlainBody((cur) => {
+          const next = plainSignatureAt(cur, plainSig.current) >= 0 ? cur : putPlainSignature(cur, sig);
+          // Unchanged, the fields effect doesn't run to clear the flag: the next real edit must still count.
+          if (next === cur) quietPlain.current = false;
+          return next;
+        });
       }
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -449,14 +457,22 @@ export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTit
     confidential: secret.on ? { expiresDays: secret.expiresDays, passcode: secret.passcode } : null, ...extra,
   }), [from, to, cc, bcc, subject, body, plain, priority, receipt, uploads, init, canSmime, smime, secret, canPgp, pgp]);
 
-  const saveDraft = useCallback(async (manual = false) => {
+  /** `html`: the body taken beforehand (when the composer is going away, the editor may be gone by the time this runs). */
+  const saveDraft = useCallback(async (manual = false, html?: string) => {
     if (saving.current) await saving.current;
-    const p = api<{ id: string }>(`mailboxes/${mailboxId}/drafts`, { body: payload() });
+    const pl = payload(html !== undefined ? { html } : {});
+    const p = api<{ id: string }>(`mailboxes/${mailboxId}/drafts`, { body: pl });
     saving.current = p;
     try {
       const r = await p;
       setDraftId(r.id);
       dirty.current = false;
+      // Mounted again later (the tab hidden and shown, the mail view left and come back to), it carries on with this draft.
+      onSavedRef.current?.({
+        ...init, draftId: r.id, from: pl.from, to: pl.to, cc: pl.cc, bcc: pl.bcc, subject: pl.subject, plainText: pl.plainText,
+        html: pl.plainText ? pl.html.split("\n").map(escapeHtml).join("<br>") : pl.html,
+        attachments: uploads.filter((u) => u.id && !u.linkId).map((u) => ({ id: u.id!, filename: u.filename, sizeBytes: u.sizeBytes, contentId: u.contentId ?? null, isInline: Boolean(u.contentId) })),
+      });
       setStatus(tr("Draft saved {time}", { time: fmtDate(new Date(), "time") }));
       if (manual) toast({ text: tr("Draft saved") });
       return r.id;
@@ -467,7 +483,7 @@ export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTit
     } finally {
       saving.current = null;
     }
-  }, [mailboxId, payload, toast]);
+  }, [mailboxId, payload, toast, init, uploads]);
 
   // Autosave every 5s while there are unsaved changes; not while sending (that would leave a stray draft behind).
   useEffect(() => {
@@ -494,6 +510,11 @@ export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTit
     window.addEventListener("beforeunload", warn);
     return () => { off(); window.removeEventListener("beforeunload", warn); };
   }, []);
+  // Taken off the screen with changes not saved yet (not closed, sent or discarded, which save or clear them first):
+  // saved now rather than lost. A layout effect, so the editor is still there to read when its cleanup runs.
+  const flushOnUnmount = useRef<() => void>(() => undefined);
+  flushOnUnmount.current = () => { if (!sending.current && !closing.current && unsaved.current()) void saveDraft(false, body()); };
+  useLayoutEffect(() => () => flushOnUnmount.current(), []);
 
   async function send(scheduledAt?: string) {
     if (sending.current) return;
@@ -638,7 +659,7 @@ ${tr("Send it as a download link instead? Anyone with the link can download it f
         if (xhr.status >= 300 || !data) {
           entry.error = data?.error?.message ?? tr(xhr.status === 413 ? "The file is too large" : "Upload failed");
           if (inline) toast({ text: `${tr("Image upload failed")}: ${entry.error}`, kind: "error" });
-        } else { entry.id = data.id; entry.progress = 1; dirty.current = true; }
+        } else { entry.id = data.id; entry.contentId = (data as { contentId?: string | null }).contentId ?? null; entry.progress = 1; dirty.current = true; }
         setUploads((u) => [...u]);
         resolve(xhr.status < 300 && data ? ({ ...entry, ...(data as object) } as Upload) : undefined);
       };

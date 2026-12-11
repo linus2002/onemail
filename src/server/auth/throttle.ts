@@ -38,12 +38,16 @@ export interface SignInAttempt {
 export async function beginSignInAttempt(a: { email: string; ip: string | null; channel: SignInChannel; userAgent?: string | null }): Promise<SignInAttempt> {
   const db = getDb();
   const le = schema.loginEvents;
-  const [row] = await db.insert(le).values({
-    email: a.email, success: false, reason: PENDING, ip: a.ip, channel: a.channel, userAgent: a.userAgent?.slice(0, 500) ?? null,
-  }).returning({ id: le.id });
-  const id = row!.id;
   const window = sql`now() - make_interval(secs => ${SIGNIN_WINDOW_MS / 1000})`;
-  const { rows } = await db.execute<{ pair: number; account: number; per_ip: number }>(sql`
+  // Attempts on the same address are recorded and counted one at a time (a lock held until this transaction ends):
+  // otherwise a burst of parallel attempts each counts all the others, every one is refused and dropped, and the
+  // limit stops meaning a fixed number of tries.
+  const { id, rows } = await db.transaction(async (tx) => {
+    await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${"signin:" + a.email.toLowerCase()}))`);
+    const [row] = await tx.insert(le).values({
+      email: a.email, success: false, reason: PENDING, ip: a.ip, channel: a.channel, userAgent: a.userAgent?.slice(0, 500) ?? null,
+    }).returning({ id: le.id });
+    const counted = await tx.execute<{ pair: number; account: number; per_ip: number }>(sql`
     with s as (
       select greatest(${window}, coalesce((select max(created_at) from login_events where email = ${a.email} and success), '-infinity'::timestamptz)) as since
     )
@@ -53,15 +57,18 @@ export async function beginSignInAttempt(a: { email: string; ip: string | null; 
       (select count(*)::int from login_events l, s where l.email = ${a.email} and l.channel = ${a.channel} and not l.success and l.created_at > s.since) as account,
       (select count(*)::int from login_events l where ${a.ip}::text is not null and l.ip = ${a.ip} and l.channel = ${a.channel} and not l.success
          and l.created_at > ${window}) as per_ip`);
+    const c0 = counted.rows[0] ?? { pair: 0, account: 0, per_ip: 0 };
+    const ok = c0.pair <= MAX_FAILURES_PER_ADDRESS_IP && c0.account <= MAX_FAILURES_PER_ADDRESS && c0.per_ip <= MAX_FAILURES_PER_IP;
+    // Refused attempts aren't kept (they would extend the address's lockout for everyone else): removed before the
+    // lock is released, so the next attempt doesn't count them.
+    if (!ok) await tx.delete(le).where(sql`${le.id} = ${row!.id}`);
+    return { id: row!.id, rows: counted.rows };
+  });
   const c = rows[0] ?? { pair: 0, account: 0, per_ip: 0 };
   // The counts include this attempt, hence ">".
   const allowed = c.pair <= MAX_FAILURES_PER_ADDRESS_IP && c.account <= MAX_FAILURES_PER_ADDRESS && c.per_ip <= MAX_FAILURES_PER_IP;
   const drop = () => db.delete(le).where(sql`${le.id} = ${id}`).then(() => undefined);
-  if (!allowed) {
-    // Refused attempts aren't kept: they would extend the address's lockout for everyone else.
-    await drop();
-    return { allowed, finish: async () => undefined };
-  }
+  if (!allowed) return { allowed, finish: async () => undefined }; // already removed inside the transaction
   return {
     allowed,
     async finish(o) {

@@ -18,8 +18,13 @@ import { SourceAuthError, vetHost } from "../migration/source";
 export type Pop3Config = { host: string; port: number; secure: boolean; username: string; password: string };
 const TIMEOUT_MS = 60_000;
 const MAX_LINE = 64 * 1024;
-/** Largest multi-line reply other than a message (UIDL / LIST of a big mailbox fit easily). */
-const MAX_LISTING = 8 * 1024 * 1024;
+/** Largest multi-line reply other than a message or a listing (e.g. TOP's headers). */
+const MAX_REPLY = 8 * 1024 * 1024;
+/**
+ * Largest UIDL / LIST reply. A line per message, up to ~80 bytes for a long UIDL: a mailbox of a few hundred
+ * thousand messages passes 8 MB, and a limit it can't fit would make every sync of it fail.
+ */
+const MAX_LISTING = 64 * 1024 * 1024;
 /** Largest message RETR accepts by default (as importers' MAX_MESSAGE_BYTES). */
 export const MAX_RETR_BYTES = 50 * 1024 * 1024;
 
@@ -144,7 +149,7 @@ export class Pop3Client {
     }
   }
 
-  private command(cmd: string | null, multi = false, limit = MAX_LISTING) {
+  private command(cmd: string | null, multi = false, limit = MAX_REPLY) {
     if (this.closed) return Promise.reject(this.closed);
     const p = new Promise<{ ok: boolean; line: string; body?: Buffer }>((resolve, reject) => this.waiters.push({ multi, limit, resolve, reject }));
     if (cmd !== null) this.socket.write(`${cmd}\r\n`);
@@ -160,13 +165,13 @@ export class Pop3Client {
 
   /** Message number → unique id, for every message on the server. */
   async uidl(): Promise<{ n: number; uid: string }[]> {
-    const r = await this.expect(true, "UIDL failed (the server must support UIDL)", "UIDL");
+    const r = await this.expect(true, "UIDL failed (the server must support UIDL)", "UIDL", MAX_LISTING);
     return r.body!.toString("latin1").split("\r\n").filter(Boolean).map((l) => { const [n, uid] = l.trim().split(/\s+/); return { n: Number(n), uid: uid ?? "" }; }).filter((x) => x.n > 0 && x.uid);
   }
 
   /** Message number → size in bytes. */
   async list(): Promise<Map<number, number>> {
-    const r = await this.expect(true, "LIST failed", "LIST");
+    const r = await this.expect(true, "LIST failed", "LIST", MAX_LISTING);
     return new Map(r.body!.toString("latin1").split("\r\n").filter(Boolean).map((l) => l.trim().split(/\s+/).map(Number) as [number, number]));
   }
 

@@ -26,10 +26,11 @@ import { DirectorySection } from "./Directory";
 import { SingleSignOnSection } from "./SingleSignOn";
 import { askConfirm, askPrompt, errText, showAlert } from "../apps/dialogs";
 import { LoadError } from "./LoadError";
-import { confirmLeave, hasUnsavedAdminChanges, useAdminDirty } from "./dirty";
+import { confirmLeave, hasUnsavedAdminChanges, navigateAdmin, useAdminDirty, useAdminHistoryGuard } from "./dirty";
 import { TableScroll, usePaged } from "./listTools";
 import { clearAllHistory } from "../mail/search-history";
 import { t as tr } from "../i18n";
+import { EmptyState } from "./EmptyState";
 
 type Section = "signatures" | "resources" | "status" | "backups" | "directory" | "sso" | "roles" | "dashboard" | "users" | "groups" | "shared" | "aliases" | "policies" | "spam" | "security" | "reports" | "retention" | "ediscovery" | "migration" | "domains" | "audit" | "org";
 interface UserRow { id: string; email: string; displayName: string; role: "super_admin" | "admin" | "user"; customRoleId: string | null; customRoleName: string | null; status: "active" | "suspended" | "deleted"; mfa: boolean; lastLogin: string | null; usedBytes: number; quotaBytes: number; isSelf: boolean; mailboxId: string | null; aliases: string[]; recovery: boolean; forwarding: boolean; directory: boolean; jobTitle: string | null; department: string | null; mobilePhone: string | null; officePhone: string | null }
@@ -136,13 +137,20 @@ function Console() {
   // The open section lives in the URL (?section=users), so a refresh keeps it and Back/Forward move between sections.
   const params = useSearchParams();
   const fromUrl = params.get("section");
-  const section: Section = SECTIONS.includes(fromUrl as Section) ? (fromUrl as Section) : "dashboard";
+  const ALL: [Section, string, typeof Users][] = [["dashboard", "Dashboard", LayoutDashboard], ["users", "Users", Users], ["groups", "Groups", UsersRound], ["shared", "Shared mailboxes", Inbox], ["aliases", "Email aliases", AtSign], ["policies", "Mail policies", FileLock2], ["signatures", "Signatures", PenLine], ["spam", "Spam control", ShieldAlert], ["security", "Security policies", LockKeyhole], ["reports", "Reports", BarChart3], ["status", "Status", Activity], ["retention", "Retention", Archive], ["ediscovery", "eDiscovery", FileSearch], ["migration", "Migration", ArrowLeftRight], ["backups", "Backups", DatabaseBackup], ["domains", "Domains", Globe], ["audit", "Audit log", ScrollText], ["org", "Organization", Building2], ["resources", "Rooms and equipment", DoorOpen], ["directory", "Directory sync", FolderSync], ["sso", "Single sign-on", LogIn], ["roles", "Admin roles", KeyRound]];
+  // Each section needs a permission; the server checks the same table for every request.
+  const NEED: Record<Section, string | null> = { dashboard: null, users: "users", groups: "groups", aliases: "groups", shared: "shared", policies: "policies", signatures: "policies", spam: "spam", security: "security",
+    reports: "reports", status: "reports", retention: "retention", ediscovery: "ediscovery", migration: "migration", backups: "backups", domains: "domains", audit: "audit", org: "org", resources: "org", roles: "__full", directory: "directory", sso: "__full" };
+  const NAV = ALL.filter(([k]) => { const n = NEED[k]; return n === null || (n === "__full" ? accessNow().full : can(n)); });
+  // A section this admin can't use (an old link, or a scoped role) opens the dashboard instead of a page of errors.
+  const section: Section = SECTIONS.includes(fromUrl as Section) && NAV.some(([k]) => k === fromUrl) ? (fromUrl as Section) : "dashboard";
+  useAdminHistoryGuard();
   const setSection = useCallback((s: Section) => {
     const q = new URLSearchParams(window.location.search);
     q.delete("id"); // a section's open item (urlParam.ts) belongs to that section
     if (s === "dashboard") q.delete("section"); else q.set("section", s);
     if (q.toString() === new URLSearchParams(window.location.search).toString()) return;
-    window.history.pushState(null, "", `${window.location.pathname}${q.size ? `?${q}` : ""}`);
+    navigateAdmin(`${window.location.pathname}${q.size ? `?${q}` : ""}`);
   }, []);
   const [orgName, setOrgName] = useState("");
   const [signingOut, setSigningOut] = useState(false);
@@ -188,11 +196,6 @@ function Console() {
     const stop = setTimeout(() => obs.disconnect(), 5000);
     return () => { obs.disconnect(); clearTimeout(stop); };
   }, [section]);
-  const ALL: [Section, string, typeof Users][] = [["dashboard", "Dashboard", LayoutDashboard], ["users", "Users", Users], ["groups", "Groups", UsersRound], ["shared", "Shared mailboxes", Inbox], ["aliases", "Email aliases", AtSign], ["policies", "Mail policies", FileLock2], ["signatures", "Signatures", PenLine], ["spam", "Spam control", ShieldAlert], ["security", "Security policies", LockKeyhole], ["reports", "Reports", BarChart3], ["status", "Status", Activity], ["retention", "Retention", Archive], ["ediscovery", "eDiscovery", FileSearch], ["migration", "Migration", ArrowLeftRight], ["backups", "Backups", DatabaseBackup], ["domains", "Domains", Globe], ["audit", "Audit log", ScrollText], ["org", "Organization", Building2], ["resources", "Rooms and equipment", DoorOpen], ["directory", "Directory sync", FolderSync], ["sso", "Single sign-on", LogIn], ["roles", "Admin roles", KeyRound]];
-  // Each section needs a permission; the server checks the same table for every request.
-  const NEED: Record<Section, string | null> = { dashboard: null, users: "users", groups: "groups", aliases: "groups", shared: "shared", policies: "policies", signatures: "policies", spam: "spam", security: "security",
-    reports: "reports", status: "reports", retention: "retention", ediscovery: "ediscovery", migration: "migration", backups: "backups", domains: "domains", audit: "audit", org: "org", resources: "org", roles: "__full", directory: "directory", sso: "__full" };
-  const NAV = ALL.filter(([k]) => { const n = NEED[k]; return n === null || (n === "__full" ? accessNow().full : can(n)); });
   // The navigation in groups (headings are English keys); the section keys and URLs stay as they were.
   const GROUPS: [string | null, Section[]][] = [
     [null, ["dashboard"]],
@@ -355,7 +358,7 @@ function UsersSection() {
         <thead><tr><th>{tr("Name")}</th><th>{tr("Role")}</th><th>{tr("Status")}</th><th>{tr("Storage")}</th><th>{tr("Last sign-in")}</th><th /></tr></thead>
         <tbody>
           {!users && !error && <tr><td colSpan={6} className="muted">{tr("Loading…")}</td></tr>}
-          {users && users.length > 0 && filtered.length === 0 && <tr><td colSpan={6} className="muted">{tr("No one matches the search or filters.")}</td></tr>}
+          {users && users.length > 0 && filtered.length === 0 && <tr><td colSpan={6}><EmptyState compact kind="search" text={tr("No one matches the search or filters.")} /></td></tr>}
           {shown.map((u) => (
             <tr key={u.id} style={u.status === "deleted" ? { opacity: 0.55 } : undefined}>
               <td><div>{u.displayName}{u.isSelf && <span className="muted"> {tr("(you)")}</span>}</div><div className="muted" style={{ fontSize: 11.5 }}>{u.email}{u.mfa && ` · ${tr("2FA on")}`}{u.aliases.length > 0 && ` · ${tr(u.aliases.length === 1 ? "{n} alias" : "{n} aliases", { n: u.aliases.length })}`}{u.status === "active" && !u.recovery && ` · ${tr("no recovery email")}`}{u.forwarding && ` · ${tr("forwarding mail")}`}{u.directory && ` · ${tr("from directory")}`}</div></td>
@@ -390,7 +393,7 @@ function UsersSection() {
       {pager}
 
       <h3>{tr("Pending invitations")}</h3>
-      {invites.length === 0 ? <div className="muted">{tr("No pending invitations.")}</div> : (
+      {invites.length === 0 ? <EmptyState compact text={tr("No pending invitations.")} /> : (
         <TableScroll><table className="table"><tbody>
           {invites.map((v) => (
             <tr key={v.id}>
@@ -818,7 +821,7 @@ function resolverDown(chk: DnsCheck | null | undefined): boolean {
 }
 
 function AuditTable({ rows }: { rows: AuditRow[] }) {
-  if (!rows.length) return <div className="muted">{tr("No activity yet.")}</div>;
+  if (!rows.length) return <EmptyState text={tr("No activity yet.")} />;
   return (
     <TableScroll><table className="table"><tbody>
       {rows.map((r) => (

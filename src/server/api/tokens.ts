@@ -60,12 +60,15 @@ const TOKEN_DENIED = [
   /^mailboxes\/:mb\/filters/, /^mailboxes\/:mb\/sieve/,
 ];
 /**
- * Changes a token may not make (reading stays allowed): public message links, folder shares, webhooks and the
- * vacation reply all keep sending mail or data out after the token itself is revoked. Removing one (DELETE) is fine.
+ * Changes a token may not make (reading stays allowed): public message links, folder shares, webhooks, the
+ * vacation reply, calendar feeds and calendar/note/bookmark shares all keep sending mail or data out after the
+ * token itself is revoked. Removing one (DELETE) is fine.
  */
 const TOKEN_DENIED_WRITES = [
   /^mailboxes\/:mb\/messages\/:id\/share$/, /^mailboxes\/:mb\/folders\/:id\/shares$/, /^mailboxes\/:mb\/folder-shares\/:id$/,
   /^webhooks(\/|$)/, /^mailboxes\/:mb\/vacation$/,
+  // Calendar feeds publish a calendar at a public URL; calendar, note and bookmark shares hand data to others.
+  /^calendars\/:id\/feed$/, /^calendars\/:id\/shares$/, /^notes\/:id\/shares$/, /^bookmarks\/collection-shares$/,
 ];
 export const tokenAllowedRoute = (pattern: string, method = "GET") =>
   !TOKEN_DENIED.some((re) => re.test(pattern))

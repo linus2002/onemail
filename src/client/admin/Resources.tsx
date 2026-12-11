@@ -8,6 +8,7 @@ import { LoadError } from "./LoadError";
 import { snapshot } from "./dirty";
 import { TableScroll } from "./listTools";
 import { t } from "../i18n";
+import { EmptyState } from "./EmptyState";
 
 type Resource = { id: string; name: string; kind: "room" | "equipment"; capacity: number | null; location: string; description: string; archivedAt: string | null };
 type Draft = { id?: string; name: string; kind: "room" | "equipment"; capacity: string; location: string; description: string };
@@ -44,7 +45,7 @@ export function ResourcesSection() {
       <h2>{t("Rooms and equipment")}</h2>
       <div className="muted">{t("Meeting rooms and shared equipment people book with their events. A room can't be booked twice for the same time: the event editor shows when it's free.")}</div>
       <div className="row"><button className="btn btn-primary" onClick={() => startEdit({ name: "", kind: "room", capacity: "", location: "", description: "" })}><Plus {...I} />{t("Add room or equipment")}</button></div>
-      {list && !active.length && <div className="muted">{t("Nothing yet. Add your meeting rooms, projectors, cars and other things people book.")}</div>}
+      {list && !active.length && <EmptyState text={t("Nothing yet. Add your meeting rooms, projectors, cars and other things people book.")} />}
       {active.length > 0 && (
         <TableScroll><table className="table">
           <thead><tr><th>{t("Name")}</th><th>{t("Type")}</th><th>{t("Capacity")}</th><th>{t("Location")}</th><th /></tr></thead>

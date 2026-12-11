@@ -2,7 +2,8 @@
 import { createContext, useCallback, useContext, useEffect, useId, useRef, useState } from "react";
 import { deviceName, TwoFactorSettings } from "./TwoFactor";
 import { ArrowDown, ArrowUp, Check, Search, X } from "lucide-react";
-import { api, ApiError, registerUnsavedWork } from "../api";
+import { api, ApiError, hasUnsavedWork, registerUnsavedWork } from "../api";
+import { currentHistoryIndex, historyIndexOf } from "./history-index";
 import type { Folder, Preferences, Tag } from "./types";
 import { useToast, LoadingMail } from "./ui";
 import { ExternalAccounts } from "./ExternalAccounts";
@@ -115,17 +116,21 @@ function useDirty(key: string, dirty: boolean) {
 }
 const askDiscard = () => askConfirm(t("You have unsaved changes in this section. Leave without saving them?"), { title: "Discard changes?", ok: "Discard changes", danger: true });
 
-/** Save / Discard for a form, kept in view at the bottom of the section while there is something to save. */
-function SaveBar({ dirty, saving = false, canSave = true, onSave, onDiscard, saveLabel = "Save", discardLabel = "Discard", always = false }: {
-  dirty: boolean; saving?: boolean; canSave?: boolean; onSave: () => void; onDiscard: () => void; saveLabel?: string; discardLabel?: string; always?: boolean;
+/**
+ * Save / Discard for a form, kept in view at the bottom of the section while there is something to save.
+ * `isNew`: a new item (signature, filter) that can be saved before anything is changed. `cancel`: the second
+ * button closes the editor (Cancel), so it works with nothing changed; a Discard only does when there is something to discard.
+ */
+function SaveBar({ dirty, isNew = false, cancel = false, saving = false, canSave = true, onSave, onDiscard, saveLabel = "Save", discardLabel = "Discard", always = false }: {
+  dirty: boolean; isNew?: boolean; cancel?: boolean; saving?: boolean; canSave?: boolean; onSave: () => void; onDiscard: () => void; saveLabel?: string; discardLabel?: string; always?: boolean;
 }) {
-  if (!dirty && !always) return null;
+  if (!dirty && !isNew && !always) return null;
   return (
     <div className={`save-bar${dirty ? " dirty" : ""}`} role="group" aria-label={t("Save changes")}>
-      <span className={dirty ? undefined : "muted"} role="status">{dirty ? t("You have unsaved changes.") : t("No changes to save.")}</span>
+      <span className={dirty ? undefined : "muted"} role="status">{dirty ? t("You have unsaved changes.") : isNew ? t("Not saved yet.") : t("No changes to save.")}</span>
       <span className="tb-spacer" />
-      <button type="button" className="btn" disabled={saving || (!dirty && !always)} onClick={onDiscard}>{t(discardLabel)}</button>
-      <button type="button" className="btn btn-primary" disabled={saving || !dirty || !canSave} onClick={onSave}>{saving ? t("Saving…") : t(saveLabel)}</button>
+      <button type="button" className="btn" disabled={saving || !(dirty || cancel)} onClick={onDiscard}>{t(discardLabel)}</button>
+      <button type="button" className="btn btn-primary" disabled={saving || !(dirty || isNew) || !canSave} onClick={onSave}>{saving ? t("Saving…") : t(saveLabel)}</button>
     </div>
   );
 }
@@ -170,23 +175,34 @@ export function Settings(p: Props) {
     dirtyKeys.current.clear();
     setSection(s);
   };
+  const sectionNow = useRef(section);
+  sectionNow.current = section;
+  const mailboxNow = useRef(p.mailboxId);
+  mailboxNow.current = p.mailboxId;
   useEffect(() => {
     const off = registerUnsavedWork(() => dirtyKeys.current.size > 0);
     settingsDirty = () => dirtyKeys.current.size > 0;
-    const warn = (e: BeforeUnloadEvent) => { if (dirtyKeys.current.size) { e.preventDefault(); e.returnValue = ""; } };
+    // Through hasUnsavedWork(), so after "Leave anyway" (signing out, switching account) the browser doesn't ask again.
+    const warn = (e: BeforeUnloadEvent) => { if (hasUnsavedWork() && dirtyKeys.current.size) { e.preventDefault(); e.returnValue = ""; } };
     window.addEventListener("beforeunload", warn);
     // Back/Forward: this capture listener runs before the app's own (which would switch the section and lose the
-    // changes), asks, and then either hands the move on or undoes it.
+    // changes), asks, and then either hands the move on or undoes it. Leaving Settings for the mail view loses
+    // nothing (it stays open in its tab), so only a move to another section asks.
     let passThrough = false, swallowReturn = false;
     const onPop = (e: PopStateEvent) => {
       if (passThrough) { passThrough = false; return; }
       if (swallowReturn) { swallowReturn = false; e.stopImmediatePropagation(); return; }
       if (!dirtyKeys.current.size) return;
+      const q = new URLSearchParams(window.location.search), target = q.get("settings"), mb = q.get("mb");
+      if ((!target || target === sectionNow.current) && (!mb || mb === mailboxNow.current)) return;
       e.stopImmediatePropagation();
       const state = e.state as unknown;
+      // Which way the browser moved, and how far (an entry without a position counts as one step back).
+      const to = historyIndexOf(state), from = currentHistoryIndex();
+      const delta = to !== from ? to - from : -1;
       void askDiscard().then((leave) => {
         if (leave) { dirtyKeys.current.clear(); passThrough = true; window.dispatchEvent(new PopStateEvent("popstate", { state })); }
-        else { swallowReturn = true; window.history.forward(); }
+        else { swallowReturn = true; window.history.go(-delta); }
       });
     };
     window.addEventListener("popstate", onPop, { capture: true });
@@ -381,7 +397,7 @@ function Signatures({ address, mailboxId }: { address: string; mailboxId: string
           </table>
           </div>
           <span className="muted" style={{ fontSize: 11.5 }}>{t("An address has one default signature: choosing it here takes it off your other signatures.")}</span>
-          <SaveBar always dirty={dirty || !edit.id} saving={saving} canSave={Boolean((edit.name ?? "").trim())} onSave={() => void save()} onDiscard={() => { setEdit(null); setOrig(""); }} discardLabel="Cancel" />
+          <SaveBar always cancel dirty={dirty} isNew={!edit.id} saving={saving} canSave={Boolean((edit.name ?? "").trim())} onSave={() => void save()} onDiscard={() => { setEdit(null); setOrig(""); }} discardLabel="Cancel" />
         </div>
       ) : <button className="btn" style={{ marginTop: 12 }} onClick={() => void open({})}>{t("+ New signature")}</button>}
       <OrgSignature address={address} mailboxId={mailboxId} />
@@ -635,7 +651,7 @@ function Filters({ mailboxId, folders, tags }: { mailboxId: string; folders: Fol
           <button className="btn" style={{ justifySelf: "start" }} onClick={() => setEdit({ ...edit, actions: [...edit.actions, { type: "mark_read" }] })}>{t("+ Action")}</button>
           <label className="row"><input type="checkbox" checked={edit.stopProcessing} onChange={(e) => setEdit({ ...edit, stopProcessing: e.target.checked })} /> {t("Do not process other filters when this one matches")}</label>
           {error && <div className="error" role="alert">{error}</div>}
-          <SaveBar always dirty={dirty || !edit.id} saving={saving} canSave={Boolean(edit.name.trim())} onSave={() => void save()} onDiscard={() => { setEdit(null); setOrig(""); setError(null); }} saveLabel="Save filter" discardLabel="Cancel" />
+          <SaveBar always cancel dirty={dirty} isNew={!edit.id} saving={saving} canSave={Boolean(edit.name.trim())} onSave={() => void save()} onDiscard={() => { setEdit(null); setOrig(""); setError(null); }} saveLabel="Save filter" discardLabel="Cancel" />
         </div>
       )}
     </>
@@ -1034,13 +1050,13 @@ function GroupModeration() {
   return (
     <>
       <h2>{t("Group moderation")}</h2>
-      <p className="muted">Mail to moderated groups you moderate waits here until you approve it.</p>
-      {!rows ? <LoadingMail compact /> : rows.length === 0 ? <div className="muted">Nothing is waiting.</div> : (
+      <p className="muted">{t("Mail to moderated groups you moderate waits here until you approve it.")}</p>
+      {!rows ? <LoadingMail compact /> : rows.length === 0 ? <div className="muted">{t("Nothing is waiting.")}</div> : (
         <table className="table"><tbody>
           {rows.map((r) => (
             <tr key={r.id}>
-              <td><strong>{r.subject || "(no subject)"}</strong><div className="muted" style={{ fontSize: 11.5 }}>{r.from} → {r.groupName} ({r.groupAddress}) · {fmtDate(r.createdAt)}</div><div className="muted" style={{ fontSize: 11.5 }}>{r.snippet}</div></td>
-              <td style={{ whiteSpace: "nowrap" }}><button className="btn btn-primary" onClick={() => void decide(r.id, "approved")}>Approve</button>{" "}<button className="btn" onClick={() => void decide(r.id, "rejected")}>Reject</button></td>
+              <td><strong>{r.subject || t("(no subject)")}</strong><div className="muted" style={{ fontSize: 11.5 }}>{r.from} → {r.groupName} ({r.groupAddress}) · {fmtDate(r.createdAt)}</div><div className="muted" style={{ fontSize: 11.5 }}>{r.snippet}</div></td>
+              <td style={{ whiteSpace: "nowrap" }}><button className="btn btn-primary" onClick={() => void decide(r.id, "approved")}>{t("Approve")}</button>{" "}<button className="btn" onClick={() => void decide(r.id, "rejected")}>{t("Reject")}</button></td>
             </tr>
           ))}
         </tbody></table>
