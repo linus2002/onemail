@@ -153,8 +153,9 @@ function SharedDetail({ id, onBack }: { id: string; onBack: () => void }) {
 function AddMembers({ people, onClose, onAdd }: { people: ReturnType<typeof usePeople>; onClose: () => void; onAdd: (userIds: string[], access: Access) => void }) {
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [access, setAccess] = useState<Access>("delegate");
+  useAdminDirty(selected.size > 0);
   return (
-    <Modal title={t("Add members")} onClose={onClose}>
+    <Modal title={t("Add members")} onClose={onClose} dirty={selected.size > 0}>
       <PeoplePicker people={people} selected={selected} onToggle={(id) => setSelected((s) => toggleIn(s, id))} />
       <label className="muted">{t("Access")}<AccessSelect value={access} onChange={setAccess} /></label>
       <div className="muted" style={{ fontSize: 11.5 }}>{t(ACCESS_HELP[access])}</div>

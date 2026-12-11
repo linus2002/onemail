@@ -51,3 +51,14 @@ export const addAllDays = (d: Date | string | number, n: number): Date => new Da
 
 /** Minutes since the wall date's midnight on its own clock (0–1439), unaffected by daylight saving changes. */
 export const wallMinutes = (w: Date): number => w.getHours() * 60 + w.getMinutes();
+
+/**
+ * A timed instant moved by whole calendar days on the user's own clock (same wall time, `n` dates later), with
+ * `toWall`/`fromWall` converting to and from that clock. Adding n × 24 hours instead would land an hour off
+ * when a daylight saving change falls in between.
+ */
+export function addWallDays(d: Date | string, n: number, toWall: (d: Date | string) => Date, fromWall: (w: Date) => Date): Date {
+  const w = toWall(d);
+  w.setDate(w.getDate() + n);
+  return fromWall(w);
+}

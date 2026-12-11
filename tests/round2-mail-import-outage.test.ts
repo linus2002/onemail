@@ -175,11 +175,17 @@ describe("migration during an outage", () => {
     const acct = (await getDb().query.migrationAccounts.findFirst({ where: eq(schema.migrationAccounts.migrationId, id) }))!;
     scanner = "down";
     for (let attempt = 1; attempt <= 4; attempt++) {
-      await expect(migrationJob({ accountId: acct.id }, { attempt, jobId: "t" })).rejects.toBeInstanceOf(ScannerUnavailableError);
+      // Round 3: an outage on our side queues the account again later instead of spending the job's attempts.
+      await expect(migrationJob({ accountId: acct.id }, { attempt, jobId: "t" })).resolves.toBeUndefined();
       const row = (await getDb().query.migrationAccounts.findFirst({ where: eq(schema.migrationAccounts.id, acct.id) }))!;
       expect(row.status).toBe("queued");
+      expect(row.lastError).toMatch(/our side is unavailable/);
       expect(row.folderState.INBOX!).not.toHaveProperty("failCount");
+      expect(row.folderState.INBOX!).not.toHaveProperty("failTries");
     }
+    const { rows: later } = await getPool().query(`select run_at from jobs where queue = 'migration.account' and status = 'pending' and payload->>'accountId' = $1 and payload ? 'outageSince'`, [acct.id]);
+    expect(later).toHaveLength(4);
+    for (const j of later) expect(new Date(j.run_at as string).getTime()).toBeGreaterThan(Date.now() + 60_000);
     scanner = "up";
     await migrationJob({ accountId: acct.id }, { attempt: 5, jobId: "t" });
     const done = (await getDb().query.migrationAccounts.findFirst({ where: eq(schema.migrationAccounts.id, acct.id) }))!;

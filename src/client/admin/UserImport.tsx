@@ -4,6 +4,7 @@ import { Download, FileUp, Upload } from "lucide-react";
 import { api, ApiError } from "../api";
 import { Modal } from "../mail/ui";
 import { accessNow } from "./Roles";
+import { useAdminDirty } from "./dirty";
 import { readSpreadsheet } from "../spreadsheet";
 import { t as tr } from "../i18n";
 
@@ -34,7 +35,12 @@ export function ImportUsersModal({ onClose, onDone }: { onClose: () => void; onD
   const [results, setResults] = useState<{ results: Result[]; invited: number; created: number; skipped: number; failed: number } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [downloaded, setDownloaded] = useState(false);
   const file = useRef<HTMLInputElement>(null);
+  // Temporary passwords and invitation links are shown only here: closing before downloading them loses them.
+  const shareable = results ? results.results.filter((r) => r.link || r.password) : [];
+  const dirty = results ? shareable.length > 0 && !downloaded : Boolean(csv.trim()) && !busy;
+  useAdminDirty(dirty);
 
   const check = async (text = csv, m = mode) => {
     setError(null); setPreview(null);
@@ -48,9 +54,9 @@ export function ImportUsersModal({ onClose, onDone }: { onClose: () => void; onD
   };
 
   if (results) {
-    const shareable = results.results.filter((r) => r.link || r.password);
     return (
-      <Modal title={tr("Import finished")} onClose={onClose}>
+      <Modal title={tr("Import finished")} onClose={onClose} dirty={dirty}
+        confirmClose={tr("The temporary passwords and invitation links won't be shown again. Close without downloading them?")}>
         <div>{[
           mode === "invite" ? tr("{n} invited", { n: results.invited }) : tr(results.created === 1 ? "{n} account created" : "{n} accounts created", { n: results.created }),
           results.skipped ? tr("{n} skipped", { n: results.skipped }) : "",
@@ -69,7 +75,7 @@ export function ImportUsersModal({ onClose, onDone }: { onClose: () => void; onD
           ))}</tbody></table>
         </div>
         <div className="row" style={{ justifyContent: "flex-end" }}>
-          <button className="btn" onClick={() => download(`user-import-results.csv`, ["Line,Address,Status,Invitation link,Temporary password,Note", ...results.results.map((r) => [r.line, r.address, r.status, r.link ?? "", r.password ?? "", r.message ?? ""].map(cell).join(","))].join("\r\n") + "\r\n")}><Download {...I} />{tr("Download results")}</button>
+          <button className="btn" onClick={() => { download(`user-import-results.csv`, ["Line,Address,Status,Invitation link,Temporary password,Note", ...results.results.map((r) => [r.line, r.address, r.status, r.link ?? "", r.password ?? "", r.message ?? ""].map(cell).join(","))].join("\r\n") + "\r\n"); setDownloaded(true); }}><Download {...I} />{tr("Download results")}</button>
           <button className="btn btn-primary" onClick={onClose}>{tr("Done")}</button>
         </div>
       </Modal>
@@ -77,7 +83,7 @@ export function ImportUsersModal({ onClose, onDone }: { onClose: () => void; onD
   }
 
   return (
-    <Modal title={tr("Import users")} onClose={onClose}>
+    <Modal title={tr("Import users")} onClose={onClose} dirty={dirty}>
       <div style={{ display: "grid", gap: 10, width: "min(760px, 86vw)", maxWidth: "100%", minWidth: 0 }}>
         <div className="seg" style={{ justifySelf: "start" }}>
           <button className={mode === "invite" ? "on" : ""} onClick={() => { setMode("invite"); void check(csv, "invite"); }}>{tr("Send invitations")}</button>

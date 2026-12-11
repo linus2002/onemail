@@ -85,8 +85,11 @@ export function withPlainSignature(body: string, sig: string, opts: { aboveQuote
 /** The signature block as withPlainSignature writes it (to find it again later). */
 export const plainSignatureBlock = (sig: string) => (sig ? `-- \n${sig}\n` : "");
 
-/** The quoted message of a plain-text body as the composer starts with it (everything from the quote on), or null. */
+/**
+ * The quoted message of a plain-text body as the composer starts with it (everything from the quote on), or null.
+ * Without trailing whitespace: a signature put at the end trims the body's end first, so it would no longer be found.
+ */
 export function plainQuoteOf(body: string): string | null {
   const q = body.search(PLAIN_QUOTE);
-  return q < 0 ? null : body.slice(q + 1);
+  return q < 0 ? null : body.slice(q + 1).replace(/\s+$/, "") || null;
 }

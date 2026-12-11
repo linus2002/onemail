@@ -56,7 +56,16 @@ async function oneAtATime<T>(key: string, fn: () => Promise<T>): Promise<T> {
 }
 
 export async function beginSignInAttempt(a: { email: string; ip: string | null; channel: SignInChannel; userAgent?: string | null }): Promise<SignInAttempt> {
-  return oneAtATime(a.email.toLowerCase(), () => recordSignInAttempt(a));
+  return oneAtATime(a.email.toLowerCase(), async () => {
+    try {
+      return await recordSignInAttempt(a);
+    } catch (e) {
+      // 55P03: waited too long for this address's lock (a flood of attempts from other processes). Refused like any
+      // attempt over the limit, rather than a server error or a raw database message in mail apps.
+      if ((e as { code?: unknown })?.code === "55P03" || (e as { cause?: { code?: unknown } })?.cause?.code === "55P03") return { allowed: false, finish: async () => undefined };
+      throw e;
+    }
+  });
 }
 
 async function recordSignInAttempt(a: { email: string; ip: string | null; channel: SignInChannel; userAgent?: string | null }): Promise<SignInAttempt> {

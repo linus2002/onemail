@@ -461,7 +461,7 @@ export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTit
 
   /** `html`: the body taken beforehand (when the composer is going away, the editor may be gone by the time this runs). */
   const saveDraft = useCallback(async (manual = false, html?: string) => {
-    if (saving.current) await saving.current;
+    if (saving.current) await saving.current.catch(() => undefined);
     const pl = payload(html !== undefined ? { html } : {});
     const p = api<{ id: string }>(`mailboxes/${mailboxId}/drafts`, { body: pl });
     saving.current = p;
@@ -521,7 +521,7 @@ export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTit
   useLayoutEffect(() => () => flushOnUnmount.current(), []);
 
   async function send(scheduledAt?: string) {
-    if (sending.current) return;
+    if (sending.current || discarding.current) return;
     // Addresses that can't be delivered to: say which, before anything goes out.
     const bad = [...invalidAddresses(to), ...invalidAddresses(cc), ...invalidAddresses(bcc)];
     if (bad.length) {
@@ -899,8 +899,15 @@ ${tr("Send it as a download link instead? Anyone with the link can download it f
     discarding.current = true;
     try {
       if ((draftIdRef.current || unsaved.current() || saving.current) && !(await askConfirm(tr("Discard this message? The draft will be deleted."), { title: "Discard draft", ok: "Discard", danger: true }))) return;
-      // A save already on its way finishes first: its draft id is the one to delete.
-      if (saving.current) await saving.current.catch(() => undefined);
+      // Nothing else in the footer (Send above all) while it goes away.
+      setBusy(true);
+      // A save already on its way finishes first (its draft id is the one to delete), but not for ever: then
+      // whatever draft is known by then is deleted.
+      if (saving.current) {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        await Promise.race([saving.current.catch(() => undefined), new Promise((ok) => { timer = setTimeout(ok, 10_000); })]);
+        clearTimeout(timer);
+      }
       if (draftIdRef.current) {
         try { await api(`mailboxes/${mailboxId}/drafts/${draftIdRef.current}`, { method: "DELETE" }); }
         catch (e) { if (!(e instanceof ApiError && e.status === 404)) { toast({ text: tr("Couldn't delete the draft: {error}", { error: (e as Error).message }), kind: "error" }); return; } }
@@ -908,7 +915,7 @@ ${tr("Send it as a download link instead? Anyone with the link can download it f
       dirty.current = false;
       onClose();
       toast({ text: tr("Draft discarded") });
-    } finally { discarding.current = false; }
+    } finally { discarding.current = false; setBusy(false); }
   }
 
   return (
@@ -1143,7 +1150,7 @@ ${tr("Send it as a download link instead? Anyone with the link can download it f
         {canPopOut && <button className="btn btn-ghost" onClick={() => void popOut()} title={tr("Continue in a separate window")}>{tr("Pop out")}</button>}
         <button className="btn btn-ghost" onClick={() => void close()} title={tr("Close (saves draft)")}>{tr("Close")}</button>
         </div>
-        <button className="btn btn-ghost btn-danger" onClick={() => void discard()}>{tr("Discard")}</button>
+        <button className="btn btn-ghost btn-danger" disabled={busy} onClick={() => void discard()}>{tr("Discard")}</button>
       </div>
       {mergeOpen && <MailMergeDialog mailboxId={mailboxId} from={from} subject={subject} html={body()} attachmentIds={uploads.filter((u) => u.id && !u.linkId).map((u) => u.id!)}
         onClose={() => setMergeOpen(false)} onStarted={() => { setMergeOpen(false); void closeAfterMerge(); }} />}

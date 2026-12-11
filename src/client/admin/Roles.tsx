@@ -135,8 +135,10 @@ export function AssignRoleModal({ user, onClose, onSaved }: { user: { id: string
     try { await api(`admin/users/${user.id}/admin-role`, { method: "PUT", body: { roleId: roleId || null } }); onSaved(); }
     catch (e) { setError(errText(e)); } finally { setBusy(false); }
   };
+  const dirty = roleId !== (user.customRoleId ?? "") && !busy;
+  useAdminDirty(dirty);
   return (
-    <Modal title={t("Admin role for {name}", { name: user.displayName })} onClose={onClose}>
+    <Modal title={t("Admin role for {name}", { name: user.displayName })} onClose={onClose} dirty={dirty}>
       {!roles ? <LoadingMail compact /> : roles.length === 0 ? <div className="muted">{t("There are no custom roles yet. Create one under Admin roles.")}</div> : (
         <select className="input" value={roleId} onChange={(e) => setRoleId(e.target.value)}>
           <option value="">{t("No admin access")}</option>

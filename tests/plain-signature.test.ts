@@ -65,4 +65,20 @@ describe("plain-text signature", () => {
     expect(swapped.startsWith(quoteSig)).toBe(true);
     expect(swapped).not.toContain("Bo, Sales");
   });
+
+  it("finds an edited signature below a forwarded message that ended in blank lines", () => {
+    const fwd = "\n\n---------- Forwarded message ---------\nFrom: Ana <ana@example.com>\n\nHello\n-- \nAna\n\n\n";
+    const quote = plainQuoteOf(fwd);
+    expect(quote?.endsWith("Ana")).toBe(true);
+    const own = plainSignatureBlock("Bo");
+    const first = withPlainSignature(fwd, "Bo", { aboveQuote: false, own: null, quote });
+    expect(first.endsWith("Ana\n\n-- \nBo\n")).toBe(true);
+    // Edited by hand, so the block put in is no longer there: found again after the quote all the same.
+    const edited = first.replace("-- \nBo\n", "-- \nBo, Sales\n");
+    const out = withPlainSignature(edited, "Bo Smith", { aboveQuote: false, own, quote });
+    expect(out.match(/^-- $/gm)).toHaveLength(2);
+    expect(out).toContain("Hello\n-- \nAna\n");
+    expect(out.endsWith("-- \nBo Smith\n")).toBe(true);
+    expect(out).not.toContain("Bo, Sales");
+  });
 });

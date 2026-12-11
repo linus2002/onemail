@@ -110,6 +110,7 @@ const ROWS: [string, string, string, string, string, string][] = [
   ["Archiving isn't available in a shared folder", "No se puede archivar en una carpeta compartida", "L'archivage n'est pas disponible dans un dossier partagé", "Archivieren ist in einem freigegebenen Ordner nicht möglich", "Arquivar não está disponível em uma pasta compartilhada", "Hindi magagamit ang pag-archive sa isang shared folder"],
   ["Mark unread", "Marcar como no leído", "Marquer comme non lu", "Als ungelesen markieren", "Marcar como não lida", "Markahang hindi pa nababasa"],
   ["Mark read", "Marcar como leído", "Marquer comme lu", "Als gelesen markieren", "Marcar como lida", "Markahang nabasa na"],
+  ["You have unsaved changes in Settings. Discard them and switch mailbox?", "Tienes cambios sin guardar en Configuración. ¿Descartarlos y cambiar de buzón?", "Vous avez des modifications non enregistrées dans les Paramètres. Les abandonner et changer de boîte aux lettres ?", "Sie haben ungespeicherte Änderungen in den Einstellungen. Verwerfen und Postfach wechseln?", "Você tem alterações não salvas nas Configurações. Descartá-las e trocar de caixa de correio?", "May mga pagbabagong hindi pa naka-save sa Settings. Itapon ang mga ito at lumipat ng mailbox?"],
 ];
 
 const pick = (i: number) => Object.fromEntries(ROWS.map((r) => [r[0], r[i]!]));

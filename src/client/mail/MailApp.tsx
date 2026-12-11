@@ -405,7 +405,7 @@ function Workspace() {
     // Settings belong to the mailbox (filters, vacation reply…) and start afresh in the new one (keyed by mailbox),
     // so a half-edited form there would be lost: ask first.
     if (settingsHaveUnsavedChanges()) {
-      void askConfirm(tr("You have unsaved changes in this section. Leave without saving them?"), { title: "Discard changes?", ok: "Discard changes", danger: true })
+      void askConfirm(tr("You have unsaved changes in Settings. Discard them and switch mailbox?"), { title: "Discard changes?", ok: "Discard changes", danger: true })
         .then((yes) => { if (yes && mailboxIdRef.current !== id) doSwitchMailbox(id); });
       return;
     }
@@ -937,6 +937,8 @@ function Workspace() {
   }, []);
 
   // ---------------------------------------------------------------- keyboard shortcuts
+  /** goView (below): a "g" chord leaves a shared folder or a message tab for the folder it names. */
+  const goViewRef = useRef<(v: View) => void>(() => undefined);
   useEffect(() => {
     if (!prefs?.general.keyboardShortcuts) return;
     let pendingG = false;
@@ -951,8 +953,8 @@ function Workspace() {
       // The phone's folder drawer covers the list: nothing may act on messages behind it.
       if (isMobile && paneOpen) return;
       // A folder shared with me is shown instead of my list: the message shortcuts would act on my own, hidden,
-      // messages. Only writing a new message, search and the shortcut list work there.
-      if (activeShare && activeTab === "mail" && !["c", "n", "/", "?"].includes(e.key)) return;
+      // messages. Only writing a new message, search, the shortcut list and "g" (going to a folder of mine) work there.
+      if (activeShare && activeTab === "mail" && !pendingG && !["c", "n", "/", "?", "g"].includes(e.key)) return;
       const idx = open ? items.findIndex((i) => i.id === open.id) : -1;
       const target = selected.size ? [...selected] : open ? [open.id] : [];
       const box = me?.mailboxes.find((m) => m.id === mailboxId);
@@ -963,8 +965,10 @@ function Workspace() {
       if (pendingG) {
         pendingG = false;
         const kind = { i: "inbox", s: "sent", d: "drafts", t: "trash" }[e.key];
-        if (kind) { const f = folders.find((x) => x.kind === kind); if (f) { setActiveQuery(""); setView({ kind: "folder", folderId: f.id }); } return; }
-        if (e.key === "u") { setView({ kind: "unread" }); return; }
+        if (kind) { const f = folders.find((x) => x.kind === kind); if (f) goViewRef.current({ kind: "folder", folderId: f.id }); return; }
+        if (e.key === "u") { goViewRef.current({ kind: "unread" }); return; }
+        // Any other key after "g" in a shared folder is still not for my hidden messages.
+        if (activeShare && activeTab === "mail" && !["c", "n", "/", "?", "g"].includes(e.key)) return;
       }
       if (readOnly && ["#", "Delete", "e", "!", "s"].includes(e.key)) return;
       if ((e.ctrlKey || e.metaKey) && e.key === "z") { e.preventDefault(); lastUndo.current?.(); return; }
@@ -1042,6 +1046,7 @@ function Workspace() {
     ?? (view?.kind === "assigned" ? tr({ me: "Assigned to me", none: "Unassigned", open: "Not handled yet" }[view.who])
       : view?.kind === "tag" ? tr("Tag: {name}", { name: tags.find((t) => t.id === view.tagId)?.name ?? "" }) : tr({ unread: "Unread", flagged: "Flagged", archived: "Archived", attachments: "With attachments", all: "All messages" }[view?.kind as string] ?? ""));
   const goView = (v: View, nextSort: Sort = "date_desc") => { setActiveShare(null); setActiveQuery(""); setQuery(""); setSort(nextSort); setView(v); setActiveTab("mail"); if (isMobile) setPaneOpen(false); };
+  goViewRef.current = goView;
   const isView = (v: View) => !activeShare && !activeQuery && JSON.stringify(v) === JSON.stringify(view);
   const runSearch = (q: string) => { setQuery(q); setActiveQuery(q); setActiveTab("mail"); if (isMobile) setPaneOpen(false); };
   // While typing, recent searches containing the text; an empty box shows them all.

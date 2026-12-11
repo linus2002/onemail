@@ -338,8 +338,9 @@ function GroupDetail({ id, onBack, onDeleted }: { id: string; onBack: () => void
 function AddMembersModal({ people, existing, onClose, onAdd }: { people: AliasUser[]; existing: Set<string>; onClose: () => void; onAdd: (ids: string[], role: "moderator" | "member") => void }) {
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [role, setRole] = useState<"moderator" | "member">("member");
+  useAdminDirty(selected.size > 0);
   return (
-    <Modal title={t("Add members")} onClose={onClose}>
+    <Modal title={t("Add members")} onClose={onClose} dirty={selected.size > 0}>
       <PeoplePicker people={people} exclude={existing} selected={selected} onToggle={(id) => setSelected((s) => toggleIn(s, id))} />
       <label className="muted">{t("Add as")}<select className="input" value={role} onChange={(e) => setRole(e.target.value as "moderator" | "member")}><option value="member">{t("Member")}</option><option value="moderator">{t("Moderator")}</option></select></label>
       <div className="row" style={{ justifyContent: "flex-end" }}>

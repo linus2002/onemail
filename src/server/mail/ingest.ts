@@ -323,7 +323,8 @@ export function isTransientIngestError(e: unknown): boolean {
       // clamd answered with an error for this file: about the file, not the scanner. A timeout ("no reply
       // within") is not: the socket timeout also covers connecting, so an unreachable or stalled clamd looks
       // the same. It counts as transient; a file that really hangs clamd is given up on after
-      // MAX_MESSAGE_ATTEMPTS runs (importers count an attempt only when the scanner answers a probe).
+      // MAX_MESSAGE_ATTEMPTS runs (importers count an attempt only when the scanner answers a probe), or after
+      // MAX_UNCOUNTED_ATTEMPTS when it takes clamd down with it (see importFailureKind).
       return !/unexpected reply/i.test(cur.message);
     }
     const err = cur as { code?: unknown; message?: unknown; query?: unknown; cause?: unknown };
@@ -343,15 +344,18 @@ export function isTransientIngestError(e: unknown): boolean {
 }
 
 /**
- * Right after a transient ingest failure: whether our side is working (database answers `select 1`, and
- * the virus scanner, if configured, scans a tiny file). Importers count the failure against the message only
- * when it is, so an outage (database down, clamd unreachable or stalled) never uses up a message's
- * MAX_MESSAGE_ATTEMPTS and gets good mail skipped for good; a message that fails while everything else works
- * (e.g. an attachment that hangs clamd) still is given up on after the cap.
+ * Right after a transient ingest failure: whether our side is working (database answers `select 1`, the blob
+ * store takes and removes a tiny file, and the virus scanner, if configured, scans one). Importers count the
+ * failure against the message only when it is, so an outage (database down, disk full, clamd unreachable or
+ * stalled) never uses up a message's MAX_MESSAGE_ATTEMPTS and gets good mail skipped for good; a message that
+ * fails while everything else works (e.g. an attachment that hangs clamd) still is given up on after the cap.
  */
 export async function importInfrastructureWorking(): Promise<boolean> {
   try {
     await getDb().execute(sql`select 1`);
+    // Unique content, so this really writes a file (an existing blob would only be touched); nothing references it.
+    const { key } = await blobStore().put(Buffer.from(`relaymail health probe ${Date.now()} ${Math.random()}\r\n`));
+    await blobStore().delete(key);
     await scanFile(Buffer.from("relaymail health probe\r\n"));
     return true;
   } catch {
@@ -359,11 +363,67 @@ export async function importInfrastructureWorking(): Promise<boolean> {
   }
 }
 
+/** The error and its causes (bounded: a cause chain is a few levels deep, and a cycle must not loop forever). */
+function causeChain(e: unknown): { code: string; message: string }[] {
+  const out: { code: string; message: string }[] = [];
+  let cur: unknown = e;
+  for (let depth = 0; depth < 8 && cur != null; depth++) {
+    const err = cur as { code?: unknown; message?: unknown; query?: unknown; cause?: unknown };
+    // A DrizzleQueryError's message carries the query's parameters (the message's own text): not matched.
+    out.push({ code: typeof err.code === "string" ? err.code : "", message: typeof err.message === "string" && typeof err.query !== "string" ? err.message : "" });
+    if (typeof cur !== "object" || !("cause" in cur) || err.cause === cur) break;
+    cur = err.cause;
+  }
+  return out;
+}
+
+/** Our own disk is full or we ran out of file handles: about the server, never about one message. */
+function isLocalResourceError(e: unknown): boolean {
+  return causeChain(e).some((c) => /^(ENOSPC|EMFILE|ENFILE)$/.test(c.code) || /\b(ENOSPC|EMFILE|ENFILE)\b/.test(c.message));
+}
+
+/** We couldn't even reach the scanner or database: it was already down, so the message never got to it. */
+function couldNotConnect(e: unknown): boolean {
+  return causeChain(e).some((c) => /^(ECONNREFUSED|EHOSTUNREACH|ENETUNREACH|EAI_AGAIN|ENOTFOUND)$/.test(c.code)
+    || /\b(ECONNREFUSED|EHOSTUNREACH|ENETUNREACH|EAI_AGAIN|ENOTFOUND)\b|timeout exceeded when trying to connect/i.test(c.message));
+}
+
+/** After any failure of an import job: whether it is an outage on our side (transient, and our side isn't working). */
+export async function importOutage(e: unknown): Promise<boolean> {
+  return isTransientIngestError(e) && (isLocalResourceError(e) || !(await importInfrastructureWorking()));
+}
+
+/**
+ * After a transient ingest failure: how importers record it against the message.
+ * - "counted": the rest of our side works, so the message itself is the likely cause (MAX_MESSAGE_ATTEMPTS).
+ * - "uncounted": our side isn't working right now, but the message reached it (e.g. clamd dropped the connection
+ *   while scanning it and is restarting): possibly a file that crashes clamd, so these are tallied separately
+ *   (MAX_UNCOUNTED_ATTEMPTS) and the message is given up on eventually instead of being retried forever.
+ * - null: a plain outage (disk full, out of file handles, scanner or database unreachable): nothing is counted.
+ */
+export async function importFailureKind(e: unknown): Promise<"counted" | "uncounted" | null> {
+  if (isLocalResourceError(e)) return null;
+  if (await importInfrastructureWorking()) return "counted";
+  return couldNotConnect(e) ? null : "uncounted";
+}
+
 /**
  * How many runs in a row importers retry the same message after transient failures before giving up on it
  * (logged and counted as skipped), so one message that keeps failing can't stop an import for good.
  */
 export const MAX_MESSAGE_ATTEMPTS = 3;
+/** The same, for failures while our side wasn't working but the message did reach it (see importFailureKind). */
+export const MAX_UNCOUNTED_ATTEMPTS = 12;
+
+/** A message's failure record (`count`: "counted" failures, `tries`: "uncounted" ones), after one more failure. */
+export function nextImportFailure(same: { count?: number; tries?: number } | null, kind: "counted" | "uncounted"): { count: number; tries: number } {
+  return { count: (same?.count ?? 0) + (kind === "counted" ? 1 : 0), tries: (same?.tries ?? 0) + (kind === "uncounted" ? 1 : 0) };
+}
+
+/** Whether importers give up on a message with this failure record. */
+export function importGivenUp(f: { count?: number; tries?: number } | null | undefined): boolean {
+  return Boolean(f) && ((f!.count ?? 0) >= MAX_MESSAGE_ATTEMPTS || (f!.tries ?? 0) >= MAX_UNCOUNTED_ATTEMPTS);
+}
 
 export async function ingestRaw(raw: Buffer, envelope: Envelope, opts: IngestOptions = {}): Promise<RecipientResult[]> {
   // S/MIME (mail/smime.ts): decrypt with the recipients' keys and check signatures, then parse the inner message.

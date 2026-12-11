@@ -25,7 +25,7 @@ import { enqueue, type JobHandler } from "../platform/jobs";
 import { publish } from "../platform/realtime";
 import { decryptSecret, encryptSecret } from "../security/crypto";
 import { folderByKind } from "../org/provisioning";
-import { importInfrastructureWorking, ingestRaw, isTransientIngestError, MAX_MESSAGE_ATTEMPTS } from "./ingest";
+import { importFailureKind, importGivenUp, ingestRaw, isTransientIngestError, nextImportFailure } from "./ingest";
 import { policyForMailbox } from "./policy";
 import { normalizeEmail } from "./address";
 import { HOST_RE, SourceAuthError, sourceFactory, vetHost, type MailSource } from "../migration/source";
@@ -41,6 +41,9 @@ const MAX_MESSAGE_BYTES = 50 * 1024 * 1024;
 const RECENT_DAYS = 30;
 /** POP3: longest time between progress saves (see syncPop3). */
 const SAVE_EVERY_MS = 5_000;
+/** The save on a failed run is retried this many times, waiting EXIT_SAVE_DELAY_MS longer each time. */
+const EXIT_SAVE_RETRIES = 2;
+const EXIT_SAVE_DELAY_MS = 2_000;
 let BUDGET_MS = 2 * 60_000;
 /** Tests: shorten the per-run time budget. */
 export function setSyncBudgetMs(ms: number) { BUDGET_MS = ms; }
@@ -191,10 +194,11 @@ export async function ensureSyncScheduled() {
 type Target = { path: string; folderId: () => Promise<string>; direction: "inbound" | "outbound" };
 /**
  * Per source folder. `initial`/`since`: the first pass hasn't finished, and its "last 30 days" cutoff (ms).
- * `failUid`/`failCount` (`failUidl` for POP3): the message that failed on our side and how many runs in a row.
+ * `failUid`/`failCount` (`failUidl` for POP3): the message that failed on our side and how many runs in a row;
+ * `failTries`: how many more runs it failed while our side wasn't working either (see importFailureKind).
  */
 type SyncEntry = (typeof X.$inferSelect)["syncState"][string];
-type ImapFolderState = SyncEntry & { failUid?: number; failCount?: number };
+type ImapFolderState = SyncEntry & { failUid?: number; failCount?: number; failTries?: number };
 
 export const syncJob: JobHandler = async (payload) => {
   const db = getDb();
@@ -274,8 +278,8 @@ export const syncJob: JobHandler = async (payload) => {
         const chunk = uids.slice(i, i + CHUNK);
         const sizes = await source.sizes(chunk);
         // A message that failed on our side several runs in a row is given up on, so it can't hold up the rest.
-        const giveUp = (u: number) => fs.failUid === u && (fs.failCount ?? 0) >= MAX_MESSAGE_ATTEMPTS;
-        for (const u of chunk) if (giveUp(u)) console.error(`[external.sync] ${a.id}: skipped message UID ${u} in ${t.path} after ${fs.failCount} failed attempts`);
+        const giveUp = (u: number) => fs.failUid === u && importGivenUp({ count: fs.failCount, tries: fs.failTries });
+        for (const u of chunk) if (giveUp(u)) console.error(`[external.sync] ${a.id}: skipped message UID ${u} in ${t.path} after ${fs.failCount ?? 0} failed attempts, and ${fs.failTries ?? 0} more while the scanner or database failed with it`);
         const wanted = chunk.filter((u) => (sizes.get(u) ?? 0) <= MAX_MESSAGE_BYTES && !giveUp(u));
         for await (const m of source.fetch(wanted)) {
           const r = await ingestRaw(m.source, { mailFrom: "", rcptTo: [] }, {
@@ -289,9 +293,10 @@ export const syncJob: JobHandler = async (payload) => {
             // the rest of our side works, so an outage never gets good mail skipped. A message that can't be
             // stored at all is skipped, so it can't hold up the rest.
             if (isTransientIngestError(e)) {
-              if (await importInfrastructureWorking()) {
-                fs.failCount = fs.failUid === m.uid ? (fs.failCount ?? 0) + 1 : 1;
-                fs.failUid = m.uid;
+              const kind = await importFailureKind(e);
+              if (kind) {
+                const f = nextImportFailure(fs.failUid === m.uid ? { count: fs.failCount, tries: fs.failTries } : null, kind);
+                Object.assign(fs, { failUid: m.uid, failCount: f.count, failTries: f.tries });
               }
               throw e;
             }
@@ -309,11 +314,11 @@ export const syncJob: JobHandler = async (payload) => {
           // recognised as duplicates, so fetching them twice would copy them twice. (IMAP state is a few numbers per
           // folder, so this write stays small; POP3, whose state lists every UIDL, saves in batches instead.)
           fs.lastUid = Math.max(fs.lastUid, m.uid);
-          if (fs.failUid !== undefined && fs.failUid <= m.uid) { delete fs.failUid; delete fs.failCount; }
+          if (fs.failUid !== undefined && fs.failUid <= m.uid) { delete fs.failUid; delete fs.failCount; delete fs.failTries; }
           await save();
         }
         fs.lastUid = Math.max(fs.lastUid, chunk[chunk.length - 1]!);
-        if (fs.failUid !== undefined && fs.failUid <= fs.lastUid) { delete fs.failUid; delete fs.failCount; }
+        if (fs.failUid !== undefined && fs.failUid <= fs.lastUid) { delete fs.failUid; delete fs.failCount; delete fs.failTries; }
         await save();
       }
       firstPassDone();
@@ -327,7 +332,13 @@ export const syncJob: JobHandler = async (payload) => {
       await save({ status: "error", lastError: "The server rejected the password. Enter the current password (or a new app password) to resume." });
       return; // don't keep retrying a bad password
     }
-    await save({ lastError: `Couldn't fetch mail: ${message}. Trying again in ${a.intervalMinutes} minutes.` }).catch(() => undefined);
+    // Retried a few times: for POP3 this save also carries the last unsaved batch of seen UIDLs (see syncPop3),
+    // and a short database blip shouldn't make those messages be fetched again.
+    for (let i = 0; ; i++) {
+      const ok = await save({ lastError: `Couldn't fetch mail: ${message}. Trying again in ${a.intervalMinutes} minutes.` }).then(() => true, () => false);
+      if (ok || i >= EXIT_SAVE_RETRIES) break;
+      await new Promise((r) => setTimeout(r, EXIT_SAVE_DELAY_MS * (i + 1)));
+    }
     return next();
   } finally {
     await source?.close().catch(() => undefined);
@@ -356,7 +367,7 @@ async function syncPop3(
   try {
     // While the first pass is still running (it can take several runs) the state carries `initial` and the
     // "last 30 days" cutoff, so a continuation applies the same cutoff and stays silent; both go once it is done.
-    type Pop3State = NonNullable<typeof state.pop3> & { initial?: boolean; since?: number | null; failUidl?: string; failCount?: number };
+    type Pop3State = NonNullable<typeof state.pop3> & { initial?: boolean; since?: number | null; failUidl?: string; failCount?: number; failTries?: number };
     const prev = state.pop3 as Pop3State | undefined;
     const initial = !prev || prev.initial === true;
     const since = !prev ? (a.initialSync === "recent" ? Date.now() - RECENT_DAYS * 86400_000 : null) : initial ? prev.since ?? null : null;
@@ -364,10 +375,10 @@ async function syncPop3(
     const onServer = new Set(list.map((m) => m.uid));
     const seen = new Set((prev?.uidls ?? []).filter((u) => onServer.has(u)));
     // The message that failed on our side in earlier runs, and how many runs in a row (see giving up below).
-    let fail = prev?.failUidl && onServer.has(prev.failUidl) ? { uidl: prev.failUidl, count: prev.failCount ?? 0 } : null;
+    let fail = prev?.failUidl && onServer.has(prev.failUidl) ? { uidl: prev.failUidl, count: prev.failCount ?? 0, tries: prev.failTries ?? 0 } : null;
     const keep = (done = false) => {
       const next: Pop3State = { uidValidity: "pop3", lastUid: 0, uidls: [...seen], ...(initial && !done ? { initial: true, since } : {}),
-        ...(fail && !seen.has(fail.uidl) ? { failUidl: fail.uidl, failCount: fail.count } : {}) };
+        ...(fail && !seen.has(fail.uidl) ? { failUidl: fail.uidl, failCount: fail.count, ...(fail.tries ? { failTries: fail.tries } : {}) } : {}) };
       state.pop3 = next;
     };
     if (!prev && a.initialSync === "new") { list.forEach((m) => seen.add(m.uid)); keep(true); return "done"; }
@@ -381,7 +392,9 @@ async function syncPop3(
     // Progress is saved in batches (every CHUNK messages or SAVE_EVERY_MS), not after every message: the
     // state holds every UIDL still on the server, which for a large leave-on-server mailbox is megabytes of
     // JSON, and rewriting it per message bloats the table and WAL. The job saves on every exit (done, more,
-    // over quota, error), so only a crash can lose the last batch, and those few messages are fetched again.
+    // over quota, error; the error save is retried a few times), so the last batch is lost only by a crash or a
+    // database outage that outlasts those retries. Those few messages are then fetched again: mail without a
+    // Message-ID, or that a filter moved out of the target folder, is copied a second time.
     let unsaved = 0, savedAt = Date.now();
     const progress = async () => {
       if (++unsaved < CHUNK && Date.now() - savedAt < SAVE_EVERY_MS) return;
@@ -391,8 +404,8 @@ async function syncPop3(
       if (i > 0 && i % CHUNK === 0 && Date.now() - started > BUDGET_MS) return "more"; // the job saves
       if ((sizes.get(m.n) ?? 0) > MAX_MESSAGE_BYTES) { seen.add(m.uid); keep(); continue; }
       // Failed on our side several runs in a row: given up on, so it can't hold up the rest.
-      if (fail?.uidl === m.uid && fail.count >= MAX_MESSAGE_ATTEMPTS) {
-        console.error(`[external.sync] ${a.id}: skipped POP3 message ${m.uid} after ${fail.count} failed attempts`);
+      if (fail?.uidl === m.uid && importGivenUp(fail)) {
+        console.error(`[external.sync] ${a.id}: skipped POP3 message ${m.uid} after ${fail.count} failed attempts, and ${fail.tries} more while the scanner or database failed with it`);
         seen.add(m.uid); keep(); await progress(); continue;
       }
       if (since) {
@@ -414,7 +427,8 @@ async function syncPop3(
         // Our side failed: stop before marking this UIDL as seen, so the next run fetches it again (the job saves
         // the state, failure count included). Counted only while the rest of our side works (see the IMAP loop).
         if (isTransientIngestError(e)) {
-          if (await importInfrastructureWorking()) fail = { uidl: m.uid, count: fail?.uidl === m.uid ? fail.count + 1 : 1 };
+          const kind = await importFailureKind(e);
+          if (kind) fail = { uidl: m.uid, ...nextImportFailure(fail?.uidl === m.uid ? fail : null, kind) };
           keep();
           throw e;
         }

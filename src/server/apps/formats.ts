@@ -114,10 +114,12 @@ export function parseIcs(text: string, floatingZone = "UTC"): IcsEvent[] {
 function icsVevents(text: string, floatingZone = "UTC"): { event: IcsEvent; complete: boolean; hasUid: boolean }[] {
   const out: { event: IcsEvent; complete: boolean; hasUid: boolean }[] = [];
   let cur: Partial<IcsEvent> | null = null;
+  let depth = 0; // nested components (VALARM, ...) inside the VEVENT: their SUMMARY / DESCRIPTION are not the event's
   for (const raw of unfold(text)) {
     const { name, params, value } = parseLine(raw);
-    if (name === "BEGIN" && value.toUpperCase() === "VEVENT") { cur = { description: "", location: "", rrule: null, allDay: false }; continue; }
+    if (name === "BEGIN" && value.toUpperCase() === "VEVENT") { cur = { description: "", location: "", rrule: null, allDay: false }; depth = 0; continue; }
     if (name === "END" && value.toUpperCase() === "VEVENT") {
+      depth = 0;
       if (cur) {
         const start = cur.startsAt ?? new Date(0);
         const end = cur.endsAt ?? new Date(start.getTime() + (cur.allDay ? 86400_000 : 3600_000));
@@ -130,6 +132,9 @@ function icsVevents(text: string, floatingZone = "UTC"): { event: IcsEvent; comp
       continue;
     }
     if (!cur) continue;
+    if (name === "BEGIN") { depth++; continue; }
+    if (name === "END") { if (depth > 0) depth--; continue; }
+    if (depth > 0) continue;
     try {
       if (name === "UID") cur.uid = value.slice(0, 255);
       else if (name === "SUMMARY") cur.title = unesc(value).slice(0, 500);
@@ -334,6 +339,7 @@ export function parseItip(text: string): ItipMessage {
   const all: (ItipEvent & { complete: boolean; hasUid: boolean })[] = [];
   let ev: (typeof all)[number] | undefined;
   let i = -1;
+  let depth = 0; // inside a nested component (an EMAIL VALARM has ATTENDEE lines that are not guests)
   for (const raw of unfold(text)) {
     const { name, params, value } = parseLine(raw);
     if (name === "METHOD") { const m = value.trim().toUpperCase(); if (m === "REQUEST" || m === "REPLY" || m === "CANCEL" || m === "COUNTER" || m === "DECLINECOUNTER") method = m; continue; }
@@ -341,10 +347,14 @@ export function parseItip(text: string): ItipMessage {
       const b = base[++i];
       ev = b ? { ...b.event, complete: b.complete, hasUid: b.hasUid, sequence: 0, organizer: null, attendees: [] } : undefined;
       if (ev) all.push(ev);
+      depth = 0;
       continue;
     }
-    if (name === "END" && value.toUpperCase() === "VEVENT") { ev = undefined; continue; }
+    if (name === "END" && value.toUpperCase() === "VEVENT") { ev = undefined; depth = 0; continue; }
     if (!ev) continue;
+    if (name === "BEGIN") { depth++; continue; }
+    if (name === "END") { if (depth > 0) depth--; continue; }
+    if (depth > 0) continue;
     const cnName = params.CN?.replace(/^"|"$/g, "") || undefined;
     if (name === "SEQUENCE") ev.sequence = Number(value) || 0;
     else if (name === "COMMENT") ev.comment = unesc(value).slice(0, 1000);

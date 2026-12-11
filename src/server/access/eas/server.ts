@@ -466,7 +466,8 @@ async function applyClientCommand(ctx: Ctx, f: EasFolder, cmd: WNode, deletesAsM
         // A rule the device was never given (easCanRepeat) can't come back from it: kept, whatever it sends (a phone
         // may still hold an approximation sent before). One it sends back giving the same dates (written its own
         // way, e.g. "FREQ=WEEKLY;BYDAY=TU" for "FREQ=WEEKLY") keeps the stored text too.
-        const rrule = existing.rrule && !easCanRepeat(existing.rrule, existing) ? existing.rrule
+        const kept = Boolean(existing.rrule && !easCanRepeat(existing.rrule, existing));
+        const rrule = kept ? existing.rrule
           : v.rrule && existing.rrule && sameRecurrence(existing.rrule, v.rrule, startsAt, occurrenceZone({ allDay: v.allDay, timezone: v.timezone })) ? existing.rrule
           : v.rrule;
         await updateEvent(u.userId, serverId, {
@@ -475,6 +476,8 @@ async function applyClientCommand(ctx: Ctx, f: EasFolder, cmd: WNode, deletesAsM
           allDay: v.allDay, timezone: v.timezone, reminderMinutes: v.reminderMinutes, attendees: existing.attendees, showAs: v.showAs, rrule,
         });
         if (await applyExceptions(u.userId, f, serverId, v.exceptions)) return { id: serverId, resend: true };
+        // The device sent a rule of its own that wasn't kept: it gets the event back as the server has it.
+        if (kept && v.rrule) return { id: serverId, resend: true };
       }
       return { id: serverId };
     }

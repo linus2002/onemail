@@ -19,11 +19,18 @@ import { publish } from "../platform/realtime";
 import { audit } from "../platform/audit";
 import { decryptSecret } from "../security/crypto";
 import { folderByKind } from "../org/provisioning";
-import { importInfrastructureWorking, ingestRaw, isTransientIngestError, MAX_MESSAGE_ATTEMPTS } from "../mail/ingest";
+import { importFailureKind, importGivenUp, importOutage, ingestRaw, isTransientIngestError, nextImportFailure } from "../mail/ingest";
 import { SourceAuthError, sourceFactory, type MailSource, type SourceFolder } from "./source";
 
 export const MIGRATION_QUEUE = "migration.account";
 export const MAX_ATTEMPTS = 6;
+/**
+ * An outage on our side (database, disk or virus scanner) doesn't use up the job's attempts: the account is
+ * queued again after OUTAGE_RETRY_MS, for up to OUTAGE_MAX_MS from the outage's first failure; after that the
+ * usual retries (and finally "failed") apply.
+ */
+export const OUTAGE_RETRY_MS = 5 * 60_000;
+export const OUTAGE_MAX_MS = 24 * 3600_000;
 const CHUNK = 25;
 const MAX_MESSAGE_BYTES = 50 * 1024 * 1024;
 let SLICE_MS = 4 * 60_000;
@@ -94,8 +101,11 @@ async function localFolder(mailboxId: string, plan: Extract<FolderPlan, { kind: 
 }
 
 const A = schema.migrationAccounts;
-/** `failUid`/`failCount`: the message that failed on our side, and how many runs in a row (stored in folder_state). */
-type FolderState = MigrationFolderState & { failUid?: number; failCount?: number };
+/**
+ * `failUid`/`failCount`: the message that failed on our side, and how many runs in a row (stored in folder_state);
+ * `failTries`: how many more runs it failed while our side wasn't working either (see importFailureKind).
+ */
+type FolderState = MigrationFolderState & { failUid?: number; failCount?: number; failTries?: number };
 
 async function claim(accountId: string) {
   // Also reclaim a run whose worker died (no heartbeat for 10 minutes).
@@ -165,8 +175,8 @@ export const migrationJob: JobHandler = async (payload, { attempt }) => {
         chunksThisSlice++;
         const sizes = await source.sizes(chunk);
         // Too big, or failed on our side several runs in a row: skipped, so it can't hold up the rest.
-        const giveUp = (u: number) => fs.failUid === u && (fs.failCount ?? 0) >= MAX_MESSAGE_ATTEMPTS;
-        for (const u of chunk) if (giveUp(u)) console.error(`[migration] ${accountId}: skipped message UID ${u} in ${plan.path} after ${fs.failCount} failed attempts`);
+        const giveUp = (u: number) => fs.failUid === u && importGivenUp({ count: fs.failCount, tries: fs.failTries });
+        for (const u of chunk) if (giveUp(u)) console.error(`[migration] ${accountId}: skipped message UID ${u} in ${plan.path} after ${fs.failCount ?? 0} failed attempts, and ${fs.failTries ?? 0} more while the scanner or database failed with it`);
         const left = new Set(chunk.filter((u) => (sizes.get(u) ?? 0) > MAX_MESSAGE_BYTES || giveUp(u)));
         const wanted = chunk.filter((u) => !left.has(u));
         // Moves lastUid up to `uid`, counting the skipped messages passed on the way. Progress is saved after
@@ -175,7 +185,7 @@ export const migrationJob: JobHandler = async (payload, { attempt }) => {
         const advance = (uid: number) => {
           for (const u of left) if (u <= uid) { fs.skipped++; skipped++; left.delete(u); }
           fs.lastUid = Math.max(fs.lastUid, uid);
-          if (fs.failUid !== undefined && fs.failUid <= fs.lastUid) { delete fs.failUid; delete fs.failCount; }
+          if (fs.failUid !== undefined && fs.failUid <= fs.lastUid) { delete fs.failUid; delete fs.failCount; delete fs.failTries; }
         };
         const progress = () => saveProgress(accountId, { folderState: state, messagesTotal: totals(), messagesImported: imported, messagesSkipped: skipped, bytesImported: bytes });
         for await (const msg of source.fetch(wanted)) {
@@ -188,9 +198,10 @@ export const migrationJob: JobHandler = async (payload, { attempt }) => {
             // rest of our side works, so an outage never gets good mail skipped. Only a message that can't be
             // stored at all is skipped.
             if (isTransientIngestError(e)) {
-              if (await importInfrastructureWorking()) {
-                fs.failCount = fs.failUid === msg.uid ? (fs.failCount ?? 0) + 1 : 1;
-                fs.failUid = msg.uid;
+              const kind = await importFailureKind(e);
+              if (kind) {
+                const f = nextImportFailure(fs.failUid === msg.uid ? { count: fs.failCount, tries: fs.failTries } : null, kind);
+                Object.assign(fs, { failUid: msg.uid, failCount: f.count, failTries: f.tries });
               }
               throw e;
             }
@@ -215,6 +226,18 @@ export const migrationJob: JobHandler = async (payload, { attempt }) => {
   } catch (e) {
     const message = (e instanceof Error ? e.message : String(e)).slice(0, 500);
     await saveProgress(accountId, { folderState: state, messagesImported: imported, messagesSkipped: skipped, bytesImported: bytes }).catch(() => undefined);
+    // Our side is down: queued again later without spending one of the job's attempts (see OUTAGE_RETRY_MS).
+    // If even that can't be recorded (database down), the usual retry below applies.
+    const progressed = imported !== acct.messagesImported || skipped !== acct.messagesSkipped;
+    const outageSince = typeof payload.outageSince === "number" && !progressed ? payload.outageSince : Date.now();
+    if (!(e instanceof SourceAuthError) && Date.now() - outageSince < OUTAGE_MAX_MS && await importOutage(e)) {
+      const requeued = await (async () => {
+        await finish(accountId, "queued", `${message} (our side is unavailable; retrying in ${OUTAGE_RETRY_MS / 60_000} minutes)`);
+        await enqueue(MIGRATION_QUEUE, { accountId, outageSince }, { runAt: new Date(Date.now() + OUTAGE_RETRY_MS), maxAttempts: MAX_ATTEMPTS });
+        return true;
+      })().catch(() => false);
+      if (requeued) return;
+    }
     if (e instanceof SourceAuthError || attempt >= MAX_ATTEMPTS) {
       await finish(accountId, "failed", message); // recorded on the account; the job itself is finished
       return;

@@ -5,7 +5,7 @@ import { api, ApiError } from "../api";
 import { Modal, useMenu, useToast, pressable } from "../mail/ui";
 import { fmt as fmtDate, fromInput, fromWallDate, hourLabel, overrideZone, toInput, toWallDate, weekStart, zone } from "../time";
 import { askChoice, askConfirm, askPrompt, errText } from "./dialogs";
-import { addAllDays, allDayDiff, allDayInput, allDayInstant, allDayWall, fromAllDayInput, wallDayDiff, wallMinutes, wallToAllDay } from "./allDay";
+import { addAllDays, addWallDays, allDayDiff, allDayInput, allDayInstant, allDayWall, fromAllDayInput, wallDayDiff, wallMinutes, wallToAllDay } from "./allDay";
 import { t as tr } from "../i18n";
 
 interface Calendar { id: string; name: string; color: string; isDefault: boolean; visible: boolean; access?: "owner" | "edit" | "view" | "free_busy"; owner?: { name: string; email: string }; group?: boolean; feed?: { detail: "full" | "busy" } | null }
@@ -445,6 +445,9 @@ function EventEditor({ calendars, initial, onClose, onSaved }: { calendars: Cale
       else if (initial.seriesStartsAt) {
         // The editor shows this occurrence; move the series by the same change (whole days for all-day events).
         const back = (iso: string) => {
+          // All-day series made timed: move back by its whole days on the user's clock, so a daylight saving
+          // change in between doesn't shift the time by an hour (the gap between UTC midnights is N × 24 h).
+          if (!f.allDay && initial.allDay) return addWallDays(iso, -allDayDiff(initial.seriesStartsAt!, initial.startsAt), toWallDate, fromWallDate).toISOString();
           if (!f.allDay) return new Date(new Date(iso).getTime() - (new Date(initial.startsAt).getTime() - new Date(initial.seriesStartsAt!).getTime())).toISOString();
           // Still timed (being made all-day): count the days between the dates on the user's own clock, not UTC.
           const days = initial.allDay ? allDayDiff(initial.seriesStartsAt!, initial.startsAt) : wallDayDiff(initial.seriesStartsAt!, initial.startsAt, toWallDate);

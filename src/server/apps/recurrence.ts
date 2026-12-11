@@ -197,24 +197,40 @@ export function sameClock(a: string | null | undefined, b: string | null | undef
 /**
  * Whether two RRULEs give the same dates for a series starting at `start` (repeated in `timeZone`), however they
  * are written: "FREQ=WEEKLY" and "FREQ=WEEKLY;BYDAY=TU" for a Tuesday start, parts in another order, a WKST.
- * Compared written the same way (parts sorted), else by their first occurrences (up to 500, over ten years), and
- * whether and how each one ends.
+ * Compared written the same way (parts sorted), else by their occurrences: all of them when both end, the first
+ * ones (up to 500, over ten years or more) when neither does.
  */
 export function sameRecurrence(a: string | null | undefined, b: string | null | undefined, start: Date, timeZone = "UTC"): boolean {
   if ((a ?? null) === (b ?? null)) return true;
   if (!a || !b) return false;
   let ra: RRule, rb: RRule;
   try { ra = parseRRule(a); rb = parseRRule(b); } catch { return false; }
-  if (canonicalRRule(ra) === canonicalRRule(rb)) return true;
-  if (Boolean(ra.count || ra.until) !== Boolean(rb.count || rb.until)) return false;
-  const MAX = 500;
-  const to = new Date(start.getTime() + 10 * 366 * DAY_MS);
   const zone = isValidTimeZone(timeZone) ? timeZone : "UTC";
-  const xa = expand(start, ra, start, to, 1, [], MAX, zone), xb = expand(start, rb, start, to, 1, [], MAX, zone);
-  if (xa.length !== xb.length || !xa.every((d, i) => d.getTime() === xb[i]!.getTime())) return false;
-  // Past what was compared, two counts still differ.
-  return !(xa.length >= MAX && ra.count && rb.count && ra.count !== rb.count);
+  // A weekly rule naming no day repeats on the start's weekday: "FREQ=WEEKLY" (web) is the phone's "FREQ=WEEKLY;BYDAY=TU".
+  const startDay = ra.freq === "WEEKLY" || rb.freq === "WEEKLY" ? wallOf(start, zone).dow : 0;
+  const filled = (r: RRule): RRule => (r.freq === "WEEKLY" && !r.byDay?.length ? { ...r, byDay: [startDay] } : r);
+  if (canonicalRRule(filled(ra)) === canonicalRRule(filled(rb))) return true;
+  if (Boolean(ra.count || ra.until) !== Boolean(rb.count || rb.until)) return false;
+  // Same frequency, another interval: a different series (every 15 vs every 20 years agree for the first ten).
+  if (ra.freq === rb.freq && ra.interval !== rb.interval) return false;
+  const same = (x: Date[], y: Date[]) => x.length === y.length && x.every((d, i) => d.getTime() === y[i]!.getTime());
+  try {
+    if (ra.count || ra.until) {
+      // Both end: compare every occurrence, to each one's real end (COUNT is at most 5000).
+      const MAX = 5001;
+      const to = new Date(8.64e15);
+      const xa = expand(start, ra, start, to, 1, [], MAX, zone), xb = expand(start, rb, start, to, 1, [], MAX, zone);
+      if (!same(xa, xb)) return false;
+      // More than could be compared (a far UNTIL): only the same end is known to give the same dates.
+      return xa.length < MAX || (ra.count === rb.count && ra.until?.getTime() === rb.until?.getTime());
+    }
+    // Both endless: the first occurrences (up to 500), over ten years and at least four of the longer period.
+    const MAX = 500;
+    const to = new Date(start.getTime() + Math.max(10 * 366, 4 * Math.max(periodDays(ra), periodDays(rb))) * DAY_MS);
+    return same(expand(start, ra, start, to, 1, [], MAX, zone), expand(start, rb, start, to, 1, [], MAX, zone));
+  } catch { return false; } // dates past what a Date holds
 }
+const periodDays = (r: RRule) => r.interval * { DAILY: 1, WEEKLY: 7, MONTHLY: 31, YEARLY: 366 }[r.freq];
 const sorted = (v: number[] | undefined) => (v?.length ? [...v].sort((x, y) => x - y) : undefined);
 const canonicalRRule = (r: RRule) => formatRRule({
   ...r, byDay: sorted(r.byDay), byMonthDay: sorted(r.byMonthDay), byMonth: sorted(r.byMonth), bySetPos: sorted(r.bySetPos),

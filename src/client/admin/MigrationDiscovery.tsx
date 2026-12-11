@@ -260,8 +260,10 @@ function AddAccountsModal({ migrationId, people, onTest, onClose, onAdded }: { m
     catch (e) { setError(errText(e)); } finally { setBusy(false); }
   };
   const count = parsed.rows.length;
+  const dirty = Boolean(one.mailboxId || one.username || one.password || csv.trim()) && !busy;
+  useAdminDirty(dirty);
   return (
-    <Modal title={tr("Add accounts")} onClose={onClose}>
+    <Modal title={tr("Add accounts")} onClose={onClose} dirty={dirty}>
       <div className="seg" style={{ justifySelf: "start" }}><button className={mode === "one" ? "on" : ""} onClick={() => setMode("one")}>{tr("One person")}</button><button className={mode === "csv" ? "on" : ""} onClick={() => setMode("csv")}>{tr("Many (CSV)")}</button></div>
       {mode === "one" ? (
         <form style={{ display: "grid", gap: 10 }} onSubmit={(e) => { e.preventDefault(); void submit([one]); }}>
@@ -630,8 +632,9 @@ function MessageViewer({ caseId, messageId, onClose }: { caseId: string; message
 
 function HoldPeopleModal({ people, onClose, onHold }: { people: ReturnType<typeof usePeople>; onClose: () => void; onHold: (ids: string[]) => void }) {
   const [selected, setSelected] = useState<Set<string>>(new Set());
+  useAdminDirty(selected.size > 0);
   return (
-    <Modal title={tr("Place people on legal hold")} onClose={onClose}>
+    <Modal title={tr("Place people on legal hold")} onClose={onClose} dirty={selected.size > 0}>
       <div className="muted" style={{ fontSize: 11.5 }}>{tr("Nothing in a held mailbox can be permanently deleted until the hold is released under Retention. The hold reason names this case.")}</div>
       <PeoplePicker people={people} selected={selected} onToggle={(mid) => setSelected((s) => toggleIn(s, mid))} />
       <div className="row" style={{ justifyContent: "flex-end" }}><button className="btn" onClick={onClose}>{tr("Cancel")}</button><button className="btn btn-primary" disabled={!selected.size} onClick={() => onHold([...selected])}><Gavel {...I} />{selected.size ? tr("Place {n} on hold", { n: selected.size }) : tr("Place on hold")}</button></div>

@@ -158,28 +158,34 @@ function ScheduleModal({ days, onClose }: { days: number; onClose: () => void })
   const toast = useToast();
   const people = usePeople();
   const [s, setS] = useState<Schedule | null>(null);
+  const [saved, setSaved] = useState<Schedule | null>(null); // as last loaded or saved, to tell whether anything changed
   const [picked, setPicked] = useState<Set<string>>(new Set());
   const [busy, setBusy] = useState(false);
-  useEffect(() => { void api<Schedule>("admin/reports/schedule").then(setS, (e) => toast({ text: errText(e), kind: "error" })); }, [toast]);
-  // The picker works with mailbox ids; the schedule stores email addresses.
-  useEffect(() => { if (s && people.length) setPicked(new Set(people.filter((p) => s.recipients.includes(p.email.toLowerCase())).map((p) => p.mailboxId!))); }, [s, people]);
+  const loaded = (x: Schedule) => { setSaved(x); setS(x); };
+  useEffect(() => { void api<Schedule>("admin/reports/schedule").then((x) => { setSaved(x); setS(x); }, (e) => toast({ text: errText(e), kind: "error" })); }, [toast]);
+  // The picker works with mailbox ids; the schedule stores email addresses. (Keyed on the saved schedule, so
+  // changing the frequency doesn't reset the people picked.)
+  const savedPicked = useMemo(() => new Set(saved ? people.filter((p) => saved.recipients.includes(p.email.toLowerCase())).map((p) => p.mailboxId!) : []), [saved, people]);
+  useEffect(() => { if (saved && people.length) setPicked(savedPicked); }, [saved, people, savedPicked]);
+  const dirty = Boolean(s && saved && (s.frequency !== saved.frequency || snapshot(picked) !== snapshot(savedPicked))) && !busy;
+  useAdminDirty(dirty);
   const emails = () => people.filter((p) => picked.has(p.mailboxId!)).map((p) => p.email);
   const save = async () => {
     if (!s) return;
     setBusy(true);
-    try { setS(await api<Schedule>("admin/reports/schedule", { method: "PUT", body: { frequency: s.frequency, recipients: emails() } })); toast({ text: s.frequency === "off" ? tr("Scheduled report turned off") : tr("Saved") }); onClose(); }
+    try { loaded(await api<Schedule>("admin/reports/schedule", { method: "PUT", body: { frequency: s.frequency, recipients: emails() } })); toast({ text: s.frequency === "off" ? tr("Scheduled report turned off") : tr("Saved") }); onClose(); }
     catch (e) { toast({ text: errText(e), kind: "error" }); } finally { setBusy(false); }
   };
   const sendNow = async () => {
     setBusy(true);
     try {
-      await api("admin/reports/schedule", { method: "PUT", body: { frequency: s?.frequency ?? "off", recipients: emails() } });
+      loaded(await api<Schedule>("admin/reports/schedule", { method: "PUT", body: { frequency: s?.frequency ?? "off", recipients: emails() } }));
       const r = await api<{ sent: number }>("admin/reports/schedule/send-now", { body: { days } });
       toast({ text: r.sent ? tr(r.sent === 1 ? "Report for the last {days} days sent to {n} person" : "Report for the last {days} days sent to {n} people", { days, n: r.sent }) : tr("Nobody to send it to") });
     } catch (e) { toast({ text: errText(e), kind: "error" }); } finally { setBusy(false); }
   };
   return (
-    <Modal title={tr("Email this report")} onClose={onClose}>
+    <Modal title={tr("Email this report")} onClose={onClose} dirty={dirty}>
       {!s ? <LoadingMail compact /> : (
         <div style={{ display: "grid", gap: 12, minWidth: "min(480px, 80vw)" }}>
           <label className="muted">{tr("Send automatically")}
@@ -494,8 +500,10 @@ function RuleModal({ rule, people, minimumDays, onClose, onSaved }: { rule: Rule
 function HoldModal({ people, exclude, onClose, onHold }: { people: ReturnType<typeof usePeople>; exclude: Set<string>; onClose: () => void; onHold: (ids: string[], note: string) => void }) {
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [note, setNote] = useState("");
+  const dirty = selected.size > 0 || Boolean(note.trim());
+  useAdminDirty(dirty);
   return (
-    <Modal title={tr("Place mailboxes on legal hold")} onClose={onClose}>
+    <Modal title={tr("Place mailboxes on legal hold")} onClose={onClose} dirty={dirty}>
       <PeoplePicker people={people} exclude={exclude} selected={selected} onToggle={(id) => setSelected((s) => toggleIn(s, id))} />
       <label className="muted">{tr("Reason (optional, visible to admins only)")}<input className="input" value={note} maxLength={300} onChange={(e) => setNote(e.target.value)} placeholder={tr("Case reference")} /></label>
       <div className="row" style={{ justifyContent: "flex-end" }}>
