@@ -6,6 +6,12 @@ import type { NextConfig } from "next";
  * 'unsafe-inline' (see node_modules/next/dist/docs/01-app/02-guides/content-security-policy.md); everything else is
  * locked to this origin. img-src allows remote images because a message's frame (Reader, srcdoc) inherits this
  * policy and shows remote pictures when the person asks for them. API responses set their own, stricter policies.
+ *
+ * Deliberately left out: upgrade-insecure-requests (it would rewrite http:// pictures in mail to https://, which
+ * many senders don't serve, and the http:// development server's own requests); HSTS includeSubDomains (it binds
+ * every subdomain of the app's domain, which this app doesn't own); nonces (they need every page rendered per
+ * request). So this policy limits where content can load from, but inline script still runs: the HTML sanitizer
+ * (mail/sanitize.ts) and the sandboxed message frame remain the main defence against script in mail.
  */
 const isDev = process.env.NODE_ENV === "development";
 const csp = [

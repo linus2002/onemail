@@ -110,11 +110,13 @@ export async function addSubscription(userId: string, input: { endpoint: string;
   // the browser itself knows the subscription's keys, so a known endpoint moves to another account only with them:
   // someone who merely learned the URL can't redirect that device's notifications.
   const P = schema.pushSubscriptions;
-  await db.insert(P).values({ userId, endpoint: input.endpoint, p256dh: input.keys.p256dh, auth: input.keys.auth, device: deviceName(userAgent) })
+  const saved = await db.insert(P).values({ userId, endpoint: input.endpoint, p256dh: input.keys.p256dh, auth: input.keys.auth, device: deviceName(userAgent) })
     .onConflictDoUpdate({
       target: P.endpoint, set: { userId, p256dh: input.keys.p256dh, auth: input.keys.auth, device: deviceName(userAgent), failures: 0 },
       setWhere: sql`${P.userId} = ${userId} or (${P.p256dh} = ${input.keys.p256dh} and ${P.auth} = ${input.keys.auth})`,
-    });
+    }).returning({ id: P.id });
+  // Kept for another account (different keys): say so instead of reporting a subscription that wasn't saved.
+  if (!saved.length) throw new AppError("conflict", "This browser's notifications are registered to another account. Turn notifications off and on again in this browser.");
   const mine = await db.select({ id: schema.pushSubscriptions.id }).from(schema.pushSubscriptions).where(eq(schema.pushSubscriptions.userId, userId)).orderBy(sql`${schema.pushSubscriptions.createdAt} desc`);
   if (mine.length > MAX_PER_USER) await db.delete(schema.pushSubscriptions).where(inArray(schema.pushSubscriptions.id, mine.slice(MAX_PER_USER).map((m) => m.id)));
   anySubscriptions = null;

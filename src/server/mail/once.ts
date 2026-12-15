@@ -17,6 +17,12 @@ export async function claimOnce(key: string, tx?: DBOrTx): Promise<boolean> {
   return r.rows.length > 0;
 }
 
+/** Whether this key was claimed already (without claiming it). */
+export async function claimedOnce(key: string, tx?: DBOrTx): Promise<boolean> {
+  const r = await (tx ?? getDb()).execute(sql`select 1 from mail_once where key = ${hashKey(key)}`);
+  return r.rows.length > 0;
+}
+
 /** Gives a claim back, when the side effect it stood for didn't happen after all (so a retry can do it). */
 export async function releaseOnce(key: string, tx?: DBOrTx): Promise<void> {
   await (tx ?? getDb()).execute(sql`delete from mail_once where key = ${hashKey(key)}`);

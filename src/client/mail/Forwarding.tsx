@@ -2,12 +2,11 @@
 import { t } from "../i18n";
 import { useCallback, useEffect, useState } from "react";
 import { Plus, Trash2 } from "lucide-react";
-import { api, ApiError } from "../api";
+import { api } from "../api";
 import { useToast, LoadingMail } from "./ui";
-import { askConfirm } from "../apps/dialogs";
+import { askConfirm, errText } from "../apps/dialogs";
 
 const I = { size: 16, strokeWidth: 1.6 } as const;
-const errText = (e: unknown) => (e instanceof ApiError ? e.message : String(e));
 type Mode = "keep" | "read" | "trash";
 interface Overview { enabled: boolean; mode: Mode; externalAllowed: boolean; max: number; addresses: { id: string; address: string; verified: boolean; blocked: string | null }[] }
 

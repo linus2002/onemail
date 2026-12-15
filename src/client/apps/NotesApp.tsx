@@ -122,6 +122,13 @@ export function NotesApp({ openItemId, onOpenedItem }: { openItemId?: string | n
   );
 }
 
+/**
+ * Untouched new notes waiting to be removed after their editor went away. The removal waits a moment so that an editor
+ * mounted again straight away (React's development double mount, StrictMode) cancels it instead of deleting the note
+ * it is showing.
+ */
+const pendingDelete = new Map<string, ReturnType<typeof setTimeout>>();
+
 function NoteEditor({ note, fresh, allBooks, onClose, onDeleted }: { note: Note; fresh: boolean; allBooks: string[]; onClose: () => void; onDeleted: () => void }) {
   const [title, setTitle] = useState(note.title);
   const [color, setColor] = useState(note.color);
@@ -141,6 +148,8 @@ function NoteEditor({ note, fresh, allBooks, onClose, onDeleted }: { note: Note;
   /** Edits not saved yet (set on every change, cleared once a save that included them succeeds). */
   const dirty = useRef(false);
   const touched = useRef(false);
+  /** Deleted, removed from my list, or already removed as an empty new note: leaving must not save or delete it again. */
+  const gone = useRef(false);
   const edited = () => { dirty.current = true; touched.current = true; if (ed.current) html.current = ed.current.innerHTML; };
 
   // The autosave timer runs a save made several keystrokes earlier, so it reads the fields from here, not from its closure.
@@ -157,7 +166,7 @@ function NoteEditor({ note, fresh, allBooks, onClose, onDeleted }: { note: Note;
       await api(`notes/${note.id}`, { method: "PATCH", body: owner ? { title, html: body, color, pinned, ...extra } : { title, html: body } });
       setStatus(t("Saved"));
       return true;
-    } catch (e) { dirty.current = true; setStatus(t("Not saved: {error}", { error: (e as Error).message })); return false; }
+    } catch (e) { dirty.current = true; setStatus(t("Not saved: {error}", { error: errText(e) })); return false; }
   }, [note.id, owner, ro]);
   const schedule = () => { edited(); clearTimeout(timer.current); timer.current = setTimeout(() => void save(), 800); };
   const exec = (c: string, v?: string) => { ed.current?.focus(); document.execCommand(c, false, v); schedule(); };
@@ -166,18 +175,25 @@ function NoteEditor({ note, fresh, allBooks, onClose, onDeleted }: { note: Note;
   // Leaving without closing (Back, switching app): save what's pending, or remove the untouched new note.
   const live = useRef({ save, leftEmpty });
   useEffect(() => { live.current = { save, leftEmpty }; });
-  useEffect(() => () => {
-    clearTimeout(timer.current);
-    if (live.current.leftEmpty()) void api(`notes/${note.id}`, { method: "DELETE" }).catch(() => undefined);
-    else if (dirty.current) void live.current.save();
+  useEffect(() => {
+    // Shown again right after going away (development double mount): keep the note.
+    const waiting = pendingDelete.get(note.id);
+    if (waiting) { clearTimeout(waiting); pendingDelete.delete(note.id); }
+    return () => {
+      clearTimeout(timer.current);
+      if (gone.current) return;
+      if (live.current.leftEmpty()) {
+        pendingDelete.set(note.id, setTimeout(() => { pendingDelete.delete(note.id); void api(`notes/${note.id}`, { method: "DELETE" }).catch(() => undefined); }, 0));
+      } else if (dirty.current) void live.current.save();
+    };
   }, [note.id]);
   useUnsavedGuard(() => dirty.current);
   // A failed save keeps the editor open (with the reason shown), unless the person chooses to lose the changes.
   const close = async () => {
     clearTimeout(timer.current);
     if (leftEmpty()) {
+      gone.current = true; // the unmount cleanup mustn't delete it a second time
       try { await api(`notes/${note.id}`, { method: "DELETE" }); } catch { /* left behind empty: harmless */ }
-      touched.current = true; // the unmount cleanup mustn't delete it a second time
       onClose();
       return;
     }
@@ -211,7 +227,7 @@ function NoteEditor({ note, fresh, allBooks, onClose, onDeleted }: { note: Note;
         <AppFiles kind="notes" id={note.id} readOnly={ro} />
         {!owner && <div className="row" style={{ justifyContent: "space-between" }}>
           <span className="muted" style={{ fontSize: 11 }}>{status}</span>
-          <button className="btn" onClick={async () => { if (await askConfirm(t("Remove this shared note from your list?"), { ok: "Remove", danger: true })) { clearTimeout(timer.current); try { await api(`notes/${note.id}/shares/me`, { method: "DELETE" }); onDeleted(); } catch (e) { setStatus(errText(e)); } } }}><UserMinus {...I} />{t("Remove from my notes")}</button>
+          <button className="btn" onClick={async () => { if (await askConfirm(t("Remove this shared note from your list?"), { ok: "Remove", danger: true })) { clearTimeout(timer.current); try { await api(`notes/${note.id}/shares/me`, { method: "DELETE" }); gone.current = true; dirty.current = false; onDeleted(); } catch (e) { setStatus(errText(e)); } } }}><UserMinus {...I} />{t("Remove from my notes")}</button>
         </div>}
         {owner && <div className="row" style={{ justifyContent: "space-between" }}>
           <label className="row muted" title={t("Remind me (notification and email)")} style={{ gap: 4 }}>
@@ -225,7 +241,7 @@ function NoteEditor({ note, fresh, allBooks, onClose, onDeleted }: { note: Note;
           </select>
           <div className="swatches" role="group" aria-label={t("Note colour")}>{COLORS.map(([k, c]) => <button type="button" key={k} title={t(COLOR_NAME[k] ?? k)} aria-label={t(COLOR_NAME[k] ?? k)} aria-pressed={color === k} className={`swatch${color === k ? " on" : ""}`} style={{ background: c }} onClick={() => { touched.current = true; setColor(k); void save({ color: k }); }} />)}</div>
           <span className="muted" style={{ fontSize: 11 }}>{status}</span>
-          <button className="btn btn-danger" onClick={async () => { if (await askConfirm(t("Delete this note?"), { ok: "Delete", danger: true })) { clearTimeout(timer.current); try { await api(`notes/${note.id}`, { method: "DELETE" }); onDeleted(); } catch (e) { setStatus(errText(e)); } } }}><Trash2 {...I} />{t("Delete")}</button>
+          <button className="btn btn-danger" onClick={async () => { if (await askConfirm(t("Delete this note?"), { ok: "Delete", danger: true })) { clearTimeout(timer.current); try { await api(`notes/${note.id}`, { method: "DELETE" }); gone.current = true; dirty.current = false; onDeleted(); } catch (e) { setStatus(errText(e)); } } }}><Trash2 {...I} />{t("Delete")}</button>
         </div>}
       </div>
     </div>
@@ -242,7 +258,7 @@ function NoteSharing({ noteId }: { noteId: string }) {
   const load = useCallback(() => { void api<Share[]>(`notes/${noteId}/shares`).then(setShares, (e: Error) => toast({ text: e.message, kind: "error" })); }, [noteId, toast]);
   useEffect(load, [load]);
   const [busy, setBusy] = useState(false);
-  const add = async (addr: string, edit: boolean) => { if (busy) return; setBusy(true); try { await api(`notes/${noteId}/shares`, { body: { email: addr, canEdit: edit } }); setEmail(""); load(); } catch (e) { toast({ text: (e as Error).message, kind: "error" }); } finally { setBusy(false); } };
+  const add = async (addr: string, edit: boolean) => { if (busy) return; setBusy(true); try { await api(`notes/${noteId}/shares`, { body: { email: addr, canEdit: edit } }); setEmail(""); load(); } catch (e) { toast({ text: errText(e), kind: "error" }); } finally { setBusy(false); } };
   return (
     <div style={{ display: "grid", gap: 6, border: "1px solid var(--border)", borderRadius: 8, padding: 10 }}>
       <form className="row" onSubmit={(e) => { e.preventDefault(); if (email.trim()) void add(email.trim(), canEdit); }}>

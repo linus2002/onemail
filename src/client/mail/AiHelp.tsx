@@ -8,7 +8,7 @@ import { useState } from "react";
 import { Sparkles, X } from "lucide-react";
 import { api } from "../api";
 import { t as tr } from "../i18n";
-import { askPrompt } from "../apps/dialogs";
+import { askPrompt, errText } from "../apps/dialogs";
 import { useMenu } from "./ui";
 
 const I = { size: 16, strokeWidth: 1.6 } as const;
@@ -25,7 +25,7 @@ export function AiReaderPanel({ mailboxId, messageId, onReply }: { mailboxId: st
     try {
       if (what === "summary") setSummary((await api<{ summary: string }>(`mailboxes/${mailboxId}/messages/${messageId}/ai/summary`, { method: "POST" })).summary);
       else setReplies((await api<{ replies: string[] }>(`mailboxes/${mailboxId}/messages/${messageId}/ai/replies`, { method: "POST" })).replies);
-    } catch (e) { setError((e as Error).message); }
+    } catch (e) { setError(errText(e)); }
     finally { setBusy(null); }
   };
 
@@ -76,7 +76,7 @@ export function AiWriteButton({ getText, apply, mailboxId, replyToMessageId, onE
     try {
       const r = await api<{ text: string }>("ai/write", { body: { action, text: getText(), instructions, mailboxId, replyToMessageId } });
       apply(r.text);
-    } catch (e) { onError((e as Error).message); }
+    } catch (e) { onError(errText(e)); }
     finally { setBusy(false); }
   };
   // A menu button, not a <select>: arrowing through a select's options would run each action.

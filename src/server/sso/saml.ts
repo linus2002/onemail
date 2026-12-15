@@ -33,7 +33,7 @@ import { z } from "zod";
 import { SAML, ValidateInResponseTo, type CacheProvider, type Profile } from "@node-saml/node-saml";
 import { DOMParser } from "@xmldom/xmldom";
 import { getDb, schema } from "../db";
-import { env } from "../env";
+import { env, isPrivateOrigin } from "../env";
 import { AppError, notFound } from "../platform/errors";
 import { audit } from "../platform/audit";
 import { decryptSecret, encryptSecret, hashToken, randomToken } from "../security/crypto";
@@ -268,7 +268,10 @@ async function configForEmail(email: string) {
   const domain = email.trim().toLowerCase().split("@")[1];
   if (!domain) throw new AppError("invalid_input", "Enter your email address", { ssoError: "email_required" });
   const db = getDb();
-  const d = await db.query.domains.findFirst({ where: eq(schema.domains.name, domain) });
+  const found = await db.query.domains.findFirst({ where: eq(schema.domains.name, domain) });
+  // Only a domain the organization has proven it owns (DNS check) sends its people to that organization's identity
+  // provider: anyone can add a domain name first. A development server (private address) skips the check.
+  const d = found && (found.verifiedAt || isPrivateOrigin(env().APP_ORIGIN)) ? found : undefined;
   const c = d ? await db.query.ssoConfigs.findFirst({ where: eq(S.orgId, d.orgId) }) : undefined;
   if (!c?.enabled) throw new AppError("not_found", "Single sign-on isn't set up for this email address. Sign in with your password.", { ssoError: "not_configured" });
   return c;

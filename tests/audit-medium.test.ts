@@ -106,6 +106,18 @@ describe("jobs", () => {
     } finally { delete process.env.JOB_TIMEOUT_MINUTES; }
   });
 
+  it("a timed-out run that finishes later counts as done, not run again", async () => {
+    process.env.JOB_TIMEOUT_MINUTES = "0.002"; // about 120 ms
+    try {
+      await enqueue("audit.late", { n: 1 });
+      const [job] = await claimJobs(["audit.late"], "w1", 1);
+      const outcome = await runJob(job!, () => new Promise((r) => setTimeout(() => r(undefined), 200)));
+      expect(outcome).toBe("retry");
+      await new Promise((r) => setTimeout(r, 300));
+      expect((await getDb().query.jobs.findFirst({ where: eq(schema.jobs.id, job!.id) }))!.status).toBe("done");
+    } finally { delete process.env.JOB_TIMEOUT_MINUTES; }
+  });
+
   it("a run that lost its claim doesn't overwrite the outcome", async () => {
     await enqueue("audit.slow", { n: 1 });
     const [job] = await claimJobs(["audit.slow"], "w1", 1);

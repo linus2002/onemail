@@ -15,7 +15,7 @@ export default function ForgotPasswordPage() {
     e.preventDefault();
     setBusy(true); setError(null);
     try { await api("auth/password/forgot", { body: { email } }); setSent(true); }
-    catch (err) { setError(err instanceof ApiError ? err.message : t("Something went wrong. Try again.")); }
+    catch (err) { setError(err instanceof ApiError ? t(err.message) : t("Something went wrong. Try again.")); }
     finally { setBusy(false); }
   }
 

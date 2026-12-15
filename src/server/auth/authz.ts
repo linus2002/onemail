@@ -2,7 +2,7 @@
  * Permission and authorization engine. All mailbox data access goes through
  * requireMailbox(); every subsequent query is then scoped by mailboxId.
  */
-import { and, eq, inArray, sql } from "drizzle-orm";
+import { and, eq, inArray, ne, sql } from "drizzle-orm";
 import { getDb, schema } from "../db";
 import { AppError } from "../platform/errors";
 
@@ -108,4 +108,19 @@ export async function dropDelegatedForwarding(db: Tx | ReturnType<typeof getDb>,
   const sends = sql`(${schema.filters.actions} @> '[{"type":"forward"}]'::jsonb or ${schema.filters.actions} @> '[{"type":"auto_reply"}]'::jsonb
     or ${schema.filters.actions} @> '[{"type":"auto_cc"}]'::jsonb or ${schema.filters.actions} @> '[{"type":"auto_bcc"}]'::jsonb)`;
   await db.update(schema.filters).set({ enabled: false }).where(and(eq(schema.filters.createdBy, userId), inArray(schema.filters.mailboxId, mailboxIds), sends));
+  // An automatic reply they last set up there answers on the mailbox's behalf too.
+  await db.update(schema.vacationResponders).set({ enabled: false, updatedAt: new Date() })
+    .where(and(eq(schema.vacationResponders.updatedBy, userId), inArray(schema.vacationResponders.mailboxId, mailboxIds), eq(schema.vacationResponders.enabled, true)));
+}
+
+/**
+ * Suspended (by an administrator, SCIM or the directory): the same as losing access to every mailbox that isn't
+ * their own, as far as mail leaving on their behalf goes. Their own mailbox's settings stay, for whoever decides
+ * what happens to it. Forwarding and filters made before these were recorded (created_by empty) can't be traced to
+ * anyone and are left alone.
+ */
+export async function dropDelegatedForwardingForUser(db: Tx | ReturnType<typeof getDb>, userId: string) {
+  const rows = await db.select({ id: schema.mailboxAccess.mailboxId }).from(schema.mailboxAccess)
+    .where(and(eq(schema.mailboxAccess.userId, userId), ne(schema.mailboxAccess.permission, "owner")));
+  await dropDelegatedForwarding(db, userId, rows.map((r) => r.id));
 }

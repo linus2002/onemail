@@ -22,7 +22,7 @@ import { blobStore } from "../platform/storage";
 import { env } from "../env";
 import { composeMime, sendSystemMessage } from "../mail/system-send";
 import { ingestRaw } from "../mail/ingest";
-import { acceptedRRule, allDayUtc, expand, occurrenceZone, overrideUid, parseRRule, safeRRule, sameClock, sameRecurrence } from "./recurrence";
+import { acceptedRRule, allDayUtc, expand, isOverrideOf, occurrenceZone, overrideUid, parseRRule, safeRRule, sameClock, sameRecurrence, seriesOfOverride } from "./recurrence";
 import { buildItip, parseItip, type ItipEvent, type ItipMethod, type PartStat } from "./formats";
 import { formatForUser, regionFor } from "../settings/preferences";
 import { writableCalendar } from "./calendar-sharing";
@@ -149,6 +149,19 @@ async function cancelOccurrenceForGuests(userId: string, event: EventRow, occ: D
     snapshot: snapshot({ ...event, sequence, startsAt: occ, endsAt: new Date(occ.getTime() + dur) }) });
 }
 
+/**
+ * A changed date (an override event) was edited or deleted outside CalDAV: its series' stored device text, which
+ * still holds the old version of that date (and hides the override from CalDAV, dav/server.ts), is no longer what
+ * we serve. Touching the series bumps its version, so devices get Relaymail's text of the series (skipping that
+ * date) and the override as an item of its own, with the change.
+ */
+async function staleSeriesText(e: Pick<EventRow, "uid" | "calendarId">) {
+  const series = seriesOfOverride(e.uid);
+  if (!series) return;
+  await getDb().update(schema.events).set({ updatedAt: new Date() }).where(and(eq(schema.events.calendarId, e.calendarId), eq(schema.events.uid, series),
+    sql`${schema.events.davRaw} is not null and ${schema.events.davRawVersion} = ${schema.events.davVersion}`));
+}
+
 export async function updateEvent(userId: string, id: string, given: EventInput) {
   const input = allDayUtc(given, given.timezone);
   const { event, level } = await ownEvent(userId, id);
@@ -178,6 +191,7 @@ export async function updateEvent(userId: string, id: string, given: EventInput)
     return r!;
   });
   await scheduleReminder(row!);
+  await staleSeriesText(event);
   const to = changed ? attendees.map((a) => a.email) : added;
   if (to.length) await enqueue("calendar.invite", { eventId: id, method: "REQUEST", to });
   if (removed.length) await enqueue("calendar.invite", { method: "CANCEL", to: removed, snapshot: snapshot(row!), ownerId: userId });
@@ -210,6 +224,7 @@ export async function deleteEvent(userId: string, id: string, occurrence: string
     return;
   }
   await db.delete(schema.events).where(eq(schema.events.id, id));
+  await staleSeriesText(event);
   if (!event.organizer && event.attendees.length) {
     await enqueue("calendar.invite", { method: "CANCEL", to: event.attendees.map((a) => a.email), snapshot: snapshot({ ...event, sequence: event.sequence + 1 }), ownerId: userId });
   }
@@ -341,7 +356,7 @@ async function userOverrides(userId: string, uid: string, recurrenceId?: Date) {
   const cals = await getDb().select({ id: schema.calendars.id }).from(schema.calendars).where(eq(schema.calendars.userId, userId));
   if (!cals.length) return [];
   return getDb().select().from(schema.events).where(and(inArray(schema.events.calendarId, cals.map((c) => c.id)),
-    recurrenceId ? eq(schema.events.uid, overrideUid(uid, recurrenceId)) : sql`starts_with(${schema.events.uid}, ${`${uid}#`})`));
+    recurrenceId ? eq(schema.events.uid, overrideUid(uid, recurrenceId)) : isOverrideOf(uid)));
 }
 
 /**

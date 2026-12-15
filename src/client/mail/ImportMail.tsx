@@ -12,6 +12,7 @@ import { mboxMessages } from "./mbox";
 import { formatSize, type Folder } from "./types";
 import { templateFolderIds } from "./folders";
 import { t } from "../i18n";
+import { errText } from "../apps/dialogs";
 
 const BATCH_BYTES = 16 * 1024 * 1024;
 const BATCH_MESSAGES = 100;
@@ -65,7 +66,7 @@ export function ImportMail({ mailboxId, folders, canChange, onImported, visible 
   const runPst = async (file: File) => {
     let imp: PstImport;
     try { imp = await api<PstImport>(`mailboxes/${mailboxId}/imports`, { body: { fileName: file.name, sizeBytes: file.size, folderId: folderId || null } }); }
-    catch (e) { toast({ text: e instanceof Error ? e.message : String(e), kind: "error" }); return false; }
+    catch (e) { toast({ text: errText(e), kind: "error" }); return false; }
     let offset = 0;
     setUploading({ file: file.name, done: 0, total: file.size });
     try {
@@ -87,7 +88,7 @@ export function ImportMail({ mailboxId, folders, canChange, onImported, visible 
       toast({ text: t("Uploaded. The import continues in the background; you can leave this page.") });
       return true;
     } catch (e) {
-      toast({ text: e instanceof Error ? e.message : String(e), kind: "error" });
+      toast({ text: errText(e), kind: "error" });
       return false;
     } finally {
       setUploading(null);
@@ -104,7 +105,7 @@ export function ImportMail({ mailboxId, folders, canChange, onImported, visible 
       let target = folderId;
       if (!target) {
         try { target = (await api<{ id: string }>(`mailboxes/${mailboxId}/folders`, { body: { name: file.name.replace(/\.(mbox|mbx|eml)$/i, "").slice(0, 100) || t("Imported"), parentId: null } })).id; }
-        catch (e) { toast({ text: t("{error}. Choose an existing folder instead.", { error: e instanceof Error ? e.message : String(e) }) }); break; }
+        catch (e) { toast({ text: t("{error}. Choose an existing folder instead.", { error: errText(e) }) }); break; }
         onImported?.();
       }
       targetRef.current = target;
@@ -129,7 +130,7 @@ export function ImportMail({ mailboxId, folders, canChange, onImported, visible 
         if (p.state === "running") { p.state = "done"; p.bytesDone = file.size; }
       } catch (e) {
         p.state = "failed";
-        p.errors.unshift(e instanceof Error ? e.message : String(e));
+        p.errors.unshift(errText(e));
       }
       setProgress({ ...p });
       onImported?.();
@@ -175,7 +176,7 @@ export function ImportMail({ mailboxId, folders, canChange, onImported, visible 
             <div key={i.id} className="banner" style={{ display: "grid", gap: 4 }}>
               <div className="row" style={{ justifyContent: "space-between" }}>
                 <span><strong>{i.fileName}</strong> — {t(PST_STATUS[i.status])}{i.status === "uploading" ? ` (${Math.round((i.receivedBytes / i.sizeBytes) * 100)}%)` : ""}</span>
-                {["uploading", "queued", "running"].includes(i.status) && !uploading && <button className="btn" onClick={() => void api(`mailboxes/${mailboxId}/imports/${i.id}/stop`, { method: "POST" }).then(loadPst, (e: Error) => toast({ text: e.message, kind: "error" }))}><Square size={14} strokeWidth={1.8} />{t("Stop")}</button>}
+                {["uploading", "queued", "running"].includes(i.status) && !uploading && <button className="btn" onClick={() => void api(`mailboxes/${mailboxId}/imports/${i.id}/stop`, { method: "POST" }).then(loadPst, (e: unknown) => toast({ text: errText(e), kind: "error" }))}><Square size={14} strokeWidth={1.8} />{t("Stop")}</button>}
               </div>
               {i.status !== "uploading" && <div className="muted" style={{ fontSize: 12 }}>{t("{imported} imported · {duplicates} already there · {skipped} skipped", { imported: i.progress.imported.toLocaleString(), duplicates: i.progress.duplicates.toLocaleString(), skipped: i.progress.skipped.toLocaleString() })}{i.progress.folders ? ` · ${t("{n} folders", { n: i.progress.folders })}` : ""} · {formatSize(i.sizeBytes)}</div>}
               {i.error && <div className="error" style={{ fontSize: 12 }}>{i.error}</div>}

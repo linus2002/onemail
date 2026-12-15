@@ -2,14 +2,13 @@
 import { t } from "../i18n";
 import { useCallback, useEffect, useState } from "react";
 import { Paperclip, RefreshCw, Trash2 } from "lucide-react";
-import { api, ApiError } from "../api";
+import { api } from "../api";
 import { useToast, LoadingMail } from "./ui";
 import { formatSize } from "./types";
 import { fmt as fmtDate, num } from "../time";
-import { askConfirm } from "../apps/dialogs";
+import { askConfirm, errText } from "../apps/dialogs";
 
 const I = { size: 16, strokeWidth: 1.6 } as const;
-const errText = (e: unknown) => (e instanceof ApiError ? e.message : String(e));
 interface Overview {
   quotaBytes: number; usedBytes: number; messages: number;
   folders: { id: string; name: string; kind: string; parentId: string | null; count: number; bytes: number }[];

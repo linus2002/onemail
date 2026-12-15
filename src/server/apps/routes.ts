@@ -100,13 +100,13 @@ export function freeBusyView(e: typeof schema.events.$inferSelect) {
 }
 
 /**
- * "Every n weeks on several days" depends on the day weeks start (WKST, Monday by default in RFC 5545). A rule from
- * the web calendar names none, so it keeps the week the person sees: their Settings choice, else Sunday (how the
- * web calendar has always repeated them).
+ * "Every n weeks on <days>" depends on the day weeks start (WKST, Monday by default in RFC 5545): with several days,
+ * and also with one day when the series starts on another weekday. A rule from the web calendar names none, so it
+ * keeps the week the person sees: their Settings choice, else Sunday (how the web calendar has always repeated them).
  */
 async function withWeekStart<T extends { rrule: string | null }>(userId: string, input: T): Promise<T> {
   const r = input.rrule && !/(^|;)WKST=/i.test(input.rrule) ? safeRRule(input.rrule) : null;
-  if (!r || r.freq !== "WEEKLY" || r.interval < 2 || (r.byDay?.length ?? 0) < 2) return input;
+  if (!r || r.freq !== "WEEKLY" || r.interval < 2 || !r.byDay?.length) return input;
   const ws = (await getPreferences(userId)).region.weekStart;
   return { ...input, rrule: `${input.rrule};WKST=${ws === "1" ? "MO" : ws === "6" ? "SA" : "SU"}` };
 }
@@ -125,10 +125,14 @@ export async function listOccurrences(userId: string, from: Date, to: Date, q?: 
     or(sql`${schema.events.rrule} is not null`, and(lt(schema.events.startsAt, to), gte(schema.events.endsAt, from))),
     q ? or(ilike(schema.events.title, like(q)), ilike(schema.events.description, like(q)), ilike(schema.events.location, like(q))) : undefined));
   type Occurrence = { startsAt: string; endsAt: string; occurrence: string; color: string; seriesStartsAt: string; seriesEndsAt: string; access: string; resourceIds: string[] };
-  const out: Array<(Omit<typeof rows[number], "startsAt" | "endsAt"> | ReturnType<typeof freeBusyView>) & Occurrence> = [];
+  const out: Array<(Omit<typeof rows[number], "startsAt" | "endsAt" | "davRaw"> | ReturnType<typeof freeBusyView>) & Occurrence> = [];
   const color = new Map(cals.map((c) => [c.id, c.color]));
   const booked = await bookingsFor(rows.map((r) => r.id));
   for (const e of rows) {
+    // A device's own iCalendar text (up to 1 MB) is for CalDAV only: copied into every occurrence it could make the
+    // answer hundreds of megabytes.
+    const { davRaw: _raw, ...shown } = e;
+    void _raw;
     const dur = e.endsAt.getTime() - e.startsAt.getTime();
     // A stored rule we can't read (say from an invitation): the event once, rather than failing the whole calendar.
     const rule = safeRRule(e.rrule);
@@ -136,7 +140,7 @@ export async function listOccurrences(userId: string, from: Date, to: Date, q?: 
     const lvl = level.get(e.calendarId) ?? "owner";
     for (const s of starts) {
       const when = { startsAt: s.toISOString(), endsAt: new Date(s.getTime() + dur).toISOString(), occurrence: s.toISOString(), color: color.get(e.calendarId) ?? COLORS[0]!, seriesStartsAt: e.startsAt.toISOString(), seriesEndsAt: e.endsAt.toISOString(), access: lvl };
-      out.push(lvl === "free_busy" ? { ...freeBusyView(e), ...when } : { ...e, resourceIds: booked.get(e.id) ?? [], ...when });
+      out.push(lvl === "free_busy" ? { ...freeBusyView(e), ...when } : { ...shown, resourceIds: booked.get(e.id) ?? [], ...when });
     }
   }
   return out.sort((a, b) => a.startsAt.localeCompare(b.startsAt));

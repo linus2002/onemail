@@ -6,6 +6,7 @@ import { api } from "../api";
 import { Modal, useToast, LoadingMail } from "./ui";
 import { fmt as fmtDate } from "../time";
 import { askConfirm, errText } from "../apps/dialogs";
+import { withPassword } from "./with-password";
 
 type Token = { id: string; name: string; prefix: string; access: "read" | "write"; expiresAt: string | null; lastUsedAt: string | null; lastUsedIp: string | null; createdAt: string };
 type Hook = { id: string; mailboxId: string; url: string; events: string[]; description: string; disabledAt: string | null; failures: number; createdAt: string };
@@ -77,7 +78,9 @@ export function ApiSettings() {
       )}
       <form className="row" style={{ flexWrap: "wrap", maxWidth: 720 }} onSubmit={(e) => {
         e.preventDefault();
-        void run(() => api<{ token: string; name: string }>("me/api-tokens", { body: { name: form.name, access: form.access, expiresInDays: form.expires ? Number(form.expires) : null } }), (r) => {
+        const body = { name: form.name, access: form.access, expiresInDays: form.expires ? Number(form.expires) : null };
+        void run(() => withPassword((password) => api<{ token: string; name: string }>("me/api-tokens", { body: password === undefined ? body : { ...body, password } })), (r) => {
+          if (!r) return; // cancelled at the password question
           setSecret({ title: t("API token “{name}”", { name: r.name }), value: r.token, note: t("Keep it like a password. Anyone with it can use Relaymail as you, within what the token allows.") });
           setForm({ ...form, name: "" });
         });

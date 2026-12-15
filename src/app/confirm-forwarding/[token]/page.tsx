@@ -15,12 +15,18 @@ export default function ConfirmForwardingPage({ params }: { params: Promise<{ to
   const [done, setDone] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  useEffect(() => { api<Info>(`auth/forwarding/${encodeURIComponent(token)}`).then(setInfo, () => setInfo({ state: "invalid" })); }, [token]);
+  // An unknown link is answered with state "invalid"; a failure here (offline, server error, rate limit) isn't the
+  // link's fault, so it offers a retry instead of saying the link isn't valid.
+  const [failed, setFailed] = useState(false);
+  const load = () => { setFailed(false); api<Info>(`auth/forwarding/${encodeURIComponent(token)}`).then(setInfo, (err) => {
+    if (err instanceof ApiError && (err.status === 404 || err.status === 410)) setInfo({ state: "invalid" }); else setFailed(true);
+  }); };
+  useEffect(load, [token]);
 
   async function confirm() {
     setBusy(true); setError(null);
     try { setDone((await api<{ address: string }>("auth/forwarding/confirm", { body: { token } })).address); }
-    catch (err) { setError(err instanceof ApiError ? err.message : t("Could not confirm")); }
+    catch (err) { setError(err instanceof ApiError ? t(err.message) : t("Could not confirm")); }
     finally { setBusy(false); }
   }
   const closeNote = <div className="muted">{t("You can close this page.")}</div>;
@@ -29,7 +35,12 @@ export default function ConfirmForwardingPage({ params }: { params: Promise<{ to
     <main className="auth-wrap">
       <div className="auth-card">
         <div className="brand"><Logo size={24} />Relaymail</div>
-        {!info && <div className="muted">{t("Checking the link…")}</div>}
+        {!info && !failed && <div className="muted">{t("Checking the link…")}</div>}
+        {!info && failed && (
+          <><h1>{t("Something went wrong")}</h1>
+            <div className="muted" role="alert">{t("The link couldn't be checked. Check your connection and try again.")}</div>
+            <div><button type="button" className="btn" onClick={load}>{t("Try again")}</button></div></>
+        )}
         {info && info.state !== "valid" && !done && (
           <><h1>{info.state === "expired" ? t("This link has expired") : info.state === "used" ? t("This link was already used") : t("This link isn't valid")}</h1>
             <div className="muted">{t("Ask the person who wants to forward mail to you to send a new confirmation.")}</div>

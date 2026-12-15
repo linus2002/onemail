@@ -32,6 +32,11 @@ export function clientIp(headers: Headers, hops = trustProxyHops()): string | nu
   return isIP(plain) ? plain : null;
 }
 
+/** A browser loading the URL as a page (a clicked link), not an app or a script calling the API. */
+export function browserNavigation(req: Request): boolean {
+  return req.headers.get("sec-fetch-mode") === "navigate" || /\btext\/html\b/i.test(req.headers.get("accept") ?? "");
+}
+
 export function clientInfo(req: NextRequest) {
   return { ip: clientIp(req.headers), userAgent: req.headers.get("user-agent") };
 }

@@ -9,12 +9,12 @@ import { Copy, Download, Fingerprint, KeyRound, Pencil, ShieldCheck, Smartphone,
 import { api, ApiError } from "../api";
 import { Modal, useToast, LoadingMail } from "./ui";
 import { fmt as fmtDate } from "../time";
-import { askConfirm, askPassword, askPrompt } from "../apps/dialogs";
+import { askConfirm, askPassword, askPrompt, errText as serverErrText } from "../apps/dialogs";
 import { t as tr } from "../i18n";
 
 const I = { size: 16, strokeWidth: 1.6 } as const;
 export const errText = (e: unknown) =>
-  e instanceof WebAuthnError || (e instanceof Error && e.name === "NotAllowedError") ? "Cancelled, or the passkey wasn't available. Try again." : e instanceof ApiError ? e.message : String((e as Error)?.message ?? e);
+  e instanceof WebAuthnError || (e instanceof Error && e.name === "NotAllowedError") ? "Cancelled, or the passkey wasn't available. Try again." : e instanceof ApiError ? serverErrText(e) : String((e as Error)?.message ?? e);
 
 export interface MfaStatus {
   enabled: boolean; totp: boolean; recoveryCodesLeft: number; required: boolean; passwordRequired: boolean;
@@ -31,7 +31,7 @@ export function deviceName(ua: string | null | undefined): string {
 }
 
 /** Registers a passkey or security key on this device. Returns recovery codes when it was the first two-factor method. */
-export async function addPasskey(name: string, password: string): Promise<{ recoveryCodes?: string[] }> {
+export async function addPasskey(name: string, password: string | undefined): Promise<{ recoveryCodes?: string[] }> {
   const optionsJSON = await api<Parameters<typeof startRegistration>[0]["optionsJSON"]>("me/passkeys/options", { body: { password } });
   const response = await startRegistration({ optionsJSON });
   return api<{ recoveryCodes?: string[] }>("me/passkeys", { body: { name, response } });
@@ -136,7 +136,7 @@ export function TwoFactorSettings() {
   /** Asks for the password only when the account has one (accounts made by single sign-on don't). */
   const guarded = async (a: NonNullable<typeof confirmAction>) => {
     if (st.passwordRequired) { setConfirmAction(a); return; }
-    if (!await askConfirm(`${a.title}? ${a.text}`)) return;
+    if (!await askConfirm(a.text, { title: a.title, ok: a.confirm, danger: a.danger })) return;
     void a.run(undefined).then(() => { toast({ text: a.ok }); load(); }, (e) => toast({ text: errText(e), kind: "error" }));
   };
   const lastOne = (st.totp ? 1 : 0) + st.passkeys.length === 1;
@@ -145,7 +145,8 @@ export function TwoFactorSettings() {
   const onAddPasskey = async () => {
     const name = await askPrompt(tr("Name this passkey or security key"), deviceName(navigator.userAgent));
     if (!name?.trim()) return;
-    const password = await askPassword(tr("Your password"), { title: "Confirm it's you", ok: "Continue" });
+    // Accounts made by single sign-on have no password to ask for (the server doesn't want one then).
+    const password = st.passwordRequired ? await askPassword(tr("Your password"), { title: "Confirm it's you", ok: "Continue" }) : undefined;
     if (password === null) return;
     setBusy(true);
     try { withCodes(await addPasskey(name.trim(), password)); toast({ text: tr("Passkey added") }); load(); } catch (e) { toast({ text: errText(e), kind: "error" }); } finally { setBusy(false); }
@@ -190,11 +191,16 @@ export function TwoFactorSettings() {
           <strong className="row" style={{ gap: 6 }}><Smartphone {...I} />{tr("Authenticator app")}</strong>
           {st.totp ? <button className="btn btn-danger" onClick={() => guarded({ title: tr("Remove the authenticator app"), text: `${tr("Codes from the app will no longer be accepted.")}${lastWarning}`, confirm: tr("Remove"), danger: true, ok: tr("Authenticator app removed"),
               run: (password) => api("me/mfa/disable", { body: { password } }) })}>{tr("Remove")}</button>
-            : !totpSetup && <button className="btn" onClick={async () => {
-              // Like adding a passkey: a stolen session alone can't plant an authenticator of its own.
-              const password = await askPassword(tr("Your password"), { title: "Confirm it's you", ok: "Continue" });
+            : !totpSetup && <button className="btn" disabled={busy} onClick={async () => {
+              if (busy) return;
+              // Like adding a passkey: a stolen session alone can't plant an authenticator of its own. Accounts made by
+              // single sign-on have no password, and aren't asked for one.
+              const password = st.passwordRequired ? await askPassword(tr("Your password"), { title: "Confirm it's you", ok: "Continue" }) : undefined;
               if (password === null) return;
-              void api<{ secret: string; uri: string }>("me/mfa/setup", { body: { password } }).then(setTotpSetup, (e) => toast({ text: errText(e), kind: "error" }));
+              setBusy(true);
+              try { setTotpSetup(await api<{ secret: string; uri: string }>("me/mfa/setup", { body: password === undefined ? {} : { password } })); }
+              catch (e) { toast({ text: errText(e), kind: "error" }); }
+              finally { setBusy(false); }
             }}>{tr("Set up")}</button>}
         </div>
         <div className="muted" style={{ fontSize: 12 }}>{st.totp ? tr("On. Enter the 6-digit code from the app when you sign in.") : tr("A 6-digit code from Google Authenticator, Microsoft Authenticator, 1Password or similar.")}</div>

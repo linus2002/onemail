@@ -35,7 +35,7 @@ describe("forwarding and relay loops", () => {
   });
   it("marks relayed group mail and adds list headers only when missing", () => {
     const out = groupRelayRaw(Buffer.from("From: a@b.test\r\nSubject: hi\r\n\r\nbody"), "team@org.test").toString("latin1");
-    expect(out).toMatch(/^X-Relaymail-Loop: team@org\.test\r\nList-Id: <team\.org\.test>\r\nPrecedence: list\r\nFrom:/);
+    expect(out).toMatch(/^X-Relaymail-Loop: team@org\.test\r\nX-Relaymail-Relayed: team@org\.test; t=[0-9a-f]{32}\r\nList-Id: <team\.org\.test>\r\nPrecedence: list\r\nFrom:/);
     const listed = groupRelayRaw(Buffer.from("List-Id: <other.list>\r\nPrecedence: bulk\r\n\r\nx"), "team@org.test").toString("latin1");
     expect(listed.match(/^List-Id:/gim)).toHaveLength(1);
     expect(listed.match(/^Precedence:/gim)).toHaveLength(1);

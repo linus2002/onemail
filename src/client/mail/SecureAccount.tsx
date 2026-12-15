@@ -1,19 +1,18 @@
 "use client";
 import { clearOfflineMail } from "../pwa";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { clearAllHistory } from "./search-history";
 import { CheckCircle2, Fingerprint, KeyRound, LogOut, ShieldCheck, Smartphone } from "lucide-react";
 import { browserSupportsWebAuthn } from "@simplewebauthn/browser";
 import { addPasskey, deviceName, errText as mfaErrText, RecoveryCodes, TotpKey } from "./TwoFactor";
 import { t as tr } from "../i18n";
-import { api, ApiError } from "../api";
+import { api } from "../api";
 import { PasswordStrength } from "../PasswordStrength";
-import { askPassword } from "../apps/dialogs";
+import { askPassword, errText } from "../apps/dialogs";
 import { Logo } from "@/client/Logo";
 
 type Action = "password_change" | "mfa_setup";
 const I = { size: 16, strokeWidth: 1.6 } as const;
-const errText = (e: unknown) => (e instanceof ApiError ? e.message : String(e));
 
 /**
  * Shown instead of the app when the organization's security policy requires
@@ -74,6 +73,11 @@ function MfaStep({ onDone }: { onDone: () => void }) {
   const [error, setError] = useState<string | null>(null);
   const [codes, setCodes] = useState<string[] | null>(null);
   const [busy, setBusy] = useState(false);
+  // Accounts made by single sign-on have no password: they aren't asked for one (the server doesn't want it then).
+  // Until the answer comes (or if it fails) it is asked for, as the server may need it.
+  const [passwordRequired, setPasswordRequired] = useState(true);
+  useEffect(() => { void api<{ passwordRequired: boolean }>("me/security").then((r) => setPasswordRequired(r.passwordRequired), () => undefined); }, []);
+  const confirmPassword = async (): Promise<string | undefined | null> => (passwordRequired ? askPassword(tr("Your password"), { title: "Confirm it's you", ok: "Continue" }) : undefined);
   const finish = (r: { recoveryCodes?: string[] }) => { if (r.recoveryCodes?.length) setCodes(r.recoveryCodes); else onDone(); };
   if (codes) return <div className="admin-card"><div className="row"><KeyRound {...I} />{tr("Save your recovery codes")}</div><RecoveryCodes codes={codes} onDone={onDone} /></div>;
   return (
@@ -85,18 +89,22 @@ function MfaStep({ onDone }: { onDone: () => void }) {
           {typeof window !== "undefined" && browserSupportsWebAuthn() && (
             <button className="btn btn-primary" disabled={busy} onClick={async () => {
               setError(null);
-              const password = await askPassword(tr("Your password"), { title: "Confirm it's you", ok: "Continue" });
+              const password = await confirmPassword();
               if (password === null) return;
               setBusy(true);
               try { finish(await addPasskey(deviceName(navigator.userAgent), password)); } catch (err) { setError(mfaErrText(err)); } finally { setBusy(false); }
             }}><Fingerprint {...I} />{busy ? tr("Waiting for your device…") : tr("Use a passkey or security key")}</button>
           )}
-          <button className="btn" onClick={async () => {
+          <button className="btn" disabled={busy} onClick={async () => {
+            if (busy) return;
             setError(null);
             // The server asks for the password too (as for a passkey) unless the sign-in was moments ago.
-            const password = await askPassword(tr("Your password"), { title: "Confirm it's you", ok: "Continue" });
+            const password = await confirmPassword();
             if (password === null) return;
-            void api<{ secret: string; uri: string }>("me/mfa/setup", { body: { password } }).then(setSetup, (e) => setError(errText(e)));
+            setBusy(true);
+            try { setSetup(await api<{ secret: string; uri: string }>("me/mfa/setup", { body: password === undefined ? {} : { password } })); }
+            catch (e) { setError(errText(e)); }
+            finally { setBusy(false); }
           }}><Smartphone {...I} />{tr("Use an authenticator app")}</button>
         </>
       ) : (

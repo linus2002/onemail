@@ -5,7 +5,7 @@ import { api } from "../api";
 import { useToast, LoadingMail } from "./ui";
 import { formatSize } from "./types";
 import { fmt as fmtDate } from "../time";
-import { askConfirm } from "../apps/dialogs";
+import { askConfirm, errText } from "../apps/dialogs";
 import { t } from "../i18n";
 
 type Row = { id: string; filename: string; sizeBytes: number; receivedBytes: number; status: "uploading" | "ready" | "revoked" | "expired" | "used_up"; expiresAt: string; maxDownloads: number | null; downloadCount: number; lastDownloadAt: string | null; scanStatus: string; createdAt: string };
@@ -14,11 +14,11 @@ const STATUS: Record<Row["status"], string> = { uploading: "Uploading", ready: "
 export function LargeFiles({ mailboxId }: { mailboxId: string }) {
   const toast = useToast();
   const [rows, setRows] = useState<Row[] | null>(null);
-  const load = useCallback(() => api<Row[]>(`mailboxes/${mailboxId}/large-files`).then(setRows, (e: Error) => { toast({ text: e.message, kind: "error" }); setRows([]); }), [mailboxId, toast]);
+  const load = useCallback(() => api<Row[]>(`mailboxes/${mailboxId}/large-files`).then(setRows, (e: unknown) => { toast({ text: errText(e), kind: "error" }); setRows([]); }), [mailboxId, toast]);
   useEffect(() => { void load(); }, [load]);
   const revoke = async (r: Row) => {
     if (!await askConfirm(t("Revoke the link to “{name}”? People who haven't downloaded it yet won't be able to.", { name: r.filename }), { title: t("Revoke link"), ok: t("Revoke"), danger: true })) return;
-    try { await api(`mailboxes/${mailboxId}/large-files/${r.id}`, { method: "DELETE" }); toast({ text: t("Link revoked and file deleted") }); void load(); } catch (e) { toast({ text: (e as Error).message, kind: "error" }); }
+    try { await api(`mailboxes/${mailboxId}/large-files/${r.id}`, { method: "DELETE" }); toast({ text: t("Link revoked and file deleted") }); void load(); } catch (e) { toast({ text: errText(e), kind: "error" }); }
   };
   return (
     <div style={{ display: "grid", gap: 12 }}>

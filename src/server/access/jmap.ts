@@ -661,7 +661,7 @@ async function changedSince(acc: Account, sinceState: unknown) {
   const entered = sql<Date>`${enteredView(acc.id)}`;
   const changed = await getDb().select({ id: M.id, createdAt: entered, modseq: M.imapModseq, hidden: sql<boolean>`not (${visibleFolders(acc.id)})`, thread: sql<string>`coalesce(${M.conversationId}, ${M.id})` })
     .from(M).where(and(eq(M.mailboxId, acc.id), since.xid ? or(gt(M.imapModseq, since.modseq), writtenSince(M, since.xid)) : gt(M.imapModseq, since.modseq))).limit(10_001);
-  const gone = await getDb().select({ id: D.messageId, thread: sql<string>`coalesce(${D.conversationId}, ${D.messageId})` })
+  const gone = await getDb().select({ id: D.messageId, modseq: D.modseq, thread: sql<string>`coalesce(${D.conversationId}, ${D.messageId})` })
     .from(D).where(and(eq(D.mailboxId, acc.id), since.xid ? or(gt(D.modseq, since.modseq), writtenSince(D, since.xid)) : gt(D.modseq, since.modseq))).limit(10_001);
   if (changed.length > 10_000 || gone.length > 10_000) throw new MethodError("cannotCalculateChanges");
   // New to the client: made or back in view (out of Snoozed or the Outbox, reported destroyed when it left) after
@@ -678,21 +678,56 @@ async function changedSince(acc: Account, sinceState: unknown) {
   };
 }
 
-/**
- * maxChanges (RFC 8620 §5.2): a positive integer, or absent. Changes aren't split into intermediate states here,
- * so more changes than that is "cannotCalculateChanges" (the client resyncs), never a silently longer list.
- */
-function checkMaxChanges(args: Record<string, unknown>, total: number) {
+/** maxChanges (RFC 8620 §5.2): a positive integer, or absent (null). */
+function maxChangesOf(args: Record<string, unknown>): number | null {
   const m = args.maxChanges;
-  if (m === undefined || m === null) return;
+  if (m === undefined || m === null) return null;
   if (typeof m !== "number" || !Number.isInteger(m) || m < 1) throw new MethodError("invalidArguments", "maxChanges must be a positive integer");
-  if (total > m) throw new MethodError("cannotCalculateChanges", `More than ${m} changes`);
+  return m;
+}
+/** Thread/changes isn't split into intermediate states: more changes than maxChanges is "cannotCalculateChanges". */
+function checkMaxChanges(args: Record<string, unknown>, total: number) {
+  const m = maxChangesOf(args);
+  if (m !== null && total > m) throw new MethodError("cannotCalculateChanges", `More than ${m} changes`);
 }
 
+/**
+ * Email/changes. More changes than maxChanges are given in steps (RFC 8620 §5.2): the oldest changes, in mod-sequence
+ * order, up to a mod-sequence K, with an intermediate state "<day>-K.<at>[.<xid>]" (the client's own day, time and
+ * in-flight marker kept, so the next step reports exactly what this one didn't, plus at most a few ids again) and
+ * hasMoreChanges. Only when one mod-sequence alone holds more than maxChanges is it "cannotCalculateChanges".
+ */
 async function emailChanges(acc: Account, args: Record<string, unknown>) {
   const r = await changedSince(acc, args.sinceState);
-  checkMaxChanges(args, r.created.length + r.updated.length + new Set(r.destroyed.map((x) => x.id)).size);
-  return { accountId: acc.id, oldState: args.sinceState, newState: r.now.state, hasMoreChanges: false, created: r.created.map((x) => x.id), updated: r.updated.map((x) => x.id), destroyed: [...new Set(r.destroyed.map((x) => x.id))] };
+  const m = maxChangesOf(args);
+  const destroyedIds = [...new Set(r.destroyed.map((x) => x.id))];
+  const total = r.created.length + r.updated.length + destroyedIds.length;
+  if (m === null || total <= m) {
+    return { accountId: acc.id, oldState: args.sinceState, newState: r.now.state, hasMoreChanges: false, created: r.created.map((x) => x.id), updated: r.updated.map((x) => x.id), destroyed: destroyedIds };
+  }
+  type Entry = { id: string; modseq: number; kind: "created" | "updated" | "destroyed" };
+  const seen = new Set<string>();
+  const entries: Entry[] = [];
+  for (const [kind, list] of [["created", r.created], ["updated", r.updated], ["destroyed", r.destroyed]] as const) {
+    for (const x of list) if (!seen.has(x.id)) { seen.add(x.id); entries.push({ id: x.id, modseq: Number(x.modseq), kind }); }
+  }
+  entries.sort((a, b) => a.modseq - b.modseq);
+  // Whole mod-sequences only (a state can't split one); late commits (at or below the state's) come first.
+  let take = 0;
+  while (take < entries.length) {
+    let end = take;
+    while (end < entries.length && entries[end]!.modseq === entries[take]!.modseq) end++;
+    if (end > m && take > 0) break;
+    take = end;
+    if (take >= m) break;
+  }
+  const page = entries.slice(0, take);
+  const upTo = page.length ? page[page.length - 1]!.modseq : r.since.modseq;
+  if (page.length > m || upTo <= r.since.modseq) throw new MethodError("cannotCalculateChanges", `More than ${m} changes`);
+  const since = r.since;
+  const newState = `${Math.floor(since.taken / DAY_MS)}-${upTo}.${since.at}${since.xid ? `.${since.xid}` : ""}`;
+  const pick = (k: Entry["kind"]) => page.filter((e) => e.kind === k).map((e) => e.id);
+  return { accountId: acc.id, oldState: args.sinceState, newState, hasMoreChanges: true, created: pick("created"), updated: pick("updated"), destroyed: pick("destroyed") };
 }
 
 // ---------------------------------------------------------------- Email/set

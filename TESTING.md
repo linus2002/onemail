@@ -4,7 +4,7 @@
 |---|---|---|
 | Lint | `npm run lint` | ESLint (Next core-web-vitals + TypeScript) |
 | Types | `npm run typecheck` | Strict TS across app, services and tests |
-| Tests | `npm test` | About 150 files and 880 tests in `tests/` (Vitest, Node environment) |
+| Tests | `npm test` | About 160 files and over 900 tests in `tests/` (Vitest, Node environment) |
 | All of the above | `npm run check` | What CI runs (`.github/workflows/ci.yml`) |
 
 **What the tests cover.** Most files are integration tests against a real PostgreSQL database (`relaymail_test`) using the real ingest, send and job handlers. A smaller set are pure unit tests that need no database (i18n catalogs, parsers, recurrence, crypto, the SSRF guard in `safe-http.test.ts` and similar). Areas covered include:

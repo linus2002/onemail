@@ -187,8 +187,8 @@ function threadingHeaders(raw: string) {
   return out;
 }
 
-/** Bytes still allowed in one rebuilt message (its attachments and attached emails together). */
-type Budget = { left: number; embedded: number };
+/** Bytes still allowed in one rebuilt message (its attachments and attached emails together); `skipped`: left out for it. */
+type Budget = { left: number; embedded: number; skipped: number };
 /** Attached emails per message (all levels together): a crafted file can't make one item rebuild thousands. */
 const MAX_EMBEDDED = 20;
 
@@ -197,14 +197,15 @@ function readAttachmentData(att: ReturnType<PSTMessage["getAttachment"]>, budget
   if (!stream) return null;
   const size = att.filesize;
   // Checked before the buffer is allocated: the size comes from the file and can't be trusted.
-  if (!Number.isFinite(size) || size < 0 || size > budget.left) return null;
+  if (!Number.isFinite(size) || size < 0) return null;
+  if (size > budget.left) { budget.skipped++; return null; }
   const buf = Buffer.alloc(size);
   stream.readCompletely(buf);
   return buf;
 }
 
 /** A PST email as an RFC 5322 message (pure apart from reading the file; unit-tested with a sample). */
-export async function pstMessageToMime(m: PSTMessage, depth = 0, budget: Budget = { left: MAX_MESSAGE_BYTES, embedded: 0 }): Promise<Buffer> {
+export async function pstMessageToMime(m: PSTMessage, depth = 0, budget: Budget = { left: MAX_MESSAGE_BYTES, embedded: 0, skipped: 0 }): Promise<Buffer> {
   const senderSmtp = smtpOf(m.senderEmailAddress, m.senderAddrtype) ?? (protectedItem(m).getStringItem(0x5d01) || undefined); // PR_SENDER_SMTP_ADDRESS
   const { to, cc, bcc } = recipients(m);
   const date = m.messageDeliveryTime ?? m.clientSubmitTime ?? undefined;
@@ -217,9 +218,12 @@ export async function pstMessageToMime(m: PSTMessage, depth = 0, budget: Budget 
         const inner = depth < 2 && budget.embedded < MAX_EMBEDDED ? a.embeddedPSTMessage : null;
         if (!inner) continue;
         budget.embedded++;
+        // The attached email's own attachments count against the budget inside the call; it is then counted once, at
+        // the size it really takes in this message (its encoded form), in place of those.
+        const before = budget.left;
         const content = await pstMessageToMime(inner, depth + 1, budget);
-        if (content.length > budget.left) break;
-        budget.left -= content.length;
+        if (content.length > before) { budget.left = before; budget.skipped++; continue; }
+        budget.left = before - content.length;
         attachments.push({ filename: `${(inner.subject || "message").replace(/[\\/:*?"<>|\r\n]+/g, " ").slice(0, 80)}.eml`, content, contentType: "message/rfc822" });
         continue;
       }
@@ -297,7 +301,9 @@ export const pstImportJob: JobHandler = async (payload) => {
         }
         let raw: Buffer;
         try {
-          raw = await pstMessageToMime(m);
+          const budget = { left: MAX_MESSAGE_BYTES, embedded: 0, skipped: 0 };
+          raw = await pstMessageToMime(m, 0, budget);
+          if (budget.skipped) note(`"${(m.subject || "(no subject)").slice(0, 80)}": ${budget.skipped} attachment(s) left out (the message would be over 50 MB)`);
         } catch (e) {
           progress.skipped++;
           note(`A message could not be read: ${(e as Error).message}`.slice(0, 200));

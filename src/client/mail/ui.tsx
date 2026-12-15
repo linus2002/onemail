@@ -4,6 +4,9 @@ import { createContext, useCallback, useContext, useEffect, useLayoutEffect, use
 import { X } from "lucide-react";
 import { api, loginUrl, onSessionExpired } from "../api";
 
+/** A thrown error as text, translated when the catalog has it (as errText in apps/dialogs, which imports this file). */
+const errText = (e: unknown) => t(e instanceof Error ? e.message : String(e));
+
 // ---------------------------------------------------------------- context menu / dropdown
 export interface MenuItem {
   label: string; onClick?: () => void; danger?: boolean; divider?: boolean; disabled?: boolean; /** A submenu: opens in place, with a way back. */ items?: MenuItem[];
@@ -190,7 +193,7 @@ export function ConfirmModal({ title, message, confirmLabel = t("OK"), cancelLab
         <button type="button" autoFocus={danger} className="btn" onClick={onClose} disabled={busy}>{cancelLabel}</button>
         <button type="button" autoFocus={!danger} className={danger ? "btn btn-danger-solid" : "btn btn-primary"} disabled={busy} onClick={async () => {
           setBusy(true); setError(null);
-          try { await onConfirm(); } catch (e) { setError(e instanceof Error ? e.message : String(e)); setBusy(false); }
+          try { await onConfirm(); } catch (e) { setError(errText(e)); setBusy(false); }
         }}>{confirmLabel}</button>
       </div>
     </Modal>
@@ -213,7 +216,7 @@ export function PromptModal({ title, label, initial = "", confirm = t("Save"), o
         if (pending.current) return;
         pending.current = true; setBusy(true); setError(null);
         try { await onSubmit(value); pending.current = false; onClose(); }
-        catch (err) { pending.current = false; setBusy(false); setError(err instanceof Error ? err.message : String(err)); }
+        catch (err) { pending.current = false; setBusy(false); setError(errText(err)); }
       }}>
         <label className="muted">{label}<input className="input" autoFocus value={value} onChange={(e) => setValue(e.target.value)} /></label>
         {error && <div className="error" role="alert">{error}</div>}

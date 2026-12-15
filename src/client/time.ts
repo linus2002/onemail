@@ -12,11 +12,14 @@ type RegionPrefs = { timeZone: string; locale: string; dateOrder: "auto" | "dmy"
 export const deviceTimeZone = () => { try { return Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC"; } catch { return "UTC"; } };
 
 let region: t.Region = { timeZone: deviceTimeZone(), locale: undefined, hour12: true, dateOrder: "auto" };
+/** The person's own zone (Settings → Language & region, else the device's), whatever the calendar is viewed in. */
+let homeZone = region.timeZone;
 /** Calendar → "View in another time zone": a temporary zone over the person's setting (null = none). */
 let zoneOverride: string | null = null;
 export function overrideZone(tz: string | null) {
   zoneOverride = tz && t.isValidTimeZone(tz) ? tz : null;
-  if (zoneOverride) region = { ...region, timeZone: zoneOverride };
+  // Back to "(yours)": the person's own zone straight away, not at the next preferences update.
+  region = { ...region, timeZone: zoneOverride ?? homeZone };
 }
 let weekStartDay = t.localeWeekStart(undefined);
 
@@ -25,14 +28,17 @@ export function configureRegion(p: { region?: RegionPrefs; reading?: { time24h?:
   setLanguage(r?.language ?? "auto");
   // Dates follow the chosen format, else a chosen interface language, else the browser.
   const locale = r && r.locale !== "auto" ? r.locale : r?.language && r.language !== "auto" ? language() : undefined;
+  homeZone = r && r.timeZone !== "auto" && t.isValidTimeZone(r.timeZone) ? r.timeZone : deviceTimeZone();
   region = {
-    timeZone: zoneOverride ?? (r && r.timeZone !== "auto" && t.isValidTimeZone(r.timeZone) ? r.timeZone : deviceTimeZone()),
+    timeZone: zoneOverride ?? homeZone,
     locale, hour12: !(p?.reading?.time24h ?? false), dateOrder: r?.dateOrder ?? "auto",
   };
   weekStartDay = r && r.weekStart !== "auto" ? Number(r.weekStart) : t.localeWeekStart(locale);
 }
 
 export const zone = () => region.timeZone;
+/** The person's own zone, even while the calendar shows another one: what new events and booking pages are kept in. */
+export const ownZone = () => homeZone;
 export const regionNow = () => region;
 export const weekStart = () => weekStartDay;
 

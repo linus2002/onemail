@@ -374,8 +374,8 @@ export function recurrenceFromData(rec: WNode, allDayZone?: string): string {
     ...(until ? { until } : {}), ...(count > 0 ? { count } : {}),
     ...(freq === "WEEKLY" && days.length ? { byDay: days } : {}),
     // ActiveSync weeks start on Sunday unless the device says otherwise (FirstDayOfWeek, not read here); it only
-    // matters for "every n weeks" on several days, where our rules' default (RFC 5545) is Monday.
-    ...(freq === "WEEKLY" && days.length > 1 && Number(textOf(rec, "Calendar:Interval") ?? 1) > 1 ? { wkst: 0 } : {}),
+    // matters for "every n weeks" on given days, where our rules' default (RFC 5545) is Monday.
+    ...(freq === "WEEKLY" && days.length && Number(textOf(rec, "Calendar:Interval") ?? 1) > 1 ? { wkst: 0 } : {}),
   });
   if (type === 3 || type === 6) {
     const week = Number(textOf(rec, "Calendar:WeekOfMonth") ?? 1) || 1;

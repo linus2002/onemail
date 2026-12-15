@@ -2,13 +2,12 @@
 import { t } from "../i18n";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Pause, Play, Plug, Plus, RefreshCw, Trash2 } from "lucide-react";
-import { api, ApiError } from "../api";
+import { api } from "../api";
 import { Modal, useToast, LoadingMail } from "./ui";
 import { fmt as fmtDate, num } from "../time";
-import { askConfirm, askPassword } from "../apps/dialogs";
+import { askConfirm, askPassword, errText } from "../apps/dialogs";
 
 const I = { size: 16, strokeWidth: 1.6 } as const;
-const errText = (e: unknown) => (e instanceof ApiError ? e.message : String(e));
 const ago = (d: string | null) => {
   if (!d) return t("never");
   const m = Math.round((Date.now() - new Date(d).getTime()) / 60_000);
@@ -132,8 +131,8 @@ function AddAccount({ base, onClose, onAdded }: { base: string; onClose: () => v
         )}
         {provider && !advanced && <button type="button" className="link-btn" style={{ justifySelf: "start" }} onClick={() => setAdvanced(true)}>{t("Server settings")}</button>}
         {f.protocol === "imap" && <label className="muted">{t("Fetch")}<select className="input" value={f.folderScope} onChange={(e) => setF({ ...f, folderScope: e.target.value })}><option value="inbox">{t("Inbox only")}</option><option value="all">{t("All folders (Spam and Trash are skipped)")}</option></select></label>}
-        <label className="muted">{t("Put the mail in")}<select className="input" value={f.deliverTo} onChange={(e) => setF({ ...f, deliverTo: e.target.value })}><option value="folder">{t("A folder named after this account")}</option><option value="inbox">{t("My Inbox")}</option></select></label>
-        <label className="muted">{t("The first time, get")}<select className="input" value={f.initialSync} onChange={(e) => setF({ ...f, initialSync: e.target.value })}><option value="recent">{t("Mail from the last 30 days")}</option><option value="all">{t("All existing mail")}</option><option value="new">{t("Only new mail from now on")}</option></select></label>
+        <label className="muted">{t("Where the mail goes")}<select className="input" value={f.deliverTo} onChange={(e) => setF({ ...f, deliverTo: e.target.value })}><option value="folder">{t("A folder named after this account")}</option><option value="inbox">{t("My Inbox")}</option></select></label>
+        <label className="muted">{t("What to get the first time")}<select className="input" value={f.initialSync} onChange={(e) => setF({ ...f, initialSync: e.target.value })}><option value="recent">{t("Mail from the last 30 days")}</option><option value="all">{t("All existing mail")}</option><option value="new">{t("Only new mail from now on")}</option></select></label>
         <label className="muted">{t("Check for new mail")}<select className="input" value={f.intervalMinutes} onChange={(e) => setF({ ...f, intervalMinutes: Number(e.target.value) })}>{[5, 10, 15, 30, 60].map((n) => <option key={n} value={n}>{t("Every {n} minutes", { n })}</option>)}</select></label>
         <div className="muted" style={{ fontSize: 11.5 }}>{t("The password is stored encrypted and only used to fetch mail. Received mail gets spam checks and your filters, like mail sent here directly.")}{f.protocol === "pop3" && ` ${t("With POP3, mail stays on the other server; read and flagged state isn't copied.")}`}</div>
         {error && <div className="error">{error}</div>}

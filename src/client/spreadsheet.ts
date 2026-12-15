@@ -6,6 +6,8 @@
  *  - Old Excel .xls and other binary files: a clear error asking for .xlsx or CSV.
  */
 
+import { t } from "./i18n";
+
 const sig = (b: Uint8Array, ...bytes: number[]) => bytes.every((x, i) => b[i] === x);
 
 async function inflateRaw(data: Uint8Array): Promise<Uint8Array> {
@@ -18,7 +20,7 @@ function zipEntries(buf: Uint8Array): Map<string, () => Promise<Uint8Array>> {
   const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
   let eocd = -1;
   for (let i = buf.length - 22; i >= Math.max(0, buf.length - 22 - 65535); i--) if (dv.getUint32(i, true) === 0x06054b50) { eocd = i; break; }
-  if (eocd < 0) throw new Error("This file looks damaged: it isn't a readable Excel workbook");
+  if (eocd < 0) throw new Error(t("This file looks damaged: it isn't a readable Excel workbook"));
   const count = dv.getUint16(eocd + 10, true);
   let p = dv.getUint32(eocd + 16, true);
   const out = new Map<string, () => Promise<Uint8Array>>();
@@ -33,7 +35,7 @@ function zipEntries(buf: Uint8Array): Map<string, () => Promise<Uint8Array>> {
       const data = buf.subarray(start, start + size);
       if (method === 0) return data;
       if (method === 8) return inflateRaw(data);
-      throw new Error("This workbook uses a compression the importer can't read; save it as CSV instead");
+      throw new Error(t("This workbook uses a compression the importer can't read; save it as CSV instead"));
     });
     p += 46 + nameLen + extraLen + commentLen;
   }
@@ -58,7 +60,7 @@ async function xlsxToCsv(buf: Uint8Array): Promise<string> {
   const target = rid && rels ? all(rels, "Relationship").find((r) => r.getAttribute("Id") === rid)?.getAttribute("Target") : null;
   if (target) sheetPath = target.startsWith("/") ? target.slice(1) : `xl/${target.replace(/^\.\//, "")}`;
   const sheet = await xml(files, sheetPath);
-  if (!sheet) throw new Error("This Excel file has no worksheet the importer can read");
+  if (!sheet) throw new Error(t("This Excel file has no worksheet the importer can read"));
   const ssDoc = await xml(files, "xl/sharedStrings.xml");
   const shared = ssDoc ? all(ssDoc, "si").map((si) => all(si, "t").map((t) => t.textContent ?? "").join("")) : [];
 
@@ -85,14 +87,14 @@ async function xlsxToCsv(buf: Uint8Array): Promise<string> {
 export async function readSpreadsheet(file: File): Promise<string> {
   const buf = new Uint8Array(await file.arrayBuffer());
   if (sig(buf, 0x50, 0x4b, 0x03, 0x04)) return xlsxToCsv(buf); // zip: .xlsx (a Word or other zip file fails with "no worksheet")
-  if (sig(buf, 0xd0, 0xcf, 0x11, 0xe0)) throw new Error("This is an old Excel (.xls) file. Save it as Excel Workbook (.xlsx) or CSV and choose it again.");
-  if (sig(buf, 0x25, 0x50, 0x44, 0x46)) throw new Error("This is a PDF. Choose a CSV or Excel (.xlsx) file.");
+  if (sig(buf, 0xd0, 0xcf, 0x11, 0xe0)) throw new Error(t("This is an old Excel (.xls) file. Save it as Excel Workbook (.xlsx) or CSV and choose it again."));
+  if (sig(buf, 0x25, 0x50, 0x44, 0x46)) throw new Error(t("This is a PDF. Choose a CSV or Excel (.xlsx) file."));
   // Text: UTF-16 (Excel "Unicode text"), UTF-8, or Windows-1252.
   if (sig(buf, 0xff, 0xfe)) { // Excel "Unicode text": tab-separated
     const text = new TextDecoder("utf-16le").decode(buf.subarray(2));
     return text.split(/\r?\n/).map((l) => l.split("\t").map((c) => csvCell(c.replace(/^"(.*)"$/s, "$1").replace(/""/g, '"'))).join(",")).join("\r\n");
   }
   const sample = buf.subarray(0, 4096);
-  if (sample.some((b) => b === 0)) throw new Error("This doesn't look like a CSV file. Choose a CSV or Excel (.xlsx) file.");
+  if (sample.some((b) => b === 0)) throw new Error(t("This doesn't look like a CSV file. Choose a CSV or Excel (.xlsx) file."));
   try { return new TextDecoder("utf-8", { fatal: true }).decode(buf).replace(/^﻿/, ""); } catch { return new TextDecoder("windows-1252").decode(buf); }
 }

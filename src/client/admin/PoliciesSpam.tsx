@@ -1,12 +1,12 @@
 "use client";
 import { useCallback, useEffect, useState } from "react";
 import { ArrowLeft, Ban, CheckCircle2, Plus, RefreshCw, ShieldCheck, Star, Trash2, UserPlus } from "lucide-react";
-import { api, ApiError } from "../api";
+import { api } from "../api";
 import { Modal, useMenu, useToast, LoadingMail } from "../mail/ui";
 import { formatSize } from "../mail/types";
 import { PeoplePicker, toggleIn, usePeople } from "./GroupsAliases";
 import { fmt as fmtDate } from "../time";
-import { askConfirm } from "../apps/dialogs";
+import { askConfirm, errText } from "../apps/dialogs";
 import { LoadError } from "./LoadError";
 import { useUrlParam } from "./urlParam";
 import { confirmLeave, useAdminDirty } from "./dirty";
@@ -15,7 +15,6 @@ import { t } from "../i18n";
 import { EmptyState } from "./EmptyState";
 
 const I = { size: 16, strokeWidth: 1.6 } as const;
-const errText = (e: unknown) => (e instanceof ApiError ? e.message : String(e));
 const when = (iso: string) => fmtDate(iso, "dateTimeLong");
 
 // ================================================================ types

@@ -5,6 +5,15 @@ export interface Folder { id: string; name: string; kind: FolderKind; parentId: 
 export interface Tag { id: string; name: string; color: string; position: number }
 export interface SavedSearch { id: string; name: string; query: string }
 export interface Mailbox { id: string; address: string; displayName: string; kind: string; permission: string; quotaBytes: number; usedBytes: number; aliases?: string[]; domainAliasAddresses?: string[]; sendAs?: string[]; unread?: number }
+
+/**
+ * What a mailbox permission allows, as the server decides it (src/server/auth/authz.ts): read only reads; write also
+ * organizes (read state, flags, folders, drafts, reminders); delegate also sends; owner also administers.
+ */
+export function mailboxCan(permission: string | null | undefined, cap: "read" | "write" | "send" | "admin"): boolean {
+  const grants: Record<string, string[]> = { owner: ["read", "write", "send", "admin"], delegate: ["read", "write", "send"], write: ["read", "write"], read: ["read"] };
+  return Boolean(permission && grants[permission]?.includes(cap));
+}
 export interface Address { name?: string; address: string }
 
 export interface ListItem {

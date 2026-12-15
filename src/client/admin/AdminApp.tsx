@@ -15,7 +15,7 @@ import { SharedMailboxesSection } from "./SharedMailboxes";
 import { BackupsSection } from "./Backups";
 import { ResourcesSection } from "./Resources";
 import { StatusSection } from "./Status";
-import { api, ApiError } from "../api";
+import { api } from "../api";
 import { Modal, ToastProvider, useMenu, useToast, LoadingMail } from "../mail/ui";
 import { formatSize } from "../mail/types";
 import { configureRegion, fmt as fmtDate, fromInput, num, regionNow, toInput } from "../time";
@@ -346,7 +346,7 @@ function UsersSection() {
     if (can("users")) void api<Invite[]>("admin/invitations").then(setInvites, (e) => setError(errText(e)));
   }, []);
   useEffect(load, [load]);
-  const run = async (fn: () => Promise<unknown>, ok: string) => { try { await fn(); toast({ text: ok }); load(); } catch (e) { toast({ text: e instanceof ApiError ? e.message : String(e), kind: "error" }); } };
+  const run = async (fn: () => Promise<unknown>, ok: string) => { try { await fn(); toast({ text: ok }); load(); } catch (e) { toast({ text: errText(e), kind: "error" }); } };
   // Search and filters (client-side: the whole list is already loaded), 50 people a page.
   const [q, setQ] = useState("");
   const [statusF, setStatusF] = useState<StatusFilter>("all");
@@ -452,7 +452,7 @@ function InviteModal({ onClose, onCreated }: { onClose: () => void; onCreated: (
     <Modal title={tr("Invite user")} onClose={onClose} dirty={dirty && !busy}>
       <form style={{ display: "grid", gap: 10 }} onSubmit={async (e) => {
         e.preventDefault(); if (busy) return; setError(null); setBusy(true);
-        try { onCreated(await api("admin/invitations", { body: f })); } catch (err) { setError(err instanceof ApiError ? err.message : String(err)); } finally { setBusy(false); }
+        try { onCreated(await api("admin/invitations", { body: f })); } catch (err) { setError(errText(err)); } finally { setBusy(false); }
       }}>
         <label className="muted">{tr("Full name")}<input className="input" required value={f.displayName} onChange={(e) => setF({ ...f, displayName: e.target.value })} autoFocus /></label>
         <label className="muted">{tr("New email address")}
@@ -763,7 +763,7 @@ function DomainsSection() {
   /** Resolves true when the change was made (errors are shown as a toast). */
   const run = async (id: string, fn: () => Promise<unknown>, ok?: (r: unknown) => string): Promise<boolean> => {
     setBusy(id);
-    try { const r = await fn(); if (ok) toast({ text: ok(r) }); await load(); return true; } catch (e) { toast({ text: (e as Error).message, kind: "error" }); return false; } finally { setBusy(null); }
+    try { const r = await fn(); if (ok) toast({ text: ok(r) }); await load(); return true; } catch (e) { toast({ text: errText(e), kind: "error" }); return false; } finally { setBusy(null); }
   };
   const checked = (r: unknown) => {
     if (resolverDown(r as DnsCheck)) return tr("DNS couldn't be checked: the server can't reach its DNS resolver");
@@ -878,7 +878,7 @@ function AuditSection() {
     const retentionDays = v === "" ? null : Number(v);
     if (retentionDays && !await askConfirm(tr("Delete audit entries older than {n} days? Older entries are removed within the hour and can't be recovered.", { n: retentionDays }), { ok: "Save", danger: true })) return;
     try { await api("admin/audit/settings", { method: "PUT", body: { retentionDays } }); setSettings((s) => s && { ...s, retentionDays }); toast({ text: tr("Audit log retention saved") }); }
-    catch (e) { toast({ text: (e as Error).message, kind: "error" }); }
+    catch (e) { toast({ text: errText(e), kind: "error" }); }
   };
   return (
     <div className="admin-page">
@@ -919,7 +919,7 @@ function OrgSection({ onName }: { onName: (n: string) => void }) {
     <div className="admin-page">
       <h2>{tr("Organization")}</h2>
       {error && <LoadError error={error} onRetry={load} what="the organization" />}
-      <form className="row" onSubmit={async (e) => { e.preventDefault(); if (busy) return; setBusy(true); try { await api("admin/org", { method: "PATCH", body: { name } }); onName(name); setSavedName(name); toast({ text: tr("Organization updated") }); } catch (err) { toast({ text: (err as Error).message, kind: "error" }); } finally { setBusy(false); } }}>
+      <form className="row" onSubmit={async (e) => { e.preventDefault(); if (busy) return; setBusy(true); try { await api("admin/org", { method: "PATCH", body: { name } }); onName(name); setSavedName(name); toast({ text: tr("Organization updated") }); } catch (err) { toast({ text: errText(err), kind: "error" }); } finally { setBusy(false); } }}>
         <label htmlFor="org-name" className="muted">{tr("Name")}</label>
         <input id="org-name" className="input" style={{ maxWidth: 360 }} value={name} onChange={(e) => setName(e.target.value)} />
         <button className="btn btn-primary" disabled={busy || !name.trim()}>{busy ? tr("Saving…") : tr("Save")}</button>
@@ -939,7 +939,7 @@ function Branding() {
   const [busy, setBusy] = useState(false);
   const load = useCallback(() => api<NonNullable<typeof b>>("admin/org/branding").then((r) => { setB(r); setError(null); }, (e) => setError(errText(e))), []);
   useEffect(() => { void load(); }, [load]);
-  const run = async (fn: () => Promise<unknown>, ok: string) => { if (busy) return; setBusy(true); try { await fn(); toast({ text: ok }); await load(); } catch (e) { toast({ text: (e as Error).message, kind: "error" }); } finally { setBusy(false); } };
+  const run = async (fn: () => Promise<unknown>, ok: string) => { if (busy) return; setBusy(true); try { await fn(); toast({ text: ok }); await load(); } catch (e) { toast({ text: errText(e), kind: "error" }); } finally { setBusy(false); } };
   if (error) return <LoadError error={error} onRetry={() => void load()} what="the logo and announcement" />;
   if (!b) return null;
   return (

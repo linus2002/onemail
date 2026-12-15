@@ -4,14 +4,15 @@
  * Opened from the reader ("Open in new window"). Reply and forward continue in the
  * pop-out composer; moving to Trash, archiving and the like close the window.
  */
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { applyAppearance } from "../appearance";
 import { api, ApiError } from "../api";
 import { configureRegion, fmt as fmtDate, fromInput, toInput, zone } from "../time";
 import { Reader } from "./Reader";
 import { isModalOpen, Modal, ToastProvider, useMenu, useToast, type MenuItem } from "./ui";
-import type { Action, Folder, Mailbox, MessageDetail, Preferences, Tag } from "./types";
+import { mailboxCan, type Action, type Folder, type Mailbox, type MessageDetail, type Preferences, type Tag } from "./types";
 import { t, useT } from "../i18n";
+import { errText } from "../apps/dialogs";
 
 export default function MessageWindow() {
   return <ToastProvider><Window /></ToastProvider>;
@@ -35,7 +36,7 @@ function Window() {
       if (!box || !id) throw new Error(t("This message isn't available to you"));
       const [{ folders, tags }, msg] = await Promise.all([api<{ folders: Folder[]; tags: Tag[] }>(`mailboxes/${box.id}/folders`), api<MessageDetail>(`mailboxes/${box.id}/messages/${id}`)]);
       setSt({ box, prefs: me.preferences, folders, tags, msg });
-    })().catch((e: unknown) => setSt({ error: e instanceof Error ? e.message : t("Couldn't open the message") }));
+    })().catch((e: unknown) => setSt({ error: e instanceof Error ? errText(e) : t("Couldn't open the message") }));
   }, []);
 
   const prefs = st && "prefs" in st ? st.prefs : null;
@@ -44,6 +45,21 @@ function Window() {
   }, [prefs]);
   useEffect(() => { if (st && "msg" in st) document.title = `${st.msg.subject || t("(no subject)")} · Relaymail`; }, [st]);
   if (prefs) configureRegion(prefs as unknown as Parameters<typeof configureRegion>[0]);
+
+  // Read here counts as read, by the person's setting (as in the main window): at once, after the delay, or — with
+  // "when I move to another email", there being nothing else in this window — at once too. Not with read-only access.
+  const loaded = st && "msg" in st ? st : null;
+  useEffect(() => {
+    if (!loaded || loaded.msg.isRead || !mailboxCan(loaded.box.permission, "write")) return;
+    const how = loaded.prefs.reading.markRead;
+    if (how === "never") return;
+    const mark = () => void api(`mailboxes/${loaded.box.id}/messages/actions`, { body: { ids: [loaded.msg.id], action: { op: "mark_read" } } }).catch(() => undefined);
+    if (how !== "after_delay") { mark(); return; }
+    const timer = setTimeout(mark, loaded.prefs.reading.markReadDelaySeconds * 1000);
+    return () => clearTimeout(timer);
+  }, [loaded]);
+  /** A reply or forward being prepared: pressing r again (or holding it) doesn't start a second one. */
+  const preparing = useRef(false);
 
   const draftUrl = (mailboxId: string, draftId: string) => `/mail/compose?mb=${encodeURIComponent(mailboxId)}&draft=${encodeURIComponent(draftId)}`;
   /** The pop-up was blocked: offer the composer from a click of its own (which browsers allow). */
@@ -59,6 +75,11 @@ function Window() {
    * waiting for the server), and points it at the draft once it exists. Closed again if preparing fails.
    */
   const withComposerWindow = async (mailboxId: string, make: () => Promise<string>, failText: string) => {
+    if (preparing.current) return;
+    preparing.current = true;
+    try { await openComposerWindow(mailboxId, make, failText); } finally { preparing.current = false; }
+  };
+  const openComposerWindow = async (mailboxId: string, make: () => Promise<string>, failText: string) => {
     const win = window.open("", "_blank", "popup,width=920,height=780");
     if (win) { try { win.document.title = t("Opening the draft…"); win.document.body.textContent = t("Opening the draft…"); } catch { /* not ours to write to */ } }
     try {
@@ -66,7 +87,7 @@ function Window() {
       if (win && !win.closed) win.location.href = url; else blocked(url);
     } catch (e) {
       win?.close();
-      toast({ text: e instanceof ApiError ? e.message : failText, kind: "error" });
+      toast({ text: e instanceof ApiError ? errText(e) : failText, kind: "error" });
     }
   };
   const [snoozeFor, setSnoozeFor] = useState<string[] | null>(null);
@@ -80,8 +101,8 @@ function Window() {
   if (!st) return <div className="muted" style={{ padding: 24 }}>{tt("Opening the message…")}</div>;
   if ("error" in st) return <div style={{ padding: 24 }}><p>{st.error}</p><a className="btn" href="/mail">{tt("Go to Mail")}</a></div>;
   const { box, folders, tags, msg } = st;
-  const canOrganize = box.permission !== "read";
-  const canSend = box.permission === "owner" || box.permission === "delegate";
+  const canOrganize = mailboxCan(box.permission, "write");
+  const canSend = mailboxCan(box.permission, "send");
 
   const onAction = async (ids: string[], action: Action, label: string) => {
     try {
@@ -95,7 +116,7 @@ function Window() {
       }
       if (label) toast({ text: label });
       setReloadKey((k) => k + 1);
-    } catch (e) { toast({ text: e instanceof ApiError ? e.message : t("Action failed"), kind: "error" }); }
+    } catch (e) { toast({ text: e instanceof ApiError ? errText(e) : t("Action failed"), kind: "error" }); }
   };
   const onReply = (id: string, mode: "reply" | "reply_all" | "forward") => withComposerWindow(box.id, async () => {
     const r = await api<Prefill>(`mailboxes/${box.id}/prepare/${id}?mode=${mode}`);
@@ -124,15 +145,15 @@ function Window() {
   const onKey = (e: KeyboardEvent) => {
     const tg = e.target as HTMLElement;
     if (gone || snoozeFor || tg.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(tg.tagName) || e.defaultPrevented || isModalOpen() || document.querySelector(".menu[role='menu']")) return;
-    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    if (e.ctrlKey || e.metaKey || e.altKey || e.repeat) return;
     const ids = [msg.id];
     if (e.key === "Escape") leave();
     else if (canSend && (e.key === "r" || e.key === "a" || e.key === "f")) void onReply(msg.id, e.key === "r" ? "reply" : e.key === "a" ? "reply_all" : "forward");
     else if (canOrganize && (e.key === "#" || e.key === "Delete") && folderKind !== "trash" && folderKind !== "spam") void onAction(ids, { op: "trash" }, t("Moved to Trash"));
     else if (canOrganize && e.key === "e") void onAction(ids, { op: "archive" }, t("Archived"));
     else if (canOrganize && e.key === "!") void onAction(ids, { op: "spam" }, t("Marked as spam; sender blocked"));
-    else if (e.key === "U") void onAction(ids, { op: "mark_unread" }, t("Marked as unread"));
-    else if (e.key === "I") void onAction(ids, { op: "mark_read" }, t("Marked as read"));
+    else if (canOrganize && e.key === "U") void onAction(ids, { op: "mark_unread" }, t("Marked as unread"));
+    else if (canOrganize && e.key === "I") void onAction(ids, { op: "mark_read" }, t("Marked as read"));
   };
 
   if (gone) return <GoneNotice label={gone.label} undo={gone.undo} onDone={leave} onUndone={() => { setGone(null); setReloadKey((k) => k + 1); }} />;
@@ -163,7 +184,7 @@ function SnoozeUntil({ onPick, onClose }: { onPick: (d: Date) => Promise<void>; 
         const d = fromInput(value);
         if (!d || d.getTime() <= Date.now()) { setError(t("Enter a future date and time")); return; }
         setBusy(true); setError(null);
-        try { await onPick(d); onClose(); } catch (err) { setError(err instanceof Error ? err.message : String(err)); setBusy(false); }
+        try { await onPick(d); onClose(); } catch (err) { setError(errText(err)); setBusy(false); }
       }}>
         <label className="muted" style={{ display: "grid", gap: 4 }}>{t("Date and time")}
           <input className="input" type="datetime-local" required autoFocus min={toInput(new Date(Date.now() + 60_000))} value={value} onChange={(e) => setValue(e.target.value)} />
@@ -188,7 +209,7 @@ function GoneNotice({ label, undo, onDone, onUndone }: { label: string; undo: ((
       <p style={{ margin: 0 }}>{label}</p>
       {error && <p className="error" style={{ margin: 0 }}>{error}</p>}
       <div className="row">
-        {undo && <button className="btn" disabled={busy} onClick={async () => { setBusy(true); try { await undo(); onUndone(); } catch (e) { setError(e instanceof Error ? e.message : String(e)); setBusy(false); } }}>{t("Undo")}</button>}
+        {undo && <button className="btn" disabled={busy} onClick={async () => { setBusy(true); try { await undo(); onUndone(); } catch (e) { setError(errText(e)); setBusy(false); } }}>{t("Undo")}</button>}
         <button className="btn btn-primary" autoFocus onClick={onDone}>{t("Close window")}</button>
       </div>
     </div>

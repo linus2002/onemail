@@ -6,6 +6,7 @@ import { Modal, useToast } from "./ui";
 import type { MessageDetail } from "./types";
 import { fmt as fmtDate, fromInput, toInput } from "../time";
 import { t } from "../i18n";
+import { errText } from "../apps/dialogs";
 
 const DAY = 86400_000;
 export const REMINDER_PRESETS = [
@@ -33,7 +34,7 @@ export function UnsubscribeDialog({ mailboxId, m, onDone, onClose }: { mailboxId
       toast({ text: r.method === "link" ? t("Finish unsubscribing on the sender's page") : r.blocked ? t("Unsubscribed and sender blocked") : t("Unsubscribed") });
       onDone(new Date().toISOString());
       onClose();
-    } catch (e) { toast({ text: (e as Error).message, kind: "error" }); } finally { setBusy(false); }
+    } catch (e) { toast({ text: errText(e), kind: "error" }); } finally { setBusy(false); }
   };
   return (
     <Modal title={t("Unsubscribe")} onClose={onClose}>
@@ -64,12 +65,12 @@ export function ReplyReminderDialog({ mailboxId, m, onSaved, onClose }: { mailbo
       toast({ text: t("We'll remind you {time} if nobody replies", { time: fmtDate(r.remindAt) }) });
       onSaved(r);
       onClose();
-    } catch (e) { toast({ text: (e as Error).message, kind: "error" }); } finally { setBusy(false); }
+    } catch (e) { toast({ text: errText(e), kind: "error" }); } finally { setBusy(false); }
   };
   const remove = async () => {
     setBusy(true);
     try { await api(`mailboxes/${mailboxId}/messages/${m.id}/reply-reminder`, { method: "DELETE" }); toast({ text: t("Reminder removed") }); onSaved(null); onClose(); }
-    catch (e) { toast({ text: (e as Error).message, kind: "error" }); } finally { setBusy(false); }
+    catch (e) { toast({ text: errText(e), kind: "error" }); } finally { setBusy(false); }
   };
   return (
     <Modal title={t("Remind me if no reply")} onClose={onClose}>

@@ -2,12 +2,11 @@
 import { t } from "../i18n";
 import { useCallback, useEffect, useState } from "react";
 import { Plus, Trash2 } from "lucide-react";
-import { api, ApiError } from "../api";
+import { api } from "../api";
 import { Modal, useToast, LoadingMail } from "./ui";
-import { askConfirm, askPrompt } from "../apps/dialogs";
+import { askConfirm, askPrompt, errText } from "../apps/dialogs";
 
 const I = { size: 16, strokeWidth: 1.6 } as const;
-const errText = (e: unknown) => (e instanceof ApiError ? e.message : String(e));
 interface Row { id: string; address: string; displayName: string; replyTo: string | null; verified: boolean; via: "smtp" | "relaymail"; smtp: { host: string; port: number; security: string; username: string } | null; lastError: string | null; codePending: boolean }
 type List = { allowed: boolean; max: number; addresses: Row[] };
 

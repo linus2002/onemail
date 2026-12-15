@@ -6,6 +6,7 @@
  * Expansion runs on the event's wall clock in its own time zone, so "every
  * Monday 9:00" in New York stays at 9:00 across daylight-saving changes.
  */
+import { sql, type SQL } from "drizzle-orm";
 import { fromWall, isValidTimeZone, offsetMinutes, wallOf } from "../../lib/time";
 
 export interface RRule {
@@ -188,6 +189,15 @@ export function parseIcsDateTime(value: string, params: Record<string, string> =
  * override): events are unique by (calendar, uid), so the override can't share the series' UID.
  */
 export const overrideUid = (uid: string, recurrenceId: Date) => `${uid}#${recurrenceId.toISOString()}`;
+/** The date part overrideUid adds (an ISO instant); matched exactly, so an unrelated event whose UID merely starts "<series uid>#" isn't taken for one. */
+const OVERRIDE_SUFFIX = /#\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
+/** The series UID an override UID belongs to, or null when it isn't one. */
+export function seriesOfOverride(uid: string): string | null {
+  const m = OVERRIDE_SUFFIX.exec(uid);
+  return m && m.index > 0 ? uid.slice(0, m.index) : null;
+}
+/** SQL: events.uid is an override of the series `uid` (same exact format as overrideUid). */
+export const isOverrideOf = (uid: string): SQL => sql`(starts_with(events.uid, ${`${uid}#`}) and substr(events.uid, length(${`${uid}#`}) + 1) ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}[.][0-9]{3}Z$')`;
 
 /**
  * The zone to repeat an event in: its own, except all-day events, which are stored as UTC midnight and repeat by

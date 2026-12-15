@@ -6,9 +6,39 @@ on:
   pull_request:
 
 jobs:
+  # Lint, types and a production build: no database needed.
   check:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      # No new warnings: lower this number when warnings are fixed, never raise it.
+      - run: npx eslint . --max-warnings 138
+      - run: npm run typecheck
+      - name: Production build
+        run: npm run build
+        env:
+          # The build runs with NODE_ENV=production, which requires these (src/server/env.ts). Placeholders: nothing
+          # is encrypted or served from this build.
+          NODE_ENV: production
+          APP_ORIGIN: https://mail.example.com
+          APP_ENCRYPTION_KEY: ci-build-placeholder-key-not-used-for-any-data
+          DATABASE_URL: postgres://relaymail:relaymail@127.0.0.1:54329/relaymail_test
+
+  # The test suite takes about 40 minutes in one process (each file runs in its own worker, one at a time, against
+  # one database), so it is split into shards, each with its own database.
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
     services:
       postgres:
         image: postgres:17
@@ -33,10 +63,10 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
-      - run: npm run lint
-      - run: npm run typecheck
+      # Tests don't migrate the database themselves (tests/helpers.ts only empties tables).
       - name: Migrate the test database
         run: npm run db:migrate
         env:
           DATABASE_URL: postgres://relaymail:relaymail@127.0.0.1:54329/relaymail_test
-      - run: npm test
+      - name: Tests (shard ${{ matrix.shard }} of 4)
+        run: npx vitest run --shard=${{ matrix.shard }}/4

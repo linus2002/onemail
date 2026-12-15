@@ -4,6 +4,7 @@
  * (non-members get 404 so groups cannot be probed). Shared emails are stored
  * as sanitized snapshots so the sharer's mailbox stays private.
  */
+import { claimOnce } from "../mail/once";
 import { renderMarkdown } from "./markdown";
 import { deleteFilesOf, filesOfPosts } from "./app-files";
 import { and, desc, eq, inArray, lt, sql } from "drizzle-orm";
@@ -105,7 +106,14 @@ export async function createGroup(userId: string, input: { name: string; descrip
   return { group, missing };
 }
 
-export async function createPost(userId: string, input: { groupId: string; text: string; mentions: string[]; share?: { mailboxId: string; messageId: string }; withFiles?: boolean }) {
+/** Thrown by createPost when its `onceKey` was claimed already: the post exists from an earlier try. */
+export class AlreadyPosted extends Error {}
+
+/**
+ * `onceKey` (mail to a posting address): claimed in the post's own transaction, so a resent message never posts
+ * twice and a crash can't leave the claim without its post.
+ */
+export async function createPost(userId: string, input: { groupId: string; text: string; mentions: string[]; share?: { mailboxId: string; messageId: string }; withFiles?: boolean }, opts?: { onceKey?: string }) {
   await membership(userId, input.groupId);
   let sharedEmail: typeof schema.streamPosts.$inferInsert["sharedEmail"] = null;
   if (input.share) {
@@ -119,6 +127,7 @@ export async function createPost(userId: string, input: { groupId: string; text:
   if (!input.text.trim() && !sharedEmail && !input.withFiles) throw new AppError("invalid_input", "Write something to post");
   const mentioned = await validMentions(input.groupId, input.mentions);
   return getDb().transaction(async (tx) => {
+    if (opts?.onceKey && !(await claimOnce(opts.onceKey, tx))) throw new AlreadyPosted();
     const [post] = await tx.insert(schema.streamPosts).values({ groupId: input.groupId, authorId: userId, text: input.text, html: renderPostHtml(input.text, mentioned), sharedEmail }).returning();
     const me = await tx.query.users.findFirst({ where: eq(schema.users.id, userId) });
     const group = await tx.query.streamGroups.findFirst({ where: eq(schema.streamGroups.id, input.groupId) });

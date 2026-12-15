@@ -2,8 +2,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { api, ApiError, cancelLeave, confirmLeave, hasUnsavedWork, isOffline, onOfflineChange } from "../api";
 import { LoadError } from "../admin/LoadError";
-import { askConfirm } from "../apps/dialogs";
-import { toggleSideDrawer } from "../SideDrawer";
+import { askConfirm, errText } from "../apps/dialogs";
+import { toggleSideDrawer, useSideDrawerOpen } from "../SideDrawer";
 import { Composer, type ComposeInit } from "./Composer";
 import { MessageList } from "./MessageList";
 import { Reader } from "./Reader";
@@ -21,7 +21,7 @@ import { CalendarApp } from "../apps/CalendarApp";
 import { ContactsApp } from "../apps/ContactsApp";
 import { NotesApp } from "../apps/NotesApp";
 import { TodoApp } from "../apps/TodoApp";
-import { formatAddressList, formatSize, type Action, type Folder, type ListItem, type Mailbox, type MessageDetail, type Preferences, type SavedSearch, type Tag, type View } from "./types";
+import { formatAddressList, formatSize, mailboxCan, type Action, type Folder, type ListItem, type Mailbox, type MessageDetail, type Preferences, type SavedSearch, type Tag, type View } from "./types";
 import SecureAccount from "./SecureAccount";
 import { mailSuggestions, SCOPES, ScopeMenu, scopeFromSlash, scopeLabel, SearchResults, useContactAddress, type ResultActions, type ScopeKey } from "./SearchScope";
 import { EmptyState, isModalOpen, LoadingBar, LoadingMail, Modal, PromptModal, ToastProvider, useDialogFocus, useMenu, useToast, type MenuItem } from "./ui";
@@ -29,7 +29,7 @@ import { configureRegion, deviceTimeZone, fmt as fmtDate, fromInput, toInput } f
 import { folderLabel, t as tr, useT } from "../i18n";
 import { matchers, type SearchHighlight } from "./highlight";
 import { addToHistory, clearAllHistory, clearHistory, loadHistory, removeFromHistory } from "./search-history";
-import { notePop, pushPlace, replacePlace } from "./history-index";
+import { currentHistoryIndex, historyIndexOf, notePop, pushPlace, replacePlace } from "./history-index";
 import { mailMoveTargets, templateFolderIds } from "./folders";
 import { NotificationPanel, type Note } from "./Notifications";
 import { AppLauncher } from "./AppLauncher";
@@ -154,7 +154,7 @@ function viewParams(v: View): Record<string, string> {
 
 function Workspace({ firstMe }: { firstMe: unknown }) {
   const toast = useToast();
-  const toastError = useCallback((e: unknown) => toast({ text: e instanceof Error ? e.message : String(e), kind: "error" }), [toast]);
+  const toastError = useCallback((e: unknown) => toast({ text: errText(e), kind: "error" }), [toast]);
   const menu = useMenu();
   const [me, setMe] = useState<{ user: { id: string; email: string; displayName: string }; orgRole: "super_admin" | "admin" | "user"; adminAccess?: boolean; mailboxes: Mailbox[]; preferences: Preferences; ai?: boolean;
     branding?: { logoVersion: string | null; announcement: { id: string; text: string; level: "info" | "warning"; until: string | null } | null } | null } | null>(null);
@@ -212,6 +212,8 @@ function Workspace({ firstMe }: { firstMe: unknown }) {
   // The Settings section shown (kept in the address while the Settings tab is open).
   const [settingsSection, setSettingsSection] = useState("appearance");
   const [paneOpen, setPaneOpen] = useState(true);
+  /** Another app's side navigation drawer is open (narrow screens), for the header button's aria-expanded. */
+  const sideDrawerOpen = useSideDrawerOpen();
   const paneRef = useRef<HTMLElement>(null);
   /** Whether the folder pane is shown on wide screens, as the person last left it there (phones start with the drawer closed). */
   const desktopPaneOpen = useRef(true);
@@ -407,7 +409,7 @@ function Workspace({ firstMe }: { firstMe: unknown }) {
       try { last = localStorage.getItem(LAST_MAILBOX); } catch { /* storage unavailable */ }
       const fromUrl = urlRestored.current?.mb;
       setMailboxId(r.mailboxes.find((m) => m.id === fromUrl)?.id ?? r.mailboxes.find((m) => m.id === last)?.id ?? r.mailboxes[0]?.id ?? null);
-    }, (e: Error) => setBootError(e.message || tr("Couldn't open your mailbox")));
+    }, (e: unknown) => setBootError(errText(e) || tr("Couldn't open your mailbox")));
   }, [bootTick]);
 
   /** Switch between my mailbox and shared mailboxes: everything shown belongs to one mailbox at a time. */
@@ -440,23 +442,34 @@ function Workspace({ firstMe }: { firstMe: unknown }) {
     void api<NonNullable<typeof me>>("me").then((r) => {
       setMe((cur) => (cur ? { ...cur, mailboxes: r.mailboxes } : r));
       const cur = mailboxIdRef.current;
-      if (cur && !r.mailboxes.some((m) => m.id === cur)) {
-        // A message being written there stays open (it can't be saved any more): the person can still copy its text.
-        const writing = tabsRef.current.some((x) => x.kind === "compose" && x.mailboxId === cur);
-        setTabs((t) => t.filter((x) => x.kind !== "message"));
+      const gone = (id: string) => !r.mailboxes.some((m) => m.id === id);
+      // Messages being written in any mailbox no longer open to us (not only the one shown) stay open, read-only: the
+      // person can still copy their text.
+      const writing = tabsRef.current.some((x) => x.kind === "compose" && gone(x.mailboxId));
+      const leaving = Boolean(cur && gone(cur));
+      if (leaving || writing) {
         toast({ text: writing ? tr("You no longer have access to that mailbox. A message you were writing there can't be saved: copy its text before closing it.") : tr("You no longer have access to that mailbox"), kind: writing ? "error" : undefined, ttl: writing ? 15_000 : undefined });
-        setView(null); setFolders([]); setItems([]); setOpen(null); setSelected(new Set()); setActiveShare(null); setResults(null);
-        setActiveTab("mail");
-        setMailboxId(r.mailboxes[0]?.id ?? null);
+      }
+      if (leaving) {
+        const next = r.mailboxes[0]?.id;
+        if (next) doSwitchMailbox(next);
+        else {
+          setTabs((t) => t.filter((x) => x.kind !== "message"));
+          setView(null); setFolders([]); setItems([]); setOpen(null); setSelected(new Set()); setActiveShare(null); setResults(null);
+          setActiveTab("mail");
+          setMailboxId(null);
+        }
       }
     }, () => undefined);
-  }, [toast]);
+  }, [toast, doSwitchMailbox]);
 
   useEffect(() => { applyAppearance(prefs?.appearance); }, [prefs]);
 
   if (prefs) configureRegion(prefs as unknown as Parameters<typeof configureRegion>[0]);
   const mailbox = me?.mailboxes.find((m) => m.id === mailboxId) ?? null;
-  const canSend = mailbox?.permission === "owner" || mailbox?.permission === "delegate";
+  const canSend = mailboxCan(mailbox?.permission, "send");
+  /** Read state, flags, folders, drafts, reminders: read-only access (and group archives) can't change them. */
+  const canWrite = mailboxCan(mailbox?.permission, "write");
 
   const loadFolders = useCallback(async () => {
     if (!mailboxId) return;
@@ -550,8 +563,8 @@ function Workspace({ firstMe }: { firstMe: unknown }) {
     } catch (e) {
       if (version !== listVersion.current) return; // a newer load is under way
       // Nothing on screen: the list itself says it failed (with Retry), rather than "No messages".
-      if (!showingCopy && itemsRef.current.length === 0) setListError((e as Error).message ?? "");
-      else toast({ text: (e as Error).message, kind: "error" });
+      if (!showingCopy && itemsRef.current.length === 0) setListError(errText(e) ?? "");
+      else toast({ text: errText(e), kind: "error" });
     } finally {
       if (version === listVersion.current) setLoading(false);
     }
@@ -641,25 +654,33 @@ function Workspace({ firstMe }: { firstMe: unknown }) {
   }, [mailboxId, prefs?.general.desktopNotifications, toast, loadNotes, reloadMe, loadSharedWithMe]);
 
   const updatePrefs = useCallback(async (patch: Record<string, unknown>) => {
-    try { setPrefs(await api<Preferences>("me/preferences", { method: "PATCH", body: patch })); } catch (e) { toast({ text: (e as Error).message, kind: "error" }); }
+    try { setPrefs(await api<Preferences>("me/preferences", { method: "PATCH", body: patch })); } catch (e) { toast({ text: errText(e), kind: "error" }); }
   }, [toast]);
 
   // ---------------------------------------------------------------- actions
   /** "After N seconds": the timer that marks the open message read. */
   const openTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
+  /** What that timer will mark read. */
+  const openTimerIds = useRef<string[]>([]);
   /** "When I move to another email": what to mark read once the open message changes. */
   const readOnLeave = useRef<{ mailboxId: string; ids: string[] } | null>(null);
   const readingPane = prefs?.appearance.readingPane;
   const act = useCallback(async (ids: string[], action: Action, label: string) => {
     if (!mailboxId || ids.length === 0) return;
     // Marked unread on purpose: a mark-read still waiting (after a delay, or for moving on) mustn't undo it.
+    // Only for those messages: marking another one unread leaves the open message's pending mark-read alone.
     if (action.op === "mark_unread") {
-      clearTimeout(openTimer.current);
+      if (openTimerIds.current.some((id) => ids.includes(id))) { clearTimeout(openTimer.current); openTimerIds.current = []; }
       if (readOnLeave.current?.ids.some((id) => ids.includes(id))) readOnLeave.current = null;
     }
-    // Gone from this list: also from the copies kept for switching back to a folder, so they don't flash back.
-    const removes = ["trash", "spam", "not_spam", "move", "archive", "snooze", "delete_forever", "restore"].includes(action.op);
-    if (removes) for (const [k, page] of listCache.current) if (k.startsWith(`${mailboxId}?`) && page.items.some((i) => ids.includes(i.id))) listCache.current.set(k, { ...page, items: page.items.filter((i) => !ids.includes(i.id)) });
+    // Gone from this list: also from the copies kept for switching back, so they don't flash back. Deleted (Trash,
+    // Spam, for ever) they leave every view; moved, archived, snoozed or restored only the folder they were in (they
+    // still belong in All, Unread, Flagged and tag views).
+    const everywhere = ["trash", "spam", "delete_forever"].includes(action.op);
+    const removes = everywhere || ["not_spam", "move", "archive", "snooze", "restore"].includes(action.op);
+    if (removes) for (const [k, page] of listCache.current) {
+      if (k.startsWith(`${mailboxId}?`) && (everywhere || k.includes("folderId=")) && page.items.some((i) => ids.includes(i.id))) listCache.current.set(k, { ...page, items: page.items.filter((i) => !ids.includes(i.id)) });
+    }
     // Optimistic local update for instant feedback; the server result + SSE reconciles.
     setItems((cur) => {
       if (["trash", "spam", "not_spam", "move", "archive", "snooze", "delete_forever", "restore"].includes(action.op)) return cur.filter((i) => !ids.includes(i.id));
@@ -690,13 +711,15 @@ function Workspace({ firstMe }: { firstMe: unknown }) {
       const undo = r.undo ? () => {
         const { ids: uids, ...ua } = r.undo!;
         lastUndo.current = null;
-        void api(`mailboxes/${mailboxId}/messages/actions`, { body: { ids: uids, action: ua } }).then(() => { toast({ text: tr("Action undone") }); refreshRef.current(); }, (e: Error) => toast({ text: tr("Couldn't undo: {error}", { error: e.message }), kind: "error" }));
+        void api(`mailboxes/${mailboxId}/messages/actions`, { body: { ids: uids, action: ua } }).then(() => { toast({ text: tr("Action undone") }); refreshRef.current(); }, (e: unknown) => toast({ text: tr("Couldn't undo: {error}", { error: errText(e) }), kind: "error" }));
       } : null;
       if (undo && (label || action.op === "flag")) lastUndo.current = undo; // Ctrl+Z (also for the quiet flag toggle in the list)
       if (label) toast({ text: label, action: undo ? { label: tr("Undo"), run: undo } : undefined });
       void loadFolders();
     } catch (e) {
-      toast({ text: e instanceof ApiError ? e.message : tr("Action failed"), kind: "error" });
+      toast({ text: e instanceof ApiError ? errText(e) : tr("Action failed"), kind: "error" });
+      // The saved copies were changed as if it had worked: forget them, so other views are read again.
+      if (removes) for (const k of [...listCache.current.keys()]) if (k.startsWith(`${mailboxId}?`)) listCache.current.delete(k);
       refreshRef.current();
     }
   }, [mailboxId, open, toast, loadFolders, activeTab, activeQuery, readingPane]);
@@ -780,7 +803,8 @@ function Workspace({ firstMe }: { firstMe: unknown }) {
   const openItem = useCallback((item: ListItem) => {
     if (!prefs || !mailboxId) return;
     const folder = folders.find((f) => f.id === item.folderId);
-    if (folder?.kind === "drafts") { void editDraft(item.id); return; }
+    // A draft opens in the composer, unless it could never be saved or sent from here: then it is only shown.
+    if (folder?.kind === "drafts" && canSend) { void editDraft(item.id); return; }
     if (prefs.appearance.readingPane === "off") {
       const id = `msg-${item.id}`;
       // Moving to the next / previous message from a message tab (j / k) shows it in that tab instead of opening one per message.
@@ -795,15 +819,16 @@ function Workspace({ firstMe }: { firstMe: unknown }) {
     flushReadOnLeave(item.id);
     setOpen(item);
     clearTimeout(openTimer.current);
-    if (!item.isRead && prefs.reading.markRead !== "never") {
+    // Read-only access can't mark it read (the server would refuse, with an error on every message opened).
+    if (canWrite && !item.isRead && prefs.reading.markRead !== "never") {
       const ids = prefs.conversation.enabled ? items.filter((i) => i.conversationId && i.conversationId === item.conversationId).map((i) => i.id) : [];
       const mark = () => void act(ids.length ? ids : [item.id], { op: "mark_read" }, "");
       if (prefs.reading.markRead === "on_open") mark();
       else if (prefs.reading.markRead === "on_change") readOnLeave.current = { mailboxId, ids: ids.length ? ids : [item.id] };
-      else openTimer.current = setTimeout(mark, prefs.reading.markReadDelaySeconds * 1000);
+      else { openTimerIds.current = ids.length ? ids : [item.id]; openTimer.current = setTimeout(mark, prefs.reading.markReadDelaySeconds * 1000); }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [prefs, mailboxId, folders, items, act, activeQuery, searchHighlight, activeTab]);
+  }, [prefs, mailboxId, folders, items, act, activeQuery, searchHighlight, activeTab, canWrite, canSend]);
 
   // ---------------------------------------------------------------- compose
   const composeSeq = useRef(0);
@@ -857,7 +882,7 @@ function Workspace({ firstMe }: { firstMe: unknown }) {
       // A suggested reply (AI) goes in above the quoted message.
       const start = text ? `<div>${text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/\n/g, "<br>")}</div>` : "";
       openCompose({ ...r, html: start + (r.html ?? ""), replyMode: mode, attachments: r.forwardAttachments });
-    } catch (e) { toast({ text: (e as Error).message, kind: "error" }); }
+    } catch (e) { toast({ text: errText(e), kind: "error" }); }
     finally { preparing.current.delete(k); }
   }, [mailboxId, canSend, openCompose, toast]);
   /** Each message goes along as an .eml attachment, headers and attachments intact. */
@@ -866,12 +891,12 @@ function Workspace({ firstMe }: { firstMe: unknown }) {
     try {
       const r = await api<Prefill>(`mailboxes/${mailboxId}/prepare/forward-as-attachment`, { body: { ids } });
       openCompose({ ...r, replyMode: "forward", attachments: r.forwardAttachments });
-    } catch (e) { toast({ text: (e as Error).message, kind: "error" }); }
+    } catch (e) { toast({ text: errText(e), kind: "error" }); }
   }, [mailboxId, canSend, openCompose, toast]);
   async function editDraft(id: string) {
     if (!mailboxId) return;
     try { openDraft(await api<MessageDetail>(`mailboxes/${mailboxId}/messages/${id}`)); }
-    catch (e) { toast({ text: tr("Couldn't open the draft: {error}", { error: (e as Error).message }), kind: "error" }); }
+    catch (e) { toast({ text: tr("Couldn't open the draft: {error}", { error: errText(e) }), kind: "error" }); }
   }
   function openDraft(m: MessageDetail) {
     const fmt = formatAddressList;
@@ -890,7 +915,7 @@ function Workspace({ firstMe }: { firstMe: unknown }) {
         attachments: { id: string; filename: string; sizeBytes: number; contentId: string | null; isInline: boolean }[] }>(`mailboxes/${mailboxId}/templates/${templateId}/use`, { method: "POST" });
       const fmt = formatAddressList;
       openCompose({ from: t.from ?? mailbox!.address, to: fmt(t.to), cc: fmt(t.cc), bcc: fmt(t.bcc), subject: t.subject, html: t.html ?? t.text ?? "", plainText: t.plainText, attachments: t.attachments });
-    } catch (e) { toast({ text: e instanceof ApiError ? e.message : tr("Could not open the template"), kind: "error" }); }
+    } catch (e) { toast({ text: e instanceof ApiError ? errText(e) : tr("Could not open the template"), kind: "error" }); }
   }
   /** "New mail from a template": list the templates (Templates folder and its categories) to pick one. */
   async function openTemplatePicker() {
@@ -905,7 +930,7 @@ function Workspace({ firstMe }: { firstMe: unknown }) {
         out.push(...r.items.map((i) => ({ id: i.id, subject: i.subject, snippet: i.snippet, category: f.kind === "templates" ? "" : f.name })));
       }
       setTplPicker(out);
-    } catch (e) { setTplPicker(null); toast({ text: tr("Couldn't load templates: {error}", { error: (e as Error).message }), kind: "error" }); }
+    } catch (e) { setTplPicker(null); toast({ text: tr("Couldn't load templates: {error}", { error: errText(e) }), kind: "error" }); }
   }
   const closeTab = (id: string) => {
     titleSetters.delete(id);
@@ -926,10 +951,10 @@ function Workspace({ firstMe }: { firstMe: unknown }) {
       if (cancelled) return;
       setPendingMsg(null);
       openItemRef.current({ ...m, threadCount: 1, tagIds: m.tagIds ?? [] } as ListItem);
-    }, (e: Error) => {
+    }, (e: unknown) => {
       if (cancelled) return;
       setPendingMsg(null);
-      toast({ text: tr("Couldn't open the message: {error}", { error: e.message }), kind: "error" });
+      toast({ text: tr("Couldn't open the message: {error}", { error: errText(e) }), kind: "error" });
     });
     return () => { cancelled = true; };
   }, [pendingMsg, mailboxId, view, prefs, toast]);
@@ -953,24 +978,33 @@ function Workspace({ firstMe }: { firstMe: unknown }) {
   const live = useRef({ mailboxId, view, activeQuery, openId: open?.id ?? null, folders, mailboxes: me?.mailboxes ?? [], switchMailbox, share: activeShare });
   live.current = { mailboxId, view, activeQuery, openId: open?.id ?? null, folders, mailboxes: me?.mailboxes ?? [], switchMailbox, share: activeShare };
   useEffect(() => {
+    // Set while the browser is being stepped back to the entry still shown (a move the person declined): that
+    // step's own popstate is not a move.
+    let swallow = false;
     const onPop = (e: PopStateEvent) => {
+      if (swallow) { swallow = false; notePop(e.state); return; }
+      // Which way the browser moved, and how far (an entry without a position counts as one step back).
+      const to = historyIndexOf(e.state), from = currentHistoryIndex();
+      const delta = to !== from ? to - from : -1;
       notePop(e.state);
       const u = readUrl();
       const cur = live.current;
       const before = lastUrlState.current;
-      // Back out of an app with unsaved edits: ask first; kept, the address goes back to what is shown.
+      // Declined (unsaved edits kept): the browser goes back to the entry still shown, so the address and what is on
+      // screen agree and no entry is lost (Back then Forward both still lead where they did).
+      const keep = () => { if (before) lastUrlState.current = before; swallow = true; window.history.go(-delta); };
+      // Back out of an app with unsaved edits: ask first.
       if (u.app !== appRef.current && appRef.current !== "mail" && hasUnsavedWork("mail")) {
-        const keep = () => { if (before) { lastUrlState.current = before; replacePlace(buildUrl(before)); } };
-        void askConfirm(tr("You have unsaved changes. Close without saving them?"), { title: "Discard changes?", ok: "Discard changes", danger: true }).then((yes) => { if (yes) route(u, cur, before); else keep(); });
+        void askConfirm(tr("You have unsaved changes. Close without saving them?"), { title: "Discard changes?", ok: "Discard changes", danger: true }).then((yes) => { if (yes) route(u, cur, keep); else keep(); });
         return;
       }
-      route(u, cur, before);
+      route(u, cur, keep);
     };
-    const route = (u: UrlState, cur: typeof live.current, before: UrlState | null) => {
+    const route = (u: UrlState, cur: typeof live.current, keep: () => void) => {
       if (u.mb && u.mb !== cur.mailboxId && cur.mailboxes.some((m) => m.id === u.mb)) {
-        // Another mailbox: applied once switched. Should the person keep their unsaved Settings instead, the address
+        // Another mailbox: applied once switched. Should the person keep their unsaved Settings instead, the browser
         // goes back to what is shown, so the two never disagree.
-        cur.switchMailbox(u.mb, () => { pendingView.current = u.view; applyPop(u, { ...cur, activeQuery: "", openId: null, share: null }); }, () => { if (before) { lastUrlState.current = before; replacePlace(buildUrl(before)); } });
+        cur.switchMailbox(u.mb, () => { pendingView.current = u.view; applyPop(u, { ...cur, activeQuery: "", openId: null, share: null }); }, keep);
         return;
       }
       applyPop(u, cur);
@@ -1038,7 +1072,7 @@ function Workspace({ firstMe }: { firstMe: unknown }) {
       const idx = open ? items.findIndex((i) => i.id === open.id) : -1;
       const target = selected.size ? [...selected] : open ? [open.id] : [];
       const box = me?.mailboxes.find((m) => m.id === mailboxId);
-      const readOnly = box?.permission === "read";
+      const readOnly = !mailboxCan(box?.permission, "write");
       // In Trash and Spam, # / Delete delete permanently (as the reader's "Delete permanently (#)" says), after the same question.
       const hereKind = !activeQuery && view?.kind === "folder" ? folders.find((f) => f.id === view.folderId)?.kind : undefined;
       const deletesForever = hereKind === "trash" || hereKind === "spam";
@@ -1050,7 +1084,7 @@ function Workspace({ firstMe }: { firstMe: unknown }) {
         // Any other key after "g" in a shared folder is still not for my hidden messages.
         if (activeShare && activeTab === "mail" && !["c", "n", "/", "?", "g"].includes(e.key)) return;
       }
-      if (readOnly && ["#", "Delete", "e", "!", "s"].includes(e.key)) return;
+      if (readOnly && ["#", "Delete", "e", "!", "s", "U", "I"].includes(e.key)) return;
       if ((e.ctrlKey || e.metaKey) && e.key === "z") { e.preventDefault(); lastUndo.current?.(); return; }
       if ((e.ctrlKey || e.metaKey) && e.key === "/") { e.preventDefault(); setScope("all"); document.getElementById("rm-search")?.focus(); return; }
       if (e.ctrlKey || e.metaKey || e.altKey) return;
@@ -1130,7 +1164,7 @@ function Workspace({ firstMe }: { firstMe: unknown }) {
   // While typing, recent searches containing the text; an empty box shows them all.
   const typed = query.trim().toLowerCase();
   const shownHistory = history.filter((h) => !typed || (h.toLowerCase().includes(typed) && h !== query.trim()));
-  const pickHistory = (h: string) => { setHistOpen(false); setHistIdx(-1); runSearch(h); (document.getElementById("rm-search") as HTMLInputElement | null)?.blur(); };
+  const pickHistory = (h: string) => { setHistOpen(false); setHistIdx(-1); switchApp("mail", () => runSearch(h)); (document.getElementById("rm-search") as HTMLInputElement | null)?.blur(); };
   const suggestions = scope === "mail" ? mailSuggestions(query, typedAddress) : [];
   // One keyboard list for the dropdown: suggestions for what was typed, then recent searches.
   const dropItems: { key: string; run: () => void }[] = [
@@ -1141,19 +1175,22 @@ function Workspace({ firstMe }: { firstMe: unknown }) {
   const submitSearch = (raw: string) => {
     const q = raw.trim();
     setHistOpen(false); setHistIdx(-1); setScopeOpen(false);
-    if (scope === "mail") { setResults(null); setActiveQuery(q); setActiveTab("mail"); return; }
+    // Mail and attachment searches show in Mail: from another app they go there (asking first about unsaved
+    // edits), and nothing changes if the person stays.
+    if (scope === "mail") { switchApp("mail", () => { setResults(null); setActiveQuery(q); setActiveTab("mail"); }); return; }
     if (!q) return;
-    if (scope === "attachments") { setResults(null); switchApp("mail"); runSearch(/^-?[a-z]+:/i.test(q) ? q : `filename:${/\s/.test(q) ? `"${q.replace(/"/g, "")}"` : q}`); return; }
+    if (scope === "attachments") { switchApp("mail", () => { setResults(null); runSearch(/^-?[a-z]+:/i.test(q) ? q : `filename:${/\s/.test(q) ? `"${q.replace(/"/g, "")}"` : q}`); }); return; }
     setResults({ scope, query: q });
   };
   const resultActions: ResultActions = {
     mailboxId: mailbox.id,
-    openMail: (id) => { setResults(null); switchApp("mail", () => { setActiveTab("mail"); setPendingMsg(id); }); },
-    openApp: (a, itemId) => { setResults(null); switchApp(a, () => setAppItem(itemId ?? null)); },
-    openEvent: (id) => { setResults(null); switchApp("calendar", () => setCalendarEvent(id)); },
-    openStream: (g) => { setResults(null); switchApp("streams", () => setStreamFocus(g)); },
+    // The results stay open if the person chooses to keep their unsaved edits.
+    openMail: (id) => { switchApp("mail", () => { setResults(null); setActiveTab("mail"); setPendingMsg(id); }); },
+    openApp: (a, itemId) => { switchApp(a, () => { setResults(null); setAppItem(itemId ?? null); }); },
+    openEvent: (id) => { switchApp("calendar", () => { setResults(null); setCalendarEvent(id); }); },
+    openStream: (g) => { switchApp("streams", () => { setResults(null); setStreamFocus(g); }); },
   };
-  const canOrganize = mailbox.permission !== "read";
+  const canOrganize = canWrite;
   const saveSearch = (q: string) => setPrompt({ title: tr("Save this search"), label: tr("Name for “{query}”", { query: q.length > 60 ? `${q.slice(0, 57)}…` : q }), initial: q.slice(0, 60), onSubmit: async (name) => {
     await api(`mailboxes/${mailbox.id}/saved-searches`, { body: { name, query: q } });
     await loadFolders();
@@ -1199,7 +1236,7 @@ function Workspace({ firstMe }: { firstMe: unknown }) {
       const undo = u?.ids.length ? () => {
         const { ids: uids, ...ua } = u;
         lastUndo.current = null;
-        void api(`mailboxes/${mailboxId}/messages/actions`, { body: { ids: uids, action: ua } }).then(() => { toast({ text: tr("Action undone") }); refreshRef.current(); }, (e: Error) => toast({ text: tr("Couldn't undo: {error}", { error: e.message }), kind: "error" }));
+        void api(`mailboxes/${mailboxId}/messages/actions`, { body: { ids: uids, action: ua } }).then(() => { toast({ text: tr("Action undone") }); refreshRef.current(); }, (e: unknown) => toast({ text: tr("Couldn't undo: {error}", { error: errText(e) }), kind: "error" }));
       } : null;
       if (undo) lastUndo.current = undo;
       toast({ text: tr("Marked as read"), action: undo ? { label: tr("Undo"), run: undo } : undefined });
@@ -1212,7 +1249,7 @@ function Workspace({ firstMe }: { firstMe: unknown }) {
   ];
   const folderMenu = (f: Folder): MenuItem[] => [
     ...(canOrganize ? [{ label: tr("New subfolder…"), onClick: () => setPrompt({ title: tr("New subfolder"), label: tr("Inside \"{name}\"", { name: folderLabel(f) }), onSubmit: async (name) => { await api(`mailboxes/${mailboxId}/folders`, { body: { name, parentId: f.id } }); await loadFolders(); } }) }] : []),
-    { label: tr("Mark all as read"), disabled: f.unread === 0, onClick: () => void markAllRead(f) },
+    ...(canOrganize ? [{ label: tr("Mark all as read"), disabled: f.unread === 0, onClick: () => void markAllRead(f) }] : []),
     ...(f.kind === "custom" && canOrganize ? [
       { label: tr("Rename…"), onClick: () => setPrompt({ title: tr("Rename folder"), label: tr("Folder name"), initial: f.name, onSubmit: async (name: string) => { await api(`mailboxes/${mailboxId}/folders/${f.id}`, { method: "PATCH", body: { name } }); await loadFolders(); } }) },
       { label: tr("Move up"), disabled: siblingsOf(f).indexOf(f) <= 0, onClick: () => void moveFolder(f, -1) },
@@ -1245,6 +1282,7 @@ function Workspace({ firstMe }: { firstMe: unknown }) {
 
   // In Trash and Spam every Delete (keys, menus, buttons, the row's hover button) deletes forever, after asking.
   const deletesForeverHere = !activeQuery && (currentFolder?.kind === "trash" || currentFolder?.kind === "spam");
+  const inTrashFolder = currentFolder?.kind === "trash", inSpamFolder = currentFolder?.kind === "spam";
   const listMenu = (e: React.MouseEvent, item: ListItem) => {
     const ids = selected.has(item.id) ? sel : [item.id];
     menu.open(e, [
@@ -1256,11 +1294,13 @@ function Workspace({ firstMe }: { firstMe: unknown }) {
         { label: ids.length > 1 ? tr("Forward {n} as attachments", { n: ids.length }) : tr("Forward as attachment"), onClick: () => void forwardAsAttachment(ids) },
       ] : []),
       { divider: true, label: "" },
-      { label: tr(item.isRead ? "Mark as unread" : "Mark as read"), onClick: () => void act(ids, { op: item.isRead ? "mark_unread" : "mark_read" }, "") },
       ...(canOrganize ? [
+        { label: tr(item.isRead ? "Mark as unread" : "Mark as read"), onClick: () => void act(ids, { op: item.isRead ? "mark_unread" : "mark_read" }, "") },
+        // As in the bulk bar and the reader: Trash offers Restore, Spam offers Not spam (and no Mark as spam).
+        ...(inTrashFolder ? [{ label: tr("Restore"), onClick: () => void act(ids, { op: "restore" }, tr("Restored")) }] : []),
         { label: tr("Archive"), onClick: () => void act(ids, { op: "archive" }, tr("Archived")) },
         deletesForeverHere ? { label: tr("Delete forever…"), danger: true, onClick: () => void deleteForever(ids) } : { label: tr("Delete"), onClick: () => void act(ids, { op: "trash" }, tr("Moved to Trash")) },
-        { label: tr("Mark as spam"), onClick: () => void act(ids, { op: "spam" }, tr("Marked as spam; sender blocked")) },
+        inSpamFolder ? { label: tr("Not spam"), onClick: () => void act(ids, { op: "not_spam" }, tr("Moved to Inbox")) } : { label: tr("Mark as spam"), onClick: () => void act(ids, { op: "spam" }, tr("Marked as spam; sender blocked")) },
       ] : []),
       { divider: true, label: "" },
       { label: tr("List emails from this sender"), onClick: () => { if (item.fromAddress) { setQuery(`from:${item.fromAddress}`); setActiveQuery(`from:${item.fromAddress}`); } } },
@@ -1273,7 +1313,6 @@ function Workspace({ firstMe }: { firstMe: unknown }) {
   const selItems = items.filter((i) => selected.has(i.id));
   const allRead = selItems.length > 0 && selItems.every((i) => i.isRead);
   const allArchived = selItems.length > 0 && selItems.every((i) => i.isArchived);
-  const inTrashFolder = currentFolder?.kind === "trash", inSpamFolder = currentFolder?.kind === "spam";
   const bulkBar = sel.length > 0 && (
     <>
       {sel.length > 1 && <span className="sel-count">{tr("{n} selected", { n: sel.length })}</span>}
@@ -1295,7 +1334,7 @@ function Workspace({ firstMe }: { firstMe: unknown }) {
           ...(inTrashFolder ? [{ label: tr("Restore"), onClick: () => void act(sel, { op: "restore" }, tr("Restored")) }] : []),
           { label: tr("Snooze"), items: snoozeItems(sel) },
         ] as MenuItem[] : []),
-        allRead ? { label: tr("Mark as unread"), onClick: () => void act(sel, { op: "mark_unread" }, tr("Marked as unread")) } : { label: tr("Mark as read"), onClick: () => void act(sel, { op: "mark_read" }, tr("Marked as read")) },
+        ...(canOrganize ? [allRead ? { label: tr("Mark as unread"), onClick: () => void act(sel, { op: "mark_unread" }, tr("Marked as unread")) } : { label: tr("Mark as read"), onClick: () => void act(sel, { op: "mark_read" }, tr("Marked as read")) }] : []),
         ...(canOrganize ? [{ label: tr("Flag as"), items: [
           { label: tr("Flag as important"), onClick: () => void act(sel, { op: "flag", flag: "important" }, tr("Flagged")) },
           { label: tr("Flag as info"), onClick: () => void act(sel, { op: "flag", flag: "info" }, tr("Flagged")) },
@@ -1303,7 +1342,7 @@ function Workspace({ firstMe }: { firstMe: unknown }) {
           { label: tr("Clear flag"), onClick: () => void act(sel, { op: "flag", flag: "none" }, tr("Flag cleared")) },
         ] }] : []),
         ...(canSend ? [{ label: sel.length > 1 ? tr("Forward {n} as attachments", { n: sel.length }) : tr("Forward as attachment"), onClick: () => void forwardAsAttachment(sel) }] : []),
-        ...(currentFolder ? [{ divider: true, label: "" }, { label: tr("Mark all as read"), disabled: currentFolder.unread === 0, onClick: () => void markAllRead(currentFolder) }] : []),
+        ...(currentFolder && canOrganize ? [{ divider: true, label: "" }, { label: tr("Mark all as read"), disabled: currentFolder.unread === 0, onClick: () => void markAllRead(currentFolder) }] : []),
       ])}><MoreVertical {...bi} /></button>
     </>
   );
@@ -1389,7 +1428,7 @@ function Workspace({ firstMe }: { firstMe: unknown }) {
         )}
       </div>
       <header className="ws-head">
-        <button className="icon-btn ws-menu-btn" data-side-toggle aria-expanded={app === "mail" ? paneOpen : undefined}
+        <button className="icon-btn ws-menu-btn" data-side-toggle aria-expanded={app === "mail" ? paneOpen : sideDrawerOpen}
           title={tr(app === "mail" ? (paneOpen ? "Hide folders" : "Show folders") : "Show navigation")} aria-label={tr(app === "mail" ? "Folders" : "Navigation")}
           onClick={() => { if (app === "mail") setPaneOpen((v) => !v); else toggleSideDrawer(document.querySelector<HTMLElement>(".main .app-layout")); }}>
           <MenuIcon size={20} strokeWidth={1.6} />
@@ -1490,7 +1529,7 @@ function Workspace({ firstMe }: { firstMe: unknown }) {
                 onClick={() => {
                   if (aiSearching || !query.trim()) return;
                   setAiSearching(true);
-                  void aiSearchQuery(query.trim()).then((q) => { setHistOpen(false); runSearch(q); }, (e: Error) => toast({ text: e.message, kind: "error" })).finally(() => setAiSearching(false));
+                  void aiSearchQuery(query.trim()).then((q) => { setHistOpen(false); switchApp("mail", () => runSearch(q)); }, (e: unknown) => toast({ text: errText(e), kind: "error" })).finally(() => setAiSearching(false));
                 }}>{aiSearching ? <Loader2 size={16} strokeWidth={1.6} className="spin" aria-hidden /> : <Sparkles size={16} strokeWidth={1.6} aria-hidden />}</button>
             )}
             {activeQuery && canOrganize && !savedHere && <button type="button" className="icon-btn sm" title={tr("Save this search")} aria-label={tr("Save this search")} onClick={() => saveSearch(activeQuery)}><BookmarkPlus size={16} strokeWidth={1.6} /></button>}
@@ -1518,7 +1557,7 @@ function Workspace({ firstMe }: { firstMe: unknown }) {
           <button className="avatar online" title={me.user.email} aria-label={tr("Account: {name}", { name: `${me.user.displayName} · ${me.user.email}` })} aria-haspopup="menu" onClick={(e) => menu.openAt(e.currentTarget, [
             { label: `${me.user.displayName} · ${me.user.email}`, disabled: true },
             { divider: true, label: "" },
-            { label: tr("Settings"), onClick: openSettings },
+            { label: tr("Settings"), onClick: () => switchApp("mail", openSettings) },
             ...(me.adminAccess || me.orgRole !== "user" ? [{ label: tr("Admin console"), onClick: () => { window.location.href = "/admin"; } }] : []),
             { label: tr("Keyboard shortcuts"), onClick: () => setShortcutsHelp(true) },
             // Narrow screens hide the right rail and the search scope button: the same things are here.
@@ -1535,18 +1574,18 @@ function Workspace({ firstMe }: { firstMe: unknown }) {
             { divider: true, label: "" },
             ...accountList.filter((a) => !a.active).map((a) => ({ label: tr("Switch to {name}", { name: `${a.displayName} · ${a.email}` }), onClick: () => void leaveUnsaved().then((go) => {
               if (!go) return;
-              return clearOfflineMail(null).then(() => api("auth/accounts/switch", { body: { userId: a.userId } })).then(() => { window.location.href = "/mail"; }, (e: Error) => { cancelLeave(); toast({ text: e.message, kind: "error" }); void api<typeof accountList>("auth/accounts").then(setAccountList, () => undefined); });
+              return clearOfflineMail(null).then(() => api("auth/accounts/switch", { body: { userId: a.userId } })).then(() => { window.location.href = "/mail"; }, (e: unknown) => { cancelLeave(); toast({ text: errText(e), kind: "error" }); void api<typeof accountList>("auth/accounts").then(setAccountList, () => undefined); });
             }) })),
-            { label: tr("Add another account"), onClick: () => void api("auth/accounts/add", { method: "POST" }).then(() => { window.location.href = "/login?add=1"; }, (e: Error) => toast({ text: e.message, kind: "error" })) },
+            { label: tr("Add another account"), onClick: () => void api("auth/accounts/add", { method: "POST" }).then(() => { window.location.href = "/login?add=1"; }, (e: unknown) => toast({ text: errText(e), kind: "error" })) },
             { label: accountList.length > 1 ? tr("Sign out of {email}", { email: me.user.email }) : tr("Sign out"), onClick: () => void leaveUnsaved().then((go) => {
               if (!go) return;
               clearAllHistory(me.user.id); void clearOfflineMail(me.user.id);
-              void api<{ next: { email: string } | null; redirect?: string | null }>("auth/logout", { method: "POST" }).then((r) => { window.location.href = r.redirect ?? (r.next ? "/mail" : "/login"); }, (e: Error) => { cancelLeave(); toast({ text: tr("Couldn't sign out: {error}", { error: e.message }), kind: "error" }); });
+              void api<{ next: { email: string } | null; redirect?: string | null }>("auth/logout", { method: "POST" }).then((r) => { window.location.href = r.redirect ?? (r.next ? "/mail" : "/login"); }, (e: unknown) => { cancelLeave(); toast({ text: tr("Couldn't sign out: {error}", { error: errText(e) }), kind: "error" }); });
             }) },
             ...(accountList.length > 1 ? [{ label: tr("Sign out of all accounts"), onClick: () => void leaveUnsaved().then((go) => {
               if (!go) return;
               clearAllHistory(); void clearOfflineMail("all");
-              void api("auth/logout-all", { method: "POST" }).then(() => { window.location.href = "/login"; }, (e: Error) => { cancelLeave(); toast({ text: tr("Couldn't sign out: {error}", { error: e.message }), kind: "error" }); });
+              void api("auth/logout-all", { method: "POST" }).then(() => { window.location.href = "/login"; }, (e: unknown) => { cancelLeave(); toast({ text: tr("Couldn't sign out: {error}", { error: errText(e) }), kind: "error" }); });
             }) }] : []),
           ])}>{initials}</button>
         </div>
@@ -1701,9 +1740,13 @@ function Workspace({ firstMe }: { firstMe: unknown }) {
       {/* Kept mounted (hidden and inert) while another app is shown, so messages being written and unsaved
           settings survive a visit to Calendar or Contacts; the list and the reader are only there in Mail. */}
       <main id="rm-main" className="main" style={app !== "mail" ? { display: "none" } : undefined} {...(app !== "mail" ? { inert: true } : {})}>
-        {tabs.map((t) => { if (t.kind !== "compose") return null; const box = me.mailboxes.find((m) => m.id === t.mailboxId) ?? mailbox; return (
+        {tabs.map((t) => { if (t.kind !== "compose") return null;
+          // A mailbox no longer open to us: the composer stays on it (read-only), never moved to the mailbox shown.
+          const own = me.mailboxes.find((m) => m.id === t.mailboxId);
+          const box = own ?? { id: t.mailboxId, address: (composeSaved.get(t.id) ?? t.init).from, aliases: [] as string[], domainAliasAddresses: [] as string[], sendAs: [] as string[] };
+          return (
           <div key={t.id} style={{ display: activeTab === t.id ? "flex" : "none", flex: 1, minHeight: 0, flexDirection: "column" }}>
-            <Composer init={composeSaved.get(t.id) ?? t.init} mailboxId={box.id} ai={Boolean(me?.ai)} fromAddresses={[box.address, ...(box.aliases ?? []), ...(box.domainAliasAddresses ?? []), ...(box.sendAs ?? [])]} prefs={prefs} closeSignal={closeSignals[t.id] ?? 0} onClose={() => { closeTab(t.id); refresh(); }}
+            <Composer lost={!own} init={composeSaved.get(t.id) ?? t.init} mailboxId={box.id} ai={Boolean(me?.ai)} fromAddresses={[box.address, ...(box.aliases ?? []), ...(box.domainAliasAddresses ?? []), ...(box.sendAs ?? [])]} prefs={prefs} closeSignal={closeSignals[t.id] ?? 0} onClose={() => { closeTab(t.id); refresh(); }}
               onTitle={composeTitleSetter(t.id)} onSaved={composeSavedSetter(t.id)} />
           </div>
         ); })}

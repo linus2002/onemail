@@ -92,8 +92,9 @@ describe("SCIM provisioning", () => {
   });
 
   it("can't deactivate an administrator", async () => {
-    await getDb().update(schema.orgMembers).set({ role: "admin" }).where(eq(schema.orgMembers.userId, benId));
+    // Back to active while Ben is still a plain user: SCIM can't reactivate an administrator either.
     await call("PATCH", `Users/${benId}`, { Operations: [{ op: "replace", path: "active", value: true }] });
+    await getDb().update(schema.orgMembers).set({ role: "admin" }).where(eq(schema.orgMembers.userId, benId));
     expect((await call("PATCH", `Users/${benId}`, { Operations: [{ op: "replace", path: "active", value: false }] })).body).toMatchObject({ status: "400", scimType: "mutability" });
     expect((await call("DELETE", `Users/${benId}`)).body).toMatchObject({ status: "400", scimType: "mutability" });
     expect((await call("GET", `Users/${benId}`)).body.active).toBe(true);

@@ -25,9 +25,11 @@ describe("POP3 STLS", () => {
       const sock = net.connect(port, "127.0.0.1");
       let got = "";
       sock.on("data", (d) => { got += d.toString("latin1"); });
-      await new Promise((r) => setTimeout(r, 100));
+      // Waits for the server's words rather than a fixed time (a busy test machine can take longer than 100 ms).
+      const seen = async (text: string) => { for (let i = 0; i < 100 && !got.includes(text); i++) await new Promise((r) => setTimeout(r, 50)); };
+      await seen("POP3 ready");
       sock.write("STLS\r\n");
-      await new Promise((r) => setTimeout(r, 100));
+      await seen("+OK Begin TLS");
       expect(got).toContain("+OK Begin TLS");
       sock.write("hello this is not TLS\r\n");
       await new Promise<void>((r) => { sock.on("close", () => r()); sock.on("error", () => r()); setTimeout(r, 1000); });

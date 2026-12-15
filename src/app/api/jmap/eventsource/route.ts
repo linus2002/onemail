@@ -4,7 +4,7 @@
  *   ?types=*|Email,Mailbox,Thread  &closeafter=state|no  &ping=<seconds>
  */
 import type { NextRequest } from "next/server";
-import { clientInfo, errorResponse } from "@/server/api/http";
+import { browserNavigation, clientInfo, errorResponse } from "@/server/api/http";
 import { listAccessibleMailboxes } from "@/server/auth/authz";
 import { subscribe, type StampedEvent } from "@/server/platform/realtime";
 import { jmapAuth, states, statesChanged } from "@/server/access/jmap";
@@ -21,7 +21,8 @@ export async function GET(req: NextRequest) {
     user = await jmapAuth(authorization, ip, "GET");
   } catch (e) {
     const res = errorResponse(e);
-    res.headers.set("WWW-Authenticate", 'Basic realm="Relaymail", charset="UTF-8"');
+    // No Basic challenge for a browser opening the link: its password box on this site would be a phishing prompt.
+    if (!browserNavigation(req)) res.headers.set("WWW-Authenticate", 'Basic realm="Relaymail", charset="UTF-8"');
     return res;
   }
   const q = req.nextUrl.searchParams;
@@ -48,6 +49,7 @@ export async function GET(req: NextRequest) {
         pending.clear();
         const changed: Record<string, Record<string, string>> = {};
         for (const id of batch) {
+          if (!accounts.has(id)) continue; // access removed since the change was queued
           const s = await states(id).catch(() => null);
           if (!s) continue;
           const picked = Object.fromEntries(Object.entries(s).filter(([t]) => wants(t)));
@@ -62,7 +64,9 @@ export async function GET(req: NextRequest) {
       };
       const unsub = await subscribe((ev: StampedEvent) => {
         if (ev.type === "access.changed" && ev.userId === user.userId) {
-          // If the new access can't be read, end the stream (the client reconnects) rather than keep the old list.
+          // Nothing is reported until the new list is known (a removed account's changes mustn't be), and if it can't
+          // be read the stream ends (the client reconnects) rather than keep the old list.
+          accounts = new Set();
           void listAccessibleMailboxes(user.userId).then((rows) => { accounts = new Set(rows.map((m) => m.id)); }, () => cleanup());
           return;
         }

@@ -50,7 +50,7 @@
 
 | # | Engine | Location | Notes |
 |---|---|---|---|
-| 1 | Email processing | `src/server/mail/ingest.ts` | One pipeline for SMTP, local delivery and (future) IMAP import |
+| 1 | Email processing | `src/server/mail/ingest.ts` | One pipeline for SMTP, local delivery, file imports (.eml, .mbox, .pst) and IMAP/POP imports (outside accounts, migrations) |
 | 2 | Delivery | `src/server/mail/delivery.ts` | `Transport` interface; relay or direct-MX; bounce DSN |
 | 3 | Mailbox sync | `src/server/mail/external-sync.ts`, `src/server/mail/pop3-client.ts` | External IMAP/POP3 accounts via `imapflow` → `ingestRaw(importToFolderId)` |
 | 4 | Threading | `src/server/mail/threading.ts` + `findConversation` in ingest | References/In-Reply-To first; optional subject grouping |

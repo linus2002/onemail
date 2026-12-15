@@ -24,13 +24,15 @@ import { emptyPlan, evaluateFilters, type Action, type Condition, type RuleFilte
 import { HeuristicClassifier, type Classifier } from "./spam";
 import { recordStat } from "../reports/stats";
 import { addressInScope, blockedFile, listMatch, orgDomainNames, orgSpam, policyForMailbox, type OrgSpam } from "./policy";
-import { forwardPlan, LOOP_HEADER, loopHops, REDIRECT_QUEUE } from "./forwarding";
-import { claimOnce, releaseOnce } from "./once";
+import { forwardPlan, LOOP_HEADER, REDIRECT_QUEUE } from "./forwarding";
+import { claimedOnce, claimOnce, releaseOnce } from "./once";
+import { relayedBy } from "./relay-tag";
+import { createHash } from "node:crypto";
 import { recordDetection, ScannerUnavailableError, scanFile, type ScanStatus, type ScanVerdict } from "../security/virus-scan";
 import { arcFromMailauth, type ArcInfo } from "./arc";
 import { addressedOnlyTo } from "./mute";
 import { mailboxAddressSet } from "./domain-alias";
-import { attachmentText } from "./attachment-text";
+import { readAttachmentText } from "./attachment-text";
 import { expandGroup, holdForGroup, queueRelay } from "./group-delivery";
 import { regionFor } from "../settings/preferences";
 import { logoEligible, queueBimiLookup } from "./bimi";
@@ -85,7 +87,18 @@ export interface IngestOptions {
   approvedGroupId?: string;
   /** Internal: one recipient's part of a split delivery (encrypted mail); the outer call journals the whole message. */
   skipJournal?: boolean;
+  /**
+   * The receiving server's trace header (RFC 5321 4.4 Received: line, no line ending), added on top of the message
+   * as it is stored. Resends of the same message get a different one, so duplicates are recognised by the content
+   * without it (contentKey).
+   */
+  received?: string;
+  /** Internal: the identity of the message's content without our trace header (set when `received` was added). */
+  contentKey?: string;
 }
+
+/** More Received lines than this: the message is going round in a loop (RFC 5321 6.3). */
+const MAX_RECEIVED = 60;
 
 export interface ImportMeta {
   receivedAt?: Date;
@@ -97,7 +110,15 @@ export interface ImportMeta {
   silent?: boolean;
 }
 
-export type RecipientResult = { address: string; mailboxId?: string; status: "delivered" | "duplicate" | "spam" | "quarantined" | "rejected" | "unknown" | "over_quota"; messageId?: string; reason?: string };
+export type RecipientResult = {
+  address: string; mailboxId?: string; status: "delivered" | "duplicate" | "spam" | "quarantined" | "rejected" | "unknown" | "over_quota"; messageId?: string; reason?: string;
+  /** Delivered as a group member (the address is the group's): its outcome isn't the sender's to hear about. */
+  viaGroup?: boolean;
+  /** Quarantined already on an earlier attempt (an SMTP resend): not held, or counted, a second time. */
+  repeat?: boolean;
+  /** The envelope sender is verified (SPF pass): it may be sent a delivery report (smtp-inbound). */
+  senderVerified?: boolean;
+};
 
 export type GroupTarget = { id: string; orgId: string; access: "public" | "org" | "members" | "moderators"; address: string; moderated: boolean; archiveMailboxId?: string | null };
 export type ResolvedRecipient = { mailboxIds: string[]; group?: GroupTarget; /** Group members outside the organization. */ external?: string[]; /** A Streams group's posting address. */ stream?: { groupId: string; orgId: string };
@@ -451,12 +472,15 @@ function isDeliveryReport(headers: Map<string, string>): boolean {
   return /^content-type:\s*multipart\/report\b/i.test(headers.get("content-type") ?? "");
 }
 
-/** Whether this copy was relayed outside by this group before (its loop marker, see deliverGroupRelay). */
-function relayedBy(lines: readonly { key: string; line: string }[], groupAddress: string): boolean {
-  return loopHops(lines).includes(groupAddress.toLowerCase());
-}
-
 export async function ingestRaw(raw: Buffer, envelope: Envelope, opts: IngestOptions = {}): Promise<RecipientResult[]> {
+  // Our trace header on top (services/smtp-inbound), with the content's identity taken without it first.
+  if (opts.received) {
+    const contentKey = createHash("sha256").update(raw).digest("hex");
+    const head = raw.subarray(0, 2000).toString("latin1");
+    const eol = /\r\n/.test(head) || !/\n/.test(head) ? "\r\n" : "\n";
+    raw = Buffer.concat([Buffer.from(`${opts.received.replace(/\r?\n(?![ \t])/g, " ")}${eol}`, "latin1"), raw]);
+    opts = { ...opts, received: undefined, contentKey };
+  }
   // S/MIME (mail/smime.ts): decrypt with the recipients' keys and check signatures, then parse the inner message.
   // The original bytes are what is stored (raw blob) and what mail apps get.
   let smimeStatus: SmimeStatus | null = null;
@@ -473,7 +497,8 @@ export async function ingestRaw(raw: Buffer, envelope: Envelope, opts: IngestOpt
     if (!opts.trustedLocal && !opts.importToFolderId && !opts.skipJournal) {
       const end = raw.indexOf("\r\n\r\n");
       const head = await simpleParser(end >= 0 ? raw.subarray(0, end + 4) : raw, { skipImageLinks: true, skipTextToHtml: true }).catch(() => null);
-      await journalReceived(raw, out, { sender: envelope.mailFrom || (head?.from?.value[0]?.address ?? ""), subject: head?.subject ?? "", messageId: head?.messageId ?? null })
+      await journalReceived(raw, out, { sender: envelope.mailFrom || (head?.from?.value[0]?.address ?? ""), subject: head?.subject ?? "", messageId: head?.messageId ?? null,
+        ...(head?.messageId ? {} : { onceKey: opts.contentKey }) })
         .catch((e: unknown) => console.error("[journal] couldn't queue a report", e));
     }
     return out;
@@ -511,6 +536,8 @@ export async function ingestRaw(raw: Buffer, envelope: Envelope, opts: IngestOpt
     parsed.attachments = parsed.attachments.filter((a) => !gone.has(a.content.toString("latin1").trim()));
   }
   const rawBlob = await blobStore().put(raw);
+  // What the message is, for recognising it when handled again: the content without our trace header.
+  const contentKey = opts.contentKey ?? rawBlob.key;
 
   // Malware scan, once per message. Throws ScannerUnavailableError when the scanner is configured but down:
   // the SMTP service answers 451 (sender retries) and jobs retry, so nothing is delivered unscanned.
@@ -528,7 +555,10 @@ export async function ingestRaw(raw: Buffer, envelope: Envelope, opts: IngestOpt
       scanStatus: (verdicts[i]?.status ?? "unscanned") as ScanStatus,
       // Read while the sending server waits (SMTP DATA): a PDF gets a short budget here; what's left unread is not
       // retried (backfill only takes attachments never read).
-      textContent: verdicts[i]?.status === "infected" ? null : await attachmentText(a.content, a.contentType || "", a.filename ?? "", { pdfBudgetMs: opts.importToFolderId ? undefined : 5_000 }),
+      // Not read to the end in that time: left unread (null), so the hourly backfill reads it in full later
+      // (search, and content rules on forwards, which read the rest then: policy.ts).
+      textContent: verdicts[i]?.status === "infected" ? null : await readAttachmentText(a.content, a.contentType || "", a.filename ?? "", { pdfBudgetMs: opts.importToFolderId ? undefined : 5_000 })
+        .then((r) => (r.complete ? r.text : null)),
     };
   }));
 
@@ -541,6 +571,11 @@ export async function ingestRaw(raw: Buffer, envelope: Envelope, opts: IngestOpt
   const headerPairs = storedHeaders(parsed.headerLines, opts.importToFolderId ? null : envelope.mailFrom ?? "");
   const headerMap = new Map(parsed.headerLines.map((h) => [h.key.toLowerCase(), h.line]));
   const subject = (parsed.subject ?? "").slice(0, 998);
+  // The message for side effects that must happen once (stream post, held copy, relay): by its Message-ID with its
+  // sender when it has one (a copy through a backup MX differs in its trace headers), else by its content.
+  const onceId = messageIdHeader ? `${messageIdHeader}|${from.address.toLowerCase()}` : contentKey;
+  // A sender's verified envelope domain: it may be told about a recipient that couldn't take the message.
+  const senderVerified = auth.spf === "pass" && Boolean(envelope.mailFrom);
   const classifier = opts.classifier ?? new HeuristicClassifier();
   // Per-organization settings, loaded once per message.
   const spamCache = new Map<string, Promise<OrgSpam>>();
@@ -553,6 +588,10 @@ export async function ingestRaw(raw: Buffer, envelope: Envelope, opts: IngestOpt
     if (!opts.importToFolderId) throw new Error("importMailboxId requires importToFolderId");
     results.push(await deliverToMailbox(opts.importMailboxId, envelope.rcptTo[0] ?? ""));
     return results;
+  }
+  // Going round in a loop (each pass adds a Received line): refused, so it stops here.
+  if (!opts.trustedLocal && parsed.headerLines.filter((h) => h.key.toLowerCase() === "received").length > MAX_RECEIVED) {
+    return envelope.rcptTo.map((address) => ({ address, status: "rejected" as const, reason: "554 5.4.6 Too many hops: the message is going round in a loop" }));
   }
   const seen = new Set<string>();
   for (const rcpt of envelope.rcptTo) {
@@ -567,13 +606,9 @@ export async function ingestRaw(raw: Buffer, envelope: Envelope, opts: IngestOpt
       const senderBox = await mailboxForAddress(from.address);
       const ownBox = senderBox && !senderBox.disabledAt && senderBox.orgId === target.stream.orgId ? senderBox.id : null;
       const { postFromMail } = await import("../apps/stream-email");
-      // Posted once: the same message sent again (an SMTP retry) doesn't post twice.
-      const once = `stream:${target.stream.groupId}:${rawBlob.key}`;
-      if (!(await claimOnce(once))) { results.push({ address: rcpt, status: "duplicate" }); continue; }
-      const r = await postFromMail(target.stream.groupId, parsed, ownBox, Boolean(opts.trustedLocal) || auth.dmarc === "pass")
-        .catch(async (e: unknown) => { await releaseOnce(once).catch(() => undefined); throw e; });
-      if (!r.ok) await releaseOnce(once).catch(() => undefined);
-      results.push(r.ok ? { address: rcpt, status: "delivered" } : { address: rcpt, status: "rejected", reason: r.reason });
+      // Posted once: the same message sent again (an SMTP retry) doesn't post twice. The claim commits with the post.
+      const r = await postFromMail(target.stream.groupId, parsed, ownBox, Boolean(opts.trustedLocal) || auth.dmarc === "pass", `stream:${target.stream.groupId}:${onceId}`);
+      results.push(r.ok ? { address: rcpt, status: "delivered" } : !r.ok && r.duplicate ? { address: rcpt, status: "duplicate" } : { address: rcpt, status: "rejected", reason: r.reason });
       continue;
     }
     // DMARC / TLS reports: stored for the admin console, not delivered to a mailbox. Never refused (that
@@ -582,7 +617,7 @@ export async function ingestRaw(raw: Buffer, envelope: Envelope, opts: IngestOpt
       if (opts.importToFolderId) { results.push({ address: rcpt, status: "unknown" }); continue; }
       if (seen.has(`reports:${target.reports.kind}:${target.reports.domainId}`)) continue;
       seen.add(`reports:${target.reports.kind}:${target.reports.domainId}`);
-      const once = `report:${target.reports.kind}:${target.reports.domainId}:${rawBlob.key}`;
+      const once = `report:${target.reports.kind}:${target.reports.domainId}:${onceId}`;
       if (!infected && await claimOnce(once)) {
         await ingestReportMail(target.reports.kind, target.reports.domainId, parsed)
           .catch(async (e: unknown) => { console.error("[reports] storing a report failed", e); await releaseOnce(once).catch(() => undefined); });
@@ -606,37 +641,37 @@ export async function ingestRaw(raw: Buffer, envelope: Envelope, opts: IngestOpt
     // Moderated group: anyone but a moderator waits for approval (accepted, then held).
     if (target.group?.moderated && !approved && !opts.importToFolderId
       && !(await groupAllowsSender({ ...target.group, access: "moderators" }, from.address, Boolean(opts.trustedLocal)))) {
-      // Held once: the same message sent again (an SMTP retry) isn't held a second time.
-      if (await claimOnce(`hold:${target.group.id}:${rawBlob.key}`)) {
-        try {
-          await holdForGroup(target.group, rawBlob.key, { mailFrom: envelope.mailFrom || null, from: from.address, subject: parsed.subject ?? "", snippet: makeSnippet(parsed.text ?? "") });
-        } catch (e) { await releaseOnce(`hold:${target.group.id}:${rawBlob.key}`).catch(() => undefined); throw e; }
-      }
+      // Held once: the same message sent again (an SMTP retry) isn't held a second time. The claim and the held copy
+      // commit together, so a crash between them can't leave one without the other.
+      const group = target.group;
+      await getDb().transaction(async (tx) => {
+        if (await claimOnce(`hold:${group.id}:${onceId}`, tx)) {
+          await holdForGroup(group, rawBlob.key, { mailFrom: envelope.mailFrom || null, from: from.address, subject: parsed.subject ?? "", snippet: makeSnippet(parsed.text ?? "") }, tx);
+        }
+      });
       results.push({ address: rcpt, status: "quarantined", reason: "held for the group's moderators" });
       continue;
     }
-    const memberResults: RecipientResult[] = [];
     for (const mailboxId of target.mailboxIds) {
       if (seen.has(mailboxId)) continue; // alias + primary address, or a group plus a member, in one envelope → one copy
       seen.add(mailboxId);
       const r = await deliverToMailbox(mailboxId, rcpt);
+      if (target.group) r.viaGroup = true;
       results.push(r);
-      memberResults.push(r);
-      if (!opts.importToFolderId) await countResult(mailboxId, r.status);
+      if (!opts.importToFolderId && !r.repeat) await countResult(mailboxId, r.status);
     }
-    // Outside members get it relayed (never back to the sender), once per message: not when every member here
-    // already had it (the same message again), not for mail without a sender (bounces, some automatic replies), and
-    // not for a copy this group relayed itself coming back (an outside member forwarding to the group, or a list
-    // that contains it): that would go round forever.
+    // Outside members get it relayed (never back to the sender), once per message (the claim, which commits together
+    // with the queued relay), not for mail without a sender (bounces, some automatic replies), and not for a copy this
+    // group relayed itself coming back (an outside member forwarding to the group, or a list that contains it): that
+    // would go round forever. Whether members here already had it doesn't matter: they may have got it another way.
     if (target.group && target.external?.length && !opts.importToFolderId && envelope.mailFrom
-      && !(memberResults.length && memberResults.every((r) => r.status === "duplicate"))
-      && !relayedBy(parsed.headerLines, target.group.address)) {
-      const once = `relay:${target.group.id}:${rawBlob.key}`;
-      if (await claimOnce(once)) {
-        await queueRelay(target.group.address, rawBlob.key, target.external.filter((e) => e !== from.address.toLowerCase()),
-          { auth: Object.fromEntries(Object.entries({ spf: auth.spf, dkim: auth.dkim, dmarc: auth.dmarc, arc: auth.arc?.result }).filter(([, v]) => v)) as Record<string, string>, mailFrom: envelope.mailFrom || null, headerFrom: from.address })
-          .catch(async (e: unknown) => { await releaseOnce(once).catch(() => undefined); throw e; });
-      }
+      && !relayedBy(parsed.headerLines, target.group.address, messageIdHeader)) {
+      const group = target.group;
+      const to = target.external.filter((e) => e !== from.address.toLowerCase());
+      const seal = { auth: Object.fromEntries(Object.entries({ spf: auth.spf, dkim: auth.dkim, dmarc: auth.dmarc, arc: auth.arc?.result }).filter(([, v]) => v)) as Record<string, string>, mailFrom: envelope.mailFrom || null, headerFrom: from.address };
+      await getDb().transaction(async (tx) => {
+        if (await claimOnce(`relay:${group.id}:${onceId}`, tx)) await queueRelay(group.address, rawBlob.key, to, seal, tx);
+      });
     }
     // The group's archive keeps a copy (marked read; not counted, not part of the SMTP answer).
     const archiveId = target.group?.archiveMailboxId;
@@ -651,7 +686,8 @@ export async function ingestRaw(raw: Buffer, envelope: Envelope, opts: IngestOpt
   // Journal reports are delivered as trusted local mail, so they never come through here; a header claiming to be
   // a report counts only with the server's keyed marker (journal.ts isReport).
   if (!opts.trustedLocal && !opts.importToFolderId && !opts.skipJournal) {
-    await journalReceived(raw, results, { sender: envelope.mailFrom || (parsed.from?.value[0]?.address ?? ""), subject: parsed.subject ?? "", messageId: parsed.messageId ?? null })
+    await journalReceived(raw, results, { sender: envelope.mailFrom || (parsed.from?.value[0]?.address ?? ""), subject: parsed.subject ?? "", messageId: parsed.messageId ?? null,
+      ...(parsed.messageId ? {} : { onceKey: contentKey }) })
       .catch((e: unknown) => console.error("[journal] couldn't queue a report", e));
   }
   return results;
@@ -669,40 +705,60 @@ export async function ingestRaw(raw: Buffer, envelope: Envelope, opts: IngestOpt
 
   async function deliverToMailbox(mailboxId: string, rcpt: string): Promise<RecipientResult> {
     const db = getDb();
+    // Everything read from other tables is read before the transaction: inside it, its connection is held (with the
+    // lock below), and waiting there for a second one from the pool could use up the pool when many messages arrive
+    // at once (each holding one connection, waiting for another).
+    const box = await db.query.mailboxes.findFirst({ where: eq(schema.mailboxes.id, mailboxId), columns: { id: true, orgId: true, address: true } });
+    if (!box) return { address: rcpt, status: "unknown" };
+    const importOnly = Boolean(opts.importToFolderId && !opts.importRules);
+    const scoring = !importOnly && !opts.bypassSpam;
+    const [policy, internalDomains, mailboxAddresses, org, learned] = await Promise.all([
+      opts.importToFolderId ? null : policyForMailbox(mailboxId),
+      opts.trustedLocal ? domainsFor(box.orgId) : null,
+      mailboxAddressSet(box),
+      scoring ? spamFor(box.orgId) : null,
+      scoring ? spamProbability(box.orgId, tokenize({ subject, text, html: parsed.html || null, from: from.address })).catch(() => null) : null,
+    ]);
+    const spamPolicy = org ? await spamPolicyFor(mailboxId, org.settings) : null;
+    // Content claims (mail_once) for mail without a Message-ID: recognised by its content, not by a scan of the mailbox.
+    const contentClaim = !messageIdHeader && !opts.importToFolderId ? `delivered:${mailboxId}:${contentKey}` : null;
+    let detected = false;
     const outcome = await db.transaction(async (tx) => {
       const mailbox = await tx.query.mailboxes.findFirst({ where: eq(schema.mailboxes.id, mailboxId) });
       if (!mailbox) return { status: "unknown" as const };
 
       // Two deliveries of the same message at once (an SMTP retry while the first is still being processed, or the
       // immediate local delivery and its safety-net job) wait for each other here, so the second sees the first's copy.
-      await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${mailboxId}), hashtext(${messageIdHeader ?? rawBlob.key}))`);
+      await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${mailboxId}), hashtext(${messageIdHeader ?? contentKey}))`);
       // Imports dedupe per folder (the same message may legitimately sit in two source folders); deliveries per mailbox.
-      const scope = opts.importToFolderId ? eq(schema.messages.folderId, opts.importToFolderId) : eq(schema.messages.direction, "inbound");
-      // The same Message-ID from the same sender is the same message (a different sender's mail claiming an
-      // earlier Message-ID isn't hidden as a "duplicate"). Without a Message-ID: the very same bytes.
-      const dupe = await tx.select({ id: schema.messages.id }).from(schema.messages)
-        .where(and(eq(schema.messages.mailboxId, mailboxId), scope, messageIdHeader
-          ? and(eq(schema.messages.messageIdHeader, messageIdHeader), eq(schema.messages.fromAddress, from.address))
-          : and(isNull(schema.messages.messageIdHeader), eq(schema.messages.rawBlobKey, rawBlob.key))))
-        .limit(1);
-      if (dupe[0]) return { status: "duplicate" as const, messageId: dupe[0].id };
+      // The same Message-ID from the same sender is the same message (a different sender's mail claiming an earlier
+      // Message-ID isn't hidden as a "duplicate"). Without a Message-ID: the same content (a claim recorded with the
+      // delivery; imports compare the stored bytes within the folder).
+      if (contentClaim) {
+        if (await claimedOnce(contentClaim, tx)) return { status: "duplicate" as const };
+      } else {
+        const scope = opts.importToFolderId ? eq(schema.messages.folderId, opts.importToFolderId) : eq(schema.messages.direction, "inbound");
+        const dupe = await tx.select({ id: schema.messages.id }).from(schema.messages)
+          .where(and(eq(schema.messages.mailboxId, mailboxId), scope, messageIdHeader
+            ? and(eq(schema.messages.messageIdHeader, messageIdHeader), eq(schema.messages.fromAddress, from.address))
+            : and(isNull(schema.messages.messageIdHeader), eq(schema.messages.rawBlobKey, rawBlob.key))))
+          .limit(1);
+        if (dupe[0]) return { status: "duplicate" as const, messageId: dupe[0].id };
+      }
       if (mailbox.usedBytes + raw.length > mailbox.quotaBytes) return { status: "over_quota" as const };
 
       // Infected mail is refused for every recipient, even released quarantine. Imports (external accounts,
       // migration, IMAP APPEND) keep the message; the infected attachment is marked and can't be downloaded.
-      if (infected) {
-        const i = verdicts.indexOf(infected);
-        await recordDetection({ orgId: mailbox.orgId, mailboxId, source: opts.importToFolderId ? "import" : "inbound", signature: infected.signature,
-          filename: parsed.attachments[i]?.filename ?? null, sender: envelope.mailFrom || addrs(parsed.from)[0]?.address || null, subject: parsed.subject ?? null });
-      }
+      // (The detection is logged after the transaction, on its own connection.)
+      if (infected) detected = true;
       if (infected && !opts.importToFolderId) {
         return { status: "rejected" as const, reason: `550 5.7.1 Message rejected: it contains a virus (${infected.signature})` };
       }
 
       // Organization mail policy: who this mailbox may receive from, and blocked file types.
-      if (!opts.importToFolderId) {
-        const { rules } = await policyForMailbox(mailboxId);
-        const internalSender = Boolean(opts.trustedLocal) && (await domainsFor(mailbox.orgId)).has(domainOf(from.address));
+      if (policy) {
+        const { rules } = policy;
+        const internalSender = Boolean(internalDomains?.has(domainOf(from.address)));
         if (!internalSender && !addressInScope(rules.receiving, from.address, new Set())) {
           return { status: "rejected" as const, reason: "550 5.7.1 The recipient's organization does not accept mail from this sender" };
         }
@@ -716,32 +772,30 @@ export async function ingestRaw(raw: Buffer, envelope: Envelope, opts: IngestOpt
       let arcOverride: string | undefined;
       let plan: RulePlan = emptyPlan();
 
-      const mailboxAddresses = await mailboxAddressSet(mailbox);
-
       const importRules = Boolean(opts.importToFolderId && opts.importRules);
       if (opts.importToFolderId && !importRules) {
         folderId = opts.importToFolderId;
       } else {
-        if (!opts.bypassSpam) {
-          const org = await spamFor(mailbox.orgId);
+        if (org && spamPolicy) {
           const sender = from.address;
           const orgBlocked = listMatch(org.block, sender, envelope.remoteIp) || (envelope.mailFrom && listMatch(org.block, envelope.mailFrom));
           if (orgBlocked && !importRules) {
             return { status: "rejected" as const, reason: "550 5.7.1 Sender blocked by the recipient's organization" };
           }
           const lists = await loadSenderLists(tx, mailboxId);
-          const learned = scoreFor(await spamProbability(mailbox.orgId, tokenize({ subject, text, html: parsed.html || null, from: sender })).catch(() => null));
           const verdict = await classifier.classify({
             from: sender, subject, text, html: parsed.html || null, headers: headerMap, auth,
-            recipientCount: to.length + cc.length, lists, policy: await spamPolicyFor(mailboxId, org.settings),
+            recipientCount: to.length + cc.length, lists, policy: spamPolicy,
             orgAllowed: Boolean(listMatch(org.allow.filter((e) => e.kind !== "ip"), sender)),
-            orgAllowedByIp: Boolean(envelope.remoteIp && listMatch(org.allow.filter((e) => e.kind === "ip"), "", envelope.remoteIp)), learned,
+            orgAllowedByIp: Boolean(envelope.remoteIp && listMatch(org.allow.filter((e) => e.kind === "ip"), "", envelope.remoteIp)), learned: scoreFor(learned),
           });
           if (importRules) {
             isSpam = Boolean(orgBlocked) || verdict.action !== "deliver";
             spamScore = verdict.score;
           } else if (verdict.action === "reject") return { status: "rejected" as const, reason: verdict.smtpReason ?? "550 5.7.1 Message rejected as spam" };
           else if (verdict.action === "quarantine") {
+            // Once per message: an SMTP resend (after a temporary failure for another recipient) isn't held twice.
+            if (!(await claimOnce(`quarantine:${mailboxId}:${onceId}`, tx))) return { status: "quarantined" as const, repeat: true };
             await tx.insert(schema.quarantinedMessages).values({
               orgId: mailbox.orgId, mailboxId, rawBlobKey: rawBlob.key, mailFrom: envelope.mailFrom || null, fromAddress: sender, fromName: from.name ?? null,
               subject, snippet: makeSnippet(text), reason: verdict.reasons.join("; ").slice(0, 1000), score: verdict.score,
@@ -829,6 +883,7 @@ export async function ingestRaw(raw: Buffer, envelope: Envelope, opts: IngestOpt
         trashedAt: plan.delete || forwardTrashedFrom ? receivedAt : null, trashedFromFolderId: forwardTrashedFrom,
       }).returning({ id: schema.messages.id });
       const messageId = msg!.id;
+      if (contentClaim) await claimOnce(contentClaim, tx);
 
       if (storedAttachments.length) await tx.insert(schema.attachments).values(storedAttachments.map((a) => ({ ...a, messageId, mailboxId })));
       if (plan.tagIds.length) {
@@ -856,7 +911,7 @@ export async function ingestRaw(raw: Buffer, envelope: Envelope, opts: IngestOpt
           await enqueue("mail.to_app", { mailboxId, messageId, tasks: plan.tasks, note: Boolean(plan.note) }, { tx });
         }
         await enqueue("mail.vacation", { mailboxId, messageId }, { tx });
-        if (logoEligible(auth) && (await spamFor(mailbox.orgId)).settings.senderLogos) await queueBimiLookup(domainOf(from.address), tx);
+        if (logoEligible(auth) && org?.settings.senderLogos) await queueBimiLookup(domainOf(from.address), tx);
       }
       // Calendar invitations / replies / cancellations (iTIP) are applied by a follow-up job.
       if (!isSpam && !opts.importToFolderId && storedAttachments.some((a) => /^(text\/calendar|application\/ics)/i.test(a.contentType) || /\.ics$/i.test(a.filename))) {
@@ -881,6 +936,11 @@ export async function ingestRaw(raw: Buffer, envelope: Envelope, opts: IngestOpt
       else if (!meta?.silent) await publish({ type: "mail.new", mailboxId, messageId, folderId, subject: subject.slice(0, 200), from: from.name ?? from.address }, tx);
       return { status: isSpam ? ("spam" as const) : ("delivered" as const), messageId };
     }).catch((e: unknown) => { if (e instanceof OverQuota) return { status: "over_quota" as const }; throw e; });
-    return { address: rcpt, mailboxId, ...outcome };
+    if (detected && infected) {
+      const i = verdicts.indexOf(infected);
+      await recordDetection({ orgId: box.orgId, mailboxId, source: opts.importToFolderId ? "import" : "inbound", signature: infected.signature,
+        filename: parsed.attachments[i]?.filename ?? null, sender: envelope.mailFrom || addrs(parsed.from)[0]?.address || null, subject: parsed.subject ?? null });
+    }
+    return { address: rcpt, mailboxId, ...outcome, ...(outcome.status === "over_quota" ? { senderVerified } : {}) };
   }
 }

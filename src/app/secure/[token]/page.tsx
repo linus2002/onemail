@@ -19,7 +19,10 @@ export default function SecureMessagePage({ params }: { params: Promise<{ token:
   const lang = useLanguage();
   const [view, setView] = useState<View | null>(null);
   const [error, setError] = useState<string | null>(null);
-  /** Why the message couldn't be loaded: the link isn't valid (404), or something else went wrong (retry). */
+  /**
+   * Why the message couldn't be loaded: the link isn't valid (404), or something else went wrong (retry). Kept as the
+   * English text and translated when shown: the first load runs while hydrating, when the language is still English.
+   */
   const [loadError, setLoadError] = useState<{ notFound: boolean; message: string } | null>(null);
   const [access, setAccess] = useState<string | null>(null);
   const [code, setCode] = useState("");
@@ -29,12 +32,12 @@ export default function SecureMessagePage({ params }: { params: Promise<{ token:
   const load = async (proof: string | null) => {
     let res: Response;
     try { res = await fetch(`/api/secure/${encodeURIComponent(token)}`, { headers: proof ? { "X-Secure-Access": proof } : {}, credentials: "omit" }); }
-    catch { setLoadError({ notFound: false, message: t("The message couldn't be loaded. Check your connection and try again.") }); return; }
-    if (res.status === 404 || res.status === 410) { setLoadError({ notFound: true, message: t("This link isn't valid.") }); return; }
-    if (res.status === 429) { setLoadError({ notFound: false, message: t("Too many attempts. Wait a few minutes, then try again.") }); return; }
-    if (!res.ok) { setLoadError({ notFound: false, message: t("The message couldn't be loaded. Try again.") }); return; }
+    catch { setLoadError({ notFound: false, message: "The message couldn't be loaded. Check your connection and try again." }); return; }
+    if (res.status === 404 || res.status === 410) { setLoadError({ notFound: true, message: "This link isn't valid." }); return; }
+    if (res.status === 429) { setLoadError({ notFound: false, message: "Too many attempts. Wait a few minutes, then try again." }); return; }
+    if (!res.ok) { setLoadError({ notFound: false, message: "The message couldn't be loaded. Try again." }); return; }
     try { setView(await res.json() as View); setLoadError(null); }
-    catch { setLoadError({ notFound: false, message: t("The message couldn't be loaded. Try again.") }); }
+    catch { setLoadError({ notFound: false, message: "The message couldn't be loaded. Try again." }); }
   };
   // eslint-disable-next-line react-hooks/exhaustive-deps
   useEffect(() => { void load(null); }, [token]);
@@ -42,13 +45,13 @@ export default function SecureMessagePage({ params }: { params: Promise<{ token:
   const send = async () => {
     setBusy(true); setError(null);
     try { const r = await api<{ sentTo: string }>(`secure/${encodeURIComponent(token)}/code`, { method: "POST" }); setSentTo(r.sentTo); }
-    catch (e) { setError(e instanceof ApiError ? e.message : t("Couldn't send the code")); } finally { setBusy(false); }
+    catch (e) { setError(e instanceof ApiError ? t(e.message) : t("Couldn't send the code")); } finally { setBusy(false); }
   };
   const verify = async (e: React.FormEvent) => {
     e.preventDefault();
-    setBusy(true); setError(null);
+    setBusy(true); setError(null); setLoadError(null);
     try { const r = await api<{ access: string }>(`secure/${encodeURIComponent(token)}/verify`, { body: { code } }); setAccess(r.access); await load(r.access); }
-    catch (err) { setError(err instanceof ApiError ? err.message : t("That code isn't right")); } finally { setBusy(false); }
+    catch (err) { setError(err instanceof ApiError ? t(err.message) : t("That code isn't right")); } finally { setBusy(false); }
   };
   const when = (iso: string | null) => (iso ? new Intl.DateTimeFormat(lang, { dateStyle: "medium", timeStyle: "short" }).format(new Date(iso)) : "");
 
@@ -57,11 +60,11 @@ export default function SecureMessagePage({ params }: { params: Promise<{ token:
       <div className="auth-card" style={{ maxWidth: 760, width: "100%", userSelect: "none" }} onCopy={(e) => e.preventDefault()} onContextMenu={(e) => e.preventDefault()}>
         <div className="brand"><Logo size={24} />Relaymail</div>
         {!view && !loadError && <div className="muted">{t("Loading…")}</div>}
-        {!view && loadError?.notFound && <><h1>{t("Message not available")}</h1><div className="muted">{loadError.message}</div></>}
+        {!view && loadError?.notFound && <><h1>{t("Message not available")}</h1><div className="muted">{t(loadError.message)}</div></>}
         {!view && loadError && !loadError.notFound && (
           <>
             <h1>{t("Something went wrong")}</h1>
-            <div className="muted" role="alert">{loadError.message}</div>
+            <div className="muted" role="alert">{t(loadError.message)}</div>
             <div><button type="button" className="btn" onClick={() => { setLoadError(null); void load(access); }}>{t("Try again")}</button></div>
           </>
         )}
@@ -78,6 +81,13 @@ export default function SecureMessagePage({ params }: { params: Promise<{ token:
               </form>
             )}
             {error && <div className="error" role="alert">{error}</div>}
+            {/* The code was right but the message itself didn't load (network, server, rate limit): say so, with a retry. */}
+            {access && loadError && !error && (
+              <div className="row" style={{ alignItems: "center" }}>
+                <div className="error" role="alert">{t(loadError.message)}</div>
+                <button type="button" className="btn" disabled={busy} onClick={() => { setLoadError(null); void load(access); }}>{t("Try again")}</button>
+              </div>
+            )}
           </>
         )}
         {view && view.state === "ok" && (

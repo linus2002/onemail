@@ -17,12 +17,36 @@
 5. Configure DNS per EMAIL_INFRASTRUCTURE.md, and set `OUTBOUND_MODE` plus the relay credentials.
 
 ## Production settings
-- **`NODE_ENV=production`** on every process (web, worker, smtp, mail-access, dav). Without it the development defaults apply: a built-in, public encryption key when `APP_ENCRYPTION_KEY` is unset (a warning is logged when `NODE_ENV` is unset), open sign-up, and mail-app passwords over plaintext when `MAIL_ALLOW_PLAINTEXT=true`.
+- **`NODE_ENV=production`** on every process (web, worker, smtp, mail-access, dav). Without it the development defaults apply: open sign-up, mail-app passwords over plaintext when `MAIL_ALLOW_PLAINTEXT=true`, and a built-in, public encryption key when `APP_ENCRYPTION_KEY` is unset. That key is only used when `APP_ORIGIN` is unset or points at this machine or a private network (localhost, 10.x, 192.168.x, `.local`); with a public `APP_ORIGIN` the services refuse to start without `APP_ENCRYPTION_KEY` (`src/server/security/crypto.ts`, `src/server/env.ts`). A warning is logged when the development key is in use.
 - **`APP_ORIGIN`**: the public `https://` address of the web app. In production the web app refuses to start when it is unset or points at localhost. The environment is checked when the server starts (`src/instrumentation.ts`), so a missing `DATABASE_URL` stops it there instead of on the first request.
 - **`ALLOW_PUBLIC_SIGNUP`** (default `false` in production, `true` elsewhere). With open sign-up anyone can create an organization for any domain. Sign-ups are limited to 5 per client address per hour either way. Either way, mail to outside addresses is refused until the organization verifies the sending domain (Admin console → Domains); mail inside the organization works before that.
-- **`TRUST_PROXY`**: how many reverse proxies in front of the web app append the client address to `X-Forwarded-For` (usually `1`). The default `0` ignores the header, since clients can forge it. Next.js route handlers don't expose the socket address, so with `0` every client address is unknown. The allowed-IP list then blocks everyone in organizations that use it, and the per-address sign-in, sign-up and reset limits treat all clients as one. Make sure the proxy overwrites or appends the header rather than passing on the client's.
+- **`TRUST_PROXY`**: how many reverse proxies in front of the web app append the client address to `X-Forwarded-For` (usually `1`). The default `0` ignores the header, since clients can forge it. Next.js route handlers don't expose the socket address, so with `0` every client address is unknown. The allowed-IP list then blocks everyone in organizations that use it. Sign-in throttling drops its per-client limits (see below), so only the per-address limit protects an account, and sign-up shares one hourly allowance among all clients. A warning is logged in production while `TRUST_PROXY` is `0`. Make sure the proxy overwrites or appends the header rather than passing on the client's.
 - **`MAIL_ALLOW_PLAINTEXT`** must stay `false` in production: the mail-access service refuses to start with it.
-- Sign-in throttling (web and mail apps counted separately, per 15 minutes): 8 failures per address from one client address, 50 per address from anywhere, 30 per client address across all addresses.
+- Sign-in throttling (`src/server/auth/throttle.ts`; web sign-in, mail apps and password confirmations by signed-in people are counted separately; per 15 minutes): 8 failures per address from one client address, 50 per address from anywhere, 30 per client address across all addresses. When the client address is unknown (`TRUST_PROXY=0`) the per-client limits can't apply, so only the 50-per-address limit does, plus a growing delay per failure (250 ms each); a flood on one address is refused at once rather than queued.
+
+### Tuning (optional)
+| Variable | Default | What it does |
+|---|---|---|
+| `WORKER_CONCURRENCY` | `8` | Jobs the worker runs at once. |
+| `WORKER_LONG_SLOTS` | half of `WORKER_CONCURRENCY` | Slots long jobs (imports, syncs, migrations, exports, backups, maintenance) may use, so sending isn't held up; at most `WORKER_CONCURRENCY − 1` (with concurrency 1 the one slot is shared). |
+| `DB_POOL_MAX` | `10` | Database connections per process. |
+| `DB_CONNECT_TIMEOUT_MS` | `15000` | How long a process waits for a free database connection before the request or job fails. |
+| `SMTP_RATE_PER_MINUTE` | `120` | Inbound SMTP connections per client address per minute. |
+| `SMTP_MAX_CLIENTS` | `300` | Inbound SMTP connections open at once. |
+| `SMTP_MAX_BUFFER_BYTES` | `536870912` (512 MB) | Memory for messages being received, all SMTP sessions together; beyond it new messages get "452 try again later". |
+| `SMTP_MAX_PROCESSING` | half of `DB_POOL_MAX`, at most 16 | Received messages processed at once; each holds a database connection while it is delivered. |
+| `API_TOKEN_RATE_PER_MINUTE` | `600` | Requests per minute per API token, and per person over JMAP and over ActiveSync. |
+| `MERGE_SEND_GAP_MS` | `2000` | Pause between the messages of a mail merge. |
+| `MAIL_ACCESS_HOST` | `0.0.0.0` | Address the mail-access service (IMAP, POP3, submission, ManageSieve) listens on. |
+
+### Integrations (optional)
+| Variable | Default | What it does |
+|---|---|---|
+| `MIGRATION_ALLOW_PLAINTEXT` | `false` | `true` lets admin migrations and connected outside accounts sign in to an IMAP server on port 143 without STARTTLS. Leave it off: the password would cross the network unencrypted. |
+| `PUSH_ALLOWED_HOSTS` | (none) | Extra push-service host names (comma-separated) browsers may register for notifications, beyond the major browsers' services. |
+| `WEBHOOK_ALLOW_PRIVATE_HOSTS` | `false` | `true` lets webhooks call addresses on private networks (for an internal receiver). Off, they can only reach public addresses. |
+| `SMIME_EXTRA_CA_FILE` | (none) | PEM bundle of extra certificate authorities trusted for S/MIME signatures, besides the system's. |
+| `TLSRPT_FROM`, `TLSRPT_CONTACT`, `TLSRPT_ORG_NAME` | `noreply@`, `postmaster@` and `SMTP_HOSTNAME` | Sender, contact and organization name in the TLS reports (RFC 8460) sent to other mail servers. |
 
 ## Operations
 - **Logs** go to stdout/stderr (`[worker]`, `[smtp]`, `[api]` prefixes); ship them with your log agent.

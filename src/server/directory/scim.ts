@@ -24,6 +24,7 @@ import { audit } from "../platform/audit";
 import { hashToken, randomToken } from "../security/crypto";
 import { createMailbox } from "../org/provisioning";
 import { accessFor } from "../admin/roles";
+import { dropDelegatedForwardingForUser } from "../auth/authz";
 
 export const SCIM_PASSWORD_HASH = "!scim"; // never matches a password
 const MAX_TOKENS = 10;
@@ -179,13 +180,17 @@ async function setActive(orgId: string, x: Member, active: boolean) {
   const isActive = x.u.status === "active" && x.m.status === "active";
   if (active === isActive) return;
   if (!active && x.m.role === "super_admin") throw new ScimError(400, "The organization's super admin can't be deactivated through SCIM", "mutability");
-  // A SCIM token can be made by a custom directory role: it acts only on people without admin access.
-  if (!active && (x.m.role !== "user" || x.m.customRoleId)) throw new ScimError(400, "Administrators can't be deactivated through SCIM; change their access in the admin console", "mutability");
+  // A SCIM token can be made by a custom directory role: it acts only on people without admin access, either way
+  // (reactivating an administrator the super admin suspended is as much a change of their access).
+  if (x.m.role !== "user" || x.m.customRoleId) throw new ScimError(400, `Administrators can't be ${active ? "reactivated" : "deactivated"} through SCIM; change their access in the admin console`, "mutability");
   const status = active ? "active" as const : "suspended" as const;
   await getDb().transaction(async (tx) => {
     await tx.update(M).set({ status }).where(and(eq(M.orgId, orgId), eq(M.userId, x.u.id)));
     await tx.update(U).set({ status, updatedAt: new Date() }).where(eq(U.id, x.u.id));
-    if (!active) await tx.update(schema.sessions).set({ revokedAt: new Date() }).where(and(eq(schema.sessions.userId, x.u.id), isNull(schema.sessions.revokedAt)));
+    if (!active) {
+      await tx.update(schema.sessions).set({ revokedAt: new Date() }).where(and(eq(schema.sessions.userId, x.u.id), isNull(schema.sessions.revokedAt)));
+      await dropDelegatedForwardingForUser(tx, x.u.id);
+    }
   });
   await audit({ orgId, action: active ? "scim.user_restore" : "scim.user_suspend", targetType: "user", targetId: x.u.id, meta: { email: x.u.email } });
 }
@@ -205,7 +210,7 @@ async function applyChanges(orgId: string, x: Member, c: { displayName?: string;
 export async function replaceUser(orgId: string, id: string, raw: unknown) {
   const x = await member(orgId, id);
   const b = userBody.parse(raw);
-  await applyChanges(orgId, x, { userName: b.userName, displayName: nameOf(b) || undefined, externalId: b.externalId ?? null, active: b.active ?? true });
+  await applyChanges(orgId, x, { userName: b.userName, displayName: nameOf(b) || undefined, externalId: b.externalId ?? null, active: b.active });
   return toScim(await member(orgId, id));
 }
 

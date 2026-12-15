@@ -25,8 +25,8 @@ export default function BookingPage({ params }: { params: Promise<{ slug: string
   const load = () => api<Info>(`book/${encodeURIComponent(slug)}?days=21`).then(
     (r) => { setInfo(r); setLoadError(null); },
     (err) => {
-      if (err instanceof ApiError && err.status === 404) setLoadError({ notFound: true, message: t("This booking page doesn't exist or is turned off.") });
-      else setLoadError({ notFound: false, message: err instanceof ApiError && err.status < 500 ? err.message : t("The booking page couldn't be loaded. Try again.") });
+      if (err instanceof ApiError && err.status === 404) setLoadError({ notFound: true, message: "This booking page doesn't exist or is turned off." });
+      else setLoadError({ notFound: false, message: err instanceof ApiError && err.status < 500 ? err.message : "The booking page couldn't be loaded. Try again." });
     });
   // eslint-disable-next-line react-hooks/exhaustive-deps
   useEffect(() => { void load(); }, [slug]);
@@ -52,7 +52,7 @@ export default function BookingPage({ params }: { params: Promise<{ slug: string
       await api(`book/${encodeURIComponent(slug)}`, { body: { startsAt: slot, ...form } });
       setDone(slot);
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : t("The booking didn't go through. Try again."));
+      setError(err instanceof ApiError ? t(err.message) : t("The booking didn't go through. Try again."));
       if (err instanceof ApiError && err.status === 409) { setSlot(null); void load(); }
     } finally { setBusy(false); }
   }
@@ -62,11 +62,12 @@ export default function BookingPage({ params }: { params: Promise<{ slug: string
       <div className="auth-card" style={{ maxWidth: 560 }}>
         <div className="brand"><Logo size={24} />Relaymail</div>
         {!info && !loadError && <div className="muted">{t("Loading…")}</div>}
-        {!info && loadError?.notFound && <><h1>{t("Booking page not found")}</h1><div className="muted">{loadError.message}</div></>}
+        {!info && loadError?.notFound && <><h1>{t("Booking page not found")}</h1><div className="muted">{t(loadError.message)}</div></>}
         {!info && loadError && !loadError.notFound && (
           <>
             <h1>{t("Something went wrong")}</h1>
-            <div className="muted" role="alert">{loadError.message}</div>
+            {/* Kept in English (the first load runs while hydrating) and translated here. */}
+            <div className="muted" role="alert">{t(loadError.message)}</div>
             <div><button type="button" className="btn" onClick={() => { setLoadError(null); void load(); }}>{t("Try again")}</button></div>
           </>
         )}

@@ -1327,7 +1327,7 @@ const area: AreaCatalog = {
     "the audit log": "das Audit-Protokoll",
     "the organization": "die Organisation",
     "the logo and announcement": "Logo und Ankündigung",
-    "Couldn't load {what}.": "Konnte {what} nicht laden.",
+    "Couldn't load {what}.": "{what} konnte nicht geladen werden.",
     "Try again": "Erneut versuchen",
     "this page": "diese Seite",
     "Refresh": "Aktualisieren",

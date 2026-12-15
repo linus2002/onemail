@@ -1,18 +1,17 @@
 "use client";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { CheckCircle2, Plus, RefreshCw, Trash2 } from "lucide-react";
-import { api, ApiError } from "../api";
+import { api } from "../api";
 import { useToast, LoadingMail } from "../mail/ui";
 import { fmt as fmtDate, regionNow } from "../time";
 import { LoadError } from "./LoadError";
-import { askConfirm } from "../apps/dialogs";
+import { askConfirm, errText } from "../apps/dialogs";
 import { useAdminDirty } from "./dirty";
 import { TableScroll, usePaged } from "./listTools";
 import { t as tr } from "../i18n";
 import { EmptyState } from "./EmptyState";
 
 const I = { size: 16, strokeWidth: 1.6 } as const;
-const errText = (e: unknown) => (e instanceof ApiError ? e.message : String(e));
 const when = (iso: string) => fmtDate(iso, "dateTimeLong");
 
 interface Settings {

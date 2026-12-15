@@ -81,17 +81,19 @@ export function TodoApp({ openItemId, onOpenedItem }: { openItemId?: string | nu
 
   const patch = async (id: string, body: Partial<Task>) => {
     setTasks((cur) => cur.map((t) => (t.id === id ? { ...t, ...body } : t)));
-    try { await api(`tasks/${id}`, { method: "PATCH", body }); } catch (e) { toast({ text: (e as Error).message, kind: "error" }); }
+    try { await api(`tasks/${id}`, { method: "PATCH", body }); } catch (e) { toast({ text: errText(e), kind: "error" }); }
     void load();
   };
   /** A subtask goes into its parent's list, with no due date of its own; a task into the list being shown. */
-  const add = async (title: string, parent: Task | null = null) => {
-    if (!title.trim() || adding) return;
+  /** True once added; the typed text is kept (for another try) when it wasn't. */
+  const add = async (title: string, parent: Task | null = null): Promise<boolean> => {
+    if (!title.trim() || adding) return false;
     const list = parent ? parent.list : filter.kind === "list" ? filter.list : "Personal";
     const due = new Date(wallToday); due.setHours(17, 0, 0, 0);
     const dueAt = !parent && filter.kind === "today" ? fromWallDate(due).toISOString() : null;
     setAdding(true);
-    try { await api("tasks", { body: { title, parentId: parent?.id ?? null, list, dueAt } }); await load(); } catch (e) { toast({ text: (e as Error).message, kind: "error" }); } finally { setAdding(false); }
+    try { await api("tasks", { body: { title, parentId: parent?.id ?? null, list, dueAt } }); void load(); return true; }
+    catch (e) { toast({ text: errText(e), kind: "error" }); return false; } finally { setAdding(false); }
   };
   const toggle = (t: Task) => void patch(t.id, { status: t.status === "completed" ? "open" : "completed" });
   const open = tasks.find((t) => t.id === openId) ?? null;
@@ -136,7 +138,7 @@ export function TodoApp({ openItemId, onOpenedItem }: { openItemId?: string | nu
           ) : (
           <div className="app-body">
             {filter.kind !== "completed" && (
-              <form className="item-row" style={{ cursor: "default" }} onSubmit={(e) => { e.preventDefault(); if (adding) return; void add(quick); setQuick(""); }}>
+              <form className="item-row" style={{ cursor: "default" }} onSubmit={async (e) => { e.preventDefault(); if (adding) return; const typed = quick; if (await add(typed)) setQuick((cur) => (cur === typed ? "" : cur)); }}>
                 <Plus {...I} className="muted" />
                 <input id="todo-quick" className="input" style={{ border: 0, padding: 0 }} placeholder={tr("Add a task to {list} — press Enter", { list: listName(filter.kind === "list" ? filter.list : "Personal") })} value={quick} onChange={(e) => setQuick(e.target.value)} />
               </form>
@@ -166,7 +168,7 @@ export function TodoApp({ openItemId, onOpenedItem }: { openItemId?: string | nu
           </div>
           )}
           {open && <TaskDetail key={open.id} task={open} subs={tasks.filter((s) => s.parentId === open.id)} lists={lists} onPatch={patch} onAddSub={(title) => add(title, open)} onToggle={toggle}
-            onDelete={async () => { try { await api(`tasks/${open.id}`, { method: "DELETE" }); setOpenId(null); await load(); toast({ text: tr("Task deleted") }); } catch (e) { toast({ text: tr("Couldn't delete the task: {error}", { error: errText(e) }), kind: "error" }); } }} onClose={() => setOpenId(null)} />}
+            onDelete={async () => { try { await api(`tasks/${open.id}`, { method: "DELETE" }); setOpenId(null); void load(); toast({ text: tr("Task deleted") }); return true; } catch (e) { toast({ text: tr("Couldn't delete the task: {error}", { error: errText(e) }), kind: "error" }); return false; } }} onClose={() => setOpenId(null)} />}
         </div>
       </div>
     </div>
@@ -174,7 +176,7 @@ export function TodoApp({ openItemId, onOpenedItem }: { openItemId?: string | nu
 }
 
 function TaskDetail({ task, subs, lists, onPatch, onAddSub, onToggle, onDelete, onClose }: {
-  task: Task; subs: Task[]; lists: string[]; onPatch: (id: string, b: Partial<Task>) => Promise<void>; onAddSub: (t: string) => Promise<void>; onToggle: (t: Task) => void; onDelete: () => void; onClose: () => void;
+  task: Task; subs: Task[]; lists: string[]; onPatch: (id: string, b: Partial<Task>) => Promise<void>; onAddSub: (t: string) => Promise<boolean>; onToggle: (t: Task) => void; onDelete: () => Promise<boolean>; onClose: () => void;
 }) {
   const [title, setTitle] = useState(task.title);
   const [notes, setNotes] = useState(task.notes);
@@ -247,12 +249,12 @@ function TaskDetail({ task, subs, lists, onPatch, onAddSub, onToggle, onDelete, 
             <span className={s.status === "completed" ? "done" : undefined}>{s.title}</span>
           </div>
         ))}
-        {!ro ? <form className="row" onSubmit={(e) => { e.preventDefault(); void onAddSub(sub); setSub(""); }}>
+        {!ro ? <form className="row" onSubmit={async (e) => { e.preventDefault(); const typed = sub; if (await onAddSub(typed)) setSub((cur) => (cur === typed ? "" : cur)); }}>
           <input className="input" placeholder={tr("Add a subtask")} value={sub} onChange={(e) => setSub(e.target.value)} />
         </form> : subs.length === 0 && <div className="muted" style={{ fontSize: 11.5 }}>{tr("None.")}</div>}
       </div>
       <div className="muted" style={{ fontSize: 11 }}>{tr("Created {date}", { date: fmtDate(task.createdAt) })}{task.completedAt && ` · ${tr("completed {date}", { date: fmtDate(task.completedAt) })}`}</div>
-      {!ro && <button className="btn btn-danger" style={{ justifySelf: "start" }} onClick={async () => { if (await askConfirm(tr("Delete this task and its subtasks?"), { ok: "Delete", danger: true })) { deleted.current = true; onDelete(); } }}><Trash2 size={17} strokeWidth={1.6} />{tr("Delete task")}</button>}
+      {!ro && <button className="btn btn-danger" style={{ justifySelf: "start" }} onClick={async () => { if (await askConfirm(tr("Delete this task and its subtasks?"), { ok: "Delete", danger: true })) { deleted.current = true; if (!await onDelete()) deleted.current = false; /* not deleted: its pending edits still save */ } }}><Trash2 size={17} strokeWidth={1.6} />{tr("Delete task")}</button>}
     </div>
   );
 }

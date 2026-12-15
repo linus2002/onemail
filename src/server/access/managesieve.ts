@@ -36,7 +36,17 @@ class SieveSession {
     this.capabilities();
     this.send(`OK "${opts.hostname ?? "Relaymail"} ManageSieve ready"`);
   }
-  private listen(s: net.Socket) { s.on("data", (d: Buffer) => { this.buf = Buffer.concat([this.buf, d]); this.touch(); void this.pump(); }); }
+  private listen(s: net.Socket) {
+    s.on("data", (d: Buffer) => {
+      // Also capped while a command is still running (say a slow sign-in): bytes keep arriving but aren't parsed yet.
+      if (this.buf.length + d.length > this.bufferLimit()) { this.buf = Buffer.alloc(0); s.destroy(); return; }
+      this.buf = Buffer.concat([this.buf, d]);
+      this.touch();
+      void this.pump();
+    });
+  }
+  /** The most input held at once: a short command before sign-in, a script plus its command after (and a little slack for pipelining). */
+  private bufferLimit() { return (this.user ? MAX_SCRIPT_BYTES + MAX_COMMAND_LINE : MAX_COMMAND_LINE) + MAX_COMMAND_LINE; }
   private touch() { clearTimeout(this.timer); this.timer = setTimeout(() => this.socket.end('BYE "Timed out"\r\n'), 30 * 60_000); }
   private send(s: string) { this.socket.write(`${s}\r\n`); }
   private canAuth() { return this.secure || this.opts.allowPlaintext; }
@@ -140,6 +150,9 @@ class SieveSession {
       this.socket.removeAllListeners("data");
       const s = new tls.TLSSocket(this.socket, { isServer: true, key: this.opts.tls.key, cert: this.opts.tls.cert });
       this.socket = s; this.secure = true;
+      // A failed handshake (plain bytes after STARTTLS) is this connection's problem only: closed, never thrown.
+      s.on("error", () => { clearTimeout(this.timer); s.destroy(); });
+      s.on("close", () => clearTimeout(this.timer));
       this.listen(s);
       s.once("secure", () => { this.capabilities(); this.send('OK "TLS active"'); });
       return;

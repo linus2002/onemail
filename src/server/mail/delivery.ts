@@ -17,9 +17,11 @@ import { publish } from "../platform/realtime";
 import { domainOf } from "./address";
 import { ingestRaw, resolveRecipient, type AuthResults } from "./ingest";
 import { recordStat } from "../reports/stats";
+import { relayHeader } from "./relay-tag";
 import { applyStsPolicy, stsPolicyFor } from "./mta-sts";
 import { daneFor, daneTlsOptions } from "./dane";
 import { lookup } from "node:dns/promises";
+import { createHash } from "node:crypto";
 import { isInternalAddress } from "../migration/source";
 
 /**
@@ -242,16 +244,24 @@ export async function deliverGroupRelay(payload: { from: string; rawKey: string;
  * so outside members' automatic replies (vacation, RFC 3834) don't answer the whole group.
  */
 export function groupRelayRaw(raw: Buffer, groupAddress: string): Buffer {
-  const end = raw.indexOf("\r\n\r\n");
-  const head = raw.subarray(0, end >= 0 ? end : Math.min(raw.length, 64 * 1024)).toString("latin1");
+  // The header block ends at the first empty line, whatever the line endings (some senders use bare LF); only the
+  // header block is searched, so a body line starting "List-Id:" doesn't count.
+  const window = raw.subarray(0, Math.min(raw.length, 256 * 1024)).toString("latin1");
+  const blank = /\r?\n\r?\n/.exec(window);
+  const head = blank ? window.slice(0, blank.index) : window;
+  const eol = blank ? (blank[0].startsWith("\r\n") ? "\r\n" : "\n") : /\n/.test(window) && !/\r\n/.test(window) ? "\n" : "\r\n";
   const has = (name: string) => new RegExp(`^${name}:`, "im").test(head);
   const address = groupAddress.replace(/[\r\n<>,]/g, "");
+  const messageId = /^message-id:[ \t]*(<[^>\r\n]+>)/im.exec(head.replace(/\r?\n[ \t]+/g, " "))?.[1] ?? null;
   const lines = [
+    // Counts as a hop for forwarding loops (forwarding.ts loopHops); the keyed marker is what stops this group's
+    // copy being relayed again (relay-tag.ts), which nobody outside can add.
     `X-Relaymail-Loop: ${address}`,
+    relayHeader(address, messageId),
     ...(has("list-id") ? [] : [`List-Id: <${address.replace("@", ".")}>`]),
     ...(has("precedence") ? [] : ["Precedence: list"]),
   ];
-  return Buffer.concat([Buffer.from(`${lines.join("\r\n")}\r\n`, "latin1"), raw]);
+  return Buffer.concat([Buffer.from(`${lines.join(eol)}${eol}`, "latin1"), raw]);
 }
 
 type BouncedMessage = { subject: string; fromAddress: string | null; messageIdHeader: string | null };
@@ -385,6 +395,7 @@ export async function deliverLocal(payload: { messageId: string; deliveryIds: st
   }
   const failures: Failure[] = [];
   const dsn = await db.transaction(async (tx) => {
+    failures.length = 0;
     for (const p of pending) {
       const mine = results.filter((r) => r.address.toLowerCase() === p.recipient.toLowerCase());
       const ok = mine.some((r) => r.status !== "rejected" && r.status !== "over_quota" && r.status !== "unknown");
@@ -403,6 +414,18 @@ export async function deliverLocal(payload: { messageId: string; deliveryIds: st
     }
     // The job sends the bounce in a minute unless the attempt right below already did (same DSN, so never twice).
     return queueBounce(tx, msg.mailboxId, msg, failures, { runAt: new Date(Date.now() + 60_000) });
+  }).catch(async (err: unknown) => {
+    // Delivered, but the outcome couldn't be recorded: the claim is given back ("deferred"), so the job's retry (or,
+    // on its last attempt, the maintenance sweep below) records it. ingestRaw recognises the copies already there.
+    await db.update(schema.deliveries).set({ state: "deferred", lastError: `Recording the outcome failed: ${err instanceof Error ? err.message : String(err)}`.slice(0, 1000), updatedAt: new Date() })
+      .where(and(inArray(schema.deliveries.id, pending.map((p) => p.id)), eq(schema.deliveries.state, "sending")))
+      .catch((e: unknown) => console.error("[delivery] couldn't give back a local delivery claim", e));
+    // On the job's last attempt nothing would come back for them: a fresh job takes them over a little later.
+    if (ctx.final) {
+      await enqueue(LOCAL_DELIVERY_QUEUE, { ...payload, deliveryIds: pending.map((p) => p.id) }, { runAt: new Date(Date.now() + 10 * 60_000), maxAttempts: 10, dedupeKey: `resume:${payload.messageId}` })
+        .catch((e: unknown) => console.error("[delivery] couldn't queue the local delivery again", e));
+    }
+    throw err;
   });
   if (failures.length) await bounceJob(dsn).catch((e: unknown) => console.error("[delivery] bounce failed (the job will retry)", e));
 }
@@ -453,6 +476,51 @@ export async function bounce(mailboxId: string, msg: BouncedMessage, failures: F
 }
 
 /**
+ * Mail from outside accepted for some recipients while a directly addressed one's mailbox was full (services/
+ * smtp-inbound): SMTP can't answer per recipient after DATA, so the sender gets a delivery report for that one
+ * (job mail.inbound_dsn). Only for a verified envelope sender (SPF pass), so forged senders don't get backscatter.
+ */
+export const INBOUND_DSN_QUEUE = "mail.inbound_dsn";
+
+export async function inboundDsnJob(p: Record<string, unknown>, ctx: { attempt: number; maxAttempts?: number }): Promise<void> {
+  const to = String(p.to ?? "");
+  const failed = Array.isArray(p.recipients) ? (p.recipients as string[]).map(String) : [];
+  if (!to.includes("@") || !failed.length) return;
+  const host = env().SMTP_HOSTNAME;
+  const oneLine = (v: string) => v.replace(/[\r\n]+/g, " ").slice(0, 900);
+  const boundary = `dsn-${String(p.dsnId ?? crypto.randomUUID())}`;
+  const raw = Buffer.from([
+    `From: "Mail Delivery System" <mailer-daemon@${host}>`,
+    `To: <${oneLine(to)}>`,
+    `Subject: Undelivered Mail Returned to Sender: ${oneLine(String(p.subject ?? ""))}`,
+    `Date: ${new Date().toUTCString()}`,
+    `Message-ID: <${boundary}@${host}>`,
+    ...(typeof p.messageId === "string" && p.messageId ? [`In-Reply-To: ${oneLine(p.messageId)}`] : []),
+    `Auto-Submitted: auto-replied`,
+    `MIME-Version: 1.0`,
+    `Content-Type: multipart/report; report-type=delivery-status; boundary="${boundary}"`,
+    ``,
+    `--${boundary}`,
+    `Content-Type: text/plain; charset=utf-8`,
+    ``,
+    `Your message was delivered to its other recipients, but not to the following, whose mailbox is full:`,
+    ``,
+    ...failed.map(oneLine),
+    ``,
+    `--${boundary}`,
+    `Content-Type: message/delivery-status`,
+    ``,
+    `Reporting-MTA: dns; ${host}`,
+    ...failed.flatMap((f) => [``, `Final-Recipient: rfc822; ${oneLine(f)}`, `Action: failed`, `Status: 5.2.2`, `Diagnostic-Code: smtp; 552 5.2.2 Mailbox full`]),
+    ``,
+    `--${boundary}--`,
+    ``,
+  ].join("\r\n"));
+  // Sent with an empty envelope sender (RFC 3464), so a failure of the report itself can't bounce back here.
+  await deliverSystemRaw({ from: "", to, raw }, ctx.attempt, { maxAttempts: ctx.maxAttempts ?? 6 });
+}
+
+/**
  * Account email (password reset, address verification). These carry secrets,
  * so unlike other system mail there is no Sent copy and the job payload is
  * encrypted. They bypass mail policy on purpose: the person may only be
@@ -482,12 +550,18 @@ export async function deliverRedirect(payload: { mailboxId: string; messageId: s
   // The organization's content rules (DLP) apply to forwarded mail as to mail people send.
   const { forwardContentBlock } = await import("./policy");
   const blocked = await forwardContentBlock(mailbox.id, msg, allowed);
-  if (blocked) { console.warn(`[forwarding] ${mailbox.address}: not forwarded: ${blocked}`); return; }
+  if (blocked) {
+    // The owner is told (a delivery report in their mailbox), so forwarding that keeps being stopped is noticed.
+    console.warn(`[forwarding] ${mailbox.address}: not forwarded: ${blocked}`);
+    if (!payload.tries) await queueBounce(undefined, mailbox.id, msg, allowed.map((address) => ({ address, response: `Not forwarded: ${blocked}` })));
+    return;
+  }
   const raw = redirectedRaw(await blobStore().get(msg.rawBlobKey), mailbox.address, allowed);
   const local: string[] = [], remote: string[] = [];
   for (const to of allowed) ((await resolveRecipient(to, { senderOrgId: mailbox.orgId })) ? local : remote).push(to);
-  // A retry (job.tries) carries only the remote addresses still to do: local ones were handled by the first run.
-  if (local.length && !payload.tries) {
+  // A retry (job.tries) carries only the remote addresses still to do (local ones were handled by the first run); one
+  // whose domain has become local since is delivered here now (ingestRaw recognises a copy it already has).
+  if (local.length) {
     const verdict = storedVerdict(msg.authResults ?? {});
     // The original envelope sender (its Return-Path), so a forward target's automatic reply answers the person who
     // wrote, not this mailbox.
@@ -519,7 +593,7 @@ export async function deliverRedirect(payload: { mailboxId: string; messageId: s
     }
     // Retried in a new job for the remote addresses only: running this one again would deliver the local copies again.
     const { enqueue, backoffMs } = await import("../platform/jobs");
-    await enqueue("mail.redirect", { ...payload, to: remote, tries }, { runAt: new Date(Date.now() + backoffMs(tries)), maxAttempts: 10 });
+    await enqueue("mail.redirect", { ...payload, to: remote, tries }, { runAt: new Date(Date.now() + backoffMs(tries)), maxAttempts: 10, dedupeKey: redirectRetryKey(payload.messageId, tries, remote) });
     return;
   }
   const failed = result.rejected.filter((r) => r.permanent);
@@ -529,8 +603,14 @@ export async function deliverRedirect(payload: { mailboxId: string; messageId: s
   if (retry.length) {
     if (tries >= 10) { await queueBounce(undefined, mailbox.id, msg, retry.map((r) => ({ address: r.address, response: `Forwarding failed: ${r.response}` }))); return; }
     const { enqueue, backoffMs } = await import("../platform/jobs");
-    await enqueue("mail.redirect", { ...payload, to: retry.map((r) => r.address), tries }, { runAt: new Date(Date.now() + backoffMs(tries)), maxAttempts: 10 });
+    const to = retry.map((r) => r.address);
+    await enqueue("mail.redirect", { ...payload, to, tries }, { runAt: new Date(Date.now() + backoffMs(tries)), maxAttempts: 10, dedupeKey: redirectRetryKey(payload.messageId, tries, to) });
   }
+}
+
+/** A retry of one forwarding run is queued once, even when that run is itself run again (a crash after queueing it). */
+function redirectRetryKey(messageId: string, tries: number, to: string[]): string {
+  return `${messageId}:${tries}:${createHash("sha256").update([...to].sort().join(",")).digest("hex").slice(0, 16)}`;
 }
 
 /**

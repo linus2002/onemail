@@ -7,7 +7,7 @@
  */
 import { and, desc, eq, inArray, isNull } from "drizzle-orm";
 import { z } from "zod";
-import { getDb, schema } from "../db";
+import { getDb, schema, type DBOrTx } from "../db";
 import { AppError, notFound } from "../platform/errors";
 import { enqueue } from "../platform/jobs";
 import { publish } from "../platform/realtime";
@@ -35,20 +35,20 @@ export async function expandGroup(groupId: string): Promise<{ mailboxIds: string
 }
 
 /** Holds a message for a moderated group and tells its moderators. */
-export async function holdForGroup(group: { id: string; orgId: string }, rawBlobKey: string, info: { mailFrom: string | null; from: string | null; subject: string; snippet: string }) {
-  const db = getDb();
+export async function holdForGroup(group: { id: string; orgId: string }, rawBlobKey: string, info: { mailFrom: string | null; from: string | null; subject: string; snippet: string }, tx?: DBOrTx) {
+  const db = tx ?? getDb();
   const [held] = await db.insert(schema.mailGroupHeld).values({ groupId: group.id, rawBlobKey, mailFrom: info.mailFrom, fromAddress: info.from, subject: info.subject.slice(0, 998), snippet: info.snippet.slice(0, 300) }).returning();
   const g = await db.query.mailGroups.findFirst({ where: eq(schema.mailGroups.id, group.id) });
-  for (const userId of await moderatorUserIds(group.id)) {
+  for (const userId of await moderatorUserIds(group.id, db)) {
     const title = `Waiting for approval in ${g?.name ?? "a group"}: ${info.subject || "(no subject)"}`;
     await db.insert(schema.notifications).values({ userId, kind: "group.held", title, body: info.from ?? "", link: null });
-    await publish({ type: "notification", userId, title });
+    await publish({ type: "notification", userId, title }, tx);
   }
   return held!;
 }
 
-async function moderatorUserIds(groupId: string): Promise<string[]> {
-  const rows = await getDb().select({ userId: schema.mailboxAccess.userId }).from(schema.mailGroupMembers)
+async function moderatorUserIds(groupId: string, db: DBOrTx = getDb()): Promise<string[]> {
+  const rows = await db.select({ userId: schema.mailboxAccess.userId }).from(schema.mailGroupMembers)
     .innerJoin(schema.mailboxAccess, and(eq(schema.mailboxAccess.mailboxId, schema.mailGroupMembers.mailboxId), eq(schema.mailboxAccess.permission, "owner")))
     .where(and(eq(schema.mailGroupMembers.groupId, groupId), eq(schema.mailGroupMembers.role, "moderator")));
   return [...new Set(rows.map((r) => r.userId))];
@@ -85,8 +85,8 @@ export async function decideHeld(userId: string, heldId: string, decision: "appr
 }
 
 /** Relay to outside members (job group.relay). */
-export async function queueRelay(groupAddress: string, rawBlobKey: string, to: string[], seal?: { auth: Record<string, string>; mailFrom: string | null; headerFrom: string | null }) {
-  if (to.length) await enqueue("group.relay", { from: groupAddress, rawKey: rawBlobKey, to, ...(seal ?? {}) }, { maxAttempts: 10 });
+export async function queueRelay(groupAddress: string, rawBlobKey: string, to: string[], seal?: { auth: Record<string, string>; mailFrom: string | null; headerFrom: string | null; loopTag?: string }, tx?: DBOrTx) {
+  if (to.length) await enqueue("group.relay", { from: groupAddress, rawKey: rawBlobKey, to, ...(seal ?? {}) }, { maxAttempts: 10, tx });
 }
 
 // ---------------------------------------------------------------- admin: settings, outside members, nested groups

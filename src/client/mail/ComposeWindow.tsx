@@ -3,9 +3,9 @@
  * The composer on its own page (/mail/compose?mb=…&draft=…), opened by "Pop out".
  * It loads the saved draft and closes the window when the message is sent, saved or discarded.
  */
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { applyAppearance } from "../appearance";
-import { api, ApiError } from "../api";
+import { api } from "../api";
 import { configureRegion } from "../time";
 import { setOfflineUser } from "../pwa";
 import { Composer, type ComposeInit } from "./Composer";
@@ -14,6 +14,7 @@ import type { Mailbox, MessageDetail, Preferences } from "./types";
 import { t, useT } from "../i18n";
 import { fmt as fmtDate } from "../time";
 import { formatAddressList } from "./types";
+import { errText } from "../apps/dialogs";
 
 type Me = { user?: { id: string }; mailboxes: Mailbox[]; preferences: Preferences; ai?: boolean };
 
@@ -45,7 +46,7 @@ function Window() {
         };
       }
       setState({ me, box, init });
-    })().catch((e: unknown) => setState({ error: e instanceof ApiError || e instanceof Error ? e.message : t("Couldn't open the draft") }));
+    })().catch((e: unknown) => setState({ error: e instanceof Error ? errText(e) : t("Couldn't open the draft") }));
   }, []);
 
   const prefs = state && "me" in state ? state.me.preferences : null;
@@ -76,26 +77,31 @@ function SentNotice({ sent, mailboxId, onDone }: { sent: { messageId: string; se
   const [left, setLeft] = useState(() => Math.max(0, Math.round((new Date(sent.sendAt).getTime() - Date.now()) / 1000)));
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  // An Undo still on its way when the time is up: the window waits for its answer instead of closing mid-request.
+  const busyRef = useRef(false);
   useEffect(() => {
     if (sent.scheduled) return;
     const tick = setInterval(() => {
       const s = Math.max(0, Math.round((new Date(sent.sendAt).getTime() - Date.now()) / 1000));
       setLeft(s);
-      if (s <= 0) { clearInterval(tick); onDone(); }
+      if (s <= 0 && !busyRef.current) { clearInterval(tick); onDone(); }
     }, 500);
     return () => clearInterval(tick);
   }, [sent, onDone]);
   const undo = async () => {
+    busyRef.current = true;
     setBusy(true);
     try {
       await api(`mailboxes/${mailboxId}/send/${sent.messageId}/cancel`, { method: "POST" });
       window.location.href = `/mail/compose?mb=${encodeURIComponent(mailboxId)}&draft=${encodeURIComponent(sent.messageId)}`;
-    } catch (e) { setBusy(false); setError(e instanceof Error ? e.message : String(e)); }
+    } catch (e) { busyRef.current = false; setBusy(false); setError(errText(e)); }
   };
   return (
-    <div style={{ padding: 24, display: "grid", gap: 12, maxWidth: 480 }} role="status">
-      <p style={{ margin: 0 }}>{sent.scheduled ? t("Scheduled for {when}", { when: fmtDate(sent.sendAt) }) : t("Sending… ({n}s)", { n: left })}</p>
-      {error && <p className="error" style={{ margin: 0 }}>{error}</p>}
+    <div style={{ padding: 24, display: "grid", gap: 12, maxWidth: 480 }}>
+      {/* Announced once; the countdown itself changes twice a second and isn't read out each time. */}
+      <p className="sr-only" role="status">{sent.scheduled ? t("Scheduled for {when}", { when: fmtDate(sent.sendAt) }) : t("Sending. You can undo it for a few seconds.")}</p>
+      <p style={{ margin: 0 }} aria-hidden>{sent.scheduled ? t("Scheduled for {when}", { when: fmtDate(sent.sendAt) }) : t("Sending… ({n}s)", { n: left })}</p>
+      {error && <p className="error" role="alert" style={{ margin: 0 }}>{error}</p>}
       <div className="row">
         <button className="btn btn-primary" disabled={busy} onClick={() => void undo()}>{sent.scheduled ? t("Cancel") : t("Undo")}</button>
         <button className="btn" onClick={onDone}>{t("Close")}</button>

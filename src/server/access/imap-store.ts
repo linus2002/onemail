@@ -7,7 +7,6 @@
  * the messages.imap_uid trigger; every change publishes the same realtime
  * events as the web app, so both stay in sync.
  */
-import { settledRow } from "./settled";
 import { and, asc, eq, inArray, isNull, sql, type SQL } from "drizzle-orm";
 import { getDb, schema } from "../db";
 import { AppError } from "../platform/errors";
@@ -106,10 +105,14 @@ export async function snapshot(folderId: string): Promise<Snap[]> {
   return rows.map((r) => ({ uid: r.uid!, id: r.id, seen: r.seen, answered: r.answered, flagged: r.flag !== "none", deleted: r.deleted, forwarded: r.forwarded, keywords: toKeywords(r.tags), modseq: Number(r.modseq) }));
 }
 
-/** CONDSTORE: the folder's HIGHESTMODSEQ (latest change to a message in it, or a message leaving it), counting only settled rows (settled.ts). */
+/**
+ * CONDSTORE: the folder's HIGHESTMODSEQ (latest change to a message in it, or a message leaving it). Plain max, so it
+ * never goes backwards (RFC 7162) and never waits on unrelated long transactions. Mod-sequences come from one
+ * sequence taken when a transaction writes, so a change committing after a later-numbered one may be reported late
+ * (on the next full resync); transactions touching one folder are short, which keeps that window tiny.
+ */
 export async function highestModseq(folderId: string): Promise<number> {
-  const { rows } = await getDb().execute(sql`select greatest(coalesce((select max(m.imap_modseq) from messages m where m.folder_id = ${folderId} and ${settledRow("m")}), 0),
-    case when ${settledRow("f")} then f.modseq_floor else 0 end, 1)::bigint as h from folders f where f.id = ${folderId}`);
+  const { rows } = await getDb().execute(sql`select greatest(coalesce((select max(imap_modseq) from messages where folder_id = ${folderId}), 0), f.modseq_floor, 1)::bigint as h from folders f where f.id = ${folderId}`);
   return Number((rows[0] as { h: string | number } | undefined)?.h ?? 1);
 }
 

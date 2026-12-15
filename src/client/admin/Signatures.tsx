@@ -2,9 +2,9 @@
 /** Admin → Signatures: organization signature templates with each person's details filled in. */
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ArrowLeft, Bold, Braces, Code2, ImagePlus, Italic, Link2, Plus, Underline } from "lucide-react";
-import { api, ApiError } from "../api";
+import { api } from "../api";
 import { Modal, useMenu, useToast, LoadingMail } from "../mail/ui";
-import { askConfirm } from "../apps/dialogs";
+import { askConfirm, errText } from "../apps/dialogs";
 import { t } from "../i18n";
 import { LoadError } from "./LoadError";
 import { snapshot, useAdminDirty } from "./dirty";
@@ -12,7 +12,6 @@ import { useUrlParam } from "./urlParam";
 import { EmptyState } from "./EmptyState";
 
 const I = { size: 16, strokeWidth: 1.6 } as const;
-const errText = (e: unknown) => (e instanceof ApiError ? e.message : String(e));
 
 type Mode = "default" | "auto" | "locked";
 type ScopeKind = "org" | "domain" | "group";

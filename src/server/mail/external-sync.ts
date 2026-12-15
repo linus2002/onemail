@@ -229,7 +229,14 @@ type Target = { path: string; folderId: () => Promise<string>; direction: "inbou
  * `failTries`: how many more runs it failed while our side wasn't working either (see importFailureKind).
  */
 type SyncEntry = (typeof X.$inferSelect)["syncState"][string];
-type ImapFolderState = SyncEntry & { failUid?: number; failCount?: number; failTries?: number };
+/**
+ * `missing`: messages the server listed but didn't send (often a passing problem on its side), by UID → runs tried:
+ * fetched again on the next runs, up to MISSING_TRIES, instead of being passed over for good.
+ */
+type ImapFolderState = SyncEntry & { failUid?: number; failCount?: number; failTries?: number; missing?: Record<string, number> };
+const MISSING_TRIES = 5;
+/** At most this many remembered per folder (a server that returns nothing at all mustn't grow the state forever). */
+const MAX_MISSING = 200;
 
 export const syncJob: JobHandler = async (payload) => {
   const db = getDb();
@@ -303,6 +310,14 @@ export const syncJob: JobHandler = async (payload) => {
       const fs = state[t.path]! as ImapFolderState;
       const initial = fs.initial === true;
       const firstPassDone = () => { delete fs.initial; delete fs.since; };
+      // Messages the server didn't send on an earlier run, still in the folder: tried again first.
+      if (fs.missing) {
+        const present = new Set(all.uids);
+        for (const u of Object.keys(fs.missing)) if (!present.has(Number(u))) delete fs.missing[u];
+        const again = Object.keys(fs.missing).map(Number).filter((u) => !uids.includes(u));
+        if (again.length) uids = [...again.sort((x, y) => x - y), ...uids];
+        if (!Object.keys(fs.missing).length) delete fs.missing;
+      }
       if (!uids.length) { fs.lastUid = Math.max(fs.lastUid, all.uids[all.uids.length - 1] ?? 0); firstPassDone(); continue; }
       const folderId = await t.folderId();
 
@@ -353,7 +368,14 @@ export const syncJob: JobHandler = async (payload) => {
           if (fs.failUid !== undefined && fs.failUid <= m.uid) { delete fs.failUid; delete fs.failCount; delete fs.failTries; }
           await save();
         }
-        passedOver += wanted.filter((u) => !returned.has(u)).length;
+        // Not sent this time: tried again on later runs, a few times, before being reported as passed over.
+        const missing = fs.missing ?? {};
+        for (const u of wanted) {
+          if (returned.has(u)) { delete missing[String(u)]; continue; }
+          const tries = (missing[String(u)] ?? 0) + 1;
+          if (tries >= MISSING_TRIES || Object.keys(missing).length >= MAX_MISSING) { delete missing[String(u)]; passedOver++; } else missing[String(u)] = tries;
+        }
+        if (Object.keys(missing).length) fs.missing = missing; else delete fs.missing;
         fs.lastUid = Math.max(fs.lastUid, chunk[chunk.length - 1]!);
         if (fs.failUid !== undefined && fs.failUid <= fs.lastUid) { delete fs.failUid; delete fs.failCount; delete fs.failTries; }
         await save();

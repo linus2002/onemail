@@ -15,7 +15,8 @@ import { getDb, schema } from "../db";
 import { AppError, notFound } from "../platform/errors";
 import { randomToken } from "../security/crypto";
 import { addFile, MAX_APP_FILE_BYTES, MAX_FILES_PER_ITEM } from "./app-files";
-import { createPost, membership } from "./streams";
+import { releaseOnce } from "../mail/once";
+import { AlreadyPosted, createPost, membership } from "./streams";
 
 async function requireModerator(userId: string, groupId: string) {
   const m = await membership(userId, groupId);
@@ -57,13 +58,14 @@ export function postTextFromMail(subject: string, body: string): string {
   return (head ? `**${head.replace(/\*/g, "")}**${text ? `\n\n${text}` : ""}` : text).slice(0, 20_000);
 }
 
-export type StreamMailOutcome = { ok: true; postId: string } | { ok: false; reason: string };
+export type StreamMailOutcome = { ok: true; postId: string } | { ok: false; reason: string; duplicate?: true };
 
 /**
  * Called by delivery for mail to a group's posting address. `senderMailboxId` is the mailbox
- * that owns the From address; `proven` says the sender is authenticated (local or DMARC pass).
+ * that owns the From address; `proven` says the sender is authenticated (local or DMARC pass). `onceKey` makes it
+ * post at most once per message (claimed with the post, see createPost).
  */
-export async function postFromMail(groupId: string, parsed: ParsedMail, senderMailboxId: string | null, proven: boolean): Promise<StreamMailOutcome> {
+export async function postFromMail(groupId: string, parsed: ParsedMail, senderMailboxId: string | null, proven: boolean, onceKey?: string): Promise<StreamMailOutcome> {
   const refused: StreamMailOutcome = { ok: false, reason: "550 5.7.1 Only members of this Streams group can post to it by email" };
   if (!proven || !senderMailboxId) return refused;
   const db = getDb();
@@ -81,7 +83,11 @@ export async function postFromMail(groupId: string, parsed: ParsedMail, senderMa
     .innerJoin(schema.users, eq(schema.users.id, schema.streamMembers.userId)).where(eq(schema.streamMembers.groupId, groupId));
   const mentions = members.filter((m) => m.id !== owner.userId && text.includes(`@${m.displayName}`)).map((m) => m.id);
 
-  const post = await createPost(owner.userId, { groupId, text, mentions, withFiles: files.length > 0 });
+  let post: Awaited<ReturnType<typeof createPost>>;
+  try { post = await createPost(owner.userId, { groupId, text, mentions, withFiles: files.length > 0 }, { onceKey }); } catch (e) {
+    if (e instanceof AlreadyPosted) return { ok: false, reason: "duplicate", duplicate: true };
+    throw e;
+  }
   let added = 0;
   for (const a of files) {
     // A file the scanner refuses is left out; the rest of the post stays.
@@ -90,6 +96,7 @@ export async function postFromMail(groupId: string, parsed: ParsedMail, senderMa
   }
   if (!text && !added) {
     await db.delete(schema.streamPosts).where(eq(schema.streamPosts.id, post.id));
+    if (onceKey) await releaseOnce(onceKey).catch(() => undefined);
     return { ok: false, reason: "550 5.7.1 None of the attachments could be posted" };
   }
   return { ok: true, postId: post.id };

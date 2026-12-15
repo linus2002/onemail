@@ -1,11 +1,11 @@
 "use client";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { ArrowLeft, Inbox, Plus, UserPlus, X } from "lucide-react";
-import { api, ApiError } from "../api";
+import { api } from "../api";
 import { Modal, useToast, LoadingMail } from "../mail/ui";
 import { formatSize } from "../mail/types";
 import { AddressInput, PeoplePicker, toggleIn, useDomains, usePeople } from "./GroupsAliases";
-import { askConfirm, askPrompt } from "../apps/dialogs";
+import { askConfirm, askPrompt, errText } from "../apps/dialogs";
 import { LoadError } from "./LoadError";
 import { snapshot, useAdminDirty } from "./dirty";
 import { useUrlParam } from "./urlParam";
@@ -13,7 +13,6 @@ import { t } from "../i18n";
 import { EmptyState } from "./EmptyState";
 
 const I = { size: 16, strokeWidth: 1.6 } as const;
-const errText = (e: unknown) => (e instanceof ApiError ? e.message : String(e));
 
 type Access = "read" | "write" | "delegate";
 export const ACCESS_LABEL: Record<Access, string> = { read: "Read only", write: "Read and organize", delegate: "Read, organize and send" };
@@ -106,7 +105,7 @@ function SharedDetail({ id, onBack }: { id: string; onBack: () => void }) {
   /** Resolves true when the change was made (errors are shown as a toast). */
   const run = async (fn: () => Promise<unknown>, ok: string): Promise<boolean> => { try { await fn(); toast({ text: ok }); load(); return true; } catch (e) { toast({ text: errText(e), kind: "error" }); return false; } };
   const memberIds = useMemo(() => new Set(d?.members.map((m) => m.userId) ?? []), [d]);
-  if (loadErr && (!d)) return <LoadError error={loadErr} onRetry={() => { setLoadErr(null); load(); }} what="the shared mailbox" onBack={onBack} backLabel={t("All shared mailboxes")} />;
+  if (loadErr && (!d)) return <LoadError error={loadErr} onRetry={() => { setLoadErr(null); load(); }} title={"Couldn't load the shared mailbox."} onBack={onBack} backLabel={t("All shared mailboxes")} />;
   if (!d) return <LoadingMail />;
   return (
     <div className="admin-page">

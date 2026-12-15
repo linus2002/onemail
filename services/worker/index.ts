@@ -13,7 +13,7 @@ import "../load-env";
 import { startHeartbeat } from "../../src/server/platform/heartbeat";
 import { hostname } from "node:os";
 import pg from "pg";
-import { claimJobs, isLongQueue, recoverStaleJobs, releaseJobs, runJob, touchJobs, type ClaimedJob } from "../../src/server/platform/jobs";
+import { abandonedRuns, claimJobs, isLongQueue, recoverStaleJobs, releaseJobs, runJob, touchJobs, type ClaimedJob } from "../../src/server/platform/jobs";
 import { ensurePeriodicJobs, handlers } from "../../src/server/jobs/handlers";
 import { getPool } from "../../src/server/db";
 import { env } from "../../src/server/env";
@@ -22,11 +22,14 @@ import { relayConfigProblem } from "../../src/server/mail/delivery";
 const workerId = `${hostname()}:${process.pid}`;
 const queues = Object.keys(handlers);
 const CONCURRENCY = Math.max(1, Number(process.env.WORKER_CONCURRENCY ?? 8));
-// Long jobs (imports, syncs, exports, migrations) get at most half the slots (WORKER_LONG_SLOTS), so sending and
-// delivery always find a free one, however many accounts are syncing.
+// Long jobs (imports, syncs, exports, migrations, maintenance) get at most WORKER_LONG_SLOTS (half by default) and never
+// every slot, so sending and delivery always find a free one however many accounts are syncing; and they are claimed
+// before quick jobs, into their own slots, so a steady stream of quick jobs (a big mail merge) can't starve them.
+// With WORKER_CONCURRENCY=1 there is no slot to set aside: quick jobs go first and a long job runs only when no quick
+// job is waiting (it then holds the one slot until it finishes; run 2 or more for sending to stay responsive).
 const quickQueues = queues.filter((q) => !isLongQueue(q));
 const longQueues = queues.filter((q) => isLongQueue(q));
-const LONG_SLOTS = Math.min(CONCURRENCY, Math.max(1, Number(process.env.WORKER_LONG_SLOTS ?? Math.floor(CONCURRENCY / 2))));
+const LONG_SLOTS = CONCURRENCY === 1 ? 1 : Math.min(CONCURRENCY - 1, Math.max(1, Number(process.env.WORKER_LONG_SLOTS ?? Math.floor(CONCURRENCY / 2))));
 const longRunning = new Set<string>();
 const SHUTDOWN_MS = Number(process.env.WORKER_SHUTDOWN_SECONDS ?? 30) * 1000;
 const HEARTBEAT_MS = 60_000;
@@ -78,15 +81,23 @@ async function loop() {
       await touchJobs([...inFlight.keys()], workerId).catch((e: unknown) => console.error("[worker] heartbeat failed", e));
       lastBeat = now;
     }
-    const free = CONCURRENCY - inFlight.size;
+    // Runs that timed out but are still working (platform/jobs.ts) keep counting against the slots during their grace
+    // period: a queue whose jobs hang can't pile up work behind freed slots.
+    const stuck = abandonedRuns();
+    const free = CONCURRENCY - inFlight.size - stuck.quick - stuck.long;
     let claimed = 0;
     if (free > 0) {
       try {
-        // Quick jobs first; long ones only into the slots set aside for them.
-        const quick = await claimJobs(quickQueues, workerId, free);
-        for (const job of quick) start(job);
-        const long = await claimJobs(longQueues, workerId, Math.min(free - quick.length, LONG_SLOTS - longRunning.size));
-        for (const job of long) start(job);
+        const longRoom = Math.min(free, LONG_SLOTS - longRunning.size - stuck.long);
+        let quick: ClaimedJob[] = [], long: ClaimedJob[] = [];
+        if (CONCURRENCY === 1) {
+          quick = await claimJobs(quickQueues, workerId, free);
+          if (!quick.length) long = await claimJobs(longQueues, workerId, longRoom);
+        } else {
+          long = await claimJobs(longQueues, workerId, longRoom);
+          quick = await claimJobs(quickQueues, workerId, free - long.length);
+        }
+        for (const job of [...long, ...quick]) start(job);
         claimed = quick.length + long.length;
       } catch (e) {
         console.error("[worker] claim failed", e);

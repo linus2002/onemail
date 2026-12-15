@@ -27,7 +27,8 @@ import { getDb, schema } from "../db";
 import { AppError, notFound } from "../platform/errors";
 import { audit } from "../platform/audit";
 import { enqueue, type JobHandler } from "../platform/jobs";
-import { decryptSecret, encryptSecret } from "../security/crypto";
+import { decryptSecret, encryptSecret, verifyPassword } from "../security/crypto";
+import { dropDelegatedForwardingForUser } from "../auth/authz";
 import { createMailbox } from "../org/provisioning";
 import { directoryFactory, parseLdapUrl, PRESETS, type DirectoryConnection, type DirectoryEntry, type DirectoryGroup } from "./ldap";
 import { deleteProvisionedGroup, findProvisioned, ownMailboxesOf, setProvisionedMembers, upsertProvisionedGroup } from "../admin/group-provisioning";
@@ -179,11 +180,14 @@ export async function syncDirectory(orgId: string, actorUserId: string | null, o
       const status = suspend ? "suspended" as const : "active" as const;
       await tx.update(schema.orgMembers).set({ status }).where(and(eq(schema.orgMembers.orgId, orgId), eq(schema.orgMembers.userId, userId)));
       await tx.update(schema.users).set({ status, directorySuspended: suspend, updatedAt: new Date() }).where(eq(schema.users.id, userId));
-      if (suspend) await tx.update(schema.sessions).set({ revokedAt: new Date() }).where(and(eq(schema.sessions.userId, userId), isNull(schema.sessions.revokedAt)));
+      if (suspend) {
+        await tx.update(schema.sessions).set({ revokedAt: new Date() }).where(and(eq(schema.sessions.userId, userId), isNull(schema.sessions.revokedAt)));
+        await dropDelegatedForwardingForUser(tx, userId);
+      }
     });
   };
   const suspend = async (x: (typeof members)[number], why: string) => {
-    if (x.m.role !== "user") return add("skipped", report.skipped, { email: x.u.email, reason: `${why}, but administrators aren't suspended automatically` });
+    if (x.m.role !== "user" || x.m.customRoleId) return add("skipped", report.skipped, { email: x.u.email, reason: `${why}, but administrators aren't suspended automatically` });
     await setStatus(x.u.id, true);
     add("suspended", report.suspended, { email: x.u.email, name: x.u.displayName, reason: why });
   };
@@ -258,10 +262,16 @@ export async function syncDirectory(orgId: string, actorUserId: string | null, o
   return report;
 }
 
-/** For sign-in: true / false, or throws when the directory can't be checked. */
-export async function checkDirectoryPassword(user: { id: string; directoryDn: string | null }, password: string): Promise<boolean> {
+/**
+ * For sign-in: true / false, or throws when the directory can't be checked.
+ * Anyone with admin access (an administrator, or a custom admin role) always signs in with their Relaymail
+ * password, never the directory's: whoever can change the directory settings (a custom role can) could otherwise
+ * point them at a server of their own and sign in as that administrator.
+ */
+export async function checkDirectoryPassword(user: { id: string; directoryDn: string | null; passwordHash: string }, password: string): Promise<boolean> {
   const db = getDb();
   const m = await db.query.orgMembers.findFirst({ where: eq(schema.orgMembers.userId, user.id) });
+  if (m && (m.role !== "user" || m.customRoleId)) return verifyPassword(password, user.passwordHash);
   const c = m ? await db.query.directoryConfigs.findFirst({ where: eq(D.orgId, m.orgId) }) : undefined;
   // Sign-in works whenever a directory is connected; "enabled" only controls the automatic schedule.
   if (!c) throw new AppError("forbidden", "Your organization's directory is no longer connected. Contact your administrator.");

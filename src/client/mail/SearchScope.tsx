@@ -10,6 +10,7 @@ import { api } from "../api";
 import { t as tr } from "../i18n";
 import { fmt as fmtDate } from "../time";
 import type { ListItem } from "./types";
+import { errText } from "../apps/dialogs";
 
 export type ScopeKey = "mail" | "streams" | "calendar" | "todo" | "notes" | "attachments" | "bookmarks" | "contacts" | "all";
 export const SCOPES: { key: Exclude<ScopeKey, "all">; label: string; Icon: typeof Mail; letter: string }[] = [
@@ -179,7 +180,7 @@ export function SearchResults({ scope, query, actions, onClose }: { scope: Scope
     for (const key of list) {
       searchIn(key, query, actions).then(
         (hits) => { if (!cancelled) setSections((cur) => cur.map((s) => (s.key === key ? { key, hits } : s))); },
-        (e: Error) => { if (!cancelled) setSections((cur) => cur.map((s) => (s.key === key ? { key, hits: [], error: e.message } : s))); });
+        (e: unknown) => { if (!cancelled) setSections((cur) => cur.map((s) => (s.key === key ? { key, hits: [], error: errText(e) } : s))); });
     }
     return () => { cancelled = true; };
     // actions are fresh closures each render; the search depends only on what and where.

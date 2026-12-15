@@ -142,6 +142,21 @@ export async function assertCustomRoleTarget(ctx: AdminCtx, method: string, patt
     if (/^admin\/users\/:id/.test(pattern) && params.id && !(await scopedUserIds(ctx))!.has(params.id)) throw new AppError("forbidden", "This person is outside your admin role's scope");
     if (pattern === "admin/invitations" && method === "POST" && !ctx.scope.domainIds.includes(String(b.domainId ?? ""))) throw new AppError("forbidden", "Your admin role can only invite people on its own domains");
   }
+  // Resending (which hands out a fresh link) or revoking an invitation: only invitations the role could have made
+  // itself, on its own domains, for someone without admin access. Otherwise a role could resend an administrator's
+  // invitation, take the new link and accept it as itself.
+  if (/^admin\/invitations\/:id/.test(pattern) && params.id && z.string().uuid().safeParse(params.id).success && method !== "GET") {
+    const inv = await getDb().query.authTokens.findFirst({ where: and(eq(schema.authTokens.id, params.id), eq(schema.authTokens.orgId, ctx.orgId), eq(schema.authTokens.kind, "org_invite")) });
+    if (inv) {
+      const meta = (inv.meta ?? {}) as { role?: string; customRoleId?: string; domainId?: string };
+      if (meta.role !== "user" || meta.customRoleId) throw new AppError("forbidden", "Only administrators can manage invitations that give admin access");
+      if (ctx.scope) {
+        const domain = inv.email.split("@")[1]?.toLowerCase() ?? "";
+        const names = ctx.scope.domainIds.length ? (await getDb().select({ name: schema.domains.name }).from(schema.domains).where(inArray(schema.domains.id, ctx.scope.domainIds))).map((d) => d.name.toLowerCase()) : [];
+        if (!names.includes(domain)) throw new AppError("forbidden", "This invitation is outside your admin role's scope");
+      }
+    }
+  }
   if (method === "GET") return;
   if (pattern === "admin/invitations" && b.role === "admin") throw new AppError("forbidden", "Only administrators can invite administrators");
   if (!/^admin\/users\/:id/.test(pattern) || !params.id) return;
@@ -244,7 +259,17 @@ export async function assignRole(ctx: AdminCtx, userId: string, roleId: string |
   const role = roleId ? await orgRole(ctx, roleId) : null;
   if (role) superOnly(ctx, role.permissions);
   await db.update(schema.orgMembers).set({ customRoleId: role?.id ?? null }).where(and(eq(schema.orgMembers.orgId, ctx.orgId), eq(schema.orgMembers.userId, userId)));
+  // Admin access means a Relaymail password, never the directory's (see checkDirectoryPassword): unlinked here.
+  if (role) await unlinkFromDirectory(userId);
   await audit({ orgId: ctx.orgId, actorUserId: ctx.userId, action: "admin.role.assign", targetType: "user", targetId: userId, meta: { role: role?.name ?? null, previous: current?.name ?? null } });
+}
+
+/**
+ * Someone given admin access stops being managed by the directory: they sign in with a Relaymail password from now
+ * on (an account the directory created has none yet, so the super admin sets one with "Reset password").
+ */
+export async function unlinkFromDirectory(userId: string, tx: Pick<ReturnType<typeof getDb>, "update"> = getDb()) {
+  await tx.update(schema.users).set({ directoryManaged: false, directorySuspended: false, updatedAt: new Date() }).where(and(eq(schema.users.id, userId), eq(schema.users.directoryManaged, true)));
 }
 
 export function registerRoleRoutes(route: RouteRegistrar, ctxOf: (userId: string) => Promise<AdminCtx>) {

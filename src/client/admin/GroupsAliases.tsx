@@ -1,9 +1,9 @@
 "use client";
 import { useCallback, useEffect, useState } from "react";
 import { ArrowLeft, AtSign, Plus, Trash2, UserPlus, UsersRound, X } from "lucide-react";
-import { api, ApiError } from "../api";
+import { api } from "../api";
 import { Modal, useMenu, useToast, LoadingMail } from "../mail/ui";
-import { askConfirm } from "../apps/dialogs";
+import { askConfirm, errText } from "../apps/dialogs";
 import { LoadError } from "./LoadError";
 import { useUrlParam } from "./urlParam";
 import { confirmLeave, useAdminDirty } from "./dirty";
@@ -25,7 +25,6 @@ export const ACCESS: Record<Access, string> = {
   moderators: "Moderators only",
 };
 
-const errText = (e: unknown) => (e instanceof ApiError ? e.message : String(e));
 
 export function useDomains() {
   const [domains, setDomains] = useState<DomainOpt[]>([]);
@@ -283,7 +282,7 @@ function GroupDetail({ id, onBack, onDeleted }: { id: string; onBack: () => void
   const run = async (fn: () => Promise<unknown>, ok: string): Promise<boolean> => { try { await fn(); toast({ text: ok }); load(); return true; } catch (e) { toast({ text: errText(e), kind: "error" }); return false; } };
   const dirty = g ? edit.name !== g.name || edit.description !== g.description || edit.access !== g.access : false;
   useAdminDirty(dirty);
-  if (loadErr && (!g)) return <LoadError error={loadErr} onRetry={() => { setLoadErr(null); load(); }} what="the group" onBack={onBack} backLabel={t("All groups")} />;
+  if (loadErr && (!g)) return <LoadError error={loadErr} onRetry={() => { setLoadErr(null); load(); }} title={"Couldn't load the group."} onBack={onBack} backLabel={t("All groups")} />;
   if (!g) return <LoadingMail />;
 
   return (

@@ -164,7 +164,7 @@ export function Settings(p: Props) {
       clearTimeout(savedTimer.current);
       savedTimer.current = setTimeout(() => toast({ text: t("Saved"), ttl: 1800 }), 350);
     } catch (e) {
-      toast({ text: (e as Error).message, kind: "error" });
+      toast({ text: errText(e), kind: "error" });
     }
   };
 
@@ -355,7 +355,7 @@ function Signatures({ address, mailboxId }: { address: string; mailboxId: string
       setOrig("");
       toast({ text: t("Signature saved") });
       await load();
-    } catch (e) { toast({ text: (e as Error).message, kind: "error" }); }
+    } catch (e) { toast({ text: errText(e), kind: "error" }); }
     finally { setSaving(false); }
   }
   return (
@@ -508,7 +508,7 @@ function Filters({ mailboxId, folders, tags }: { mailboxId: string; folders: Fol
       toast({ text: `${t(r.limited ? "\"{name}\" matched {matched} of {checked} messages (newest only)." : "\"{name}\" matched {matched} of {checked} messages.", { name: runFor.name, matched: r.matched, checked: r.checked })}${skipped}` });
       setRunFor(null);
       await load();
-    } catch (e) { toast({ text: e instanceof ApiError ? e.message : String(e), kind: "error" }); setRunFor((x) => (x ? { ...x, busy: false } : x)); }
+    } catch (e) { toast({ text: e instanceof ApiError ? errText(e) : String(e), kind: "error" }); setRunFor((x) => (x ? { ...x, busy: false } : x)); }
   }
   // Unsaved changes in the open filter; opening another one (or leaving) asks first.
   const [orig, setOrig] = useState("");
@@ -542,7 +542,7 @@ function Filters({ mailboxId, folders, tags }: { mailboxId: string; folders: Fol
       setOrig("");
       toast({ text: t("Filter saved") });
       await load();
-    } catch (e) { setError(e instanceof ApiError ? e.message : String(e)); }
+    } catch (e) { setError(e instanceof ApiError ? errText(e) : String(e)); }
     finally { setSaving(false); }
   }
   async function move(idx: number, delta: number) {
@@ -701,7 +701,7 @@ function Vacation({ mailboxId }: { mailboxId: string }) {
     if (everyBad) { document.getElementById(`${id}-every`)?.focus(); return; }
     const body = { ...v, intervalDays: every === null ? 0 : n };
     setSaving(true);
-    try { await api(`mailboxes/${mailboxId}/vacation`, { method: "PUT", body }); reset(body); toast({ text: t("Vacation reply saved") }); } catch (e) { toast({ text: (e as Error).message, kind: "error" }); }
+    try { await api(`mailboxes/${mailboxId}/vacation`, { method: "PUT", body }); reset(body); toast({ text: t("Vacation reply saved") }); } catch (e) { toast({ text: errText(e), kind: "error" }); }
     finally { setSaving(false); }
   };
   return (
@@ -763,7 +763,7 @@ function AntiSpam({ mailboxId }: { mailboxId: string }) {
         e.preventDefault();
         if (adding) return;
         setAdding(true);
-        try { await api(`mailboxes/${mailboxId}/sender-lists`, { body: { listType: type, value } }); setValue(""); await load(); } catch (err) { toast({ text: (err as Error).message, kind: "error" }); }
+        try { await api(`mailboxes/${mailboxId}/sender-lists`, { body: { listType: type, value } }); setValue(""); await load(); } catch (err) { toast({ text: errText(err), kind: "error" }); }
         finally { setAdding(false); }
       }}>
         <select className="input" style={{ width: 230 }} aria-label={t("List")} value={type} onChange={(e) => setType(e.target.value)}>{Object.entries(labels).map(([k, l]) => <option key={k} value={k}>{t(l)}</option>)}</select>
@@ -796,7 +796,7 @@ function RecoveryEmail() {
   useEffect(load, []);
   const run = async (fn: () => Promise<unknown>, ok: string) => {
     setBusy(true);
-    try { await fn(); toast({ text: ok }); load(); } catch (e) { toast({ text: e instanceof ApiError ? e.message : String(e), kind: "error" }); } finally { setBusy(false); }
+    try { await fn(); toast({ text: ok }); load(); } catch (e) { toast({ text: e instanceof ApiError ? errText(e) : String(e), kind: "error" }); } finally { setBusy(false); }
   };
   if (!s) return null;
   return (
@@ -900,7 +900,7 @@ function Security() {
   const [history, setHistory] = useState<{ id: string; success: boolean; reason: string | null; ip: string | null; createdAt: string }[]>([]);
   const load = () => { void api<typeof sessions>("me/sessions").then(setSessions, (e) => toast({ text: t("Couldn't load sessions: {error}", { error: errText(e) }), kind: "error" })); void api<typeof history>("me/login-history").then(setHistory, () => undefined); };
   useEffect(load, []);
-  const run = async (fn: () => Promise<unknown>, ok: string) => { try { await fn(); toast({ text: ok }); load(); } catch (e) { toast({ text: (e as Error).message, kind: "error" }); } };
+  const run = async (fn: () => Promise<unknown>, ok: string) => { try { await fn(); toast({ text: ok }); load(); } catch (e) { toast({ text: errText(e), kind: "error" }); } };
   return (
     <>
       <h2>{t("Security & sessions")}</h2>
@@ -1005,7 +1005,7 @@ function AutoArchive({ mailboxId, folders }: { mailboxId: string; folders: Folde
       toast({ text: r.archived ? t(r.archived === 1 ? "Saved. 1 message was archived now." : "Saved. {n} messages were archived now.", { n: r.archived }) : t("Saved") });
       setDraft(body); setBase(JSON.stringify(body));
       await load();
-    } catch (e) { toast({ text: e instanceof ApiError ? e.message : String(e), kind: "error" }); }
+    } catch (e) { toast({ text: e instanceof ApiError ? errText(e) : String(e), kind: "error" }); }
     finally { setSaving(false); }
   };
   const folderId = draft.folderId || usable.find((f) => f.kind === "inbox")?.id || "";
@@ -1053,7 +1053,7 @@ function GroupModeration() {
   useEffect(() => { void load(); }, []);
   const decide = async (id: string, decision: "approved" | "rejected") => {
     try { await api(`groups/held/${id}`, { body: { decision } }); toast({ text: decision === "approved" ? t("Approved and delivered") : t("Rejected") }); await load(); }
-    catch (e) { toast({ text: e instanceof ApiError ? e.message : String(e), kind: "error" }); }
+    catch (e) { toast({ text: e instanceof ApiError ? errText(e) : String(e), kind: "error" }); }
   };
   return (
     <>

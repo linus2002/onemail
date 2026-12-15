@@ -54,17 +54,21 @@ export async function GET(req: NextRequest) {
       // Folders shared with me: only "this share changed", never the owner's mailbox events themselves.
       const shares = watchFolderShares(userId, (shareId, modseq) => send(`id: share-${shareId}-${modseq}\nevent: shared.changed\ndata: ${JSON.stringify({ type: "shared.changed", shareId })}\n\n`));
       await shares.ready.catch(() => undefined);
-      const unsub = await subscribe((ev: StampedEvent) => {
+      // Events are handled one after another, in order: while access is being recomputed after access.changed,
+      // later events wait for the new list instead of being checked against the old one (a removed mailbox's
+      // events include subjects).
+      let queue: Promise<void> = Promise.resolve();
+      const handle = async (ev: StampedEvent) => {
         const emit = () => send(`id: ${ev.eventId}\nevent: ${ev.type}\ndata: ${JSON.stringify(ev)}\n\n`);
         if (ev.type === "access.changed") {
-          // Access was granted or removed: recompute before anything else is sent, so a removed
-          // mailbox's events (which include subjects) stop at once.
+          if (ev.userId !== userId) return;
           // If the new access can't be read, end the stream (the client reconnects) rather than keep the old list.
-          if (ev.userId === userId) void listAccessibleMailboxes(userId).then((rows) => { allowed = new Set(rows.map((m) => m.id)); emit(); }, () => close());
+          try { allowed = new Set((await listAccessibleMailboxes(userId)).map((m) => m.id)); } catch { close(); return; }
+          emit();
           return;
         }
         if (ev.type === "stream.changed") {
-          void isMember(ev.groupId).then((ok) => ok && emit(), () => undefined);
+          if (await isMember(ev.groupId).catch(() => false)) emit();
           return;
         }
         const visible = "mailboxId" in ev ? allowed.has(ev.mailboxId) : ev.userId === user.userId;
@@ -72,7 +76,8 @@ export async function GET(req: NextRequest) {
         else if ("mailboxId" in ev) shares.onEvent(ev);
         // A folder shared with me arrives with a notification; pick the new share up at once.
         if (visible && ev.type === "notification") void shares.refresh().catch(() => undefined);
-      });
+      };
+      const unsub = await subscribe((ev: StampedEvent) => { queue = queue.then(() => handle(ev)).catch(() => undefined); });
       // The session is checked again with every heartbeat: signing out, a password reset, a suspension,
       // a revoked or expired session, or a changed allowed-IP list ends the stream within HEARTBEAT_MS.
       let checking = false;

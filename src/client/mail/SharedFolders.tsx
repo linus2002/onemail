@@ -7,13 +7,13 @@
  */
 import { useCallback, useEffect, useRef, useState } from "react";
 import { CornerUpRight, Flag, Mail, MailOpen, RefreshCw, Trash2, X } from "lucide-react";
-import { api, ApiError } from "../api";
+import { api } from "../api";
 import { Modal, useMenu, useToast, EmptyState, type MenuItem, LoadingMail } from "./ui";
 import { MessageList } from "./MessageList";
 import { MessageBody } from "./Reader";
 import { displayFrom, type Folder, type ListItem, type MessageDetail, type Preferences } from "./types";
 import { fmt as fmtDate } from "../time";
-import { askConfirm } from "../apps/dialogs";
+import { askConfirm, errText } from "../apps/dialogs";
 import { t as tr } from "../i18n";
 
 export type FolderSharePermission = "read" | "write" | "delete";
@@ -30,7 +30,6 @@ const PERMISSION_HELP: Record<FolderSharePermission, string> = {
   write: "Also mark read or unread and flag.",
   delete: "Also move messages to your Trash.",
 };
-const errText = (e: unknown) => (e instanceof ApiError || e instanceof Error ? e.message : String(e));
 
 export function ShareFolderDialog({ mailboxId, folder, onClose, onChanged }: { mailboxId: string; folder: Folder; onClose: () => void; onChanged: () => void }) {
   const toast = useToast();

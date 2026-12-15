@@ -36,7 +36,7 @@ import { registerSharedRoutes } from "./shared";
 import { registerEdiscoveryRoutes } from "./ediscovery";
 import { assertPasswordAllowed, passwordRules, securityForOrg } from "../auth/security-policy";
 import { adminResetLink, adoptInvitationEmail } from "../auth/recovery";
-import { accessFor, assertAllowed, assertCustomRoleTarget, registerRoleRoutes, ruleFor, scopedUserIds } from "./roles";
+import { accessFor, assertAllowed, assertCustomRoleTarget, registerRoleRoutes, ruleFor, scopedUserIds, unlinkFromDirectory } from "./roles";
 import { previewImport, runImport } from "./user-import";
 import { exportUsers } from "./user-export";
 import { cancelDkimRotation, dkimState, generateDkim, recordsFor, setMtaSts, verifyDomain } from "./domain-dns";
@@ -48,7 +48,7 @@ import { addTrustedCa, listTrustedCas, removeTrustedCa } from "../mail/smime";
 import { registerDirectoryRoutes } from "../directory/routes";
 import { bimiLogoUrl } from "../mail/bimi";
 import { registerSsoRoutes } from "../sso/routes";
-import { dropDelegatedForwarding } from "../auth/authz";
+import { dropDelegatedForwarding, dropDelegatedForwardingForUser } from "../auth/authz";
 
 const uuid = z.string().uuid();
 const INVITE_TTL_MS = 7 * 86400_000;
@@ -187,10 +187,16 @@ export async function updateUser(ctx: AdminCtx, targetId: string, patch: { role?
   if (member.role === "admin" && ctx.role !== "super_admin" && (patch.role || patch.status)) throw new AppError("forbidden", "Only the super administrator can change another administrator's role or status");
   await db.transaction(async (tx) => {
     if (patch.role) await tx.update(schema.orgMembers).set({ role: patch.role, ...(patch.role === "admin" ? { customRoleId: null } : {}) }).where(and(eq(schema.orgMembers.orgId, ctx.orgId), eq(schema.orgMembers.userId, targetId)));
+    // An administrator signs in with a Relaymail password, never the directory's (see checkDirectoryPassword).
+    if (patch.role === "admin") await unlinkFromDirectory(targetId, tx);
     if (patch.status) {
       await tx.update(schema.orgMembers).set({ status: patch.status }).where(and(eq(schema.orgMembers.orgId, ctx.orgId), eq(schema.orgMembers.userId, targetId)));
       await tx.update(schema.users).set({ status: patch.status }).where(eq(schema.users.id, targetId));
-      if (patch.status === "suspended") await tx.update(schema.sessions).set({ revokedAt: new Date() }).where(and(eq(schema.sessions.userId, targetId), isNull(schema.sessions.revokedAt)));
+      if (patch.status === "suspended") {
+        await tx.update(schema.sessions).set({ revokedAt: new Date() }).where(and(eq(schema.sessions.userId, targetId), isNull(schema.sessions.revokedAt)));
+        // No more mail leaving shared mailboxes on their behalf while suspended.
+        await dropDelegatedForwardingForUser(tx, targetId);
+      }
     }
     if (patch.displayName) await tx.update(schema.users).set({ displayName: patch.displayName }).where(eq(schema.users.id, targetId));
     const profile = profileValues(patch);

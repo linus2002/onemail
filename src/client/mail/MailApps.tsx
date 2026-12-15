@@ -2,13 +2,13 @@
 import { t } from "../i18n";
 import { useCallback, useEffect, useState } from "react";
 import { Check, Copy, KeyRound, Trash2 } from "lucide-react";
-import { api, ApiError } from "../api";
+import { api } from "../api";
 import { Modal, useToast, LoadingMail } from "./ui";
 import { fmt as fmtDate } from "../time";
-import { askConfirm } from "../apps/dialogs";
+import { askConfirm, errText } from "../apps/dialogs";
+import { withPassword } from "./with-password";
 
 const I = { size: 16, strokeWidth: 1.6 } as const;
-const errText = (e: unknown) => (e instanceof ApiError ? e.message : String(e));
 type Server = { host: string; port: number; security: string };
 interface Data {
   imapEnabled: boolean; popEnabled: boolean; popDeleteAction: "keep" | "read" | "trash"; orgAllows: { imap: boolean; pop: boolean }; twoFactor: boolean; username: string;
@@ -112,7 +112,7 @@ export function MailApps() {
           ))}
         </tbody></table>
       )}
-      <form className="row" style={{ maxWidth: 480 }} onSubmit={(e) => { e.preventDefault(); if (creating) return; setCreating(true); void api<{ name: string; password: string }>("me/app-passwords", { body: { name } }).then((r) => { setCreated(r); setName(""); load(); }, (err) => toast({ text: errText(err), kind: "error" })).finally(() => setCreating(false)); }}>
+      <form className="row" style={{ maxWidth: 480 }} onSubmit={(e) => { e.preventDefault(); if (creating) return; setCreating(true); void withPassword((password) => api<{ name: string; password: string }>("me/app-passwords", { body: password === undefined ? { name } : { name, password } })).then((r) => { if (!r) return; setCreated(r); setName(""); load(); }, (err) => toast({ text: errText(err), kind: "error" })).finally(() => setCreating(false)); }}>
         <input className="input" required maxLength={60} placeholder={t("App name, such as iPhone Mail")} aria-label={t("App name, such as iPhone Mail")} value={name} onChange={(e) => setName(e.target.value)} />
         <button className="btn btn-primary" disabled={creating}><KeyRound {...I} />{creating ? t("Creating…") : t("Create")}</button>
       </form>

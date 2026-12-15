@@ -238,6 +238,29 @@ export async function changePassword(userId: string, current: string, next: stri
 /** A sign-in this recent stands in for typing the password again (the setup asked for right after signing in). */
 const RECENT_SIGN_IN_MS = 10 * 60_000;
 
+/** Shown when an account without a password (single sign-on) needs a fresh sign-in for a sensitive change. */
+export const SIGN_IN_AGAIN = "For your security, sign out and sign in again, then do this within 10 minutes.";
+
+/**
+ * Sensitive changes that hand out lasting access (an authenticator app, an app password, an API token) need the
+ * person, not just their session: the password, or a sign-in in the last few minutes. An account with no password
+ * (single sign-on, SCIM) can only show it with a fresh sign-in, so an old stolen session can't do these.
+ * API tokens ("token:…") never count as a recent sign-in.
+ */
+export async function assertReauthenticated(user: typeof schema.users.$inferSelect, from: { sessionId: string; password?: string }) {
+  const session = z.string().uuid().safeParse(from.sessionId).success
+    ? await getDb().query.sessions.findFirst({ where: and(eq(schema.sessions.id, from.sessionId), eq(schema.sessions.userId, user.id)) }) : undefined;
+  const recent = Boolean(session && Date.now() - session.createdAt.getTime() < RECENT_SIGN_IN_MS);
+  const passwordless = !user.directoryManaged && user.passwordHash.startsWith("!");
+  if (passwordless) {
+    if (!recent) throw new AppError("forbidden", SIGN_IN_AGAIN);
+    return;
+  }
+  if (recent && from.password === undefined) return;
+  const { assertPassword } = await import("./mfa");
+  await assertPassword(user, from.password);
+}
+
 /**
  * Starts authenticator app setup. Like adding a passkey it needs the password, so a stolen session can't plant its
  * own authenticator (and take the recovery codes): unless the session signed in within the last few minutes.
@@ -248,16 +271,7 @@ export async function beginTotpSetup(userId: string, from?: { sessionId: string;
   if (!user) throw new AppError("not_found", "User not found");
   if (user.totpEnabledAt) throw new AppError("conflict", "Two-factor authentication is already enabled");
   // `from` is the signed-in request (the API always passes it); calls inside the server set up on the person's behalf.
-  if (from) {
-    // API tokens ("token:…") never count as a recent sign-in.
-    const session = z.string().uuid().safeParse(from.sessionId).success
-      ? await db.query.sessions.findFirst({ where: and(eq(schema.sessions.id, from.sessionId), eq(schema.sessions.userId, userId)) }) : undefined;
-    const recent = session && Date.now() - session.createdAt.getTime() < RECENT_SIGN_IN_MS;
-    if (!recent || from.password !== undefined) {
-      const { assertPassword } = await import("./mfa");
-      await assertPassword(user, from.password);
-    }
-  }
+  if (from) await assertReauthenticated(user, from);
   const secret = generateTotpSecret();
   await db.update(schema.users).set({ totpSecretEnc: encryptSecret(secret) }).where(eq(schema.users.id, userId));
   return { secret, uri: totpUri(secret, user.email) };

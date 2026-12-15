@@ -1137,6 +1137,8 @@ export const vacationResponders = pgTable("vacation_responders", {
   activeDays: integer("active_days").array(),
   /** Also reply while the owner has a calendar event marked "Out of office" (in a calendar they own). */
   calendarLinked: boolean("calendar_linked").notNull().default(false),
+  /** Who last saved it (a delegate's reply is switched off when they lose access: auth/authz.ts). */
+  updatedBy: uuid("updated_by").references((): AnyPgColumn => users.id, { onDelete: "set null" }),
   updatedAt: updatedAt(),
 });
 

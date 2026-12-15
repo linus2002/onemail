@@ -3,7 +3,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { CalendarDays, Check, CircleHelp, MapPin, UserRound, Users } from "lucide-react";
 import { AlarmClock, AlertTriangle, Archive, ArchiveRestore, ChevronDown, Clock, CornerUpLeft, CornerUpRight, ExternalLink, FolderInput, Link2, ListChecks, OctagonAlert, Pencil, Printer, ReplyAll, RotateCcw, ShieldCheck, Tag as TagIcon, Trash2, X } from "lucide-react";
 import { api } from "../api";
-import { askChoice, askConfirm } from "../apps/dialogs";
+import { askChoice, askConfirm, errText } from "../apps/dialogs";
 import { LoadingMail, useToast } from "./ui";
 import { folderLabel, t as tr } from "../i18n";
 import { ShareToStreams } from "../apps/StreamsApp";
@@ -62,11 +62,11 @@ interface Props {
   snoozeItems: (ids: string[]) => MenuItem[];
   /** Opened from a search: mark what matched. */
   highlight?: Matchers | null;
-  /** Read-only access to the mailbox: no delete, archive, spam, move, tag, flag or snooze. */
+  /** Read-only access to the mailbox: no delete, archive, spam, move, tag, flag, snooze, read state, reminders or unsubscribing. */
   readOnly?: boolean;
   /** Hide Snooze (e.g. where no snooze choices are available). */
   noSnooze?: boolean;
-  /** No permission to send from this mailbox: no Reply, Reply all or Forward (a reply could never be saved or sent). */
+  /** No permission to send from this mailbox: no Reply, Reply all, Forward, draft editing, share links or recall (the server refuses them). */
   noCompose?: boolean;
 }
 
@@ -94,7 +94,7 @@ export function InvitationCard({ mailboxId, messageId }: { mailboxId: string; me
   const answer = async (status: "accepted" | "tentative" | "declined") => {
     setBusy(true);
     try { await api(`mailboxes/${mailboxId}/messages/${messageId}/rsvp`, { body: { status } }); toast({ text: tr(status === "declined" ? "Declined — the organizer has been notified" : "Response sent and saved to your calendar") }); await load(); }
-    catch (e) { toast({ text: (e as Error).message, kind: "error" }); } finally { setBusy(false); }
+    catch (e) { toast({ text: errText(e), kind: "error" }); } finally { setBusy(false); }
   };
   const STATUS: Record<string, string> = { accepted: "Going", tentative: "Maybe", declined: "Not going", needs_action: "Not responded" };
   const PS: Record<string, string> = { ACCEPTED: "accepted", DECLINED: "declined", TENTATIVE: "maybe", "NEEDS-ACTION": "awaiting" };
@@ -123,7 +123,7 @@ export function InvitationCard({ mailboxId, messageId }: { mailboxId: string; me
           if (!s || !en || en <= s) { toast({ text: tr("The end must be after the start") }); return; }
           setBusy(true);
           try { await api(`mailboxes/${mailboxId}/messages/${messageId}/propose`, { body: { startsAt: s.toISOString(), endsAt: en.toISOString(), comment: proposing.comment || undefined } }); toast({ text: tr("Your proposal was sent to the organizer") }); setProposing(null); }
-          catch (err) { toast({ text: (err as Error).message, kind: "error" }); } finally { setBusy(false); }
+          catch (err) { toast({ text: errText(err), kind: "error" }); } finally { setBusy(false); }
         }}>
           <input className="input" style={{ width: "auto" }} type="datetime-local" aria-label={tr("Proposed start")} value={proposing.start} onChange={(e) => setProposing({ ...proposing, start: e.target.value })} />
           <span className="muted">{tr("to")}</span>
@@ -301,7 +301,7 @@ export function Reader(p: Props) {
       const ordered = p.prefs.conversation.latestOnTop ? [...visible].reverse() : visible;
       setMessages(ordered);
       setExpanded((prev) => (prev.size ? prev : new Set([p.messageId, ...visible.filter((x) => !x.isRead).map((x) => x.id)])));
-    }, (e: Error) => !cancelled && setError(e.message));
+    }, (e: unknown) => !cancelled && setError(errText(e)));
     return () => { cancelled = true; };
   }, [p.mailboxId, p.messageId, p.conversationId, p.conversationMode, p.reloadKey, retryKey, trashId, p.prefs.conversation.latestOnTop]);
 
@@ -342,7 +342,7 @@ export function Reader(p: Props) {
       const r = await api<RecallResult>(`mailboxes/${p.mailboxId}/messages/${msg.id}/recall`, { body: { notify } });
       setMessages((list) => list && list.map((x) => (x.id === msg.id ? { ...x, recalledAt: new Date().toISOString(), recallResult: r } : x)));
       toast({ text: r.recalled.length === 1 ? tr("Recalled from 1 person") : r.recalled.length ? tr("Recalled from {n} people", { n: r.recalled.length }) : tr("Nothing could be recalled — see the details on the message") });
-    } catch (e) { toast({ text: (e as Error).message, kind: "error" }); }
+    } catch (e) { toast({ text: errText(e), kind: "error" }); }
   };
 
   const patch = (id: string, change: Partial<MessageDetail>) => setMessages((list) => list && list.map((x) => (x.id === id ? { ...x, ...change } : x)));
@@ -354,7 +354,7 @@ export function Reader(p: Props) {
       setMessages((list) => list && list.map((x) => ({ ...x, muted: r.muted })));
       toast({ text: tr(r.muted ? "Conversation muted. New replies will skip your Inbox" : "Conversation unmuted") });
       if (r.muted && r.archived) p.onClose();
-    } catch (e) { toast({ text: (e as Error).message, kind: "error" }); }
+    } catch (e) { toast({ text: errText(e), kind: "error" }); }
   };
   const canUnsubscribe = (m: MessageDetail) => Boolean(m.unsubscribe && !m.unsubscribe.doneAt && !inSpam);
 
@@ -381,7 +381,7 @@ export function Reader(p: Props) {
       : [{ label: tr("No tags yet — create one in the folder pane"), disabled: true }];
   };
   /** Saves a server file without leaving the page; an error response becomes a toast instead of a page. */
-  const download = (url: string) => void saveFile(url).catch((e: Error) => toast({ text: e.message, kind: "error" }));
+  const download = (url: string) => void saveFile(url).catch((e: unknown) => toast({ text: errText(e), kind: "error" }));
 
   const msgUrl = (m: MessageDetail) => `${window.location.origin}/mail/message?mb=${encodeURIComponent(p.mailboxId)}&id=${encodeURIComponent(m.id)}`;
   const popOutUrl = typeof window !== "undefined" && window.location.pathname === "/mail" ? msgUrl : null;
@@ -389,8 +389,8 @@ export function Reader(p: Props) {
     try { await navigator.clipboard.writeText(msgUrl(m)); toast({ text: tr("Link copied") }); }
     catch { toast({ text: tr("Couldn't copy the link"), kind: "error" }); }
   };
-  const printMsg = (m: MessageDetail, conversation = false) => void printPage(`/api/mailboxes/${p.mailboxId}/messages/${m.id}/printable${conversation ? "?conversation=1" : ""}`).catch((e: Error) => toast({ text: e.message, kind: "error" }));
-  const post = (m: MessageDetail, what: "to-task" | "to-note", done: string) => void api(`mailboxes/${p.mailboxId}/messages/${m.id}/${what}`, { method: "POST" }).then(() => toast({ text: done }), (e: Error) => toast({ text: e.message, kind: "error" }));
+  const printMsg = (m: MessageDetail, conversation = false) => void printPage(`/api/mailboxes/${p.mailboxId}/messages/${m.id}/printable${conversation ? "?conversation=1" : ""}`).catch((e: unknown) => toast({ text: errText(e), kind: "error" }));
+  const post = (m: MessageDetail, what: "to-task" | "to-note", done: string) => void api(`mailboxes/${p.mailboxId}/messages/${m.id}/${what}`, { method: "POST" }).then(() => toast({ text: done }), (e: unknown) => toast({ text: errText(e), kind: "error" }));
   const addToItems = (m: MessageDetail): MenuItem[] => [
     { label: tr("ToDo"), onClick: () => post(m, "to-task", tr("Added to ToDo")) },
     { label: tr("Notes"), onClick: () => post(m, "to-note", tr("Saved to Notes")) },
@@ -406,7 +406,7 @@ export function Reader(p: Props) {
     { label: tr("Show original"), onClick: () => window.open(`/api/mailboxes/${p.mailboxId}/messages/${m.id}/original`, "_blank", "noopener") },
     { label: tr(showHeaders === m.id ? "Hide headers" : "Show headers"), onClick: () => setShowHeaders(showHeaders === m.id ? null : m.id) },
     { divider: true, label: "" },
-    { label: tr("Mark as unread"), onClick: () => p.onAction([m.id], { op: "mark_unread" }, tr("Marked as unread")) },
+    ...(ro ? [] : [{ label: tr("Mark as unread"), onClick: () => p.onAction([m.id], { op: "mark_unread" }, tr("Marked as unread")) }]),
     ...(ro ? [] : [{ label: tr("Flag as"), items: [
       { label: tr("Flag as important"), onClick: () => p.onAction([m.id], { op: "flag", flag: "important" }, tr("Flagged")) },
       { label: tr("Flag as info"), onClick: () => p.onAction([m.id], { op: "flag", flag: "info" }, tr("Flagged")) },
@@ -414,11 +414,11 @@ export function Reader(p: Props) {
       { label: tr("Clear flag"), onClick: () => p.onAction([m.id], { op: "flag", flag: "none" }, tr("Flag cleared")) },
     ] }]),
     ...(isDraft || p.noCompose ? [] : [{ label: tr("Forward as attachment"), onClick: () => p.onForwardAsAttachment([m.id]) }]),
-    ...(!isDraft && m.direction === "outbound" ? [{ label: tr(m.replyReminder?.status === "pending" ? "Change reply reminder…" : "Remind me if no reply…"), onClick: () => setReminding(m) }] : []),
+    ...(!ro && !isDraft && m.direction === "outbound" ? [{ label: tr(m.replyReminder?.status === "pending" ? "Change reply reminder…" : "Remind me if no reply…"), onClick: () => setReminding(m) }] : []),
     ...(!ro && !isDraft && m.conversationId ? [{ label: tr(muted ? "Unmute conversation" : "Mute conversation"), onClick: () => void toggleMute() }] : []),
-    ...(canUnsubscribe(m) ? [{ label: tr("Unsubscribe…"), onClick: () => setUnsubscribing(m) }] : []),
-    ...(canRecall(m, folder?.kind) ? [{ label: tr("Recall message…"), onClick: () => void recall(m) }] : []),
-    ...(isDraft ? [] : [{ label: tr("Share link…"), onClick: () => setShareOpen(true) }]),
+    ...(!ro && canUnsubscribe(m) ? [{ label: tr("Unsubscribe…"), onClick: () => setUnsubscribing(m) }] : []),
+    ...(!p.noCompose && canRecall(m, folder?.kind) ? [{ label: tr("Recall message…"), onClick: () => void recall(m) }] : []),
+    ...(isDraft || p.noCompose ? [] : [{ label: tr("Share link…"), onClick: () => setShareOpen(true) }]),
     ...(ro ? [] : [
       { label: tr("Move to"), items: moveItems(false, [m.id], m.folderId) },
       { label: tr("Copy to folder…"), items: moveItems(true, [m.id], m.folderId) },
@@ -435,10 +435,10 @@ export function Reader(p: Props) {
   return (
     <div className="reader">
       {shareOpen && <ShareLinksDialog mailboxId={p.mailboxId} messageId={primary.id} subject={primary.subject} canShare onClose={() => setShareOpen(false)} />}
-      {p.shared && !isDraft && <Assignment mailboxId={p.mailboxId} message={primary} onChanged={() => setMessages((list) => list && [...list])} />}
+      {p.shared && !isDraft && <Assignment mailboxId={p.mailboxId} message={primary} me={p.userId ?? null} onChanged={() => setMessages((list) => list && [...list])} />}
       {p.shared && !isDraft && <TeamNotes key={primary.id} mailboxId={p.mailboxId} messageId={primary.id} me={p.userId ?? null} />}
       <div className="reader-toolbar">
-        {isDraft ? <button className="tb label" onClick={() => p.onEditDraft(primary)} title={tr("Edit draft")}><Pencil {...I} />{tr("Edit draft")}</button> : <>
+        {isDraft ? !p.noCompose && <button className="tb label" onClick={() => p.onEditDraft(primary)} title={tr("Edit draft")}><Pencil {...I} />{tr("Edit draft")}</button> : <>
           {!ro && inTrash && <button className="tb label" onClick={() => p.onAction(sameFolder, { op: "restore" }, tr("Restored"))} title={tr("Restore")}><RotateCcw {...I} />{tr("Restore")}</button>}
           {!ro && inSpam && <button className="tb label" onClick={() => p.onAction(sameFolder, { op: "not_spam" }, tr("Moved to Inbox"))} title={tr("Not spam")}><ShieldCheck {...I} />{tr("Not spam")}</button>}
         </>}
@@ -451,7 +451,7 @@ export function Reader(p: Props) {
         {!ro && <button className="tb label tb-collapse" onClick={(e) => p.openMenu(e.currentTarget, moveItems(false, target, primary.folderId))} title={tr("Move")}><FolderInput {...I} />{tr("Move")}<ChevronDown size={14} /></button>}
         {!ro && !isDraft && <button className="tb label tb-collapse" onClick={(e) => p.openMenu(e.currentTarget, tagItems(target))} title={tr("Tag")}><TagIcon {...I} />{tr("Tag")}<ChevronDown size={14} /></button>}
         {!isDraft && <>
-          {primary.direction === "outbound" && <button className="tb label tb-collapse" onClick={() => setReminding(primary)} title={tr("Remind me if no reply…")}><AlarmClock {...I} />{tr("Reminder")}</button>}
+          {!ro && primary.direction === "outbound" && <button className="tb label tb-collapse" onClick={() => setReminding(primary)} title={tr("Remind me if no reply…")}><AlarmClock {...I} />{tr("Reminder")}</button>}
           <button className="tb label tb-collapse" onClick={(e) => p.openMenu(e.currentTarget, addToItems(primary))} title={tr("Add to")}><ListChecks {...I} />{tr("Add to")}<ChevronDown size={14} /></button>
           <button className="tb label tb-collapse" onClick={() => void copyPermalink(primary)} title={tr("Permalink")}><Link2 {...I} />{tr("Permalink")}</button>
           {!ro && !p.noSnooze && <button className="tb label tb-collapse" onClick={(e) => p.openMenu(e.currentTarget, p.snoozeItems([primary.id]))} title={tr("Snooze")}><Clock {...I} />{tr("Snooze")}</button>}
@@ -479,7 +479,7 @@ export function Reader(p: Props) {
               <SenderAvatar m={m} />
               <div style={{ flex: 1, minWidth: 0 }}>
                 <div><strong>{displayFrom(m)}</strong> {m.fromName && <span className="muted">&lt;{m.fromAddress}&gt;</span>}
-                  {open && canUnsubscribe(m) && <button type="button" className="unsub-link" onClick={(e) => { e.stopPropagation(); setUnsubscribing(m); }}><MailMinus size={13} />{tr("Unsubscribe")}</button>}
+                  {open && !ro && canUnsubscribe(m) && <button type="button" className="unsub-link" onClick={(e) => { e.stopPropagation(); setUnsubscribing(m); }}><MailMinus size={13} />{tr("Unsubscribe")}</button>}
                   {open && m.unsubscribe?.doneAt && !inSpam && <span className="muted" style={{ fontSize: 11, marginLeft: 8 }} title={tr("Unsubscribed {time}", { time: fmtDate(m.unsubscribe.doneAt) })}>{tr("Unsubscribed")}</span>}
                 </div>
                 {open ? (
@@ -615,7 +615,7 @@ function ConfidentialBanner({ m, mailboxId }: { m: MessageDetail; mailboxId: str
       </span>
       {!revokedAt && !expired && c.expiresAt && <button className="btn" onClick={async () => {
         if (!(await askConfirm(tr("Remove access? Nobody can open this message any more."), { ok: tr("Remove access"), danger: true }))) return;
-        try { await api(`mailboxes/${mailboxId}/messages/${m.id}/confidential/revoke`, { method: "POST" }); setRevokedAt(new Date().toISOString()); } catch (e) { toast({ text: (e as Error).message, kind: "error" }); }
+        try { await api(`mailboxes/${mailboxId}/messages/${m.id}/confidential/revoke`, { method: "POST" }); setRevokedAt(new Date().toISOString()); } catch (e) { toast({ text: errText(e), kind: "error" }); }
       }}>{tr("Remove access")}</button>}
     </div>
   );

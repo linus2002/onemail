@@ -10,7 +10,7 @@ import {
 const I = { size: 18, strokeWidth: 1.6 } as const;
 import { api, ApiError, hasUnsavedWork, registerUnsavedWork } from "../api";
 import { MailMergeDialog } from "./MailMerge";
-import { askConfirm, askPrompt } from "../apps/dialogs";
+import { askConfirm, askPrompt, errText } from "../apps/dialogs";
 import { formatSize, type Folder, type Preferences } from "./types";
 import { useToast } from "./ui";
 import { fmt as fmtDate, fromInput, toInput, zone } from "../time";
@@ -55,6 +55,11 @@ interface Props {
    * the Undo itself. Called for a message that goes out later (undo send delay or a scheduled time).
    */
   onSent?: (r: { messageId: string; sendAt: string; scheduled: boolean }) => void;
+  /**
+   * Access to its mailbox was taken away while it was being written: it stays open so the text can be copied, but it
+   * can't be saved or sent any more (and isn't moved to another mailbox).
+   */
+  lost?: boolean;
 }
 
 type Upload = {
@@ -145,7 +150,7 @@ function RecipientField({ label, value, onChange, autoFocus, showErrors }: { lab
   );
 }
 
-export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTitle, canPopOut = true, closeSignal = 0, ai = false, onSaved, onSent }: Props) {
+export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTitle, canPopOut = true, closeSignal = 0, ai = false, onSaved, onSent, lost = false }: Props) {
   const toast = useToast();
   const onSavedRef = useRef(onSaved);
   onSavedRef.current = onSaved;
@@ -467,6 +472,10 @@ export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTit
 
   /** `html`: the body taken beforehand (when the composer is going away, the editor may be gone by the time this runs). */
   const saveDraft = useCallback(async (manual = false, html?: string) => {
+    if (lost) {
+      if (manual) toast({ text: tr("You no longer have access to this mailbox, so this message can't be saved. Copy its text before closing it."), kind: "error" });
+      return undefined;
+    }
     if (saving.current) await saving.current.catch(() => undefined);
     const pl = payload(html !== undefined ? { html } : {});
     const p = api<{ id: string }>(`mailboxes/${mailboxId}/drafts`, { body: pl });
@@ -485,13 +494,13 @@ export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTit
       if (manual) toast({ text: tr("Draft saved") });
       return r.id;
     } catch (e) {
-      setStatus(tr("Draft not saved: {error}", { error: (e as Error).message }));
-      if (manual) toast({ text: tr("Couldn't save the draft: {error}", { error: (e as Error).message }), kind: "error" });
+      setStatus(tr("Draft not saved: {error}", { error: errText(e) }));
+      if (manual) toast({ text: tr("Couldn't save the draft: {error}", { error: errText(e) }), kind: "error" });
       return undefined;
     } finally {
       saving.current = null;
     }
-  }, [mailboxId, payload, toast, init, uploads]);
+  }, [mailboxId, payload, toast, init, uploads, lost]);
 
   // Autosave every 5s while there are unsaved changes; not while sending (that would leave a stray draft behind).
   // Nor while it is being discarded.
@@ -529,6 +538,7 @@ export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTit
 
   async function send(scheduledAt?: string) {
     if (sending.current || discarding.current) return;
+    if (lost) { toast({ text: tr("You no longer have access to this mailbox, so this message can't be sent from it."), kind: "error" }); return; }
     // Addresses that can't be delivered to: say which, before anything goes out.
     const bad = [...invalidAddresses(to), ...invalidAddresses(cc), ...invalidAddresses(bcc)];
     if (bad.length) {
@@ -573,9 +583,9 @@ export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTit
       const seconds = Math.round((new Date(r.sendAt).getTime() - Date.now()) / 1000);
       if (onSent && (scheduledAt || seconds > 0)) { onSent({ messageId: r.messageId, sendAt: r.sendAt, scheduled: Boolean(scheduledAt) }); return; }
       onClose();
-      if (scheduledAt) toast({ text: tr("Scheduled for {when}", { when: fmtDate(fromInput(scheduledAt)) }), action: { label: tr("Cancel"), run: () => void api(`mailboxes/${mailboxId}/send/${r.messageId}/cancel`, { method: "POST" }).then(() => toast({ text: tr("Schedule cancelled — message moved to Drafts") }), (e: Error) => toast({ text: e.message, kind: "error" })) } });
+      if (scheduledAt) toast({ text: tr("Scheduled for {when}", { when: fmtDate(fromInput(scheduledAt)) }), action: { label: tr("Cancel"), run: () => void api(`mailboxes/${mailboxId}/send/${r.messageId}/cancel`, { method: "POST" }).then(() => toast({ text: tr("Schedule cancelled — message moved to Drafts") }), (e: unknown) => toast({ text: errText(e), kind: "error" })) } });
       else if (seconds > 0) {
-        toast({ text: tr("Sending… ({n}s)", { n: seconds }), ttl: seconds * 1000, action: { label: tr("Undo"), run: () => void api(`mailboxes/${mailboxId}/send/${r.messageId}/cancel`, { method: "POST" }).then(() => toast({ text: tr("Sending cancelled — message moved to Drafts") }), (e: Error) => toast({ text: e.message, kind: "error" })) } });
+        toast({ text: tr("Sending… ({n}s)", { n: seconds }), ttl: seconds * 1000, action: { label: tr("Undo"), run: () => void api(`mailboxes/${mailboxId}/send/${r.messageId}/cancel`, { method: "POST" }).then(() => toast({ text: tr("Sending cancelled — message moved to Drafts") }), (e: unknown) => toast({ text: errText(e), kind: "error" })) } });
       } else toast({ text: tr("Message sent") });
     } catch (e) {
       // No connection: it waits on this device and goes out when the connection is back (MailApp sends it).
@@ -586,7 +596,7 @@ export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTit
         return;
       }
       if (wasDirty) dirty.current = true;
-      toast({ text: e instanceof ApiError ? e.message : tr("Could not send"), kind: "error" });
+      toast({ text: e instanceof ApiError ? errText(e) : tr("Could not send"), kind: "error" });
     } finally {
       sending.current = false;
       setBusy(false);
@@ -643,7 +653,7 @@ ${tr("Send it as a download link instead? Anyone with the link can download it f
       return entry;
     } catch (e) {
       if (ctrl.signal.aborted) { dropLink(); return undefined; }
-      entry.error = e instanceof Error ? e.message : tr("Upload failed");
+      entry.error = e instanceof Error ? errText(e) : tr("Upload failed");
       entry.cancel = undefined;
       setUploads((u) => [...u]);
       return undefined;
@@ -708,7 +718,7 @@ ${tr("Send it as a download link instead? Anyone with the link can download it f
         out.push(...r.items.map((i) => ({ ...i, category: f.kind === "templates" ? "" : f.name })));
       }
       setTemplates(out);
-    } catch (e) { toast({ text: e instanceof ApiError ? e.message : tr("Could not load templates"), kind: "error" }); }
+    } catch (e) { toast({ text: e instanceof ApiError ? errText(e) : tr("Could not load templates"), kind: "error" }); }
   }
 
   async function insertTemplate(id: string) {
@@ -716,7 +726,7 @@ ${tr("Send it as a download link instead? Anyone with the link can download it f
     let t: { subject: string; html: string | null; text: string | null; to: { name?: string; address: string }[]; cc: { name?: string; address: string }[]; bcc: { name?: string; address: string }[];
       attachments: { id: string; filename: string; sizeBytes: number; contentId: string | null; isInline: boolean }[] };
     try { t = await api(`mailboxes/${mailboxId}/templates/${id}/use`, { method: "POST" }); }
-    catch (e) { toast({ text: e instanceof ApiError ? e.message : tr("Could not insert the template"), kind: "error" }); return; }
+    catch (e) { toast({ text: e instanceof ApiError ? errText(e) : tr("Could not insert the template"), kind: "error" }); return; }
     const fmtList = (l: { name?: string; address: string }[]) => l.map((a) => (a.name ? `"${a.name.replace(/"/g, "")}" <${a.address}>` : a.address)).join(", ");
     if (!subject.trim() && t.subject) setSubject(t.subject);
     if (!to.trim() && t.to.length) setTo(fmtList(t.to));
@@ -868,6 +878,13 @@ ${tr("Send it as a download link instead? Anyone with the link can download it f
     if (closing.current) return;
     closing.current = true;
     try {
+      if (lost) {
+        // Nothing can be saved: closing loses the text, so ask (it can be copied first).
+        if (unsaved.current() && !(await askConfirm(tr("You no longer have access to this mailbox, so this message can't be saved. Close it and lose the text?"), { title: "Close without saving", ok: "Close without saving", danger: true }))) return;
+        dirty.current = false;
+        onClose();
+        return;
+      }
       if (unsaved.current()) {
         const id = await saveDraft();
         // Keep the composer open rather than lose the message.
@@ -903,6 +920,8 @@ ${tr("Send it as a download link instead? Anyone with the link can download it f
 
   async function discard() {
     if (discarding.current) return;
+    // The draft can't be deleted from a mailbox no longer open to us: closing (after asking) is all there is.
+    if (lost) { await close(); return; }
     // No autosave from here on (while the question is open, too): it could otherwise (re)create the draft after it is deleted.
     discarding.current = true;
     try {
@@ -918,7 +937,7 @@ ${tr("Send it as a download link instead? Anyone with the link can download it f
       }
       if (draftIdRef.current) {
         try { await api(`mailboxes/${mailboxId}/drafts/${draftIdRef.current}`, { method: "DELETE" }); }
-        catch (e) { if (!(e instanceof ApiError && e.status === 404)) { toast({ text: tr("Couldn't delete the draft: {error}", { error: (e as Error).message }), kind: "error" }); return; } }
+        catch (e) { if (!(e instanceof ApiError && e.status === 404)) { toast({ text: tr("Couldn't delete the draft: {error}", { error: errText(e) }), kind: "error" }); return; } }
       }
       dirty.current = false;
       onClose();
@@ -936,6 +955,7 @@ ${tr("Send it as a download link instead? Anyone with the link can download it f
     >
       {/* Fields, toolbar and message scroll as one area; the footer with Send stays in view. */}
       <div className="composer-body">
+      {lost && <div className="banner error" role="alert" style={{ margin: "8px 12px" }}>{tr("You no longer have access to this mailbox, so this message can't be saved or sent. Copy its text before closing it.")}</div>}
       <div className="fields">
         <div className="field">
           <label>{tr("From")}</label>
@@ -1094,7 +1114,7 @@ ${tr("Send it as a download link instead? Anyone with the link can download it f
         );
       })()}
       <div className="foot" ref={footRef}>
-        <button className="btn btn-primary" disabled={busy || (scheduleOpen && Boolean(repeat.freq))} onClick={() => void send()} title={scheduleOpen && repeat.freq ? tr("A repeating message starts at a scheduled time: choose it and click Schedule.") : tr("Send (Ctrl+Enter)")}>{tr("Send")}</button>
+        <button className="btn btn-primary" disabled={busy || lost || (scheduleOpen && Boolean(repeat.freq))} onClick={() => void send()} title={scheduleOpen && repeat.freq ? tr("A repeating message starts at a scheduled time: choose it and click Schedule.") : tr("Send (Ctrl+Enter)")}>{tr("Send")}</button>
         <button className="btn" onClick={() => setScheduleOpen((v) => !v)} aria-expanded={scheduleOpen} aria-controls={`${init.key}-schedule`} title={tr("Send later")}><CalendarClock {...I} /><span className="foot-label">{tr("Send later")}</span></button>
         <button className="btn" onClick={() => fileInput.current?.click()} title={tr("Attach files (or drag & drop)")}><Paperclip {...I} /><span className="foot-label">{tr("Attach")}</span></button>
         <button className="btn btn-ghost foot-more-btn" aria-expanded={moreOpen} aria-controls={`${init.key}-more`} onClick={() => setMoreOpen((v) => !v)} title={tr("More options")}><MoreHorizontal {...I} />{tr("More")}</button>
@@ -1104,7 +1124,7 @@ ${tr("Send it as a download link instead? Anyone with the link can download it f
             const r = await api<{ id: string; filename: string; sizeBytes: number }>(`mailboxes/${mailboxId}/attachments/vcard`, { body: { from } });
             setUploads((u) => [...u, { id: r.id, filename: r.filename, sizeBytes: r.sizeBytes, progress: 1 }]);
             dirty.current = true;
-          } catch (e) { toast({ text: e instanceof ApiError ? e.message : tr("Couldn't attach the vCard"), kind: "error" }); }
+          } catch (e) { toast({ text: e instanceof ApiError ? errText(e) : tr("Couldn't attach the vCard"), kind: "error" }); }
         }}>{tr("vCard")}</button>
         <span ref={tplBox} style={{ position: "relative" }} onKeyDown={menuKeys}>
           <button className="btn" onMouseDown={(e) => e.preventDefault()} onClick={() => void openTemplates()} aria-expanded={Boolean(templates)} title={tr("Insert a template at the cursor")}><FileText {...I} />{tr("Template")}</button>
@@ -1154,7 +1174,7 @@ ${tr("Send it as a download link instead? Anyone with the link can download it f
         <button className="btn" onClick={() => void togglePlain()}>{tr(plain ? "Rich text" : "Plain text")}</button>
         <button className="btn" onClick={() => void saveDraft(true)} title={tr("Save draft (Ctrl+S)")}>{tr("Save")}</button>
         <button className="btn" title={tr("Send this message to everyone in a spreadsheet, personalized")} onClick={() => { setMoreOpen(false); setMergeOpen(true); }}>{tr("Mail merge…")}</button>
-        <button className="btn" onClick={() => void api(`mailboxes/${mailboxId}/drafts`, { body: { ...payload(), draftId: undefined, saveAsTemplate: true } }).then(() => toast({ text: tr("Saved to Templates") }), (e: Error) => toast({ text: tr("Couldn't save the template: {error}", { error: e.message }), kind: "error" }))}>{tr("Save as template")}</button>
+        <button className="btn" onClick={() => void api(`mailboxes/${mailboxId}/drafts`, { body: { ...payload(), draftId: undefined, saveAsTemplate: true } }).then(() => toast({ text: tr("Saved to Templates") }), (e: unknown) => toast({ text: tr("Couldn't save the template: {error}", { error: errText(e) }), kind: "error" }))}>{tr("Save as template")}</button>
         <span className="muted foot-status">{status}</span>
         {canPopOut && <button className="btn btn-ghost" onClick={() => void popOut()} title={tr("Continue in a separate window")}>{tr("Pop out")}</button>}
         <button className="btn btn-ghost" onClick={() => void close()} title={tr("Close (saves draft)")}>{tr("Close")}</button>

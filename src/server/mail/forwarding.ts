@@ -86,7 +86,8 @@ export async function addForwardingAddress(ctx: MailboxContext, userId: string, 
   const existing = await db.select({ address: F.address }).from(F).where(eq(F.mailboxId, ctx.mailboxId));
   if (existing.some((e) => e.address === address)) throw new AppError("conflict", "This address is already in the list");
   if (existing.length >= MAX_FORWARDS) throw new AppError("invalid_input", `You can forward to at most ${MAX_FORWARDS} addresses`);
-  const [row] = await db.insert(F).values({ mailboxId: ctx.mailboxId, address }).returning();
+  // createdBy in the same insert: a delegate's forwarding ends with their access (auth/authz.ts dropDelegatedForwarding).
+  const [row] = await db.insert(F).values({ mailboxId: ctx.mailboxId, address, createdBy: userId }).returning();
   await sendConfirmation(ctx, userId, row!);
   await audit({ orgId: ctx.orgId, actorUserId: userId, action: "mail.forwarding_add", targetType: "mailbox", targetId: ctx.mailboxId, meta: { address, mailbox: ctx.address, outside: await isOutside(ctx.orgId, address) } });
   return { id: row!.id, address };

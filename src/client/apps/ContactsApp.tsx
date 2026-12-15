@@ -1,7 +1,7 @@
 "use client";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Download, Mail, Merge, Search, Star, Trash2, Upload, UserPlus, Users, X } from "lucide-react";
-import { api, ApiError } from "../api";
+import { api } from "../api";
 import { Modal, useMenu, useToast, LoadingMail, pressable } from "../mail/ui";
 import { askConfirm, errText, useUnsavedGuard } from "./dialogs";
 import { t } from "../i18n";
@@ -21,6 +21,8 @@ function Avatar({ c }: { c: { id?: string; displayName: string; photoKey?: strin
 }
 const I = { size: 18, strokeWidth: 1.6 } as const;
 const blank = (): Omit<Contact, "id"> => ({ firstName: "", lastName: "", displayName: "", emails: [""], phones: [""], company: "", jobTitle: "", address: "", birthday: "", notes: "", groups: [], favorite: false });
+/** A contact as the editor holds it (at least one email and phone field). */
+const forEdit = (c: Contact) => ({ ...c, emails: c.emails.length ? c.emails : [""], phones: c.phones.length ? c.phones : [""] });
 const initials = (c: { displayName: string }) => c.displayName.split(/\s+/).map((w) => w[0]).join("").slice(0, 2).toUpperCase() || "?";
 
 /**
@@ -89,20 +91,41 @@ export function ContactsApp({ onCompose, openItemId, onOpenedItem }: { onCompose
   const shown = inTrash ? trash : all.filter((c) => filter.kind === "all" || (filter.kind === "favorite" ? c.favorite : filter.kind === "group" && c.groups.includes(filter.group)));
   const current = edit?.id ? all.find((c) => c.id === edit.id) : null;
   const [saving, setSaving] = useState(false);
+  // The open contact changed elsewhere (starred in the list, other contacts merged into it, another device): an editor
+  // with no edits shows the new version, so saving it later doesn't put the old one back.
+  useEffect(() => {
+    if (!current || editDirty || saving) return;
+    const next = forEdit(current);
+    if (JSON.stringify(next) !== editStart) { setEdit(next); setEditStart(JSON.stringify(next)); setNoYear(Boolean(next.birthday?.startsWith("--"))); }
+  }, [current]); // eslint-disable-line react-hooks/exhaustive-deps
   /** Runs an action, showing a toast if it fails. */
   const attempt = async (fn: () => Promise<unknown>) => { try { await fn(); } catch (e) { toast({ text: errText(e), kind: "error" }); } };
 
   async function save() {
     if (!edit || saving) return;
-    const body = { ...edit, emails: edit.emails.map((e) => e.trim()).filter(Boolean), phones: edit.phones.map((p) => p.trim()).filter(Boolean),
-      company: edit.company || null, jobTitle: edit.jobTitle || null, address: edit.address || null, birthday: edit.birthday || null, notes: edit.notes || null };
+    // Saving replaces the whole contact, so changes made elsewhere since the editor opened (a star, contacts merged
+    // into this one) are kept: fields the person didn't touch take the latest value, and added addresses stay.
+    const base = (editStart ? JSON.parse(editStart) : null) as typeof edit | null;
+    const merged = { ...edit };
+    if (current && base) {
+      const added = (now: string[], was: string[], mine: string[]) => now.filter((x) => x && !was.includes(x) && !mine.includes(x));
+      merged.emails = [...edit.emails, ...added(current.emails, base.emails, edit.emails)];
+      merged.phones = [...edit.phones, ...added(current.phones, base.phones, edit.phones)];
+      merged.groups = [...edit.groups, ...added(current.groups, base.groups, edit.groups)];
+      for (const k of ["firstName", "lastName", "displayName", "company", "jobTitle", "address", "birthday", "notes"] as const) {
+        if ((edit[k] ?? "") === (base[k] ?? "") && (current[k] ?? "") !== (base[k] ?? "")) (merged as Record<string, unknown>)[k] = current[k];
+      }
+      merged.favorite = current.favorite;
+    }
+    const body = { ...merged, emails: merged.emails.map((e) => e.trim()).filter(Boolean), phones: merged.phones.map((p) => p.trim()).filter(Boolean),
+      company: merged.company || null, jobTitle: merged.jobTitle || null, address: merged.address || null, birthday: merged.birthday || null, notes: merged.notes || null };
     setSaving(true);
     try {
       const saved = await api<Contact>(edit.id ? `contacts/${edit.id}` : "contacts", { method: edit.id ? "PUT" : "POST", body });
-      void openEdit({ ...saved, emails: saved.emails.length ? saved.emails : [""], phones: saved.phones.length ? saved.phones : [""] }, true);
+      void openEdit(forEdit(saved), true);
       toast({ text: t("Contact saved") });
       await load();
-    } catch (e) { toast({ text: e instanceof ApiError ? e.message : String(e), kind: "error" }); }
+    } catch (e) { toast({ text: errText(e), kind: "error" }); }
     finally { setSaving(false); }
   }
   async function importFile(file: File) {
@@ -111,7 +134,7 @@ export function ContactsApp({ onCompose, openItemId, onOpenedItem }: { onCompose
       const r = await api<{ imported: number; skipped: number }>("contacts/import", { body: { text: await file.text(), format } });
       toast({ text: r.skipped ? t("Imported {n} contacts ({skipped} skipped)", { n: r.imported, skipped: r.skipped }) : t(r.imported === 1 ? "Imported {n} contact" : "Imported {n} contacts", { n: r.imported }) });
       await load();
-    } catch (e) { toast({ text: (e as Error).message, kind: "error" }); }
+    } catch (e) { toast({ text: errText(e), kind: "error" }); }
   }
   const nav = (f: Filter, label: string, n: number) => (
     <button key={label} className={`navitem${JSON.stringify(f) === JSON.stringify(filter) ? " active" : ""}`} onClick={() => setFilter(f)}><span>{label}</span>{n > 0 && <span className="count">{n}</span>}</button>
@@ -161,7 +184,7 @@ export function ContactsApp({ onCompose, openItemId, onOpenedItem }: { onCompose
         </div>
         {filter.kind === "directory" ? <Directory q={q} onCompose={onCompose} onAdd={async (e) => {
           try { await api("contacts", { body: { displayName: e.name, emails: [e.email] } }); toast({ text: t("{name} added to your contacts", { name: e.name }) }); await load(); }
-          catch (err) { toast({ text: (err as Error).message, kind: "error" }); }
+          catch (err) { toast({ text: errText(err), kind: "error" }); }
         }} /> : (
         <div className={edit ? "split-view" : ""} style={{ flex: 1, minHeight: 0 }}>
           <div className="app-body">
@@ -192,9 +215,9 @@ export function ContactsApp({ onCompose, openItemId, onOpenedItem }: { onCompose
                     const f = e.target.files?.[0]; e.target.value = "";
                     if (!f) return;
                     const form = new FormData(); form.append("file", f);
-                    try { await api(`contacts/${current.id}/photo`, { method: "PUT", form }); await load(); } catch (err) { toast({ text: (err as Error).message, kind: "error" }); }
+                    try { await api(`contacts/${current.id}/photo`, { method: "PUT", form }); await load(); } catch (err) { toast({ text: errText(err), kind: "error" }); }
                   }} /></label>}
-                  {current?.photoKey && <button type="button" className="btn btn-ghost" style={{ fontSize: 11.5 }} onClick={() => attempt(async () => { await api(`contacts/${current.id}/photo`, { method: "DELETE" }); await load(); })}>{t("Remove photo")}</button>}
+                  {current?.photoKey && <button type="button" className="btn btn-ghost" style={{ fontSize: 11.5 }} onClick={async () => { if (await askConfirm(t("Remove this contact's photo?"), { ok: t("Remove"), danger: true })) await attempt(async () => { await api(`contacts/${current.id}/photo`, { method: "DELETE" }); await load(); }); }}>{t("Remove photo")}</button>}
                 </div>
                 <button type="button" className="icon-btn" onClick={() => void openEdit(null)} aria-label={t("Close")}><X size={17} strokeWidth={1.6} /></button>
               </div>
@@ -245,7 +268,7 @@ export function ContactsApp({ onCompose, openItemId, onOpenedItem }: { onCompose
               <div className="muted" style={{ fontSize: 11.5 }}>{t("Choose the contact to keep:")}</div>
               {g.map((c) => <label key={c.id} className="row" style={{ gap: 6 }}><input type="radio" name={`keep-${gk}`} checked={keep.id === c.id} onChange={() => setKeepIn((k) => ({ ...k, [gk]: c.id }))} />{c.displayName} <span className="muted">{c.emails.join(", ")}</span></label>)}
               <button className="btn" style={{ justifySelf: "start" }} disabled={saving} onClick={async () => {
-                if (!await askConfirm(t("Merge {n} contacts into “{name}”? Their emails, phones and groups are added to it, and the others are deleted. This can't be undone.", { n: g.length, name: keep.displayName }), { title: t("Merge contacts"), ok: t("Merge"), danger: true })) return;
+                if (!await askConfirm(t("Merge {n} contacts into “{name}”? Their emails, phones and groups are added to it, and the others move to Trash, where you can restore them for 30 days.", { n: g.length, name: keep.displayName }), { title: t("Merge contacts"), ok: t("Merge") })) return;
                 await attempt(async () => {
                   setSaving(true);
                   try {

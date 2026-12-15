@@ -38,10 +38,39 @@ const schema = z.object({
 export type Env = Omit<z.infer<typeof schema>, "APP_ORIGIN"> & { APP_ORIGIN: string };
 let cached: Env | undefined;
 
+/**
+ * The origin's host, an IPv4-mapped IPv6 address turned back into IPv4. URL writes [::ffff:127.0.0.1] as
+ * ::ffff:7f00:1, so both the dotted and the hex form are mapped.
+ */
+const hostOf = (origin: string) => new URL(origin).hostname.replace(/^\[|\]$/g, "").toLowerCase()
+  .replace(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/, "$1")
+  .replace(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/, (_, hi: string, lo: string) => {
+    const a = parseInt(hi, 16), b = parseInt(lo, 16);
+    return `${a >> 8}.${a & 255}.${b >> 8}.${b & 255}`;
+  });
+
+/** This machine: localhost, loopback (also as an IPv6-mapped address), 0.0.0.0. */
 export function isLocalOrigin(origin: string): boolean {
   try {
-    const host = new URL(origin).hostname.replace(/^\[|\]$/g, "").toLowerCase();
+    const host = hostOf(origin);
     return host === "localhost" || host.endsWith(".localhost") || host === "::1" || /^127\./.test(host) || host === "0.0.0.0";
+  } catch {
+    return true;
+  }
+}
+
+/**
+ * Not reachable from the internet: this machine, private and link-local networks (10/8, 172.16/12, 192.168/16,
+ * 169.254/16, fc00::/7, fe80::/10), and names for home or office networks (.local, .lan, .internal, .home.arpa,
+ * or a name with no dot). A development or home-lab setup there may use the public development key.
+ */
+export function isPrivateOrigin(origin: string): boolean {
+  if (isLocalOrigin(origin)) return true;
+  try {
+    const host = hostOf(origin);
+    if (/^10\./.test(host) || /^192\.168\./.test(host) || /^169\.254\./.test(host) || /^172\.(1[6-9]|2\d|3[01])\./.test(host)) return true;
+    if (/^f[cd][0-9a-f]{2}:/.test(host) || /^fe[89ab][0-9a-f]:/.test(host)) return true;
+    return !host.includes(".") ? !host.includes(":") : /\.(local|lan|internal|home\.arpa)$/.test(host);
   } catch {
     return true;
   }
@@ -57,6 +86,10 @@ export function env(): Env {
       if (!d.APP_ENCRYPTION_KEY) throw new Error("APP_ENCRYPTION_KEY is required in production");
       if (!d.APP_ORIGIN) throw new Error("APP_ORIGIN is required in production: set it to the public https:// address of the web app");
       if (isLocalOrigin(d.APP_ORIGIN)) throw new Error(`APP_ORIGIN=${d.APP_ORIGIN} points at this machine; in production set it to the public https:// address of the web app`);
+    } else if (!d.APP_ENCRYPTION_KEY && d.NODE_ENV !== "test" && !process.env.VITEST && d.APP_ORIGIN && !isPrivateOrigin(d.APP_ORIGIN)) {
+      // Checked at start-up (every service reads the environment first), not at the first secret: a server with a
+      // public address must not run on the public development key, whatever NODE_ENV says.
+      throw new Error(`APP_ENCRYPTION_KEY is required: APP_ORIGIN=${d.APP_ORIGIN} is a public address, so the public development key can't be used. Set APP_ENCRYPTION_KEY (and NODE_ENV=production).`);
     }
     cached = { ...d, APP_ORIGIN: d.APP_ORIGIN ?? DEV_ORIGIN };
   }
@@ -75,7 +108,7 @@ const isProduction = () => process.env.NODE_ENV === "production";
  */
 export function allowPublicSignup(): boolean {
   // A server with a public address counts as production here even if NODE_ENV was left at "development".
-  const publicOrigin = Boolean(process.env.APP_ORIGIN) && !isLocalOrigin(process.env.APP_ORIGIN!);
+  const publicOrigin = Boolean(process.env.APP_ORIGIN) && !isPrivateOrigin(process.env.APP_ORIGIN!);
   return flag(process.env.ALLOW_PUBLIC_SIGNUP) ?? !(isProduction() || publicOrigin);
 }
 

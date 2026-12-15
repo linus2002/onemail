@@ -8,7 +8,7 @@ A multi-tenant business email platform: real SMTP in and out, a compact three-pa
 - Admin console: users and directory sync (LDAP, SCIM), groups and aliases, shared mailboxes, roles, policies (security, spam, DLP, retention), SSO (SAML), migration and import, eDiscovery, journaling, reports and backups.
 - Mail apps and devices: IMAP, POP3, SMTP submission and ManageSieve (`services/mail-access`), JMAP, Exchange ActiveSync, and CalDAV/CardDAV (`services/dav`).
 - Interface in English, Spanish, French, German, Portuguese and Filipino.
-- About 880 automated tests (see TESTING.md). There are no browser (end-to-end) tests yet, and the system has not had an outside security review.
+- Over 900 automated tests (see TESTING.md). There are no browser (end-to-end) tests yet, and the system has not had an outside security review.
 
 See **PROGRESS.md** (checkpoint) and **FEATURE_PARITY_MATRIX.md** (per-feature status).
 
@@ -26,7 +26,12 @@ npm run dav             # CalDAV / CardDAV on :5232 (optional)
 ```
 Mail between accounts on the same server works immediately. To test inbound SMTP locally, send to `<you>@<your domain>` via `127.0.0.1:2525`. Real external mail needs DNS and an outbound relay; see EMAIL_INFRASTRUCTURE.md.
 
-`npm run check` runs lint, typecheck and the tests. `npm run db:seed` fills the Demo Company (demo.test) with sample mail.
+`npm run check` runs lint, typecheck and the tests.
+
+**Demo mail.** `npm run db:seed` fills a demo organization with sample work mail (15 messages per person, with attachments), sent through the app's own pipeline. It reads `.env` when there is one. It needs the organization first:
+1. Sign up an organization with the domain `demo.test` and the address `admin@demo.test`.
+2. In Admin console → Users, add people whose addresses are in `scripts/seed-demo-mail/content.ts` (`ROLES`), such as `nicka.masusi@demo.test` or `esther.chiong@demo.test`. Others are ignored; the more you add, the more varied the mail.
+3. Run `npm run db:seed`. Running it again skips messages a person already has.
 
 ## Documentation
 ARCHITECTURE · DATABASE_SCHEMA · API_DOCUMENTATION · EMAIL_INFRASTRUCTURE · SECURITY · DEPLOYMENT · TESTING · IMPLEMENTATION_PLAN · FEATURE_PARITY_MATRIX · PROGRESS

@@ -1,7 +1,7 @@
 "use client";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Bookmark, BookmarkPlus, Download, ExternalLink, FolderPlus, Globe, Pencil, Search, Share2, Star, Trash2, Upload, Users, X } from "lucide-react";
-import { api, ApiError } from "../api";
+import { api } from "../api";
 import { Modal, useToast, pressable } from "../mail/ui";
 import { askConfirm, askPrompt, errText } from "./dialogs";
 import { useEmptyNames } from "./emptyNames";
@@ -50,7 +50,7 @@ export function BookmarksApp() {
         const items = await api<Bm[]>(`bookmarks${q ? `?q=${encodeURIComponent(q)}` : ""}`);
         if (v === version.current) setAll(items);
       }
-    } catch (e) { if (v === version.current) toast({ text: (e as Error).message, kind: "error" }); }
+    } catch (e) { if (v === version.current) toast({ text: errText(e), kind: "error" }); }
   }, [q, toast, filter]);
   useEffect(() => { const t = setTimeout(() => void load(), 200); return () => clearTimeout(t); }, [load]);
   useEffect(() => { void loadShared().catch((e: Error) => toast({ text: e.message, kind: "error" })); }, [loadShared, toast]);
@@ -70,13 +70,13 @@ export function BookmarksApp() {
       const r = await api<{ imported: number; skipped: number }>("bookmarks/import", { body: { html: await f.text() } });
       toast({ text: r.skipped ? tr("Imported {n} bookmarks ({skipped} already here or skipped)", { n: r.imported, skipped: r.skipped }) : tr(r.imported === 1 ? "Imported {n} bookmark" : "Imported {n} bookmarks", { n: r.imported }) });
       await load();
-    } catch (e) { toast({ text: e instanceof ApiError ? e.message : String(e), kind: "error" }); }
+    } catch (e) { toast({ text: errText(e), kind: "error" }); }
   };
   const renameCollection = async (from: string) => {
     const to = (await askPrompt(tr("Rename or move \"{name}\" (use / for nesting, e.g. Work/Clients)", { name: from }), from))?.trim();
     if (!to || to === from) return;
     try { if (all.some((b) => b.collection === from || b.collection.startsWith(`${from}/`))) await api("bookmarks/collections/rename", { body: { from, to } }); setExtra((x) => x.map((c) => (c === from || c.startsWith(`${from}/`) ? to + c.slice(from.length) : c))); setFilter({ kind: "collection", name: to }); await load(); }
-    catch (e) { toast({ text: e instanceof ApiError ? e.message : String(e), kind: "error" }); }
+    catch (e) { toast({ text: errText(e), kind: "error" }); }
   };
   const nav = (f: Filter, label: string, n: number) => (
     <button key={label} className={`navitem${JSON.stringify(f) === JSON.stringify(filter) ? " active" : ""}`} onClick={() => { if (JSON.stringify(f) !== JSON.stringify(filter)) setSharedItems([]); setFilter(f); }}><span>{label}</span>{n > 0 && <span className="count">{n}</span>}</button>
@@ -90,7 +90,7 @@ export function BookmarksApp() {
       openEditor(null);
       await load();
       toast({ text: tr("Bookmark saved") });
-    } catch (e) { toast({ text: e instanceof ApiError ? e.message : String(e), kind: "error" }); }
+    } catch (e) { toast({ text: errText(e), kind: "error" }); }
     finally { setSaving(false); }
   };
   const host = (u: string) => { try { return new URL(u).hostname; } catch { return u; } };
@@ -123,7 +123,7 @@ export function BookmarksApp() {
         })}
         {sharedList.length > 0 && <div className="section-title">{tr("Shared with me")}</div>}
         {sharedList.map((x) => (
-          <button key={x.id} className={`navitem${filter.kind === "shared" && filter.id === x.id ? " active" : ""}`} title={`${x.ownerName} <${x.ownerEmail}> · ${x.canEdit ? tr("can edit") : tr("can view")}`} onClick={() => setFilter({ kind: "shared", id: x.id })}>
+          <button key={x.id} className={`navitem${filter.kind === "shared" && filter.id === x.id ? " active" : ""}`} title={`${x.ownerName} <${x.ownerEmail}> · ${x.canEdit ? tr("can edit") : tr("can view")}`} onClick={() => { if (!(filter.kind === "shared" && filter.id === x.id)) setSharedItems([]); setFilter({ kind: "shared", id: x.id }); }}>
             <span className="ellipsis">{x.ownerName}: {x.collection.split("/").pop()}</span>
           </button>
         ))}
@@ -176,7 +176,7 @@ export function BookmarksApp() {
             </label>
             <label className="muted">{tr("Tags (comma separated)")}<input className="input" value={(edit.tags ?? []).join(", ")} onChange={(e) => setEdit({ ...edit, tags: e.target.value.split(",").map((t) => t.trim()).filter(Boolean) })} /></label>
             {filter.kind !== "shared" && <label className="row muted"><input type="checkbox" className="check" checked={Boolean(edit.favorite)} onChange={(e) => setEdit({ ...edit, favorite: e.target.checked })} /> {tr("Favourite")}</label>}
-            <div className="row" style={{ justifyContent: "flex-end" }}><button type="button" className="btn" onClick={() => openEditor(null)}>{tr("Cancel")}</button><button className="btn btn-primary" disabled={saving}>{saving ? tr("Saving…") : tr("Save")}</button></div>
+            <div className="row" style={{ justifyContent: "flex-end" }}><button type="button" className="btn" onClick={async () => { if (!editDirty || await askConfirm(tr("You have unsaved changes. Close without saving them?"), { title: tr("Discard changes?"), ok: "Discard changes", danger: true })) openEditor(null); }}>{tr("Cancel")}</button><button className="btn btn-primary" disabled={saving}>{saving ? tr("Saving…") : tr("Save")}</button></div>
           </form>
         </Modal>
       )}
@@ -199,7 +199,7 @@ function ShareCollection({ collection, onClose }: { collection: string; onClose:
     if (busy) return;
     setBusy(true);
     try { await api("bookmarks/collection-shares", { body: { collection, email, canEdit } }); setEmail(""); await load(); toast({ text: tr("Shared") }); }
-    catch (err) { toast({ text: err instanceof ApiError ? err.message : String(err), kind: "error" }); }
+    catch (err) { toast({ text: errText(err), kind: "error" }); }
     finally { setBusy(false); }
   };
   return (

@@ -11,6 +11,7 @@ import { useEffect, useRef, useState } from "react";
 import { hasUnsavedWork, registerUnsavedWork } from "../api";
 import { createRoot } from "react-dom/client";
 import { Modal } from "../mail/ui";
+import { translateServerMessage } from "./server-messages";
 
 type Choice = { value: string; label: string; primary?: boolean; danger?: boolean };
 type Req =
@@ -56,7 +57,7 @@ export function askConfirm(message: string, opts: { title?: string; ok?: string;
 
 /** Ask for a line of text; resolves null when cancelled. */
 export function askPrompt(label: string, initial = "", opts: { title?: string; ok?: string; required?: boolean } = {}): Promise<string | null> {
-  return new Promise((resolve) => open({ kind: "prompt", title: opts.title ?? label, label: opts.title ? label : "", initial, ok: t(opts.ok ?? "OK"), password: false, required: opts.required ?? true, resolve }));
+  return new Promise((resolve) => open({ kind: "prompt", title: t(opts.title ?? label), label: opts.title ? label : "", initial, ok: t(opts.ok ?? "OK"), password: false, required: opts.required ?? true, resolve }));
 }
 
 /** Ask for the user's password in a masked field; resolves null when cancelled. */
@@ -165,4 +166,4 @@ export function useUnsavedGuard(dirty: () => boolean) {
 }
 
 /** Message from an unknown thrown value. */
-export const errText = (e: unknown) => t(e instanceof Error ? e.message : String(e)); // server messages are translated when the catalog has them
+export const errText = (e: unknown) => translateServerMessage(e instanceof Error ? e.message : String(e)); // server messages, in the interface language

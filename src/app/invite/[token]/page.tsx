@@ -36,7 +36,7 @@ export default function InvitePage({ params }: { params: Promise<{ token: string
       await api(`invite/${encodeURIComponent(token)}/accept`, { body: { password: pw, displayName: name } });
       // Leaving for the mailbox: the button stays disabled, so a second click can't use the invitation twice.
       window.location.href = "/mail";
-    } catch (err) { setError(err instanceof ApiError ? err.message : t("Could not accept the invitation")); setBusy(false); }
+    } catch (err) { setError(err instanceof ApiError ? t(err.message) : t("Could not accept the invitation")); setBusy(false); }
   }
 
   // The organization's rules (older servers don't send them: fall back to the general minimum).

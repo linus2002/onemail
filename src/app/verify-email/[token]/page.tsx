@@ -14,7 +14,7 @@ export default function VerifyEmailPage({ params }: { params: Promise<{ token: s
   async function confirm() {
     setBusy(true);
     try { setState({ ok: true, ...(await api<{ email: string }>("auth/verify-email", { body: { token } })) }); }
-    catch (err) { setState({ ok: false, error: err instanceof ApiError ? err.message : t("Could not confirm this address") }); }
+    catch (err) { setState({ ok: false, error: err instanceof ApiError ? t(err.message) : t("Could not confirm this address") }); }
     finally { setBusy(false); }
   }
 

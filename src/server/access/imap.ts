@@ -30,8 +30,11 @@ class ParseError extends Error {}
 class NeedMore { constructor(public literal?: { size: number; sync: boolean; at: number }) {} }
 
 /** Parse one command starting at buf[0]; literals are read in place. */
-function parseCommand(buf: Buffer, maxLiteral: number): { toks: Tok[]; used: number } | NeedMore {
+export function parseCommand(buf: Buffer, maxLiteral: number): { toks: Tok[]; used: number } | NeedMore {
   let i = 0;
+  // Where the last complete literal ended: the line-length limit counts only the text after it (a large APPEND whose
+  // literal ends exactly at a chunk boundary is waiting for its closing CRLF, not overlong).
+  let litEnd = 0;
   const peek = () => buf[i];
   const parseList = (close: number): Tok[] => {
     const out: Tok[] = [];
@@ -75,6 +78,7 @@ function parseCommand(buf: Buffer, maxLiteral: number): { toks: Tok[]; used: num
       const start = end + 3;
       if (buf.length < start + size) throw new NeedMore({ size, sync: !m[2], at: start });
       i = start + size;
+      litEnd = i;
       return { t: "lit", v: Buffer.from(buf.subarray(start, start + size)) };
     }
     // Atom; brackets may contain spaces and parentheses (BODY[HEADER.FIELDS (FROM)]<0.100>).
@@ -97,7 +101,7 @@ function parseCommand(buf: Buffer, maxLiteral: number): { toks: Tok[]; used: num
     return { toks, used: i + 1 };
   } catch (e) {
     if (e instanceof NeedMore) {
-      if (buf.length > MAX_LINE && !e.literal) throw new ParseError("Line too long");
+      if (buf.length - litEnd > MAX_LINE && !e.literal) throw new ParseError("Line too long");
       return e;
     }
     throw e;
@@ -184,7 +188,7 @@ class Session {
   private authWait: { tag: string } | null = null;
   private failures = 0;
   /** What the sign-in was checked against, re-checked now and then: a suspension or a revoked app password ends the session. */
-  private cred: { password: string; stamp: string | null; checkedAt: number } | null = null;
+  private cred: { appPasswordId: string | null; stamp: string | null; checkedAt: number } | null = null;
   private timer: ReturnType<typeof setTimeout> | undefined;
   private secure: boolean;
   private closed = false;
@@ -305,12 +309,16 @@ class Session {
     }
   }
 
-  /** False (and the connection closed) once the account or app password no longer allows this session. Checked at most once a minute. */
-  private async stillSignedIn(): Promise<boolean> {
+  /**
+   * False (and the connection closed) once the account or app password no longer allows this session. Checked at
+   * most once a minute while commands come in; an idling connection every few minutes (10k idle sessions would
+   * otherwise mean a query every few milliseconds).
+   */
+  private async stillSignedIn(every = 60_000): Promise<boolean> {
     const c = this.cred;
-    if (!c || !this.user || Date.now() - c.checkedAt < 60_000) return true;
+    if (!c || !this.user || Date.now() - c.checkedAt < every) return true;
     c.checkedAt = Date.now();
-    const stamp = await clientCredentialStamp(this.user.userId, c.password);
+    const stamp = await clientCredentialStamp(this.user.userId, { appPasswordId: c.appPasswordId });
     if (stamp !== null && stamp === c.stamp) return true;
     this.write("* BYE Your sign-in is no longer valid; sign in again\r\n");
     this.socket.end();
@@ -325,13 +333,19 @@ class Session {
 
   private async login(tag: string, user: string, pass: string) {
     if (!this.secure && !this.opts.allowPlaintext) throw new ParseError("Use STARTTLS or the SSL/TLS port to sign in");
+    let who: ClientUser;
     try {
-      this.user = await authenticateClient(user, pass, "imap", this.socket.remoteAddress ?? null);
-      this.cred = { password: pass, stamp: await clientCredentialStamp(this.user.userId, pass), checkedAt: Date.now() };
+      who = await authenticateClient(user, pass, "imap", this.socket.remoteAddress ?? null);
     } catch (e) {
       if (++this.failures >= 3) { this.write(`${tag} NO [AUTHENTICATIONFAILED] ${(e as Error).message}\r\n* BYE Too many failed attempts\r\n`); this.socket.end(); return; }
       throw e;
     }
+    // Signed in only once the stamp the session is re-checked against is known: if reading it fails (a database
+    // blip), the command fails and the session stays signed out, rather than signed in and never re-checked.
+    const appPasswordId = who.appPasswordId ?? null;
+    const stamp = await clientCredentialStamp(who.userId, { appPasswordId });
+    this.cred = { appPasswordId, stamp, checkedAt: Date.now() };
+    this.user = who;
     this.write(`${tag} OK [CAPABILITY ${this.caps()}] Signed in\r\n`);
   }
 
@@ -843,7 +857,7 @@ class Session {
     const kick = () => { clearTimeout(t); t = setTimeout(() => { if (this.idle && this.sel) void this.sync().catch(() => undefined); }, 300); };
     const unsub = await subscribe((ev: StampedEvent) => { if ("mailboxId" in ev && ev.mailboxId === mailboxId) kick(); });
     // fallback if a notification is missed; also where a long IDLE notices the sign-in was revoked
-    const poll = setInterval(() => { void this.stillSignedIn().then((ok) => { if (ok) kick(); }, () => undefined); }, 120_000);
+    const poll = setInterval(() => { void this.stillSignedIn(5 * 60_000).then((ok) => { if (ok) kick(); }, () => undefined); }, 120_000);
     const stop = () => { clearTimeout(t); clearInterval(poll); unsub(); };
     // The connection may have gone while subscribing: close() has run already, so nothing else would stop these.
     if (this.closed) { stop(); return; }

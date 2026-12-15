@@ -8,10 +8,20 @@
  * Usage: put <SideToggle /> in the page's toolbar (it only shows on narrow screens). It finds the
  * `.app-layout` it sits in; pass `layout` (a CSS selector) when the button lives outside it.
  */
+import { useSyncExternalStore } from "react";
 import { Menu as MenuIcon } from "lucide-react";
 import { useT } from "./i18n";
 
 let cleanup: (() => void) | null = null;
+/** Whether a drawer is open, for the toggles' aria-expanded (useSideDrawerOpen). */
+let drawerOpen = false;
+const listeners = new Set<() => void>();
+const setDrawerOpen = (open: boolean) => { if (open === drawerOpen) return; drawerOpen = open; listeners.forEach((l) => l()); };
+const subscribe = (l: () => void) => { listeners.add(l); return () => { listeners.delete(l); }; };
+/** True while a side drawer is open (narrow screens). */
+export function useSideDrawerOpen(): boolean {
+  return useSyncExternalStore(subscribe, () => drawerOpen, () => false);
+}
 /** The control that opened the drawer (focus returns to it when the drawer closes). */
 let opener: HTMLElement | null = null;
 
@@ -25,6 +35,7 @@ export function closeSideDrawer() {
   document.querySelectorAll(".app-layout.side-open").forEach((el) => el.classList.remove("side-open"));
   cleanup?.();
   cleanup = null;
+  setDrawerOpen(false);
   // Focus goes back to the button that opened the drawer, if it was still inside the drawer (now hidden).
   if (wasOpen && opener && (!document.activeElement || document.activeElement === document.body || document.activeElement.closest(".app-side"))) opener.focus({ preventScroll: true });
   opener = null;
@@ -52,6 +63,8 @@ export function toggleSideDrawer(layout?: HTMLElement | null): boolean {
     if (hit && side?.contains(hit) && !hit.closest("[data-keep-drawer]")) setTimeout(closeSideDrawer, 0);
   };
   const onKey = (e: KeyboardEvent) => {
+    // A dialog on top has the keyboard (its own Esc and Tab), not the drawer under it.
+    if (document.querySelector('[aria-modal="true"]')) return;
     if (e.key === "Escape") { e.stopPropagation(); closeSideDrawer(); return; }
     // Like a dialog while it is open: Tab goes round the drawer's controls instead of into the page behind it.
     if (e.key !== "Tab" || !side) return;
@@ -70,6 +83,7 @@ export function toggleSideDrawer(layout?: HTMLElement | null): boolean {
     side?.removeEventListener("click", onClick);
     window.removeEventListener("keydown", onKey, true);
   };
+  setDrawerOpen(true);
   side?.querySelector<HTMLElement>("button, a, input")?.focus({ preventScroll: true });
   return true;
 }
@@ -78,8 +92,9 @@ export function toggleSideDrawer(layout?: HTMLElement | null): boolean {
 export function SideToggle({ layout, label: given, className }: { layout?: string; label?: string; className?: string }) {
   const tt = useT(); // rendered on the server too: English until hydrated
   const label = given ?? tt("Show navigation");
+  const open = useSideDrawerOpen();
   return (
-    <button type="button" className={`icon-btn side-toggle${className ? ` ${className}` : ""}`} data-side-toggle title={label} aria-label={label}
+    <button type="button" className={`icon-btn side-toggle${className ? ` ${className}` : ""}`} data-side-toggle title={label} aria-label={label} aria-expanded={open}
       onClick={(e) => toggleSideDrawer(findLayout(e.currentTarget, layout))}>
       <MenuIcon size={20} strokeWidth={1.6} />
     </button>

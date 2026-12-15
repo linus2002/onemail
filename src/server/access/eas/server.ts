@@ -694,18 +694,44 @@ async function estimate(ctx: Ctx, doc: WNode | null) {
  * changed"), as does the device hanging up (the request's abort signal).
  */
 const liveWaits = new Map<string, () => void>();
+/** The same waits by person (slots in the order they started), so a new wait doesn't scan everyone's. */
+const waitsByUser = new Map<string, Set<string>>();
+function addWait(userId: string, slot: string, end: () => void) {
+  liveWaits.set(slot, end);
+  let set = waitsByUser.get(userId);
+  if (!set) waitsByUser.set(userId, (set = new Set()));
+  set.delete(slot); set.add(slot);
+}
+function dropWait(userId: string, slot: string, end: () => void) {
+  if (liveWaits.get(slot) !== end) return;
+  liveWaits.delete(slot);
+  const set = waitsByUser.get(userId);
+  set?.delete(slot);
+  if (set && !set.size) waitsByUser.delete(userId);
+}
 const waitSlot = (ctx: Ctx) => `${ctx.user.userId}:${ctx.deviceId}`;
 function endOlderWait(ctx: Ctx) { liveWaits.get(waitSlot(ctx))?.(); }
-/** Most waits one person may have open at once (all devices together); a new one ends their oldest. */
-export const MAX_WAITS_PER_USER = 10;
-function endOldestWaitsOver(userId: string, max: number) {
-  const mine = [...liveWaits.keys()].filter((k) => k.startsWith(`${userId}:`)); // in the order they started
-  for (const k of mine.slice(0, Math.max(0, mine.length - max + 1))) liveWaits.get(k)?.();
-}
 /** Most devices one person may use at once (seen in the last 30 days); older ones don't count. */
 export const MAX_DEVICES_PER_USER = 30;
+/**
+ * Most waits one person may have open at once (all devices together); a new one ends their oldest. The same as the
+ * device limit: each device holds at most one wait, so no device's wait is ever ended by another's (a lower cap
+ * made the devices end each other's Pings in turn, each re-Pinging at once: an endless storm).
+ */
+export const MAX_WAITS_PER_USER = MAX_DEVICES_PER_USER;
+function endOldestWaitsOver(userId: string, max: number) {
+  const mine = [...(waitsByUser.get(userId) ?? [])]; // in the order they started
+  for (const k of mine.slice(0, Math.max(0, mine.length - max + 1))) liveWaits.get(k)?.();
+}
+
+/** Devices already seen (a bounded memo): the common case skips both device lookups on every request. */
+const knownDevices = new Set<string>();
 async function knownDevice(userId: string, deviceId: string) {
-  return Boolean(await getDb().query.easDevices.findFirst({ where: and(eq(schema.easDevices.userId, userId), eq(schema.easDevices.deviceId, deviceId)), columns: { deviceId: true } }));
+  const key = `${userId}:${deviceId}`;
+  if (knownDevices.has(key)) return true;
+  const known = Boolean(await getDb().query.easDevices.findFirst({ where: and(eq(schema.easDevices.userId, userId), eq(schema.easDevices.deviceId, deviceId)), columns: { deviceId: true } }));
+  if (known) { if (knownDevices.size >= 50_000) knownDevices.clear(); knownDevices.add(key); }
+  return known;
 }
 async function devicesInUse(userId: string): Promise<number> {
   const { rows } = await getDb().execute(sql`select count(*)::int as n from eas_devices where user_id = ${userId} and last_seen_at > now() - interval '30 days'`);
@@ -725,8 +751,8 @@ async function waitForChange(ctx: Ctx, seconds: number, check: () => Promise<boo
   let wake: (() => void) | null = null;
   const poke = () => { woken = true; const w = wake; wake = null; w?.(); };
   // Leaves the list of waits at once, so the per-person count is right before this wait's own cleanup has run.
-  const end = () => { ended = true; if (liveWaits.get(slot) === end) liveWaits.delete(slot); poke(); };
-  liveWaits.set(slot, end);
+  const end = () => { ended = true; dropWait(ctx.user.userId, slot, end); poke(); };
+  addWait(ctx.user.userId, slot, end);
   ctx.signal?.addEventListener("abort", end);
   let debounce: ReturnType<typeof setTimeout> | null = null;
   const unsub = await subscribe((ev) => {
@@ -761,7 +787,7 @@ async function waitForChange(ctx: Ctx, seconds: number, check: () => Promise<boo
     unsub();
     if (debounce) clearTimeout(debounce);
     ctx.signal?.removeEventListener("abort", end);
-    if (liveWaits.get(slot) === end) liveWaits.delete(slot);
+    dropWait(ctx.user.userId, slot, end);
   }
 }
 

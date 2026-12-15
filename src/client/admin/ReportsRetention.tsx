@@ -1,19 +1,18 @@
 "use client";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Download, Gavel, Mail, Pencil, Play, Plus, RefreshCw, Table2, UserPlus } from "lucide-react";
-import { api, ApiError } from "../api";
+import { api } from "../api";
 import { Modal, useMenu, useToast, LoadingMail } from "../mail/ui";
 import { formatSize } from "../mail/types";
 import { PeoplePicker, toggleIn, usePeople } from "./GroupsAliases";
 import { fmt as fmtDate, num, regionNow } from "../time";
-import { askConfirm } from "../apps/dialogs";
+import { askConfirm, errText } from "../apps/dialogs";
 import { LoadError } from "./LoadError";
 import { snapshot, useAdminDirty } from "./dirty";
 import { folderLabel, t as tr } from "../i18n";
 import { EmptyState } from "./EmptyState";
 
 const I = { size: 16, strokeWidth: 1.6 } as const;
-const errText = (e: unknown) => (e instanceof ApiError ? e.message : String(e));
 const fmt = (n: number) => num(n);
 // Report days are UTC calendar days (that is how counters are stored), shown in the chosen language.
 const shortDay = (d: string) => new Date(`${d}T00:00:00Z`).toLocaleDateString(regionNow().locale, { month: "short", day: "numeric", timeZone: "UTC" });
@@ -328,7 +327,7 @@ function JournalCard() {
   if (!s) return null;
   const save = async (next: { address: string | null; scope: "all" | "external" }) => {
     try { setS(await api<NonNullable<typeof s>>("admin/retention/journal", { method: "PUT", body: next })); toast({ text: next.address ? tr("Journaling is on") : tr("Journaling is off") }); }
-    catch (e) { toast({ text: e instanceof ApiError ? e.message : String(e), kind: "error" }); }
+    catch (e) { toast({ text: errText(e), kind: "error" }); }
   };
   return (
     <div className="admin-card">

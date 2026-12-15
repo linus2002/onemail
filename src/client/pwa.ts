@@ -44,7 +44,13 @@ export async function enablePush(publicKey: string): Promise<void> {
   const existing = sub?.options.applicationServerKey ? new Uint8Array(sub.options.applicationServerKey) : null;
   if (sub && (!existing || existing.length !== key.length || existing.some((b, i) => b !== key[i]))) { await sub.unsubscribe(); sub = null; }
   sub ??= await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: key });
-  await api("me/push/subscriptions", { body: sub.toJSON() });
+  try { await api("me/push/subscriptions", { body: sub.toJSON() }); }
+  catch (e) {
+    // Not registered (e.g. this browser is registered to another account): the browser's subscription goes too, so
+    // notifications aren't shown as on here. The error is shown by the caller.
+    await sub.unsubscribe().catch(() => undefined);
+    throw e;
+  }
 }
 
 /** Stops notifications on this browser. */

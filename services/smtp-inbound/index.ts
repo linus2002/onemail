@@ -12,6 +12,9 @@ import { env } from "../../src/server/env";
 import { eq } from "drizzle-orm";
 import { getDb, schema } from "../../src/server/db";
 import { ingestRaw, resolveRecipient } from "../../src/server/mail/ingest";
+import { dataAnswer } from "../../src/server/mail/smtp-answer";
+import { enqueue } from "../../src/server/platform/jobs";
+import { INBOUND_DSN_QUEUE } from "../../src/server/mail/delivery";
 
 const e = env();
 const MAX_RCPT = 100;
@@ -25,15 +28,38 @@ const hits = new Map<string, number[]>();
  * Past it a message is read and dropped and answered "try again later" (452). Processing runs a few at a time.
  */
 const MAX_BUFFERED = Number(process.env.SMTP_MAX_BUFFER_BYTES ?? 512 * 1024 * 1024);
-const MAX_PROCESSING = Math.max(1, Number(process.env.SMTP_MAX_PROCESSING ?? 16));
+/**
+ * Messages processed at once (SMTP_MAX_PROCESSING). Each holds a database connection while it is delivered, so the
+ * default leaves the pool (DB_POOL_MAX, 10) room for everything else: half the pool, at most 16.
+ */
+const MAX_PROCESSING = Math.max(1, Number(process.env.SMTP_MAX_PROCESSING ?? Math.min(16, Math.floor(Number(process.env.DB_POOL_MAX ?? 10) / 2))));
 let buffered = 0;
 let processing = 0;
 const waiting: (() => void)[] = [];
 async function processingSlot(): Promise<() => void> {
+  // A finishing message hands its slot straight to the next one waiting (the count doesn't drop in between), so a
+  // message arriving at that moment can't slip in ahead and go past the limit.
   if (processing >= MAX_PROCESSING) await new Promise<void>((r) => waiting.push(r));
-  processing++;
-  return () => { processing--; waiting.shift()?.(); };
+  else processing++;
+  return () => { const next = waiting.shift(); if (next) next(); else processing--; };
 }
+
+/** Our trace header (RFC 5321 4.4), added on top of the message as it is stored. */
+function receivedLine(session: SMTPServerSession): string {
+  const clean = (v: string | undefined) => (v ?? "").replace(/[^\x21-\x7e]/g, "").slice(0, 255);
+  const helo = clean(session.hostNameAppearsAs) || "unknown";
+  const rdns = clean(session.clientHostname);
+  const proto = (session as SMTPServerSession & { transmissionType?: string }).transmissionType || (session.secure ? "ESMTPS" : "ESMTP");
+  const rcpts = session.envelope.rcptTo;
+  return `Received: from ${helo} (${rdns && rdns !== `[${session.remoteAddress}]` ? `${rdns} ` : ""}[${clean(session.remoteAddress)}]) by ${e.SMTP_HOSTNAME} with ${clean(proto)} id ${clean(session.id)}${rcpts.length === 1 ? ` for <${clean(rcpts[0]!.address)}>` : ""}; ${new Date().toUTCString()}`;
+}
+
+/** Subject and Message-ID of a message, for a delivery report about it. */
+function reportHeaders(raw: Buffer): { subject: string; messageId: string | null } {
+  const head = (raw.subarray(0, 64 * 1024).toString("latin1").split(/\r?\n\r?\n/)[0] ?? "").replace(/\r?\n[ \t]+/g, " ");
+  return { subject: /^subject:[ \t]*(.*)$/im.exec(head)?.[1]?.slice(0, 300) ?? "", messageId: /^message-id:[ \t]*(<[^>\r\n]+>)/im.exec(head)?.[1] ?? null };
+}
+
 // Forget addresses that haven't connected within the window, so the table doesn't grow forever.
 setInterval(() => {
   const now = Date.now();
@@ -113,40 +139,21 @@ const server = new SMTPServer({
       const mailFrom = session.envelope.mailFrom ? session.envelope.mailFrom.address : "";
       void processingSlot().then((release) => ingestRaw(raw, {
         mailFrom, rcptTo: session.envelope.rcptTo.map((r) => r.address), remoteIp: session.remoteAddress, heloHost: session.hostNameAppearsAs,
-      }).finally(() => { release(); drop(); })).then(
+      }, { received: receivedLine(session) }).finally(() => { release(); drop(); })).then(
         (results) => {
+          const answer = dataAnswer(results);
+          if (answer.code !== 250) return cb(Object.assign(new Error(answer.message ?? "Message refused"), { responseCode: answer.code }));
+          // Accepted: what couldn't be delivered after DATA (SMTP can't answer per recipient here) is logged, and a
+          // verified sender is told about a directly addressed recipient whose mailbox was full.
           const rejected = results.filter((r) => r.status === "rejected");
-          if (rejected.length === results.length && results.length > 0) {
-            const reason = (rejected[0]!.reason ?? "550 5.7.1 Message rejected by recipient policy").replace(/^\d{3}\s+/, "");
-            return cb(Object.assign(new Error(reason), { responseCode: rejected[0]!.reason?.startsWith("552") ? 552 : 550 }));
-          }
-          if (results.every((r) => r.status === "over_quota")) return cb(Object.assign(new Error("4.2.2 Mailbox full"), { responseCode: 452 }));
-          // Recipients who got nothing, by the address the sender used (a group's members share it).
-          const byRcpt = new Map<string, typeof results>();
-          for (const r of results) byRcpt.set(r.address.toLowerCase(), [...(byRcpt.get(r.address.toLowerCase()) ?? []), r]);
-          const got = (rs: typeof results) => rs.some((r) => ["delivered", "duplicate", "spam", "quarantined"].includes(r.status));
-          const lost = [...byRcpt.values()].filter((rs) => !got(rs));
-          // Nobody got it because the addresses no longer exist (removed between RCPT TO and DATA): refused, so the
-          // sender's server bounces instead of the message being accepted and lost.
-          if (results.length && results.every((r) => r.status === "unknown")) {
-            return cb(Object.assign(new Error("5.1.1 Recipient address rejected: user unknown"), { responseCode: 550 }));
-          }
-          // Nobody got it (some refused by policy, the rest full or unknown): refuse it, so the sender's server bounces.
-          if (rejected.length && !results.some((r) => got([r]))) {
-            return cb(Object.assign(new Error((rejected[0]!.reason ?? "550 5.7.1 Message rejected by recipient policy").replace(/^\d{3}\s+/, "")), { responseCode: 550 }));
-          }
-          // A recipient addressed directly whose mailbox filled up since RCPT TO: answered "try again later" for the
-          // whole message. The sender's server resends it; everyone who already has it is recognised (ingest dedupes),
-          // so only that recipient gets it, once there is room (or the sender is told, after its own retries).
-          if (lost.some((rs) => rs.every((r) => r.status === "over_quota"))) {
-            return cb(Object.assign(new Error("4.2.2 Mailbox full, try again later"), { responseCode: 452 }));
-          }
-          // Some refused after DATA: SMTP can't answer per recipient here, so it is logged (as with full mailboxes).
           if (rejected.length) console.warn(`[smtp] refused by policy after DATA for: ${rejected.map((r) => `${r.address} (${r.reason ?? "policy"})`).join(", ")}`);
-          // A group member's full mailbox can't be reported per recipient after DATA (the group itself was delivered), so it
-          // is logged rather than bounced (bouncing to an unverified sender is backscatter).
           const full = results.filter((r) => r.status === "over_quota");
           if (full.length) console.warn(`[smtp] mailbox full, message not delivered to: ${full.map((r) => r.address).join(", ")}`);
+          const tell = answer.fullDirect.filter((r) => r.senderVerified);
+          if (mailFrom && tell.length) {
+            void enqueue(INBOUND_DSN_QUEUE, { to: mailFrom, recipients: [...new Set(tell.map((r) => r.address))], ...reportHeaders(raw), dsnId: crypto.randomUUID() }, { maxAttempts: 6 })
+              .catch((err: unknown) => console.error("[smtp] couldn't queue a delivery report", err));
+          }
           cb();
         },
         (err: unknown) => {

@@ -24,7 +24,7 @@ import type { Attendee } from "../db/schema";
 import { authenticateClient, ClientAuthError, clientCredentialStamp, type ClientUser } from "../access/auth";
 import { calendarAccess, sharedWithMe, type CalendarLevel } from "../apps/calendar-sharing";
 import { deleteEvent, primaryMailbox, respondFromEvent, scheduleReminder } from "../apps/calendar-service";
-import { overrideUid } from "../apps/recurrence";
+import { isOverrideOf, overrideUid, seriesOfOverride } from "../apps/recurrence";
 import { ensureDefaultCalendar } from "../apps/routes";
 import { enqueue } from "../platform/jobs";
 import { regionFor } from "../settings/preferences";
@@ -35,7 +35,6 @@ import { answer, child, davError, descendants, elements, multistatus, nameOf, NS
 import { mailboxAddressSet } from "../mail/domain-alias";
 import { bookResources as bookRooms } from "../apps/resources";
 import { AppError } from "../platform/errors";
-import { settledRow } from "../access/settled";
 
 export const BASE = "/dav";
 const MAX_BODY = 4 * 1024 * 1024;
@@ -144,18 +143,14 @@ const href = {
 
 const TOKEN_PREFIX = "urn:relaymail:sync:";
 /**
- * The collection's sync token / CTag. Change numbers are taken when a transaction writes, not when it commits, so
- * while other transactions are in flight only changes written by transactions that all finished before them count
- * (as for IMAP HIGHESTMODSEQ, imap-store.ts): a device may be told a change twice, never miss one.
+ * The collection's sync token / CTag: its latest change number (an index lookup). Numbers are taken when a
+ * transaction writes, not when it commits, so a change committing after a later-numbered one could in principle be
+ * missed until the next full sync; writes to one collection are short, and a monotonic token that never stalls
+ * behind unrelated long transactions matters more (an earlier "settled rows only" variant could go backwards).
  */
 async function collectionSeq(collection: string): Promise<number> {
-  return (await collectionSeqs(collection)).settled;
-}
-/** settled: see collectionSeq; latest: every change seen so far (a token up to it was valid when handed out). */
-async function collectionSeqs(collection: string): Promise<{ settled: number; latest: number }> {
-  const r = await getDb().execute<{ settled: string | null; latest: string | null }>(sql`select max(c.seq) filter (where ${settledRow("c")}) as settled, max(c.seq) as latest
-    from dav_changes c where c.collection = ${collection}`);
-  return { settled: Number(r.rows[0]?.settled ?? 0), latest: Number(r.rows[0]?.latest ?? 0) };
+  const r = await getDb().execute<{ seq: string | null }>(sql`select max(seq) as seq from dav_changes where collection = ${collection}`);
+  return Number(r.rows[0]?.seq ?? 0);
 }
 const syncToken = (seq: number) => `${TOKEN_PREFIX}${seq}`;
 async function syncFloor(): Promise<number> {
@@ -363,14 +358,14 @@ async function calendarResources(user: ClientUser, c: Cal, names?: string[]): Pr
     ? and(eq(E.calendarId, c.calendar.id), or(inArray(E.davName, names.length ? names : [""]), and(isNull(E.davName), inArray(sql`${E.id}::text || '.ics'`, names.length ? names : [""]))))
     : eq(E.calendarId, c.calendar.id));
   if (byName) {
-    const seriesUids = [...new Set(rows.map((e) => e.uid.lastIndexOf("#") > 0 ? e.uid.slice(0, e.uid.lastIndexOf("#")) : "").filter(Boolean))];
+    const seriesUids = [...new Set(rows.map((e) => seriesOfOverride(e.uid) ?? "").filter(Boolean))];
     if (seriesUids.length) rows = [...new Map([...rows, ...(await getDb().select().from(E).where(and(eq(E.calendarId, c.calendar.id), inArray(E.uid, seriesUids))))].map((e) => [e.id, e])).values()];
   }
   const wanted = names ? new Set(names) : null;
   // A changed occurrence the device sent inside its series' text (savedOverrides) is in that text when we serve it
   // back: listed on its own as well, the device would show it twice.
   const rawSeries = new Set(rows.filter((e) => e.rrule && e.davRaw && e.davRawVersion === e.davVersion).map((e) => e.uid));
-  const coveredBySeries = (e: EventRow) => { const i = e.uid.lastIndexOf("#"); return i > 0 && !e.rrule && rawSeries.has(e.uid.slice(0, i)); };
+  const coveredBySeries = (e: EventRow) => { const s = seriesOfOverride(e.uid); return Boolean(s) && !e.rrule && rawSeries.has(s!); };
   return rows.filter((e) => !coveredBySeries(e) && (!wanted || wanted.has(eventName(e)))).map((e) => ({
     href: href.event(user.userId, segOf(c.calendar), eventName(e)), etag: etagOf(e), type: ICS_TYPE, text: () => eventText(e, c.calendar),
     start: e.startsAt, end: e.endsAt, recurring: Boolean(e.rrule),
@@ -524,13 +519,13 @@ async function syncCollection(user: ClientUser, t: Target, root: Element, pr: Pr
     return { status: 207, headers: XML, body: multistatus(out, `<d:sync-token>${xmlEscape(token)}</d:sync-token>`) };
   }
   const collection = t.kind === "calendar" ? `cal:${(await calendarOf(user.userId, t.calendarId)).calendar.id}` : bookCollection(user.userId);
-  const { settled: current, latest } = await collectionSeqs(collection);
+  const current = await collectionSeq(collection);
   if (!given) {
     for (const r of await resources()) out.push(await resourceResponse(r, pr, dataProp));
   } else {
     if (!given.startsWith(TOKEN_PREFIX)) throw invalid();
     const seq = Number(given.slice(TOKEN_PREFIX.length));
-    if (!Number.isInteger(seq) || seq < 0 || seq > latest || (seq < (await syncFloor()) && seq !== current)) throw invalid();
+    if (!Number.isInteger(seq) || seq < 0 || seq > current || (seq < (await syncFloor()) && seq !== current)) throw invalid();
     const changes = await changesSince(collection, seq);
     // Too far behind to list every change: the device starts over with a full sync (RFC 6578 §3.2).
     if (changes.length > MAX_SYNC_CHANGES) throw invalid();
@@ -646,7 +641,7 @@ async function putEvent(user: ClientUser, t: Extract<Target, { kind: "event" }>,
       await enqueue("calendar.invite", { method: "CANCEL", to: removed, snapshot, ownerId: user.userId });
     }
   }
-  if (!row.organizer) await saveDeviceOverrides(row, ev);
+  if (!row.organizer) await saveDeviceOverrides(row, ev, existing?.davRaw ? deviceOverrideUids(existing.uid, existing.davRaw, (await regionFor(user.userId)).timeZone) : new Set());
   await scheduleReminder(row);
   // An ETag only when the device's text is what we serve back (RFC 4791 §5.3.4); otherwise it fetches our version.
   const stored = Boolean(row.davRaw) && row.davRawVersion === row.davVersion;
@@ -659,26 +654,35 @@ function isUniqueViolation(e: unknown): boolean {
   return false;
 }
 
+/** The override uids (overrideUid) of the changed dates in a device's earlier text of a series: the ones that device made. */
+function deviceOverrideUids(seriesUid: string, raw: string, zone: string): Set<string> {
+  try { return new Set(readCalendarObject(raw, zone).overrides.map((o) => overrideUid(seriesUid, o.recurrenceId))); } catch { return new Set(); }
+}
+
 /**
  * The single dates a device changed in a series (RECURRENCE-ID overrides) as events of their own, uid
  * overrideUid(series uid, date), the way the web and invitations keep them (the series skips those dates through
  * exdates): the web, free/busy, booking pages, phones and reminders then show the occurrence where it is now.
- * Overrides the device no longer sends are removed. Guests aren't invited to them (the series' invitation covers it).
+ * Only overrides this device made (they were in its earlier text, `before`) and no longer sends are removed: a date
+ * changed on the web or a phone is its own resource the device never sent back, and stays. Guests aren't invited
+ * to them (the series' invitation covers it), but they are listed, as on the series.
  */
-async function saveDeviceOverrides(series: EventRow, ev: DeviceEvent) {
+async function saveDeviceOverrides(series: EventRow, ev: DeviceEvent, before: Set<string>) {
   const db = getDb();
-  const prefix = `${series.uid}#`;
-  const current = await db.select().from(schema.events).where(and(eq(schema.events.calendarId, series.calendarId), sql`starts_with(${schema.events.uid}, ${prefix})`));
   const wanted = new Map((series.rrule ? ev.overrides : []).map((o) => [overrideUid(series.uid, o.recurrenceId), o]));
-  const gone = current.filter((e) => !wanted.has(e.uid) && !e.organizer);
+  const uids = [...new Set([...wanted.keys(), ...before])];
+  if (!uids.length) return;
+  const current = await db.select().from(schema.events).where(and(eq(schema.events.calendarId, series.calendarId), inArray(schema.events.uid, uids)));
+  const gone = current.filter((e) => before.has(e.uid) && !wanted.has(e.uid) && !e.organizer);
   if (gone.length) await db.delete(schema.events).where(inArray(schema.events.id, gone.map((e) => e.id)));
   for (const [uid, o] of wanted) {
     const fields = { title: o.title, description: o.description, location: o.location, startsAt: o.startsAt, endsAt: o.endsAt, allDay: o.allDay, timezone: o.timezone,
-      showAs: o.showAs, rrule: null, exdates: [], reminderMinutes: series.reminderMinutes, updatedAt: new Date() };
+      showAs: o.showAs, rrule: null, exdates: [], reminderMinutes: series.reminderMinutes, attendees: series.attendees, updatedAt: new Date() };
     const existing = current.find((e) => e.uid === uid);
+    if (existing?.organizer) continue; // an organizer's change to that date: theirs
     const [row] = existing
       ? await db.update(schema.events).set(fields).where(eq(schema.events.id, existing.id)).returning()
-      : await db.insert(schema.events).values({ ...fields, uid, calendarId: series.calendarId, attendees: [] }).onConflictDoNothing().returning();
+      : await db.insert(schema.events).values({ ...fields, uid, calendarId: series.calendarId }).onConflictDoNothing().returning();
     if (row) await scheduleReminder(row as EventRow);
   }
 }
@@ -717,7 +721,7 @@ async function remove(user: ClientUser, t: Target, req: DavRequest): Promise<Dav
     checkPreconditions(req, etagOf(e));
     try { await deleteEvent(user.userId, e.id, null); } catch (err) { throw new DavError(403, (err as Error).message, davError(NS.d, "need-privileges")); }
     // Its changed dates (saveDeviceOverrides) go with the series; ones from an organizer's invitation stay theirs.
-    if (e.rrule) await getDb().delete(schema.events).where(and(eq(schema.events.calendarId, cal.calendar.id), sql`starts_with(${schema.events.uid}, ${`${e.uid}#`})`, isNull(schema.events.organizer)));
+    if (e.rrule) await getDb().delete(schema.events).where(and(eq(schema.events.calendarId, cal.calendar.id), isOverrideOf(e.uid), isNull(schema.events.organizer)));
     return { status: 204 };
   }
   if (t.kind === "card") {

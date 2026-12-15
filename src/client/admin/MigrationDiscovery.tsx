@@ -7,7 +7,7 @@ import { formatSize } from "../mail/types";
 import { PeoplePicker, toggleIn, usePeople } from "./GroupsAliases";
 import { fmt as fmtDate, num } from "../time";
 import { readSpreadsheet } from "../spreadsheet";
-import { askConfirm, askPassword, showAlert } from "../apps/dialogs";
+import { askConfirm, askPassword, showAlert, errText } from "../apps/dialogs";
 import { LoadError } from "./LoadError";
 import { snapshot, useAdminDirty } from "./dirty";
 import { useUrlParam } from "./urlParam";
@@ -15,7 +15,6 @@ import { t as tr } from "../i18n";
 import { EmptyState } from "./EmptyState";
 
 const I = { size: 16, strokeWidth: 1.6 } as const;
-const errText = (e: unknown) => (e instanceof ApiError ? e.message : String(e));
 const fmt = (n: number) => num(n);
 const when = (d: string | null) => (d ? fmtDate(d) : "—");
 

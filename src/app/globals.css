@@ -594,6 +594,11 @@ textarea.editor { border: 0; resize: none; font-family: ui-monospace, Consolas, 
 .note-colored .input:not(.editor) { background: rgba(255, 255, 255, 0.75); color: #1f2329; border-color: rgba(0, 0, 0, 0.18); }
 .note-colored .input:not(.editor) option { background: #fff; color: #1f2329; }
 .note-colored .editor.input { border-color: rgba(0, 0, 0, 0.18); }
+/* Buttons and toolbar icons on the pastel card, in every theme (dark theme's colours are made for a dark surface). */
+.note-colored .btn:not(.btn-primary):not(.btn-danger) { background: rgba(255, 255, 255, 0.75); color: #1f2329; border-color: rgba(0, 0, 0, 0.18); }
+.note-colored .btn-ghost { background: transparent; }
+.note-colored .icon-btn, .note-colored .fmtbar button { color: #374151; }
+.note-colored .icon-btn:hover, .note-colored .fmtbar button:hover { background: rgba(0, 0, 0, 0.08); color: #111827; }
 .swatches { display: flex; gap: 8px; }
 .swatch { width: 24px; height: 24px; border-radius: 50%; border: 1px solid var(--border); cursor: pointer; }
 .swatch.on { outline: 2px solid var(--accent); outline-offset: 2px; }

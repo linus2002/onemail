@@ -1,6 +1,6 @@
 "use client";
 /** Reader → Share link: create a permalink to one message, copy it, see and revoke existing ones. */
-import { askConfirm } from "../apps/dialogs";
+import { askConfirm, errText } from "../apps/dialogs";
 import { useCallback, useEffect, useState } from "react";
 import { Copy } from "lucide-react";
 import { api, ApiError } from "../api";
@@ -26,7 +26,7 @@ export function ShareLinksDialog({ mailboxId, messageId, subject, canShare, onCl
       setCreated(r.url);
       await navigator.clipboard?.writeText(r.url).then(() => toast({ text: t("Link copied") }), () => undefined);
       await load();
-    } catch (e) { toast({ text: e instanceof ApiError ? e.message : String(e) }); } finally { setBusy(false); }
+    } catch (e) { toast({ text: e instanceof ApiError ? errText(e) : String(e) }); } finally { setBusy(false); }
   };
   const now = Date.now();
   const active = links.filter((l) => !l.revokedAt && (!l.expiresAt || new Date(l.expiresAt).getTime() > now));
@@ -42,7 +42,7 @@ export function ShareLinksDialog({ mailboxId, messageId, subject, canShare, onCl
                 <option value="anyone">{t("Anyone with the link")}</option>
               </select>
             </label>
-            <label className="muted">{t("Link works for")}
+            <label className="muted">{t("How long the link works")}
               <select className="input" value={form.expiresInDays} onChange={(e) => setForm({ ...form, expiresInDays: e.target.value })}>
                 <option value="1">{t("1 day")}</option><option value="7">{t("{n} days", { n: 7 })}</option><option value="30">{t("{n} days", { n: 30 })}</option><option value="365">{t("1 year")}</option><option value="never">{t("Until I turn it off")}</option>
               </select>
@@ -64,7 +64,7 @@ export function ShareLinksDialog({ mailboxId, messageId, subject, canShare, onCl
             <div key={l.id} className="row" style={{ justifyContent: "space-between", fontSize: 12.5, opacity: dead ? 0.6 : 1 }}>
               <span>{l.access === "anyone" ? t("Anyone with the link") : t("Organization")}{l.includeAttachments ? ` · ${t("with attachments")}` : ""}
                 <span className="muted"> · {dead ?? (l.expiresAt ? t("until {date}", { date: fmtDate(l.expiresAt) }) : t("no end"))} · {t("opened {n}×", { n: l.viewCount })}</span></span>
-              {!dead && canShare && <button className="btn btn-ghost btn-danger" onClick={async () => { if (!(await askConfirm(t("Turn off this link? Anyone who has it won't be able to open it any more."), { title: "Turn off link", ok: "Turn off", danger: true }))) return; try { await api(`mailboxes/${mailboxId}/shares/${l.id}`, { method: "DELETE" }); await load(); } catch (e) { toast({ text: e instanceof Error ? e.message : String(e) }); } }}>{t("Turn off")}</button>}
+              {!dead && canShare && <button className="btn btn-ghost btn-danger" onClick={async () => { if (!(await askConfirm(t("Turn off this link? Anyone who has it won't be able to open it any more."), { title: "Turn off link", ok: "Turn off", danger: true }))) return; try { await api(`mailboxes/${mailboxId}/shares/${l.id}`, { method: "DELETE" }); await load(); } catch (e) { toast({ text: errText(e) }); } }}>{t("Turn off")}</button>}
             </div>
           );
         })}

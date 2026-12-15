@@ -1,0 +1,177 @@
+/**
+ * Error messages from the server, in the interface language. The server writes English; most messages are fixed
+ * text and are looked up as they are (the catalog has them). Messages with a value in them ("A group can have at
+ * most 500 members") are matched against the patterns below, and the values are put back into the translation.
+ *
+ * Each pattern is also a catalog key (areas/r5-server.ts), written out here so the translation test finds it in
+ * use. A message that matches nothing stays in English.
+ */
+import { t } from "../i18n";
+
+/** "X not found" (platform/errors.ts notFound): one key per thing, so each language can phrase it naturally. */
+export const NOT_FOUND = [
+  "Message not found", "Domain not found", "Group not found", "User not found", "Calendar not found", "Post not found",
+  "Mailbox not found", "Folder not found", "Attachment not found", "Member not found", "Logo not found", "Link not found",
+  "Filter not found", "Tag not found", "Organization not found", "Key not found", "Invitation not found",
+  "Booking page not found", "Signature template not found", "Shared folder not found", "Share not found",
+  "Saved search not found", "Resource not found", "Quarantined message not found", "Proposal not found",
+  "Passkey not found", "Note not found", "Messages not found", "Mail merge not found", "Image not found",
+  "Forwarding address not found", "File not found", "Export not found", "Event not found", "Draft not found",
+  "Directory settings not found", "Conversation not found", "Contact not found", "Bookmark not found",
+  "Webhook not found", "Trusted authority not found", "Template not found", "Task not found", "Snapshot not found",
+  "Single sign-on settings not found", "Signature not found", "Shared mailbox not found", "Shared collection not found",
+  "Search not found", "Role not found", "Retention rule not found", "Preserved message not found", "Policy not found",
+  "Photo not found", "Parent task not found", "Original message not found", "Migration not found",
+  "Mail policy not found", "Legal hold not found", "Import not found", "Held message not found",
+  "External account not found", "Entry not found", "Deleted user not found", "Contacts not found",
+  "Confidential message not found", "Comment not found", "Certificate not found", "Case not found", "Blob not found",
+  "Auto-archive rule not found", "Alias not found", "Address not found", "Action not found", "Account not found",
+] as const;
+
+/** Server messages built from a few fixed variants (matched as they are). */
+export const FIXED = [
+  "Only the super administrator can sign out another administrator",
+  "Only the super administrator can require a new password from another administrator",
+  "Changing a group's mail policy needs the Mail policies admin permission",
+  "Changing a group's two-factor requirement needs the Security policies admin permission",
+  "Changing a group's spam threshold needs the Spam control admin permission",
+  "Your organization does not allow access from this network. Contact your administrator.",
+] as const;
+
+/**
+ * Messages with values. {name} stands for any text; the more specific patterns come first. A value named
+ * {message} is itself a server message and is translated too.
+ */
+export const PATTERNS = [
+  "{message} ({n} tries left)",
+  "{message} ({n} try left)",
+  "You can have at most {n} app passwords. Revoke one you no longer use.",
+  "You can't send as {address}",
+  "{address} is already in use or has a pending invitation",
+  "{domain} is an alias of {target}. Add the address on {target} instead.",
+  "Remove the domain aliases that point here first: {names}",
+  "{domain} is itself a domain alias. Choose the domain it points to.",
+  "Other domains are aliases of {domain}. Aliases can't point at an alias.",
+  "{domain} can't become an alias: {reason}",
+  "Exports are limited to {max} messages. This search matches {n}; narrow it, or split it into several searches.",
+  "A user can have at most {n} aliases",
+  "A group can have at most {n} members",
+  "A migration can have at most {n} accounts",
+  "An organization can have at most {n} policies",
+  "{value} is already on the allowed list",
+  "{value} is already on the blocked list",
+  "Spam control lists can hold at most {n} entries",
+  "Reports can only be sent to people in your organization: {addresses}",
+  "Rules cannot delete mail sooner than the minimum retention period of {n} days",
+  "The rule \"{name}\" deletes mail after {n} days. Lengthen or turn it off first.",
+  "An organization can have at most {n} retention rules",
+  "Your current IP address ({ip}) is not in the allowed list. Add it first, or you would lose access.",
+  "A shared mailbox can have at most {n} members",
+  "Type {address} to confirm",
+  "Your organization keeps mail for at least {n} days; this mailbox still has mail inside that period",
+  "Creating accounts works for up to {max} people at a time. This file has {n}; split it into smaller files.",
+  "Inviting works for up to {max} people at a time. This file has {n}; split it into smaller files.",
+  "Attachments are limited to {n} MB",
+  "At most {n} messages per upload",
+  "You can have at most {n} API tokens. Revoke one you no longer use.",
+  "Files are limited to {n} MB",
+  "A collection can be shared with at most {n} people",
+  "Bookmarks you add here stay in \"{collection}\" or a collection inside it",
+  "A note can be shared with at most {n} people",
+  "{name} is already booked at that time ({time} UTC). Choose another time or another room.",
+  "You can be signed in to at most {n} accounts at once. Sign out of one first.",
+  "You can add up to {n} passkeys and security keys",
+  "{integration} is turned off for your organization",
+  "Choose a password you have not used for your last {n} passwords",
+  "Choose a password you have not used for your last {n} password",
+  "Your organization does not allow access from this network ({ip}). Contact your administrator.",
+  "Couldn't reach the directory: {reason}",
+  "At most {n} SCIM tokens",
+  "The directory returned more than {n} users. Narrow the filter or base DN.",
+  "The AI service refused the request (HTTP {status}).",
+  "Mail in {folder} can't be auto-archived",
+  "At most {n} auto-archive rules",
+  "This logo can't be used for BIMI. {problems}",
+  "A message can have at most {n} recipients",
+  "Invalid address: {addresses}",
+  "You have no OpenPGP key for {address}. Create or import one in Settings → Encryption.",
+  "Can't encrypt: no OpenPGP key for {addresses}.",
+  "You have no valid S/MIME certificate for {address}. Import one in Settings → S/MIME.",
+  "Can't encrypt: no certificate for {addresses}. They need to send you a signed message first.",
+  "An outgoing filter adds {address}, which your organization's mail policy does not allow sending to",
+  "You can forward up to {n} messages as attachments at once",
+  "Messages forwarded as attachments can total at most {n} MB",
+  "You can connect up to {n} accounts",
+  "{name} can already open this whole mailbox",
+  "A folder can be shared with at most {n} people",
+  "You can forward to at most {n} addresses",
+  "{address} is in your organization: add the person as a member instead",
+  "{group} already includes {other}, so it can't go inside it",
+  "Your organization's mail policy does not allow sending this type of file: {types}",
+  "The upload isn't complete yet ({size} of {total} bytes)",
+  "This file contains a virus ({virus}) and can't be sent",
+  "A mail merge file can have at most {n} columns",
+  "A mail merge can have at most {n} recipients",
+  "You already have a key for {addresses}",
+  "This key is also for {addresses}, which isn't one of your addresses",
+  "Verify {domain} in Admin console → Domains before sending to outside addresses. Until then you can send to people in your organization.",
+  "Your organization's mail policy allows at most {n} recipients per message",
+  "Your organization's mail policy allows at most {n} recipient per message",
+  "Your organization's mail policy does not allow sending to {addresses} and {n} more",
+  "Your organization's mail policy does not allow sending to {addresses}",
+  "Attachments can be at most {n} MB in total under your organization's mail policy",
+  "You have reached your sending limit of {n} messages per hour. Try again later.",
+  "You have reached your sending limit of {n} messages per day. Try again tomorrow.",
+  "This message can't be sent: {reason}, which your organization's content rule \"{rule}\" doesn't allow",
+  "Messages can only be recalled within {n} hours of sending",
+  "{domain} is warming up its sending reputation: it can send to {cap} outside recipients today and has used {used}. Try again tomorrow, when the limit doubles.",
+  "Your organization keeps mail for {days} days, so this message cannot be permanently deleted yet",
+  "Your organization keeps mail for {days} days, so these messages cannot be permanently deleted yet",
+  "Your organization keeps mail for {days} days, so {n} of these messages cannot be permanently deleted yet",
+  "You can keep up to {n} saved searches. Remove one first.",
+  "Addresses on {domain} are managed by its administrator. Ask them to add it as an email alias.",
+  "You can add up to {n} addresses",
+  "This certificate is also for {addresses}, which isn't one of your addresses",
+  "This certificate is also for {addresses}, which aren't your addresses",
+  "This certificate expired on {date}",
+  "The list's server didn't answer ({error})",
+  "The list's server refused the request (HTTP {status}). Try again later",
+  "The server {host} could not be found",
+  "Couldn't find the server {host}",
+  "You can have at most {n} webhooks",
+  "\"{file}\" contains a virus and can't be opened or downloaded",
+  "\"{file}\" contains a virus ({virus}) and can't be attached",
+] as const;
+
+const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+const compiled = PATTERNS.map((key) => {
+  const names: string[] = [];
+  const source = key.split(/(\{\w+\})/).map((part) => {
+    const m = /^\{(\w+)\}$/.exec(part);
+    if (!m) return escape(part);
+    names.push(m[1]!);
+    return "([\\s\\S]+?)";
+  }).join("");
+  return { key, names, re: new RegExp(`^${source}$`) };
+});
+
+/** A server message in the interface language (English when there's no translation for it). */
+export function translateServerMessage(message: string, depth = 0): string {
+  const exact = t(message);
+  if (exact !== message || depth > 1) return exact;
+  for (const c of compiled) {
+    const m = c.re.exec(message);
+    if (!m) continue;
+    const vars: Record<string, string> = {};
+    c.names.forEach((name, i) => {
+      // The same name twice ("on {target} … on {target}") must be the same text, or this isn't the pattern.
+      const value = m[i + 1]!;
+      if (name in vars && vars[name] !== (name === "message" ? translateServerMessage(value, depth + 1) : value)) vars.__mismatch = "1";
+      vars[name] = name === "message" ? translateServerMessage(value, depth + 1) : value;
+    });
+    if (vars.__mismatch) continue;
+    return t(c.key, vars);
+  }
+  return message;
+}

@@ -26,7 +26,8 @@ import { beginSignInAttempt, TOO_MANY_SIGNIN_ATTEMPTS } from "../auth/throttle";
 
 /** dav: CalDAV / CardDAV (src/server/dav). Not mail, so the IMAP / POP switches don't apply to it. jmap: access/jmap.ts and eas: Exchange ActiveSync (access/eas), both allowed with IMAP. */
 export type Protocol = "imap" | "pop" | "smtp" | "dav" | "jmap" | "eas";
-export type ClientUser = { userId: string; email: string; displayName: string; mailboxId: string; orgId: string };
+/** appPasswordId: the app password that signed in, null for the account password (lets a session re-check it without keeping the password). */
+export type ClientUser = { userId: string; email: string; displayName: string; mailboxId: string; orgId: string; appPasswordId?: string | null };
 
 const MAX_APP_PASSWORDS = 20;
 const LETTERS = "abcdefghijklmnopqrstuvwxyz";
@@ -85,22 +86,29 @@ export async function authenticateClient(login: string, password: string, protoc
   const log = (recordedRecently.get(key) ?? 0) < Date.now() - 3600_000;
   if (log) recordedRecently.set(key, Date.now());
   await record(user.id, true, app ? "app_password" : "password", log);
-  return { userId: user.id, email: user.email, displayName: user.displayName, mailboxId: mb.id, orgId: member.orgId };
+  return { userId: user.id, email: user.email, displayName: user.displayName, mailboxId: mb.id, orgId: member.orgId, appPasswordId: app?.id ?? null };
 }
 
 /**
  * A fingerprint of what decides whether a cached mail-app sign-in still holds: the account's status, password
- * change, settings (updated_at), membership status, and whether this password is (still) one of its app
- * passwords. One cheap query, so JMAP and ActiveSync can cache a sign-in (no password hashing per request) and
- * still notice at once a revoked app password, a new password or a suspension. null: the account is gone.
+ * change, forced password change, mail-app access, membership status, and whether the app password that signed in
+ * still exists. Profile edits don't change it, so they don't sign mail apps out. One cheap query, so JMAP and
+ * ActiveSync can cache a sign-in (no password hashing per request) and still notice at once a revoked app
+ * password, a new password or a suspension. null: the account is gone.
+ *
+ * `cred` is the password itself (callers that have it on every request) or `{ appPasswordId }` from
+ * authenticateClient, so a long session (IMAP) need not keep the plaintext password in memory.
  */
-export async function clientCredentialStamp(userId: string, password: string): Promise<string | null> {
-  const { rows } = await getDb().execute(sql`select u.status, u.password_changed_at, u.must_change_password, u.imap_enabled, u.updated_at,
+export async function clientCredentialStamp(userId: string, cred: string | { appPasswordId: string | null | undefined }): Promise<string | null> {
+  const app = typeof cred === "string"
+    ? sql`exists(select 1 from app_passwords a where a.user_id = u.id and a.password_hash = ${hashAppPassword(cred)})`
+    : cred.appPasswordId ? sql`exists(select 1 from app_passwords a where a.user_id = u.id and a.id = ${cred.appPasswordId})` : sql`false`;
+  const { rows } = await getDb().execute(sql`select u.status, u.password_changed_at, u.must_change_password, u.imap_enabled,
       (select string_agg(m.status::text, ',') from org_members m where m.user_id = u.id) as member,
-      exists(select 1 from app_passwords a where a.user_id = u.id and a.password_hash = ${hashAppPassword(password)}) as app
+      ${app} as app
     from users u where u.id = ${userId}`);
   const r = rows[0] as Record<string, unknown> | undefined;
-  return r ? JSON.stringify([r.status, String(r.password_changed_at), r.must_change_password, r.imap_enabled, String(r.updated_at), r.member, r.app]) : null;
+  return r ? JSON.stringify([r.status, String(r.password_changed_at), r.must_change_password, r.imap_enabled, r.member, r.app]) : null;
 }
 
 const requestWindows = new Map<string, { start: number; n: number }>();
@@ -153,10 +161,17 @@ export async function updateClientSettings(userId: string, v: { imapEnabled?: bo
 }
 
 /** Returns the password once, as 4 groups of 4 letters (spaces and dashes are ignored when typed). */
-export async function createAppPassword(userId: string, name: string) {
+export async function createAppPassword(userId: string, name: string, from?: { sessionId: string; password?: string }) {
   const db = getDb();
   const clean = name.trim().slice(0, 60);
   if (!clean) throw new AppError("invalid_input", "Give the app password a name, such as \"iPhone Mail\"");
+  // Mail-app access that skips two-factor and outlives the session: needs the password or a fresh sign-in.
+  if (from) {
+    const user = await db.query.users.findFirst({ where: eq(schema.users.id, userId) });
+    if (!user) throw new AppError("not_found", "User not found");
+    const { assertReauthenticated } = await import("../auth/service");
+    await assertReauthenticated(user, from);
+  }
   const [{ n }] = await db.select({ n: count() }).from(schema.appPasswords).where(eq(schema.appPasswords.userId, userId)) as [{ n: number }];
   if (n >= MAX_APP_PASSWORDS) throw new AppError("invalid_input", `You can have at most ${MAX_APP_PASSWORDS} app passwords. Revoke one you no longer use.`);
   const raw = Array.from({ length: 16 }, () => LETTERS[randomInt(LETTERS.length)]).join("");

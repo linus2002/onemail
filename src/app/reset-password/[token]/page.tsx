@@ -30,7 +30,7 @@ export default function ResetPasswordPage({ params }: { params: Promise<{ token:
     if (pw !== pw2) return setError(t("The passwords don't match."));
     setBusy(true); setError(null);
     try { await api("auth/password/reset", { body: { token, password: pw } }); setDone(true); }
-    catch (err) { setError(err instanceof ApiError ? err.message : t("Could not reset the password")); }
+    catch (err) { setError(err instanceof ApiError ? t(err.message) : t("Could not reset the password")); }
     finally { setBusy(false); }
   }
 

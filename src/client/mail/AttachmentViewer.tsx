@@ -5,6 +5,7 @@ import { ChevronLeft, ChevronRight, Download, ExternalLink, X } from "lucide-rea
 import { previewOf } from "../../lib/attachment-preview";
 import { formatSize, type Attachment } from "./types";
 import { t } from "../i18n";
+import { errText } from "../apps/dialogs";
 
 const I = { size: 18, strokeWidth: 1.6 } as const;
 
@@ -50,7 +51,7 @@ export function AttachmentViewer({ mailboxId, base, attachments, start, onClose 
       }
       const text = await r.text();
       if (live) setResult({ url, state: "text", text, truncated: r.headers.get("X-Preview-Truncated") === "1" });
-    }).catch((e: Error) => { if (live) setResult({ url, state: "error", message: e.message }); });
+    }).catch((e: unknown) => { if (live) setResult({ url, state: "error", message: errText(e) }); });
     return () => { live = false; };
   }, [url, textual]);
 

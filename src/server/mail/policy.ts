@@ -173,9 +173,16 @@ export async function checkOutbound(mailboxId: string, recipients: string[], att
 export async function forwardContentBlock(mailboxId: string, message: { id: string; subject: string; textBody: string | null }, recipients: string[]): Promise<string | null> {
   const { orgId, rules } = await policyForMailbox(mailboxId);
   if (!rules.contentRules.length || !recipients.length) return null;
-  const atts = await getDb().select({ filename: schema.attachments.filename, textContent: schema.attachments.textContent })
+  const atts = await getDb().select({ filename: schema.attachments.filename, textContent: schema.attachments.textContent, blobKey: schema.attachments.blobKey,
+    contentType: schema.attachments.contentType, scanStatus: schema.attachments.scanStatus })
     .from(schema.attachments).where(eq(schema.attachments.messageId, message.id));
-  const content = [message.subject, message.textBody ?? "", ...atts.map((a) => `${a.filename}\n${a.textContent ?? ""}`)].join("\n");
+  // A document not read yet (incoming mail reads PDFs only briefly; the backfill finishes them later) is read now, in
+  // full, so text past what was read on arrival can't slip past the rules.
+  const { attachmentText } = await import("./attachment-text");
+  const { blobStore } = await import("../platform/storage");
+  const texts = await Promise.all(atts.map(async (a) => a.textContent ?? (a.scanStatus === "infected" ? "" : await blobStore().get(a.blobKey)
+    .then((data) => attachmentText(data, a.contentType, a.filename)).catch(() => null) ?? "")));
+  const content = [message.subject, message.textBody ?? "", ...atts.map((a, i) => `${a.filename}\n${texts[i] ?? ""}`)].join("\n");
   const internal = await orgDomainNames(orgId);
   const hit = checkContent(rules.contentRules, content, recipients.some((r) => !internal.has(domainOf(normalizeEmail(r)))));
   return hit ? `${hit.reason} (content rule "${hit.rule}")` : null;

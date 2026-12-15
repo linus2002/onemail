@@ -1,9 +1,9 @@
 "use client";
 import { useRef, useState } from "react";
 import { Download, FileUp, Upload } from "lucide-react";
-import { api, ApiError } from "../api";
+import { api } from "../api";
 import { Modal } from "../mail/ui";
-import { askConfirm } from "../apps/dialogs";
+import { askConfirm, errText } from "../apps/dialogs";
 import { accessNow } from "./Roles";
 import { useAdminDirty } from "./dirty";
 import { readSpreadsheet } from "../spreadsheet";
@@ -14,7 +14,6 @@ const I = { size: 16, strokeWidth: 1.6 } as const;
 const fill = (s: string, parts: Record<string, React.ReactNode>) => s.split(/\{(\w+)\}/).map((p, i) => (i % 2 ? <span key={i}>{parts[p] ?? `{${p}}`}</span> : p));
 /** CSV column names stay as they are in every language: they must match the file. */
 const COLS = { personal: "Personal email", role: "Role", user: "user", admin: "admin", quota: "Quota (GB)", adminRole: "Admin role", password: "Password", first: "First name", last: "Last name" };
-const errText = (e: unknown) => (e instanceof ApiError ? e.message : String(e));
 type Mode = "invite" | "create";
 interface Row { line: number; address: string; displayName: string; role: string; adminRole: string | null; quotaGb: number | null; notifyEmail: string | null; hasPassword: boolean; errors: string[] }
 interface Preview { rows: Row[]; ready: number; columns: string[]; unknownColumns: string[] }

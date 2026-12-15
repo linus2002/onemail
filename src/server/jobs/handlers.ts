@@ -2,7 +2,7 @@
  * Job handlers executed by services/worker. Each handler is idempotent where
  * possible because the job engine guarantees at-least-once execution.
  */
-import { journal, journalJob, JOURNAL_QUEUE } from "../mail/journal";
+import { journal, journalJob, JOURNAL_QUEUE, JOURNAL_RETRY_QUEUE } from "../mail/journal";
 import { sendNotices } from "../mail/confidential";
 import { TRAIN_QUEUE, trainJob } from "../mail/spam-learning";
 import { pruneVanished } from "../access/imap-store";
@@ -32,7 +32,7 @@ import { runAutoArchive } from "../mail/auto-archive";
 import { queueNextOccurrence } from "../mail/send-repeat";
 import { mailToAppJob } from "../apps/mail-to-app";
 import { purgeAuditLogs } from "../admin/audit-log";
-import { tlsReportJob, ACCOUNT_EMAIL_QUEUE, BOUNCE_QUEUE, bounceJob, deliverAccountEmail, deliverGroupRelay, deliverLocal, deliverRedirect, deliverRemote, LOCAL_DELIVERY_QUEUE } from "../mail/delivery";
+import { tlsReportJob, ACCOUNT_EMAIL_QUEUE, BOUNCE_QUEUE, bounceJob, INBOUND_DSN_QUEUE, inboundDsnJob, queueBounce, deliverAccountEmail, deliverGroupRelay, deliverLocal, deliverRedirect, deliverRemote, LOCAL_DELIVERY_QUEUE } from "../mail/delivery";
 import { LOOP_HEADER, loopHops, MAX_LOOP_HOPS, REDIRECT_QUEUE } from "../mail/forwarding";
 import { pruneOnce } from "../mail/once";
 import { purgeAuthTokens } from "../auth/recovery";
@@ -147,8 +147,17 @@ async function sendFromOutbox(p: Record<string, unknown>, mailboxId: string, mes
     }
     const owner = await tx.query.mailboxAccess.findFirst({ where: and(eq(schema.mailboxAccess.mailboxId, mailboxId), eq(schema.mailboxAccess.permission, "owner")) });
     if (owner) await bumpRecipientStats(tx, owner.userId, [...msg.toList, ...msg.ccList, ...msg.bccList]);
-    // Journaled with the move to Sent, so a crash right after can't leave sent mail out of the archive.
-    if (sender?.orgId) await journal(sender.orgId, { blobKey: key }, { sender: envelope.from, recipients: envelope.to, subject: msg.subject, messageId: messageIdHeader, direction: "sent" }, tx);
+    // Journaled with the move to Sent, so a crash right after can't leave sent mail out of the archive. A journaling
+    // problem (settings unreadable, the database busy) must not fail the send: it is rolled back on its own (a
+    // savepoint) and retried by a job queued with the send.
+    if (sender?.orgId) {
+      const orgId = sender.orgId;
+      const entry = { sender: envelope.from, recipients: envelope.to, subject: msg.subject, messageId: messageIdHeader, direction: "sent" as const };
+      await tx.transaction((sp) => journal(orgId, { blobKey: key }, entry, sp)).catch(async (e: unknown) => {
+        console.error("[mail.send] journaling failed; retrying in the background", e);
+        await enqueue(JOURNAL_RETRY_QUEUE, { orgId, blobKey: key, ...entry }, { tx, maxAttempts: 16 });
+      });
+    }
     return job;
   });
   // From here on the message is sent: nothing below may fail the job (a retry would find it out of the Outbox anyway).
@@ -229,7 +238,12 @@ const forward: JobHandler = async (p, ctx) => {
     if (!ok) { console.warn(`[forward] ${mailbox.address}: ${to} isn't a confirmed forwarding address; not forwarded`); return; }
   }
   const blocked = await forwardContentBlock(mailbox.id, msg, [to]);
-  if (blocked) { console.warn(`[forward] ${mailbox.address}: not forwarded to ${to}: ${blocked}`); return; }
+  if (blocked) {
+    // The owner is told (a delivery report in their mailbox), so a filter that keeps being stopped is noticed.
+    console.warn(`[forward] ${mailbox.address}: not forwarded to ${to}: ${blocked}`);
+    await queueBounce(undefined, mailbox.id, msg, [{ address: to, response: `Not forwarded: ${blocked}` }]);
+    return;
+  }
   const original = await blobStore().get(msg.rawBlobKey);
   // Forward as an attached message/rfc822 to preserve the original intact (avoids SPF/DMARC breakage of re-sending as the sender).
   const raw = await compose({
@@ -253,8 +267,22 @@ function autoReplyTarget(msg: { fromAddress: string | null; headers: Array<[stri
   if (!rp) return msg.fromAddress; // older messages, and mail that arrived before the envelope sender was recorded
   const envelope = /<([^<>\s]*)>/.exec(rp[1])?.[1] ?? rp[1].replace(/^[^:]*:\s*/, "").trim();
   if (!envelope || !envelope.includes("@") || envelope.toLowerCase() === own.toLowerCase()) return null;
-  if (/^(mailer-daemon|postmaster|no-?reply)@/i.test(envelope)) return null;
+  if (BOUNCE_LOCAL.test(envelope)) return null;
   return envelope.toLowerCase();
+}
+
+/** Addresses that only process bounces (or take no mail at all): never sent an automatic reply. */
+const BOUNCE_LOCAL = /^(mailer-daemon|postmaster|no-?reply|do-?not-?reply|bounces?|bounce[-+._][^@]*|return[-+._][^@]*)@/i;
+
+/**
+ * Who "once per sender" counts for. Usually the address replied to; but bulk and transactional senders use a
+ * new envelope address for every message (VERP: bounces+1a2b3c@…, SRS-rewritten forwards), which would make each
+ * message a new "sender": then it is the From address, so the limit still holds.
+ */
+export function replyKey(to: string, from: string | null): string {
+  const local = to.split("@")[0] ?? "";
+  const variable = /[+=]/.test(local) || /[0-9a-f]{10,}/i.test(local) || /^srs[01][=+-]/i.test(local);
+  return (variable && from ? from : to).toLowerCase();
 }
 
 function shouldAutoReply(msg: { fromAddress: string | null; headers: Array<[string, string]> | null }, own: string) {
@@ -296,7 +324,7 @@ const autoReply: JobHandler = async (p, ctx) => {
   // At most one filter reply a day to each sender (as the vacation reply does), so forged senders can't
   // turn this mailbox into a mail cannon.
   const now = new Date();
-  const undo = await claimReply(mailbox.id, `filter:${to}`, sql`${schema.vacationLog.lastSentAt} < now() - interval '1 day'`, now);
+  const undo = await claimReply(mailbox.id, `filter:${replyKey(to, msg.fromAddress)}`, sql`${schema.vacationLog.lastSentAt} < now() - interval '1 day'`, now);
   if (!undo) return;
   try {
     const raw = await compose({
@@ -363,7 +391,7 @@ const vacation: JobHandler = async (p, ctx) => {
   const due = v.intervalDays > 0
     ? sql`${lastAt} < ${new Date(now.getTime() - v.intervalDays * 86400_000).toISOString()}::timestamptz`
     : periodStart ? sql`${lastAt} < ${periodStart.toISOString()}::timestamptz` : sql`false`;
-  const undo = await claimReply(mailboxId, sender, due, now);
+  const undo = await claimReply(mailboxId, replyKey(sender, author), due, now);
   if (!undo) return;
   try {
     const body = !isInternal && v.externalBody ? v.externalBody : v.body;
@@ -385,12 +413,23 @@ const expire: JobHandler = async (p) => {
   if (msg.folderId === trash.id) return; // already in Trash (its own clock runs there)
   // Only where the filter left it: moved somewhere else since, it was kept on purpose.
   if (typeof p.folderId === "string" && p.folderId && msg.folderId !== p.folderId) return;
-  // And only while one of the filters that set it still exists and is on.
+  // And only while one of the filters that set it still exists and is on. Turned off (perhaps only for a while): checked
+  // again daily for a week, so turning a filter off and on again doesn't cancel its pending deletions; removed, it ends.
   const filterIds = Array.isArray(p.filterIds) ? p.filterIds.map(String) : [];
   if (filterIds.length) {
-    const live = await db.select({ id: schema.filters.id }).from(schema.filters)
-      .where(and(inArray(schema.filters.id, filterIds), eq(schema.filters.mailboxId, msg.mailboxId), eq(schema.filters.enabled, true))).limit(1);
-    if (!live.length) return;
+    const rows = await db.select({ enabled: schema.filters.enabled }).from(schema.filters)
+      .where(and(inArray(schema.filters.id, filterIds), eq(schema.filters.mailboxId, msg.mailboxId)));
+    if (!rows.length) return;
+    if (!rows.some((r) => r.enabled)) {
+      const checks = Number(p.offChecks ?? 0);
+      if (checks < 7) await enqueue("mail.expire", { ...p, offChecks: checks + 1 }, { runAt: new Date(Date.now() + 86400_000) });
+      return;
+    }
+  } else if (typeof p.folderId !== "string") {
+    // Queued before the job recorded where the filter put the message: Inbox is where filters without a move
+    // action leave mail, so a message elsewhere was moved on purpose.
+    const inbox = await folderByKind(db, msg.mailboxId, "inbox");
+    if (msg.folderId !== inbox.id) return;
   }
   await db.update(m).set({ folderId: trash.id, trashedAt: new Date(), trashedFromFolderId: msg.folderId }).where(eq(m.id, msg.id));
   await publish({ type: "mail.changed", mailboxId: msg.mailboxId, messageIds: [msg.id] });
@@ -501,6 +540,12 @@ export const handlers: Record<string, JobHandler> = {
   [RESTORE_QUEUE]: restoreJob,
   [TRAIN_QUEUE]: trainJob,
   [JOURNAL_QUEUE]: journalJob,
+  // A sent message whose journaling failed inside the send (see send): journal() claims each recipient once, so a retry never reports twice.
+  [JOURNAL_RETRY_QUEUE]: async (p) => {
+    await journal(str(p.orgId), { blobKey: str(p.blobKey) }, { sender: str(p.sender), recipients: Array.isArray(p.recipients) ? p.recipients.map(String) : [],
+      subject: str(p.subject), messageId: typeof p.messageId === "string" ? p.messageId : null, direction: p.direction === "received" ? "received" : "sent" });
+  },
+  [INBOUND_DSN_QUEUE]: inboundDsnJob,
   [WEBHOOK_QUEUE]: webhookJob,
   [ACCOUNT_EMAIL_QUEUE]: (p, ctx) => deliverAccountEmail({ from: str(p.from), to: str(p.to), orgId: str(p.orgId) || null, rawEnc: str(p.rawEnc),
     notice: p.notice && typeof p.notice === "object" ? { messageId: str((p.notice as { messageId?: unknown }).messageId) } : null }, ctx.attempt, ctx.maxAttempts),

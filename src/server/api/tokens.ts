@@ -25,9 +25,16 @@ const hash = (token: string) => sha256Hex(`api:${token}`);
 export type TokenAccess = "read" | "write";
 export type TokenUser = SessionUser & { apiToken: { id: string; access: TokenAccess } };
 
-export async function createApiToken(userId: string, input: { name: string; access: TokenAccess; expiresInDays: number | null }) {
+export async function createApiToken(userId: string, input: { name: string; access: TokenAccess; expiresInDays: number | null }, from?: { sessionId: string; password?: string }) {
   const db = getDb();
   await assertIntegration(userId, "apiTokens");
+  // A token outlives the session that made it: the password or a fresh sign-in, as for an authenticator app.
+  if (from) {
+    const user = await db.query.users.findFirst({ where: eq(schema.users.id, userId) });
+    if (!user) throw new AppError("not_found", "User not found");
+    const { assertReauthenticated } = await import("../auth/service");
+    await assertReauthenticated(user, from);
+  }
   const name = input.name.trim().slice(0, 60);
   if (!name) throw new AppError("invalid_input", "Give the token a name, such as \"CRM sync\"");
   const [{ n }] = await db.select({ n: count() }).from(schema.apiTokens).where(eq(schema.apiTokens.userId, userId)) as [{ n: number }];

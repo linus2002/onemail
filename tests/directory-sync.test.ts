@@ -129,11 +129,12 @@ describe("directory sync", () => {
     await syncDirectory(ctx.orgId, ctx.userId);
     expect((await status("dee@dt.test")).status).toBe("suspended");
     await updateUser(ctx, (await status("dee@dt.test")).id, { status: "active" });
-    // Admins aren't suspended automatically.
+    // Admins aren't suspended automatically: making Ben an admin unlinks him from the directory, so a sync leaves him alone.
     await updateUser(ctx, benId, { role: "admin" });
+    expect(await status("ben@dt.test")).toMatchObject({ directoryManaged: false, directorySuspended: false });
     dir.entries = dir.entries.filter((e) => e.id !== "guid-ben");
     r = await syncDirectory(ctx.orgId, ctx.userId);
-    expect(r.skipped.find((x) => x.email === "ben@dt.test")!.reason).toMatch(/administrators aren't suspended/);
+    expect(r.suspended.map((x) => x.email)).not.toContain("ben@dt.test");
     expect((await status("ben@dt.test")).status).toBe("active");
   });
 
@@ -148,10 +149,10 @@ describe("directory sync", () => {
     await syncDirectory(ctx.orgId, ctx.userId);
     dir.entries = all.slice(0, 1);
     r = await syncDirectory(ctx.orgId, ctx.userId);
-    expect(r.removalSkipped).toMatch(/would suspend 13 of 13/); // the one entry left is the (unsynced) super admin
+    expect(r.removalSkipped).toMatch(/would suspend 12 of 12/); // the one entry left is the (unsynced) super admin; Ben, an admin, is no longer synced
     expect((await status("p0@dt.test")).status).toBe("active");
     r = await syncDirectory(ctx.orgId, ctx.userId, { force: true });
-    expect(r.counts.suspended).toBe(12); // Ben is an admin, so he is skipped
+    expect(r.counts.suspended).toBe(12); // Ben is an admin, so he isn't synced at all
     expect((await status("p0@dt.test")).status).toBe("suspended");
   });
 

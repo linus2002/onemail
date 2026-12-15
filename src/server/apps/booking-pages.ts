@@ -35,7 +35,7 @@ export const bookingPageInput = z.object({
   durationMinutes: z.number().int().min(5).max(480).default(30),
   bufferMinutes: z.number().int().min(0).max(240).default(0),
   /** Weekday (0 = Sunday) → windows in the page's time zone. */
-  hours: z.record(z.string().regex(/^[0-6]$/), z.array(z.object({ start: hhmm, end: hhmm }).refine((w) => w.start < w.end, "Each window must end after it starts")).max(4))
+  hours: z.record(z.string().regex(/^[0-6]$/), z.array(z.object({ start: hhmm, end: hhmm }).refine((w) => w.start < w.end || w.end === "00:00", "Each window must end after it starts")).max(4))
     .default({ "1": [{ start: "09:00", end: "17:00" }], "2": [{ start: "09:00", end: "17:00" }], "3": [{ start: "09:00", end: "17:00" }], "4": [{ start: "09:00", end: "17:00" }], "5": [{ start: "09:00", end: "17:00" }] }),
   timezone: z.string().refine(isValidTimeZone, "Unknown time zone").default("UTC"),
   minNoticeHours: z.number().int().min(0).max(24 * 30).default(4),
@@ -124,6 +124,12 @@ async function cachedBusy(userId: string, from: Date, to: Date): Promise<Busy> {
 
 type Page = typeof P.$inferSelect;
 
+/** The midnight that ends the given wall-clock day in `tz` (23 or 25 hours later on a daylight saving change day). */
+function nextMidnight(tz: string, day: { y: number; mo: number; d: number }): number {
+  const n = wallOf(new Date(fromWall(tz, day.y, day.mo, day.d, 12).getTime() + 86400_000), tz);
+  return fromWall(tz, n.y, n.mo, n.d).getTime();
+}
+
 /**
  * Free start times between two dates (at most the page's window), each the meeting's length.
  * `opts.db` runs the busy check on a transaction's connection; `opts.cached` allows the brief public cache.
@@ -147,7 +153,8 @@ export async function freeSlots(page: Page, from: Date, to: Date, now = new Date
       const [sh, sm] = w.start.split(":").map(Number) as [number, number];
       const [eh, em] = w.end.split(":").map(Number) as [number, number];
       const ws = fromWall(page.timezone, day.y, day.mo, day.d, sh, sm).getTime();
-      const we = fromWall(page.timezone, day.y, day.mo, day.d, eh, em).getTime();
+      // An end of 00:00 means the end of the day (midnight that starts the next one).
+      const we = w.end === "00:00" ? nextMidnight(page.timezone, day) : fromWall(page.timezone, day.y, day.mo, day.d, eh, em).getTime();
       for (let s = ws; s + len <= we; s += step) {
         if (s < start || s + len > end) continue;
         if (busy.some(([b0, b1]) => s - buf < b1 && s + len + buf > b0)) continue;
@@ -155,8 +162,7 @@ export async function freeSlots(page: Page, from: Date, to: Date, now = new Date
         if (out.length >= 500) return out;
       }
     }
-    const next = new Date(fromWall(page.timezone, day.y, day.mo, day.d, 12).getTime() + 86400_000);
-    day = wallOf(next, page.timezone);
+    day = wallOf(new Date(fromWall(page.timezone, day.y, day.mo, day.d, 12).getTime() + 86400_000), page.timezone);
   }
   return out;
 }

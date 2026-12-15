@@ -32,7 +32,7 @@ import * as ai from "../mail/ai";
 import * as jmap from "../access/jmap";
 import * as bookingPagesApi from "../apps/booking-pages";
 import { membershipOf, securityForOrg } from "../auth/security-policy";
-import { assertSameOrigin, clientInfo, readBodyLimited, readFormLimited, sessionUser, setSessionCookie, SESSION_COOKIE, withSessionValidUntil } from "./http";
+import { assertSameOrigin, browserNavigation, clientInfo, readBodyLimited, readFormLimited, sessionUser, setSessionCookie, SESSION_COOKIE, withSessionValidUntil } from "./http";
 import type { SessionUser } from "../auth/service";
 import { registerAppRoutes } from "../apps/routes";
 import { registerStreamRoutes } from "../apps/streams";
@@ -190,14 +190,22 @@ route("POST", "auth/logout-all", async ({ req }) => {
 }, { public: true });
 
 // ---------------------------------------------------------------- recovery (public; the emailed token is the credential)
-/** The forgot-password answer takes about this long either way, so its timing doesn't tell whether the account exists. */
-const FORGOT_MIN_MS = 600;
+/**
+ * The forgot-password answer comes straight away and the work (looking the account up, sending the link) happens
+ * after it: its timing can't tell whether the account exists, and a flood of requests doesn't keep connections open.
+ * At most FORGOT_MAX_INFLIGHT run at once in this process; beyond that, requests are answered the same way and
+ * dropped (each person is limited to a few links an hour anyway).
+ */
+const FORGOT_MAX_INFLIGHT = 20;
+let forgotInflight = 0;
 route("POST", "auth/password/forgot", async ({ req, body }) => {
-  const started = Date.now();
   const email = z.object({ email: z.string().max(320) }).parse(body).email;
-  await recovery.requestPasswordReset(email, clientInfo(req)).catch((e: unknown) => console.error("password reset request failed", e));
-  const wait = FORGOT_MIN_MS + Math.random() * 100 - (Date.now() - started);
-  if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+  if (forgotInflight < FORGOT_MAX_INFLIGHT) {
+    forgotInflight++;
+    void recovery.requestPasswordReset(email, clientInfo(req))
+      .catch((e: unknown) => console.error("password reset request failed", e))
+      .finally(() => { forgotInflight--; });
+  }
   return { ok: true }; // same answer whether or not the account exists
 }, { public: true });
 route("GET", "auth/password/reset/:token", async ({ params }) => recovery.lookupReset(params.token!), { public: true });
@@ -256,7 +264,10 @@ route("PATCH", "me/mail-apps", async ({ user, body }) => {
   await mailApps.updateClientSettings(user.userId, z.object({ imapEnabled: z.boolean(), popEnabled: z.boolean(), popDeleteAction: z.enum(["keep", "read", "trash"]) }).partial().parse(body));
   return { ok: true };
 });
-route("POST", "me/app-passwords", async ({ user, body }) => mailApps.createAppPassword(user.userId, z.object({ name: z.string().max(60) }).parse(body).name));
+route("POST", "me/app-passwords", async ({ user, body }) => {
+  const b = z.object({ name: z.string().max(60), password: z.string().max(1024).optional() }).parse(body);
+  return mailApps.createAppPassword(user.userId, b.name, { sessionId: user.sessionId, password: b.password });
+});
 route("DELETE", "me/app-passwords/:id", async ({ user, params }) => { await mailApps.revokeAppPassword(user.userId, uuid.parse(params.id)); return { ok: true }; });
 // ---------------------------------------------------------------- push notifications on this person's devices (platform/web-push.ts)
 // The person's own devices only; the browser matches its own endpoint to show "this device".
@@ -332,9 +343,13 @@ route("GET", "wkd-policy", async () => new NextResponse("", { headers: { "Conten
 
 // ---------------------------------------------------------------- API tokens and webhooks (api/tokens.ts, platform/webhooks.ts)
 route("GET", "me/api-tokens", async ({ user }) => listApiTokens(user.userId));
-route("POST", "me/api-tokens", async ({ user, body }) => createApiToken(user.userId, z.object({
-  name: z.string().max(60), access: z.enum(["read", "write"]), expiresInDays: z.number().int().min(1).max(730).nullable().default(null),
-}).parse(body)));
+route("POST", "me/api-tokens", async ({ user, body }) => {
+  const { password, ...input } = z.object({
+    name: z.string().max(60), access: z.enum(["read", "write"]), expiresInDays: z.number().int().min(1).max(730).nullable().default(null),
+    password: z.string().max(1024).optional(),
+  }).parse(body);
+  return createApiToken(user.userId, input, { sessionId: user.sessionId, password });
+});
 route("DELETE", "me/api-tokens/:id", async ({ user, params }) => { await revokeApiToken(user.userId, uuid.parse(params.id)); return { ok: true }; });
 route("GET", "webhooks", async ({ user }) => webhooks.listWebhooks(user.userId));
 route("POST", "webhooks", async ({ user, body }) => webhooks.createWebhook(user.userId, body));
@@ -412,10 +427,8 @@ route("GET", "mailboxes/:mb/forwarding", async (c) => forwarding.forwardingOverv
 route("PUT", "mailboxes/:mb/forwarding", async (c) => { await forwarding.updateForwarding(await mb(c, "send"), c.user.userId, c.body); return { ok: true }; });
 route("POST", "mailboxes/:mb/forwarding/addresses", async (c) => {
   const x = await mb(c, "send");
-  const row = await forwarding.addForwardingAddress(x, c.user.userId, z.object({ address: z.string().max(320) }).parse(c.body).address);
-  // Remembered so a delegate's forwarding ends with their access (auth/authz.ts dropDelegatedForwarding).
-  await getDb().update(schema.forwardingAddresses).set({ createdBy: c.user.userId }).where(and(eq(schema.forwardingAddresses.id, row.id), eq(schema.forwardingAddresses.mailboxId, x.mailboxId)));
-  return row;
+  // addForwardingAddress records who added it (a delegate's forwarding ends with their access).
+  return forwarding.addForwardingAddress(x, c.user.userId, z.object({ address: z.string().max(320) }).parse(c.body).address);
 });
 route("POST", "mailboxes/:mb/forwarding/addresses/:id/resend", async (c) => { await forwarding.resendConfirmation(await mb(c, "send"), c.user.userId, uuid.parse(c.params.id)); return { ok: true }; });
 route("DELETE", "mailboxes/:mb/forwarding/addresses/:id", async (c) => { await forwarding.removeForwardingAddress(await mb(c, "send"), c.user.userId, uuid.parse(c.params.id)); return { ok: true }; });
@@ -589,7 +602,8 @@ route("GET", "share/:token", async ({ req, params }) => {
       "X-Content-Type-Options": "nosniff", "Cache-Control": "private, no-store", "Referrer-Policy": "no-referrer", "X-Robots-Tag": "noindex",
     } });
   } catch (e) {
-    if (e instanceof AppError && e.code === "unauthenticated") return NextResponse.redirect(new URL(`/login?returnTo=${encodeURIComponent(`/share/${params.token}`)}`, req.url));
+    // The configured origin, not the request's Host header (a proxy passing Host through would make it a redirect elsewhere).
+    if (e instanceof AppError && e.code === "unauthenticated") return NextResponse.redirect(new URL(`/login?returnTo=${encodeURIComponent(`/share/${params.token}`)}`, env().APP_ORIGIN));
     if (e instanceof AppError) return sharePage(404, "This link isn't available", "It has expired or the sender turned it off. Ask the sender to send you a new link.");
     throw e;
   }
@@ -691,18 +705,21 @@ route("POST", "mailboxes/:mb/messages/:id/confidential/revoke", async (c) => con
  * cookie is never used, so these skip the same-origin check.
  */
 const jmapUser = (req: NextRequest) => jmap.jmapAuth(req.headers.get("authorization"), clientInfo(req).ip, req.method);
-const jmapUnauthorized = (e: unknown) => {
+const jmapUnauthorized = (e: unknown, req: NextRequest) => {
   if (e instanceof AppError && e.code === "unauthenticated") {
-    return NextResponse.json({ type: "about:blank", status: 401, detail: e.message }, { status: 401, headers: { "WWW-Authenticate": 'Basic realm="Relaymail", charset="UTF-8"' } });
+    // A browser opening the URL (a link someone sent) gets no Basic challenge: the browser's own password box on
+    // this site's address would be a ready-made phishing prompt. Mail apps don't ask for HTML, so they still get it.
+    const headers: Record<string, string> = browserNavigation(req) ? {} : { "WWW-Authenticate": 'Basic realm="Relaymail", charset="UTF-8"' };
+    return NextResponse.json({ type: "about:blank", status: 401, detail: e.message }, { status: 401, headers });
   }
   throw e;
 };
 route("GET", "jmap/session", async ({ req }) => {
-  try { return NextResponse.json(await jmap.session(await jmapUser(req)), { headers: { "Cache-Control": "no-cache, no-store" } }); } catch (e) { return jmapUnauthorized(e); }
+  try { return NextResponse.json(await jmap.session(await jmapUser(req)), { headers: { "Cache-Control": "no-cache, no-store" } }); } catch (e) { return jmapUnauthorized(e, req); }
 }, { public: true, crossSite: true });
 route("POST", "jmap", async ({ req, body }) => {
   let user;
-  try { user = await jmapUser(req); } catch (e) { return jmapUnauthorized(e); }
+  try { user = await jmapUser(req); } catch (e) { return jmapUnauthorized(e, req); }
   try { return NextResponse.json(await jmap.handleRequest(user, body), { headers: { "Cache-Control": "no-store" } }); }
   catch (e) {
     if (e instanceof jmap.RequestError) return NextResponse.json(e.problem, { status: e.status, headers: { "Content-Type": "application/problem+json" } });
@@ -711,7 +728,7 @@ route("POST", "jmap", async ({ req, body }) => {
 }, { public: true, crossSite: true });
 route("GET", "jmap/download/:account/:blob/:name", async ({ req, params, query }) => {
   let user;
-  try { user = await jmapUser(req); } catch (e) { return jmapUnauthorized(e); }
+  try { user = await jmapUser(req); } catch (e) { return jmapUnauthorized(e, req); }
   const acc = await jmap.accountFor(user, params.account!);
   const blob = await jmap.blobBytes(acc, params.blob!);
   if (!blob) throw notFound("Blob");
@@ -721,7 +738,7 @@ route("GET", "jmap/download/:account/:blob/:name", async ({ req, params, query }
 }, { public: true, crossSite: true });
 route("POST", "jmap/upload/:account", async ({ req, params }) => {
   let user;
-  try { user = await jmapUser(req); } catch (e) { return jmapUnauthorized(e); }
+  try { user = await jmapUser(req); } catch (e) { return jmapUnauthorized(e, req); }
   // rawBody: the router leaves the body alone (a JSON file stays byte for byte); read here, after sign-in, with the upload limit.
   const bytes = await readBodyLimited(req, jmap.MAX_UPLOAD, "Uploads are limited to 25 MB");
   return NextResponse.json(await jmap.upload(user, params.account!, bytes, req.headers.get("content-type") ?? "application/octet-stream"), { status: 201 });
@@ -995,7 +1012,17 @@ route("POST", "mailboxes/:mb/filters", async (c) => {
 route("PUT", "mailboxes/:mb/filters/:id", async (c) => {
   const x = await mb(c, "send");
   const f = filterInputSchema.parse(c.body);
-  const res = await getDb().update(schema.filters).set({ ...f, createdBy: c.user.userId }).where(and(eq(schema.filters.id, uuid.parse(c.params.id)), eq(schema.filters.mailboxId, x.mailboxId))).returning();
+  const id = uuid.parse(c.params.id);
+  // Who made it stays, unless the edit changes what it sends out (forward, auto reply, auto Cc/Bcc): then the
+  // sending is the editor's, and ends with their access (auth/authz.ts dropDelegatedForwarding). A rename by a
+  // delegate doesn't put the owner's forwarding filter at risk; a delegate adding a forward can't hide behind the owner.
+  const before = await getDb().query.filters.findFirst({ where: and(eq(schema.filters.id, id), eq(schema.filters.mailboxId, x.mailboxId)) });
+  if (!before) throw notFound("Filter");
+  // Compared with keys sorted: the stored copy (jsonb) doesn't keep the order the request had.
+  const canon = (v: unknown): unknown => (Array.isArray(v) ? v.map(canon) : v && typeof v === "object" ? Object.fromEntries(Object.entries(v).sort(([a], [b]) => a.localeCompare(b)).map(([k, x]) => [k, canon(x)])) : v);
+  const sending = (actions: unknown) => JSON.stringify(canon(((actions ?? []) as { type?: string }[]).filter((a) => ["forward", "auto_reply", "auto_cc", "auto_bcc"].includes(String(a?.type)))));
+  const createdBy = sending(before.actions) === sending(f.actions) ? before.createdBy : c.user.userId;
+  const res = await getDb().update(schema.filters).set({ ...f, createdBy }).where(and(eq(schema.filters.id, id), eq(schema.filters.mailboxId, x.mailboxId))).returning();
   if (!res.length) throw notFound("Filter");
   return res[0];
 });
@@ -1054,8 +1081,8 @@ route("GET", "mailboxes/:mb/vacation", async (c) => {
 route("PUT", "mailboxes/:mb/vacation", async (c) => {
   const x = await mb(c, "send");
   const v = vacationSchema.parse(c.body);
-  await getDb().insert(schema.vacationResponders).values({ mailboxId: x.mailboxId, ...v })
-    .onConflictDoUpdate({ target: schema.vacationResponders.mailboxId, set: { ...v, updatedAt: new Date() } });
+  await getDb().insert(schema.vacationResponders).values({ mailboxId: x.mailboxId, ...v, updatedBy: c.user.userId })
+    .onConflictDoUpdate({ target: schema.vacationResponders.mailboxId, set: { ...v, updatedBy: c.user.userId, updatedAt: new Date() } });
   return { ok: true };
 });
 

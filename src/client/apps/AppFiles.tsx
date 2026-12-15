@@ -4,7 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Paperclip, X } from "lucide-react";
 import { api } from "../api";
 import { useToast } from "../mail/ui";
-import { askConfirm } from "./dialogs";
+import { askConfirm, errText } from "./dialogs";
 import { t } from "../i18n";
 
 type AppFile = { id: string; filename: string; contentType: string; sizeBytes: number; createdAt: string };
@@ -23,7 +23,7 @@ export function AppFiles({ kind, id, readOnly = false }: { kind: "notes" | "task
     setBusy(true);
     for (const f of Array.from(list)) {
       const form = new FormData(); form.append("file", f);
-      try { await api(base, { method: "POST", form }); } catch (e) { toast({ text: `${f.name}: ${(e as Error).message}`, kind: "error" }); }
+      try { await api(base, { method: "POST", form }); } catch (e) { toast({ text: `${f.name}: ${errText(e)}`, kind: "error" }); }
     }
     setBusy(false); load();
   }
@@ -35,7 +35,7 @@ export function AppFiles({ kind, id, readOnly = false }: { kind: "notes" | "task
         <span key={f.id} className="tag-pill" style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
           <a href={`/api/${base}/${f.id}`} target="_blank" rel="noreferrer" title={`${f.filename} (${size(f.sizeBytes)})`}>{f.filename.length > 32 ? `${f.filename.slice(0, 30)}…` : f.filename}</a>
           <span className="muted" style={{ fontSize: 11 }}>{size(f.sizeBytes)}</span>
-          {!readOnly && <button className="icon-btn sm" title={t("Remove {name}", { name: f.filename })} onClick={async () => { if (!await askConfirm(t("Remove {name}?", { name: f.filename }), { ok: "Remove", danger: true })) return; try { await api(`${base}/${f.id}`, { method: "DELETE" }); load(); } catch (e) { toast({ text: (e as Error).message, kind: "error" }); } }}><X size={12} /></button>}
+          {!readOnly && <button className="icon-btn sm" title={t("Remove {name}", { name: f.filename })} onClick={async () => { if (!await askConfirm(t("Remove {name}?", { name: f.filename }), { ok: "Remove", danger: true })) return; try { await api(`${base}/${f.id}`, { method: "DELETE" }); load(); } catch (e) { toast({ text: errText(e), kind: "error" }); } }}><X size={12} /></button>}
         </span>
       ))}
       {readOnly && files.length === 0 && <span className="muted" style={{ fontSize: 12 }}>{t("No files")}</span>}

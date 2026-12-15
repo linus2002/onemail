@@ -117,8 +117,9 @@ function before<T>(p: Promise<T>, deadline: number): Promise<T> {
   return Promise.race([p, late]).finally(() => clearTimeout(timer));
 }
 
-async function pdfText(content: Buffer, budgetMs = PDF_BUDGET_MS): Promise<string | null> {
-  if (content.length > MAX_DOC_INPUT || content.subarray(0, 1024).indexOf("%PDF-") < 0) return null;
+/** A PDF's text; `complete` is false when the time ran out before the end (the text is the pages read so far). */
+async function pdfText(content: Buffer, budgetMs = PDF_BUDGET_MS): Promise<{ text: string | null; complete: boolean }> {
+  if (content.length > MAX_DOC_INPUT || content.subarray(0, 1024).indexOf("%PDF-") < 0) return { text: null, complete: true };
   const { getDocumentProxy } = await import("unpdf");
   const deadline = Date.now() + budgetMs;
   const loading = getDocumentProxy(new Uint8Array(content), { isEvalSupported: false, stopAtErrors: false } as never);
@@ -131,7 +132,8 @@ async function pdfText(content: Buffer, budgetMs = PDF_BUDGET_MS): Promise<strin
   try {
     let size = 0;
     for (let i = 1; i <= Math.min(doc.numPages, MAX_PDF_PAGES); i++) {
-      if (Date.now() > deadline || size > MAX_OUTPUT) break;
+      if (size > MAX_OUTPUT) break;
+      if (Date.now() > deadline) return { text: tidy(out.join("\n")), complete: false };
       const page = await before(doc.getPage(i), deadline);
       const tc = await before(page.getTextContent(), deadline);
       const text = tc.items.map((it) => ("str" in it ? `${it.str}${it.hasEOL ? "\n" : " "}` : "")).join("");
@@ -139,9 +141,11 @@ async function pdfText(content: Buffer, budgetMs = PDF_BUDGET_MS): Promise<strin
       size += text.length;
       page.cleanup();
     }
-    return tidy(out.join("\n"));
+    return { text: tidy(out.join("\n")), complete: true };
   } catch (e) {
-    if (out.length) return tidy(out.join("\n")); // out of time part-way: the pages read so far
+    // Out of time part-way: the pages read so far (an error that isn't the deadline: unreadable from there on).
+    if (out.length) return { text: tidy(out.join("\n")), complete: Date.now() <= deadline };
+    if (Date.now() > deadline) return { text: null, complete: false };
     throw e;
   } finally {
     await (doc as unknown as { destroy?: () => Promise<void> }).destroy?.().catch(() => undefined);
@@ -152,13 +156,21 @@ async function pdfText(content: Buffer, budgetMs = PDF_BUDGET_MS): Promise<strin
 
 /** Searchable text of an attachment, or null when it has none we can read. */
 export async function attachmentText(content: Buffer, contentType: string, filename: string, opts: { pdfBudgetMs?: number } = {}): Promise<string | null> {
-  if (!content.length) return null;
+  return (await readAttachmentText(content, contentType, filename, opts)).text;
+}
+
+/**
+ * The same, saying whether it was read to the end: a PDF whose time budget ran out has `complete: false` (incoming
+ * mail stores no text for it then, so the backfill reads it in full later).
+ */
+export async function readAttachmentText(content: Buffer, contentType: string, filename: string, opts: { pdfBudgetMs?: number } = {}): Promise<{ text: string | null; complete: boolean }> {
+  if (!content.length) return { text: null, complete: true };
   try {
     if (/^application\/pdf$/i.test(contentType) || PDF_EXT.test(filename)) return await pdfText(content, opts.pdfBudgetMs);
-    if (OFFICE_EXT.test(filename) || /officedocument|opendocument|ms-(excel|word|powerpoint)\.[a-z.]*macro/i.test(contentType)) return officeText(content);
-    if (TEXT_TYPES.test(contentType) || TEXT_EXT.test(filename)) return plainText(content, contentType, filename);
+    if (OFFICE_EXT.test(filename) || /officedocument|opendocument|ms-(excel|word|powerpoint)\.[a-z.]*macro/i.test(contentType)) return { text: officeText(content), complete: true };
+    if (TEXT_TYPES.test(contentType) || TEXT_EXT.test(filename)) return { text: plainText(content, contentType, filename), complete: true };
   } catch { /* unreadable: no searchable text */ }
-  return null;
+  return { text: null, complete: true };
 }
 
 /**

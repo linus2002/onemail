@@ -1,16 +1,15 @@
 "use client";
 import { useCallback, useEffect, useState } from "react";
 import { Copy, FileUp, Trash2 } from "lucide-react";
-import { api, ApiError } from "../api";
+import { api } from "../api";
 import { useToast, LoadingMail } from "../mail/ui";
 import { fmt as fmtDate } from "../time";
-import { askConfirm } from "../apps/dialogs";
+import { askConfirm, errText } from "../apps/dialogs";
 import { LoadError } from "./LoadError";
 import { snapshot, useAdminDirty } from "./dirty";
 import { t } from "../i18n";
 
 const I = { size: 16, strokeWidth: 1.6 } as const;
-const errText = (e: unknown) => (e instanceof ApiError ? e.message : String(e));
 interface Cert { pem: string; subject: string; validFrom: string; validTo: string; fingerprint256: string }
 interface Config {
   enabled: boolean; idpEntityId: string; idpSsoUrl: string; idpCerts: Cert[]; emailAttribute: string | null; nameAttribute: string | null;

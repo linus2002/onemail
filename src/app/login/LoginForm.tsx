@@ -70,7 +70,8 @@ export default function LoginForm() {
     const ssoError = q.get("sso_error");
     // Only a known code picks the message, never text from the address: anyone can send a link to
     // /login?sso_error=<anything>, and that text must not appear as if this site said it.
-    if (ssoError) { setStep("sso"); setError(t(Object.hasOwn(SSO_ERRORS, ssoError) ? SSO_ERRORS[ssoError]! : SSO_ERRORS.generic!)); }
+    // Kept in English and translated when shown (below): this runs while hydrating, when the language is still English.
+    if (ssoError) { setStep("sso"); setError(Object.hasOwn(SSO_ERRORS, ssoError) ? SSO_ERRORS[ssoError]! : SSO_ERRORS.generic!); }
     if (q.has("mfa") || q.has("sso_error")) window.history.replaceState(null, "", "/login");
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -172,7 +173,8 @@ export default function LoginForm() {
             <input className="input" inputMode="numeric" autoComplete="one-time-code" pattern="\d{6}" maxLength={6} required value={code} onChange={(e) => setCode(e.target.value.replace(/\D/g, ""))} autoFocus />
           </label>
         ))}
-        {error && <div className="error" role="alert">{error}</div>}
+        {/* t() again: a message set while hydrating is still English (others are translated already, and stay as they are). */}
+        {error && <div className="error" role="alert">{t(error)}</div>}
         {(step !== "mfa" || showCode) && (
           <button className="btn btn-primary" disabled={busy} type="submit">
             {t(busy ? (step === "sso" ? "Continuing…" : "Signing in…") : step === "password" ? "Sign in" : step === "sso" ? "Continue" : "Verify")}

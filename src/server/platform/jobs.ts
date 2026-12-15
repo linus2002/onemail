@@ -103,12 +103,7 @@ export async function runJob(job: ClaimedJob, handler: JobHandler): Promise<"don
       if (err instanceof JobTimeoutError) await afterTimeout(job, running, err.message);
       throw err;
     } finally { clearTimeout(timer); }
-    // Done and the next run of a periodic job commit together, so a crash in between can't end the chain.
-    await db.transaction(async (tx) => {
-      const done = await tx.update(schema.jobs).set({ status: "done", finishedAt: new Date(), lockedAt: null }).where(mine).returning({ id: schema.jobs.id });
-      if (!done.length) return; // another run owns it now: its outcome (and the next periodic run) is its own
-      if (result?.requeueAt) await enqueue(job.queue, job.payload, { runAt: result.requeueAt, maxAttempts: job.max_attempts, dedupeKey: job.dedupe_key ?? undefined, tx });
-    });
+    await markDone(job, result);
     return "done";
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
@@ -128,26 +123,60 @@ export async function runJob(job: ClaimedJob, handler: JobHandler): Promise<"don
   }
 }
 
+/** Records a finished run: done and the next run of a periodic job commit together, so a crash in between can't end the chain. */
+async function markDone(job: ClaimedJob, result: JobResult): Promise<void> {
+  const mine = and(eq(schema.jobs.id, job.id), eq(schema.jobs.status, "running"), ...(job.locked_by ? [eq(schema.jobs.lockedBy, job.locked_by)] : []));
+  await getDb().transaction(async (tx) => {
+    const done = await tx.update(schema.jobs).set({ status: "done", finishedAt: new Date(), lockedAt: null }).where(mine).returning({ id: schema.jobs.id });
+    if (!done.length) return; // another run owns it now: its outcome (and the next periodic run) is its own
+    if (result?.requeueAt) await enqueue(job.queue, job.payload, { runAt: result.requeueAt, maxAttempts: job.max_attempts, dedupeKey: job.dedupe_key ?? undefined, tx });
+  });
+}
+
+/** Timed-out runs of this process still working (their worker slot was freed): id → queue. */
+const abandoned = new Map<string, string>();
+
+/**
+ * Abandoned runs still within their grace period, by kind of queue: the worker counts them against its slots, so a
+ * queue whose jobs keep hanging can't pile up unbounded work (and memory) behind freed slots.
+ */
+export function abandonedRuns(): { long: number; quick: number } {
+  let long = 0, quick = 0;
+  for (const q of abandoned.values()) if (isLongQueue(q)) long++; else quick++;
+  return { long, quick };
+}
+
 /**
  * A run past its time limit frees its worker slot, but the handler can't be stopped (it is told through the signal).
  * Its retry must not run alongside it, doing the same work twice: the job stays "running" (lock kept fresh) until the
- * abandoned run settles, for up to another time limit, and only then goes back to the queue.
+ * abandoned run settles, for up to another time limit. Finished after all, it counts as done (a periodic job's next
+ * run is queued); failed, or still running at the end of the grace period, it goes back to the queue.
  */
-async function afterTimeout(job: ClaimedJob, running: Promise<unknown>, message: string): Promise<never> {
+async function afterTimeout(job: ClaimedJob, running: Promise<JobResult>, message: string): Promise<never> {
   const mine = and(eq(schema.jobs.id, job.id), eq(schema.jobs.status, "running"), ...(job.locked_by ? [eq(schema.jobs.lockedBy, job.locked_by)] : []));
   const keepAlive = setInterval(() => {
     void getDb().update(schema.jobs).set({ lockedAt: new Date() }).where(mine).catch(() => undefined);
   }, 60_000);
   keepAlive.unref?.();
-  const settled = running.then(() => undefined, () => undefined);
-  const grace = new Promise<void>((r) => setTimeout(r, jobTimeoutMs(job.queue)).unref?.());
-  void Promise.race([settled, grace]).then(async () => {
+  abandoned.set(job.id, job.queue);
+  type Settled = { ok: true; result: JobResult } | { ok: false; error: unknown } | { ok: false; error: "grace" };
+  const settled = running.then((result): Settled => ({ ok: true, result }), (error: unknown): Settled => ({ ok: false, error }));
+  let graceTimer: ReturnType<typeof setTimeout> | undefined;
+  const grace = new Promise<Settled>((r) => { graceTimer = setTimeout(() => r({ ok: false, error: "grace" }), jobTimeoutMs(job.queue)); graceTimer.unref?.(); });
+  void Promise.race([settled, grace]).then(async (s) => {
     clearInterval(keepAlive);
-    const permanent = job.attempts >= job.max_attempts;
+    clearTimeout(graceTimer);
+    abandoned.delete(job.id);
+    if (s.ok) {
+      await markDone(job, s.result).catch((e: unknown) => console.error(`[jobs] could not record the outcome of ${job.queue} ${job.id}:`, e));
+      return;
+    }
+    const permanent = s.error instanceof PermanentJobError || job.attempts >= job.max_attempts;
+    const lastError = s.error === "grace" || !(s.error instanceof Error) ? message : `${message}; then: ${s.error.message}`.slice(0, 2000);
     await getDb().update(schema.jobs).set(
       permanent
-        ? { status: "failed", lastError: message, finishedAt: new Date(), lockedAt: null }
-        : { status: "pending", lastError: message, runAt: new Date(Date.now() + backoffMs(job.attempts)), lockedAt: null },
+        ? { status: "failed", lastError, finishedAt: new Date(), lockedAt: null }
+        : { status: "pending", lastError, runAt: new Date(Date.now() + backoffMs(job.attempts)), lockedAt: null },
     ).where(mine).catch((e: unknown) => console.error(`[jobs] could not record the outcome of ${job.queue} ${job.id}:`, e));
   });
   throw new HeldTimeoutError(message);

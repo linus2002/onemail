@@ -20,6 +20,8 @@ import { domainOf } from "./address";
 import { env } from "../env";
 
 export const JOURNAL_QUEUE = "mail.journal";
+/** A sent message whose journaling failed inside the send transaction (jobs/handlers.ts send). */
+export const JOURNAL_RETRY_QUEUE = "mail.journal_retry";
 export const JOURNAL_HEADER = "X-Relaymail-Journal";
 /** Delivery attempts for a report: with the job engine's backoff (capped at 6 hours) about a day and a half. */
 export const JOURNAL_ATTEMPTS = 16;
@@ -65,7 +67,7 @@ export function isReport(raw: Buffer): boolean {
  * Queues a journal report for one organization, when it journals and the message is in scope.
  * `raw` is the message as sent or received; recipients are the envelope recipients (Bcc included).
  */
-export async function journal(orgId: string, raw: Buffer | { blobKey: string }, m: { sender: string; recipients: string[]; subject: string; messageId: string | null; direction: "sent" | "received" }, tx?: DBOrTx) {
+export async function journal(orgId: string, raw: Buffer | { blobKey: string }, m: { sender: string; recipients: string[]; subject: string; messageId: string | null; direction: "sent" | "received"; onceKey?: string }, tx?: DBOrTx) {
   const s = await journalSettings(orgId);
   if (!s.address || !m.recipients.length) return;
   const bytes = Buffer.isBuffer(raw) ? raw : null;
@@ -79,10 +81,14 @@ export async function journal(orgId: string, raw: Buffer | { blobKey: string }, 
   const blobKey = bytes ? (await blobStore().put(bytes)).key : (raw as { blobKey: string }).blobKey;
   // Each recipient is journaled once per message, also when the message is handled again (an SMTP client resending
   // after a failure for another recipient, a retried job): the claims commit together with the queued report.
+  // Received mail is identified by its Message-ID together with its sender (or its content): the Message-ID alone is
+  // chosen by whoever sends it, and reusing an earlier one must not keep a message out of the archive.
+  const { onceKey, ...entry } = m;
+  const id = onceKey ?? (m.messageId ? (m.direction === "received" ? `${m.messageId}|${m.sender.toLowerCase()}` : m.messageId) : blobKey);
   const queue = async (t: DBOrTx) => {
     const fresh: string[] = [];
-    for (const r of m.recipients) if (await claimOnce(`journal:${orgId}:${m.direction}:${m.messageId ?? blobKey}:${r.toLowerCase()}`, t)) fresh.push(r);
-    if (fresh.length) await enqueue(JOURNAL_QUEUE, { orgId, blobKey, ...m, recipients: fresh, to: s.address }, { maxAttempts: JOURNAL_ATTEMPTS, tx: t });
+    for (const r of m.recipients) if (await claimOnce(`journal:${orgId}:${m.direction}:${id}:${r.toLowerCase()}`, t)) fresh.push(r);
+    if (fresh.length) await enqueue(JOURNAL_QUEUE, { orgId, blobKey, ...entry, recipients: fresh, to: s.address }, { maxAttempts: JOURNAL_ATTEMPTS, tx: t });
   };
   await (tx ? queue(tx) : getDb().transaction(queue));
 }
@@ -137,7 +143,7 @@ export async function journalJob(p: Record<string, unknown>, ctx: { attempt: num
 }
 
 /** After delivery from outside: one report per organization, listing its recipients who got it. */
-export async function journalReceived(raw: Buffer, results: { address: string; mailboxId?: string; status: string }[], m: { sender: string; subject: string; messageId: string | null }) {
+export async function journalReceived(raw: Buffer, results: { address: string; mailboxId?: string; status: string }[], m: { sender: string; subject: string; messageId: string | null; onceKey?: string }) {
   // "duplicate": a recipient who got the message on an earlier attempt that failed before journaling (journal()
   // reports each recipient once, so nobody is journaled twice).
   const delivered = results.filter((r) => r.mailboxId && ["delivered", "spam", "quarantined", "duplicate"].includes(r.status));

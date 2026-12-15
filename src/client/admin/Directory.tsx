@@ -1,17 +1,16 @@
 "use client";
 import { useCallback, useEffect, useState } from "react";
 import { FolderSync, Play, Plug, Search, Trash2 } from "lucide-react";
-import { api, ApiError } from "../api";
+import { api } from "../api";
 import { useToast, LoadingMail } from "../mail/ui";
 import { fmt as fmtDate } from "../time";
-import { askConfirm, askPrompt } from "../apps/dialogs";
+import { askConfirm, askPrompt, errText } from "../apps/dialogs";
 import { LoadError } from "./LoadError";
 import { snapshot, useAdminDirty } from "./dirty";
 import { t as tr } from "../i18n";
 import { EmptyState } from "./EmptyState";
 
 const I = { size: 16, strokeWidth: 1.6 } as const;
-const errText = (e: unknown) => (e instanceof ApiError ? e.message : String(e));
 type Attrs = { id: string; email: string; name: string; firstName: string; lastName: string };
 type Item = { email: string; name?: string; reason?: string };
 interface Report { dryRun: boolean; directoryUsers: number; created: Item[]; linked: Item[]; updated: Item[]; suspended: Item[]; restored: Item[]; skipped: Item[]; removalSkipped: string | null; counts: Record<string, number>;
@@ -166,7 +165,7 @@ function ScimSection() {
   const [tokens, setTokens] = useState<ScimToken[]>([]);
   const [created, setCreated] = useState<{ token: string; baseUrl: string } | null>(null);
   const [creating, setCreating] = useState(false);
-  const load = useCallback(() => api<ScimToken[]>("admin/directory/scim-tokens").then(setTokens, (e) => toast({ text: tr("Couldn't load SCIM tokens: {error}", { error: e instanceof ApiError ? e.message : String(e) }), kind: "error" })), [toast]);
+  const load = useCallback(() => api<ScimToken[]>("admin/directory/scim-tokens").then(setTokens, (e) => toast({ text: tr("Couldn't load SCIM tokens: {error}", { error: errText(e) }), kind: "error" })), [toast]);
   useEffect(() => { void load(); }, [load]);
   const baseUrl = `${typeof window !== "undefined" ? window.location.origin : ""}/api/scim/v2`;
   const copy = (v: string) => void navigator.clipboard?.writeText(v).then(() => toast({ text: tr("Copied") }), () => toast({ text: tr("Couldn't copy; select it and copy it yourself"), kind: "error" }));
@@ -176,13 +175,13 @@ function ScimSection() {
     if (!name?.trim()) return;
     setCreating(true);
     try { setCreated(await api<{ token: string; baseUrl: string }>("admin/directory/scim-tokens", { body: { name: name.trim() } })); void load(); }
-    catch (e) { toast({ text: e instanceof ApiError ? e.message : String(e), kind: "error" }); }
+    catch (e) { toast({ text: errText(e), kind: "error" }); }
     finally { setCreating(false); }
   };
   const revoke = async (t: ScimToken) => {
     if (!await askConfirm(tr("Revoke “{name}”? The identity provider using it stops provisioning at once.", { name: t.name }), { ok: "Revoke", danger: true })) return;
     try { await api(`admin/directory/scim-tokens/${t.id}`, { method: "DELETE" }); void load(); toast({ text: tr("Token revoked") }); }
-    catch (e) { toast({ text: e instanceof ApiError ? e.message : String(e), kind: "error" }); }
+    catch (e) { toast({ text: errText(e), kind: "error" }); }
   };
   return (
     <div style={{ display: "grid", gap: 10, marginTop: 24 }}>
