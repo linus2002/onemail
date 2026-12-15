@@ -266,11 +266,11 @@ export { safeReturnTo };
 // ---------------------------------------------------------------- sign-in
 async function configForEmail(email: string) {
   const domain = email.trim().toLowerCase().split("@")[1];
-  if (!domain) throw new AppError("invalid_input", "Enter your email address");
+  if (!domain) throw new AppError("invalid_input", "Enter your email address", { ssoError: "email_required" });
   const db = getDb();
   const d = await db.query.domains.findFirst({ where: eq(schema.domains.name, domain) });
   const c = d ? await db.query.ssoConfigs.findFirst({ where: eq(S.orgId, d.orgId) }) : undefined;
-  if (!c?.enabled) throw new AppError("not_found", "Single sign-on isn't set up for this email address. Sign in with your password.");
+  if (!c?.enabled) throw new AppError("not_found", "Single sign-on isn't set up for this email address. Sign in with your password.", { ssoError: "not_configured" });
   return c;
 }
 
@@ -300,6 +300,13 @@ function identityOf(c: typeof S.$inferSelect, p: Profile) {
 
 export type SsoResult = { token: string; mfaPending: boolean; returnTo: string };
 
+/** Sign-in failure reasons (login_events) → the short code the sign-in page is sent (`/login?sso_error=<code>`). */
+const SSO_ERROR_CODES: Record<string, string> = {
+  no_binding: "expired", invalid_response: "response_invalid", no_profile: "response_invalid", no_email: "no_email",
+  foreign_domain: "foreign_domain", other_org: "other_org", no_account: "no_account", address_taken: "address_taken",
+  suspended: "suspended", ip_blocked: "ip_blocked",
+};
+
 /**
  * Validates the IdP's POSTed response and signs the person in.
  * Throws AppError with a message that is safe to show; details go to the admin's "last error".
@@ -307,13 +314,15 @@ export type SsoResult = { token: string; mfaPending: boolean; returnTo: string }
 export async function completeSso(orgId: string, samlResponse: string, binding: string | undefined, client: ClientInfo, relayState?: string | null): Promise<SsoResult> {
   const db = getDb();
   const c = z.string().uuid().safeParse(orgId).success ? await db.query.ssoConfigs.findFirst({ where: eq(S.orgId, orgId) }) : undefined;
-  if (!c?.enabled) throw new AppError("forbidden", "Single sign-on isn't turned on for this organization");
+  if (!c?.enabled) throw new AppError("forbidden", "Single sign-on isn't turned on for this organization", { ssoError: "sso_off" });
   let email: string | null = null;
   let userId: string | null = null;
   const fail = async (reason: string, message: string, adminDetail?: string, error?: AppError): Promise<never> => {
     await db.insert(schema.loginEvents).values({ userId, email: email ?? "(sso)", success: false, reason: `sso_${reason}`, ip: client.ip, userAgent: client.userAgent?.slice(0, 500) ?? null });
     await db.update(S).set({ lastError: (adminDetail ?? message).slice(0, 500), lastErrorAt: new Date() }).where(eq(S.id, c.id));
-    throw error ?? new AppError("forbidden", message);
+    // The sign-in page shows its own (translated) text for the short code in `details.ssoError` (sso/routes.ts).
+    const ssoError = SSO_ERROR_CODES[reason] ?? "generic";
+    throw error ? new AppError(error.code, error.message, { ...(error.details as object | undefined), ssoError }) : new AppError("forbidden", message, { ssoError });
   };
   // No browser cookie: either an IdP-initiated sign-in (only when the organization allows it) or an expired one.
   const idpInitiated = !binding;
@@ -408,7 +417,7 @@ export async function samlLogoutUrl(sessionToken: string | undefined): Promise<s
 export async function handleSlo(orgId: string, input: { query?: string; form?: Record<string, string> }): Promise<{ redirect: string; ended: number }> {
   const db = getDb();
   const c = z.string().uuid().safeParse(orgId).success ? await db.query.ssoConfigs.findFirst({ where: eq(S.orgId, orgId) }) : undefined;
-  if (!c?.enabled) throw new AppError("forbidden", "Single sign-on isn't turned on for this organization");
+  if (!c?.enabled) throw new AppError("forbidden", "Single sign-on isn't turned on for this organization", { ssoError: "sso_off" });
   const saml = await samlFor(c, cacheProvider({ orgId, binding: "logout" }), { inResponseTo: ValidateInResponseTo.ifPresent });
   let result: { profile: Profile | null; loggedOut: boolean; relayState?: string };
   try {

@@ -30,10 +30,10 @@ export default function SignupForm() {
     setError(null);
     try {
       await api("auth/register", { body: { ...f, domain } });
+      // Leaving for the mailbox: the button stays disabled, so a second click can't try to sign up again.
       window.location.href = "/mail";
     } catch (err) {
       setError(err instanceof ApiError ? err.message : t("Sign-up failed. Check your connection and try again."));
-    } finally {
       setBusy(false);
     }
   }

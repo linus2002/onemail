@@ -147,8 +147,17 @@ export async function confirmForwarding(token: string) {
 }
 
 // ================================================================ delivery hook (called inside ingest)
+/**
+ * The addresses a message was already forwarded or relayed through. Account forwarding adds one header line per hop
+ * and filter forwarding one line listing them all (comma-separated), so both forms are read.
+ */
+export function loopHops(headerLines: readonly { key: string; line: string }[]): string[] {
+  return headerLines.filter((h) => h.key.toLowerCase() === LOOP_HEADER)
+    .flatMap((h) => h.line.replace(/^[^:]*:\s*/, "").split(",")).map((a) => a.trim().toLowerCase()).filter(Boolean);
+}
+
 export function loopsThrough(headerLines: readonly { key: string; line: string }[], mailboxAddress: string): boolean {
-  const hops = headerLines.filter((h) => h.key.toLowerCase() === LOOP_HEADER).map((h) => h.line.replace(/^[^:]*:\s*/, "").trim().toLowerCase());
+  const hops = loopHops(headerLines);
   return hops.length >= MAX_LOOP_HOPS || hops.includes(mailboxAddress.toLowerCase());
 }
 

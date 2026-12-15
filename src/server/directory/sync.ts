@@ -214,6 +214,9 @@ export async function syncDirectory(orgId: string, actorUserId: string | null, o
     const existing = byEmail.get(e.email);
     if (existing) {
       if (existing.m.role === "super_admin") { add("skipped", report.skipped, { email: e.email, reason: "The super admin keeps a Relaymail password, so the organization can't be locked out" }); continue; }
+      // Linking hands the account's password check to the directory server, which whoever edits the
+      // connection controls: administrators (and holders of a custom admin role) keep their own password.
+      if (existing.m.role !== "user" || existing.m.customRoleId) { add("skipped", report.skipped, { email: e.email, reason: "Administrators keep their Relaymail password and aren't linked to the directory" }); continue; }
       if (!c.linkExisting) { add("skipped", report.skipped, { email: e.email, reason: "Already has an account (linking is off)" }); continue; }
       seen.add(existing.u.id);
       if (!dry) await db.update(schema.users).set({ directoryManaged: true, directoryDn: e.dn, directoryId: e.id, displayName: e.name ? e.name.slice(0, 100) : existing.u.displayName, updatedAt: new Date() }).where(eq(schema.users.id, existing.u.id));

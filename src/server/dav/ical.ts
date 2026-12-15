@@ -2,14 +2,15 @@
  * iCalendar (RFC 5545) for CalDAV: reading events devices send, and writing events for devices.
  *
  * Reading is lenient (devices differ): quoted parameters, TZID / UTC / floating times, DURATION,
- * EXDATE lists, alarms, attendees. Only the master VEVENT is mapped onto Relaymail's event model;
- * the device's full text is kept beside it (dav_raw), so overrides of single occurrences and
- * properties Relaymail doesn't model survive a round trip.
+ * EXDATE lists, alarms, attendees. The master VEVENT is mapped onto Relaymail's event model, and
+ * each changed single occurrence (RECURRENCE-ID) onto an event of its own (see putEvent); the
+ * device's full text is kept beside it (dav_raw), so properties Relaymail doesn't model survive a
+ * round trip.
  *
  * Writing uses the event's time zone with a VTIMEZONE derived from the IANA zone, so repeating
  * events keep their local time across daylight-saving changes in every client.
  */
-import { formatIcsDate, parseRRule } from "../apps/recurrence";
+import { acceptedRRule, formatIcsDate, resolveTzid } from "../apps/recurrence";
 import { fromWall, isValidTimeZone, offsetMinutes, pad2, wallOf } from "../../lib/time";
 import type { Attendee } from "../db/schema";
 
@@ -71,8 +72,10 @@ export function parseComponents(text: string): Component | null {
 }
 
 export const unescapeText = (s: string) => s.replace(/\\[nN]/g, "\n").replace(/\\([,;\\])/g, "$1");
-export const escapeText = (s: string) => s.replace(/\\/g, "\\\\").replace(/;/g, "\\;").replace(/,/g, "\\,").replace(/\r?\n/g, "\\n");
-const paramValue = (s: string) => (/[;:,]/.test(s) ? `"${s.replace(/"/g, "")}"` : s.replace(/"/g, ""));
+// A lone CR (or CRLF) is a line break too: left in, it would end the content line and start a new property.
+export const escapeText = (s: string) => s.replace(/\\/g, "\\\\").replace(/;/g, "\\;").replace(/,/g, "\\,").replace(/\r\n|\r|\n/g, "\\n");
+/** A parameter value (CN…): quoted when needed; quotes and line breaks can't appear in one (RFC 5545 §3.1), so they go. */
+const paramValue = (s: string) => { const v = s.replace(/["\r\n]/g, ""); return /[;:,]/.test(v) ? `"${v}"` : v; };
 
 /** Folds a content line at 75 octets without splitting a UTF-8 character. */
 export function foldLine(line: string): string {
@@ -100,25 +103,10 @@ export function propDate(p: Prop, fallbackZone: string): { date: Date; allDay: b
   const [y, mo, d, h, mi, s] = [+m[1]!, +m[2]!, +m[3]!, +(m[4] ?? 0), +(m[5] ?? 0), +(m[6] ?? 0)];
   if (p.params.VALUE === "DATE" || !m[4]) return { date: new Date(Date.UTC(y, mo - 1, d)), allDay: true, zone: null };
   if (m[7]) return { date: new Date(Date.UTC(y, mo - 1, d, h, mi, s)), allDay: false, zone: "UTC" };
-  const tzid = (p.params.TZID ?? "").replace(/^\//, "");
-  const zone = tzid && isValidTimeZone(tzid) ? tzid : WINDOWS_ZONES[tzid] ?? fallbackZone;
+  // IANA names, vendor paths (/mozilla.org/…/Europe/Berlin) and Windows names, as everywhere else (recurrence.ts).
+  const zone = resolveTzid(p.params.TZID) ?? fallbackZone;
   return { date: fromWall(zone, y, mo, d, h, mi, s), allDay: false, zone };
 }
-
-/** The most common Windows zone names (Outlook / Exchange), to their IANA zones. */
-const WINDOWS_ZONES: Record<string, string> = {
-  "UTC": "UTC", "GMT Standard Time": "Europe/London", "W. Europe Standard Time": "Europe/Berlin", "Romance Standard Time": "Europe/Paris",
-  "Central Europe Standard Time": "Europe/Budapest", "Central European Standard Time": "Europe/Warsaw", "E. Europe Standard Time": "Europe/Chisinau",
-  "FLE Standard Time": "Europe/Kiev", "GTB Standard Time": "Europe/Bucharest", "Russian Standard Time": "Europe/Moscow",
-  "Eastern Standard Time": "America/New_York", "Central Standard Time": "America/Chicago", "Mountain Standard Time": "America/Denver",
-  "US Mountain Standard Time": "America/Phoenix", "Pacific Standard Time": "America/Los_Angeles", "Alaskan Standard Time": "America/Anchorage",
-  "Hawaiian Standard Time": "Pacific/Honolulu", "Atlantic Standard Time": "America/Halifax", "E. South America Standard Time": "America/Sao_Paulo",
-  "India Standard Time": "Asia/Kolkata", "China Standard Time": "Asia/Shanghai", "Singapore Standard Time": "Asia/Singapore",
-  "Taipei Standard Time": "Asia/Taipei", "Tokyo Standard Time": "Asia/Tokyo", "Korea Standard Time": "Asia/Seoul",
-  "AUS Eastern Standard Time": "Australia/Sydney", "New Zealand Standard Time": "Pacific/Auckland", "Arabian Standard Time": "Asia/Dubai",
-  "South Africa Standard Time": "Africa/Johannesburg", "Israel Standard Time": "Asia/Jerusalem", "Turkey Standard Time": "Europe/Istanbul",
-  "SE Asia Standard Time": "Asia/Bangkok", "W. Australia Standard Time": "Australia/Perth",
-};
 
 /** RFC 5545 DURATION (e.g. -PT15M, P1DT2H, P2W) in milliseconds, or null. */
 export function parseDuration(v: string): number | null {
@@ -134,6 +122,12 @@ export type DeviceEvent = {
   uid: string; title: string; description: string; location: string; startsAt: Date; endsAt: Date; allDay: boolean; timezone: string;
   rrule: string | null; exdates: string[]; reminderMinutes: number | null; showAs: "busy" | "free" | "out_of_office";
   organizer: string | null; attendees: Attendee[];
+  /** Single occurrences the device changed (moved, renamed…): RECURRENCE-ID and the occurrence as it is now. Their dates are in exdates. */
+  overrides: DeviceOverride[];
+};
+export type DeviceOverride = {
+  recurrenceId: Date; title: string; description: string; location: string; startsAt: Date; endsAt: Date; allDay: boolean; timezone: string;
+  showAs: "busy" | "free" | "out_of_office";
 };
 
 const PARTSTAT: Record<string, Attendee["status"]> = { ACCEPTED: "accepted", DECLINED: "declined", TENTATIVE: "tentative", "NEEDS-ACTION": "needs_action" };
@@ -160,8 +154,7 @@ export function readCalendarObject(text: string, fallbackZone: string): DeviceEv
   let endsAt = end ?? (dur !== null ? new Date(start.date.getTime() + dur) : new Date(start.date.getTime() + (start.allDay ? 86400_000 : 0)));
   if (endsAt < start.date) endsAt = start.date;
 
-  let rrule: string | null = prop(master, "RRULE")?.value.trim().slice(0, 500) ?? null;
-  if (rrule) { try { parseRRule(rrule); } catch { rrule = null; } }
+  const rrule = acceptedRRule(prop(master, "RRULE")?.value.trim());
   const exdates: string[] = [];
   for (const p of props(master, "EXDATE")) {
     for (const v of p.value.split(",")) {
@@ -174,6 +167,33 @@ export function readCalendarObject(text: string, fallbackZone: string): DeviceEv
     const r = prop(o, "RECURRENCE-ID");
     const d = r && propDate(r, start.zone ?? fallbackZone);
     if (d) exdates.push(d.date.toISOString());
+  }
+  // Single dates changed through an override: the series skips them, and each is an event of its own.
+  const overrides: DeviceOverride[] = [];
+  if (rrule) {
+    for (const o of events.filter((e) => e !== master && prop(e, "STATUS")?.value.toUpperCase() !== "CANCELLED").slice(0, 200)) {
+      const r = prop(o, "RECURRENCE-ID");
+      const rid = r && propDate(r, start.zone ?? fallbackZone);
+      const os = prop(o, "DTSTART");
+      const ostart = os ? propDate(os, start.zone ?? fallbackZone) : rid;
+      if (!rid || !ostart) continue;
+      const oe = prop(o, "DTEND"), od = prop(o, "DURATION");
+      const oend = oe ? propDate(oe, start.zone ?? fallbackZone)?.date : null;
+      const odur = od ? parseDuration(od.value) : null;
+      let oEndsAt = oend ?? new Date(ostart.date.getTime() + (odur ?? (endsAt.getTime() - start.date.getTime())));
+      if (oEndsAt < ostart.date) oEndsAt = ostart.date;
+      const otext = (name: string, max: number, fallback: string) => { const p = prop(o, name); return p ? unescapeText(p.value).slice(0, max) : fallback; };
+      const otransp = prop(o, "TRANSP")?.value.trim().toUpperCase();
+      exdates.push(rid.date.toISOString());
+      overrides.push({
+        recurrenceId: rid.date, startsAt: ostart.date, endsAt: oEndsAt, allDay: ostart.allDay,
+        timezone: ostart.allDay ? fallbackZone : ostart.zone === "UTC" || !ostart.zone ? fallbackZone : ostart.zone,
+        title: otext("SUMMARY", 500, unescapeText(prop(master, "SUMMARY")?.value ?? "")) || "(no title)",
+        description: otext("DESCRIPTION", 20000, unescapeText(prop(master, "DESCRIPTION")?.value ?? "")),
+        location: otext("LOCATION", 500, unescapeText(prop(master, "LOCATION")?.value ?? "")),
+        showAs: otransp === "TRANSPARENT" ? "free" : otransp === "OPAQUE" ? "busy" : (prop(master, "TRANSP")?.value.trim().toUpperCase() === "TRANSPARENT" ? "free" : "busy"),
+      });
+    }
   }
 
   let reminderMinutes: number | null = null;
@@ -199,7 +219,7 @@ export function readCalendarObject(text: string, fallbackZone: string): DeviceEv
     startsAt: start.date, endsAt, allDay: start.allDay, timezone: start.allDay ? fallbackZone : start.zone === "UTC" ? fallbackZone : start.zone ?? fallbackZone,
     rrule, exdates: [...new Set(exdates)], reminderMinutes,
     showAs: busy === "OOF" ? "out_of_office" : transp === "TRANSPARENT" ? "free" : "busy",
-    organizer: organizer ? mailto(organizer.value) : null, attendees,
+    organizer: organizer ? mailto(organizer.value) : null, attendees, overrides,
   };
 }
 

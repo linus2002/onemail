@@ -31,10 +31,13 @@ export interface ListProps {
   onContextMenu: (e: React.MouseEvent, item: ListItem) => void;
   onToggleFlag: (item: ListItem, e: React.MouseEvent) => void;
   onQuickAction: (item: ListItem, op: "trash" | "archive" | "delete_forever") => void;
-  /** Showing Trash: the row's Delete button deletes permanently. */
+  /** Showing Trash or Spam: the row's Delete button deletes permanently. */
   inTrash?: boolean;
   /** Read-only mailbox: no Archive / Delete buttons on the rows. */
   readOnly?: boolean;
+  /** No Archive (a folder shared with me) or no Delete (not allowed there) button on the rows. */
+  noArchive?: boolean;
+  noDelete?: boolean;
   /** Search matches to mark in sender, subject and snippet. */
   highlight?: Matchers | null;
 }
@@ -98,7 +101,10 @@ export function MessageList(p: ListProps) {
   useEffect(() => {
     const el = ref.current;
     if (el) { el.scrollTop = 0; setScroll((s) => ({ ...s, top: 0 })); }
+    anchor.current = null; // a Shift+click range starts again in the new folder or search
   }, [p.resetKey]);
+  /** Where a Shift range starts: the anchor row, if it is still listed (it may have been moved or deleted). */
+  const anchorAt = () => (anchor.current ? p.items.findIndex((x) => x.id === anchor.current) : -1);
 
   const reveal = (id: string | null) => {
     // Keep the opened (or keyboard-focused) row visible.
@@ -134,11 +140,11 @@ export function MessageList(p: ListProps) {
     const id = p.items[next]!.id;
     setCursor(id);
     reveal(id);
-    if (e.shiftKey && anchor.current) {
-      const a = p.items.findIndex((x) => x.id === anchor.current);
+    const a = e.shiftKey ? anchorAt() : -1;
+    if (a >= 0) {
       const [lo, hi] = a < next ? [a, next] : [next, a];
-      p.onSelect(new Set(p.items.slice(lo, hi + 1).map((x) => x.id)), anchor.current);
-    }
+      p.onSelect(new Set(p.items.slice(lo, hi + 1).map((x) => x.id)), anchor.current!);
+    } else if (e.shiftKey) { anchor.current = p.items[i]?.id ?? id; const b = Math.max(0, i); const [lo, hi] = b < next ? [b, next] : [next, b]; p.onSelect(new Set(p.items.slice(lo, hi + 1).map((x) => x.id)), anchor.current); }
     if (next >= p.items.length - 5 && p.hasMore && !p.loading) p.loadMore();
   }
 
@@ -152,11 +158,11 @@ export function MessageList(p: ListProps) {
   const tagById = new Map(p.tags.map((t) => [t.id, t]));
 
   function click(e: React.MouseEvent, item: ListItem) {
-    if (e.shiftKey && anchor.current) {
-      const a = p.items.findIndex((i) => i.id === anchor.current);
+    const a = e.shiftKey ? anchorAt() : -1;
+    if (a >= 0) {
       const b = p.items.findIndex((i) => i.id === item.id);
       const [lo, hi] = a < b ? [a, b] : [b, a];
-      p.onSelect(new Set(p.items.slice(lo, hi + 1).map((i) => i.id)), anchor.current);
+      p.onSelect(new Set(p.items.slice(lo, hi + 1).map((i) => i.id)), anchor.current!);
       return;
     }
     if (e.ctrlKey || e.metaKey) {
@@ -216,9 +222,9 @@ export function MessageList(p: ListProps) {
                 {item.snoozedUntil && <span title={t("Snoozed until {date}", { date: fmtDate(item.snoozedUntil) })}><Clock size={15} strokeWidth={1.6} className="muted" /></span>}
               </div>
               {/* Mouse shortcuts: the same actions are on the keyboard (shortcuts, context menu), so screen readers skip them inside the option. */}
-              {!p.readOnly && <div className="c-hover" aria-hidden="true" onClick={(ev) => ev.stopPropagation()}>
-                {!p.inTrash && <button className="icon-btn sm" tabIndex={-1} title={t("Archive")} onClick={() => p.onQuickAction(item, "archive")}><Archive size={16} strokeWidth={1.6} /></button>}
-                <button className="icon-btn sm" tabIndex={-1} title={t(p.inTrash ? "Delete permanently" : "Delete")} onClick={() => p.onQuickAction(item, p.inTrash ? "delete_forever" : "trash")}><Trash2 size={16} strokeWidth={1.6} /></button>
+              {!p.readOnly && !(p.noDelete && (p.noArchive || p.inTrash)) && <div className="c-hover" aria-hidden="true" onClick={(ev) => ev.stopPropagation()}>
+                {!p.inTrash && !p.noArchive && <button className="icon-btn sm" tabIndex={-1} title={t("Archive")} onClick={() => p.onQuickAction(item, "archive")}><Archive size={16} strokeWidth={1.6} /></button>}
+                {!p.noDelete && <button className="icon-btn sm" tabIndex={-1} title={t(p.inTrash ? "Delete permanently" : "Delete")} onClick={() => p.onQuickAction(item, p.inTrash ? "delete_forever" : "trash")}><Trash2 size={16} strokeWidth={1.6} /></button>}
               </div>}
               {item.flag !== "none" && <span className="sr-only">{t("Flagged")}. </span>}
               <button tabIndex={-1} aria-hidden="true" disabled={p.readOnly} className={`flagbtn c-flag flag-${item.flag}`} title={item.flag === "none" ? t("Flag") : t("Flag: {flag}", { flag: t(({ important: "Important", info: "Info", followup: "Follow-up" } as Record<string, string>)[item.flag] ?? item.flag) })} onClick={(ev) => { ev.stopPropagation(); p.onToggleFlag(item, ev); }}>

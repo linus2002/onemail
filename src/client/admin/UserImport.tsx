@@ -3,6 +3,7 @@ import { useRef, useState } from "react";
 import { Download, FileUp, Upload } from "lucide-react";
 import { api, ApiError } from "../api";
 import { Modal } from "../mail/ui";
+import { askConfirm } from "../apps/dialogs";
 import { accessNow } from "./Roles";
 import { useAdminDirty } from "./dirty";
 import { readSpreadsheet } from "../spreadsheet";
@@ -76,7 +77,11 @@ export function ImportUsersModal({ onClose, onDone }: { onClose: () => void; onD
         </div>
         <div className="row" style={{ justifyContent: "flex-end" }}>
           <button className="btn" onClick={() => { download(`user-import-results.csv`, ["Line,Address,Status,Invitation link,Temporary password,Note", ...results.results.map((r) => [r.line, r.address, r.status, r.link ?? "", r.password ?? "", r.message ?? ""].map(cell).join(","))].join("\r\n") + "\r\n"); setDownloaded(true); }}><Download {...I} />{tr("Download results")}</button>
-          <button className="btn btn-primary" onClick={onClose}>{tr("Done")}</button>
+          <button className="btn btn-primary" onClick={async () => {
+            // Same guard as closing the dialog: the passwords and links are shown only this once.
+            if (dirty && !await askConfirm(tr("The temporary passwords and invitation links won't be shown again. Close without downloading them?"), { title: tr("Discard changes?"), ok: tr("Close without downloading"), danger: true })) return;
+            onClose();
+          }}>{tr("Done")}</button>
         </div>
       </Modal>
     );

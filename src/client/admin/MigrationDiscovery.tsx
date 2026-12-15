@@ -131,7 +131,7 @@ function MigrationDetailView({ id, onBack }: { id: string; onBack: () => void })
   const [test, setTest] = useState<{ title: string; r: TestResult | null } | null>(null);
   const [detail, setDetail] = useState<Account | null>(null);
   const [loadErr, setLoadErr] = useState<string | null>(null);
-  const load = useCallback(() => { void api<MigrationDetail>(`admin/migrations/${id}`).then(setD, (e) => setLoadErr(errText(e))); }, [id, toast]);
+  const load = useCallback(() => { void api<MigrationDetail>(`admin/migrations/${id}`).then(setD, (e) => setLoadErr(errText(e))); }, [id]);
   useEffect(load, [load]);
   const active = d?.accounts.some((a) => a.status === "queued" || a.status === "running");
   useEffect(() => { if (!active) return; const t = setInterval(load, 3000); return () => clearInterval(t); }, [active, load]);
@@ -407,7 +407,7 @@ function CaseView({ id, onBack }: { id: string; onBack: () => void }) {
   const [editingCase, setEditingCase] = useState(false);
   const [holding, setHolding] = useState(false);
   const [loadErr, setLoadErr] = useState<string | null>(null);
-  const load = useCallback(() => { void api<NonNullable<typeof d>>(`admin/ediscovery/cases/${id}`).then(setD, (e) => setLoadErr(errText(e))); }, [id, toast]);
+  const load = useCallback(() => { void api<NonNullable<typeof d>>(`admin/ediscovery/cases/${id}`).then(setD, (e) => setLoadErr(errText(e))); }, [id]);
   useEffect(load, [load]);
   const pending = d?.exports.some((e) => e.status === "pending" || e.status === "running");
   useEffect(() => { if (!pending) return; const t = setInterval(load, 3000); return () => clearInterval(t); }, [pending, load]);

@@ -3,6 +3,7 @@
  * worker: public/sw.js).
  */
 import { api, isOffline } from "./api";
+import { t } from "./i18n";
 
 export const pushSupported = () => typeof window !== "undefined" && "serviceWorker" in navigator && "PushManager" in window && "Notification" in window;
 /** iPhone / iPad only deliver push to Relaymail when it's added to the Home Screen. */
@@ -31,11 +32,11 @@ export async function currentSubscription(): Promise<PushSubscription | null> {
 
 /** Asks for permission, subscribes this browser and registers it with the server. Throws with a message for the person. */
 export async function enablePush(publicKey: string): Promise<void> {
-  if (!pushSupported()) throw new Error("This browser can't receive notifications");
-  if (needsHomeScreen()) throw new Error("On iPhone and iPad, first add Relaymail to the Home Screen (Share → Add to Home Screen), then turn notifications on from there");
-  if ((await Notification.requestPermission()) !== "granted") throw new Error("Notifications are blocked for this site in the browser's settings");
+  if (!pushSupported()) throw new Error(t("This browser can't receive notifications"));
+  if (needsHomeScreen()) throw new Error(t("On iPhone and iPad, first add Relaymail to the Home Screen (Share → Add to Home Screen), then turn notifications on from there"));
+  if ((await Notification.requestPermission()) !== "granted") throw new Error(t("Notifications are blocked for this site in the browser's settings"));
   const reg = await registerServiceWorker();
-  if (!reg) throw new Error("Couldn't start the notification service in this browser");
+  if (!reg) throw new Error(t("Couldn't start the notification service in this browser"));
   await navigator.serviceWorker.ready;
   let sub = await reg.pushManager.getSubscription();
   // A subscription made for another server key (e.g. a reinstalled server) can't be reused.

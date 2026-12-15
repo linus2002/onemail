@@ -3,7 +3,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { CheckCircle2, Plus, RefreshCw, Trash2 } from "lucide-react";
 import { api, ApiError } from "../api";
 import { useToast, LoadingMail } from "../mail/ui";
-import { fmt as fmtDate } from "../time";
+import { fmt as fmtDate, regionNow } from "../time";
 import { LoadError } from "./LoadError";
 import { askConfirm } from "../apps/dialogs";
 import { useAdminDirty } from "./dirty";
@@ -80,7 +80,7 @@ function TrustedCas() {
       <h3 style={{ margin: 0 }}>{tr("S/MIME certificate authorities")}</h3>
       <div className="muted" style={{ fontSize: 12 }}>{tr("Signed mail is shown as trusted when its certificate comes from a well-known authority. Add your organization's own authority (or a partner's) here to trust certificates it issues too.")}</div>
       {list.map((c) => (
-        <div key={c.id} className="row" style={{ fontSize: 12.5 }}><strong>{c.name}</strong><span className="muted">{tr("valid until {date}", { date: new Date(c.notAfter).toLocaleDateString() })} · {c.fingerprint.slice(0, 16)}…</span>
+        <div key={c.id} className="row" style={{ fontSize: 12.5 }}><strong>{c.name}</strong><span className="muted">{tr("valid until {date}", { date: new Date(c.notAfter).toLocaleDateString(regionNow().locale, { timeZone: regionNow().timeZone }) })} · {c.fingerprint.slice(0, 16)}…</span>
           <button type="button" className="icon-btn sm" title={tr("Stop trusting")} onClick={async () => { if (await askConfirm(tr("Stop trusting {name}?", { name: c.name }), { ok: "Stop trusting", danger: true })) void api(`admin/security/smime-cas/${c.id}`, { method: "DELETE" }).then(load, (e) => toast({ text: errText(e), kind: "error" })); }}><Trash2 size={14} /></button></div>
       ))}
       <textarea className="input" rows={3} placeholder="-----BEGIN CERTIFICATE-----" value={pem} onChange={(e) => setPem(e.target.value)} style={{ fontFamily: "monospace", fontSize: 11 }} />
@@ -121,7 +121,7 @@ export function SecuritySection() {
   const [loadErr, setLoadErr] = useState<string | null>(null);
   const load = useCallback(() => {
     void api<NonNullable<typeof data>>("admin/security").then((r) => { setData(r); setS(r.settings); setIpText(r.settings.ipRestriction.allowed.join("\n")); }, (e) => setLoadErr(errText(e)));
-  }, [toast]);
+  }, []);
   useEffect(load, [load]);
   const ipList = ipText.split(/[\s,;]+/).map((x) => x.trim()).filter(Boolean);
   const next: Settings | null = s && { ...s, ipRestriction: { ...s.ipRestriction, allowed: ipList } };

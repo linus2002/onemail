@@ -145,13 +145,14 @@ export async function resolveSession(token: string | undefined, opts: { touch?: 
     expiresAt: schema.sessions.expiresAt, mfaPending: schema.sessions.mfaPending, lastSeenAt: schema.sessions.lastSeenAt, status: schema.users.status,
     sessionCreatedAt: schema.sessions.createdAt, totpEnabledAt: schema.users.totpEnabledAt, passwordChangedAt: schema.users.passwordChangedAt,
     userCreatedAt: schema.users.createdAt, mustChangePassword: schema.users.mustChangePassword, directoryManaged: schema.users.directoryManaged,
-    orgId: schema.orgMembers.orgId, role: schema.orgMembers.role, policies: schema.organizations.policies, mfaEnabled: secondFactorSql, groupMfa: groupRequiresMfaSql(schema.users.id),
+    orgId: schema.orgMembers.orgId, role: schema.orgMembers.role, memberStatus: schema.orgMembers.status, policies: schema.organizations.policies, mfaEnabled: secondFactorSql, groupMfa: groupRequiresMfaSql(schema.users.id),
   }).from(schema.sessions).innerJoin(schema.users, eq(schema.users.id, schema.sessions.userId))
     .leftJoin(schema.orgMembers, eq(schema.orgMembers.userId, schema.users.id))
     .leftJoin(schema.organizations, eq(schema.organizations.id, schema.orgMembers.orgId))
     .where(and(eq(schema.sessions.tokenHash, hashToken(token)), isNull(schema.sessions.revokedAt))).limit(1);
   const r = rows[0];
-  if (!r || r.mfaPending || r.expiresAt < new Date() || r.status !== "active") return null;
+  // A suspended membership counts too (as for API tokens), not only the account's own status.
+  if (!r || r.mfaPending || r.expiresAt < new Date() || r.status !== "active" || (r.memberStatus && r.memberStatus !== "active")) return null;
   const security = parseSecurity((r.policies as { security?: unknown } | null)?.security);
   // Session limits from the organization's security policy. lastSeenAt is refreshed
   // at most every 5 minutes, so the idle timeout is accurate to within that.
@@ -226,15 +227,37 @@ export async function changePassword(userId: string, current: string, next: stri
     // Sign out every other device after a password change.
     await tx.update(schema.sessions).set({ revokedAt: new Date() })
       .where(and(eq(schema.sessions.userId, userId), isNull(schema.sessions.revokedAt), ne(schema.sessions.id, keepSessionId)));
+    // People change their password after a scare: whatever else signs in without it (mail-app passwords,
+    // API tokens) stops too, as after a reset.
+    await tx.delete(schema.appPasswords).where(eq(schema.appPasswords.userId, userId));
+    await tx.delete(schema.apiTokens).where(eq(schema.apiTokens.userId, userId));
     await audit({ actorUserId: userId, action: "user.password_change", targetType: "user", targetId: userId }, tx);
   });
 }
 
-export async function beginTotpSetup(userId: string) {
+/** A sign-in this recent stands in for typing the password again (the setup asked for right after signing in). */
+const RECENT_SIGN_IN_MS = 10 * 60_000;
+
+/**
+ * Starts authenticator app setup. Like adding a passkey it needs the password, so a stolen session can't plant its
+ * own authenticator (and take the recovery codes): unless the session signed in within the last few minutes.
+ */
+export async function beginTotpSetup(userId: string, from?: { sessionId: string; password?: string }) {
   const db = getDb();
   const user = await db.query.users.findFirst({ where: eq(schema.users.id, userId) });
   if (!user) throw new AppError("not_found", "User not found");
   if (user.totpEnabledAt) throw new AppError("conflict", "Two-factor authentication is already enabled");
+  // `from` is the signed-in request (the API always passes it); calls inside the server set up on the person's behalf.
+  if (from) {
+    // API tokens ("token:…") never count as a recent sign-in.
+    const session = z.string().uuid().safeParse(from.sessionId).success
+      ? await db.query.sessions.findFirst({ where: and(eq(schema.sessions.id, from.sessionId), eq(schema.sessions.userId, userId)) }) : undefined;
+    const recent = session && Date.now() - session.createdAt.getTime() < RECENT_SIGN_IN_MS;
+    if (!recent || from.password !== undefined) {
+      const { assertPassword } = await import("./mfa");
+      await assertPassword(user, from.password);
+    }
+  }
   const secret = generateTotpSecret();
   await db.update(schema.users).set({ totpSecretEnc: encryptSecret(secret) }).where(eq(schema.users.id, userId));
   return { secret, uri: totpUri(secret, user.email) };

@@ -913,7 +913,7 @@ const fil: Record<string, string> = {
   "Show as": "Ipakita bilang",
   "Show as busy": "Ipakita bilang abala",
   "Show as free": "Ipakita bilang bakante",
-  "Out of office": "Out of office",
+  "Out of office": "Wala sa opisina",
   "{name} (group)": "{name} (grupo)",
   "Location": "Lokasyon",
   "Every member of the group sees this event. Group calendars don't invite guests or send reminders.": "Nakikita ng bawat miyembro ng grupo ang event na ito. Hindi nag-iimbita ng bisita o nagpapadala ng paalala ang mga kalendaryo ng grupo.",

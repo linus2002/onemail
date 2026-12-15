@@ -2,7 +2,7 @@
 import { use, useEffect, useState } from "react";
 import { api, ApiError } from "@/client/api";
 import { Logo } from "@/client/Logo";
-import { useT } from "@/client/i18n";
+import { useLanguage, useT } from "@/client/i18n";
 
 type View = {
   state: "ok" | "passcode" | "expired" | "revoked"; from: string | null; subject: string; sentAt: string | null; expiresAt: string | null; recipient: string;
@@ -16,19 +16,25 @@ const frameDoc = (html: string) => `<!doctype html><html><head><meta charset="ut
 export default function SecureMessagePage({ params }: { params: Promise<{ token: string }> }) {
   const { token } = use(params);
   const t = useT();
+  const lang = useLanguage();
   const [view, setView] = useState<View | null>(null);
   const [error, setError] = useState<string | null>(null);
+  /** Why the message couldn't be loaded: the link isn't valid (404), or something else went wrong (retry). */
+  const [loadError, setLoadError] = useState<{ notFound: boolean; message: string } | null>(null);
   const [access, setAccess] = useState<string | null>(null);
   const [code, setCode] = useState("");
   const [sentTo, setSentTo] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
   const load = async (proof: string | null) => {
-    try {
-      const res = await fetch(`/api/secure/${encodeURIComponent(token)}`, { headers: proof ? { "X-Secure-Access": proof } : {}, credentials: "omit" });
-      if (!res.ok) throw new Error(t("This link isn't valid."));
-      setView(await res.json() as View);
-    } catch (e) { setError((e as Error).message); }
+    let res: Response;
+    try { res = await fetch(`/api/secure/${encodeURIComponent(token)}`, { headers: proof ? { "X-Secure-Access": proof } : {}, credentials: "omit" }); }
+    catch { setLoadError({ notFound: false, message: t("The message couldn't be loaded. Check your connection and try again.") }); return; }
+    if (res.status === 404 || res.status === 410) { setLoadError({ notFound: true, message: t("This link isn't valid.") }); return; }
+    if (res.status === 429) { setLoadError({ notFound: false, message: t("Too many attempts. Wait a few minutes, then try again.") }); return; }
+    if (!res.ok) { setLoadError({ notFound: false, message: t("The message couldn't be loaded. Try again.") }); return; }
+    try { setView(await res.json() as View); setLoadError(null); }
+    catch { setLoadError({ notFound: false, message: t("The message couldn't be loaded. Try again.") }); }
   };
   // eslint-disable-next-line react-hooks/exhaustive-deps
   useEffect(() => { void load(null); }, [token]);
@@ -44,15 +50,21 @@ export default function SecureMessagePage({ params }: { params: Promise<{ token:
     try { const r = await api<{ access: string }>(`secure/${encodeURIComponent(token)}/verify`, { body: { code } }); setAccess(r.access); await load(r.access); }
     catch (err) { setError(err instanceof ApiError ? err.message : t("That code isn't right")); } finally { setBusy(false); }
   };
-  void access;
-  const when = (iso: string | null) => (iso ? new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(new Date(iso)) : "");
+  const when = (iso: string | null) => (iso ? new Intl.DateTimeFormat(lang, { dateStyle: "medium", timeStyle: "short" }).format(new Date(iso)) : "");
 
   return (
     <main className="auth-wrap" style={{ alignItems: "start" }}>
       <div className="auth-card" style={{ maxWidth: 760, width: "100%", userSelect: "none" }} onCopy={(e) => e.preventDefault()} onContextMenu={(e) => e.preventDefault()}>
         <div className="brand"><Logo size={24} />Relaymail</div>
-        {!view && !error && <div className="muted">{t("Loading…")}</div>}
-        {!view && error && <><h1>{t("Message not available")}</h1><div className="muted">{error}</div></>}
+        {!view && !loadError && <div className="muted">{t("Loading…")}</div>}
+        {!view && loadError?.notFound && <><h1>{t("Message not available")}</h1><div className="muted">{loadError.message}</div></>}
+        {!view && loadError && !loadError.notFound && (
+          <>
+            <h1>{t("Something went wrong")}</h1>
+            <div className="muted" role="alert">{loadError.message}</div>
+            <div><button type="button" className="btn" onClick={() => { setLoadError(null); void load(access); }}>{t("Try again")}</button></div>
+          </>
+        )}
         {view && view.state === "expired" && <><h1>{t("This message has expired")}</h1><div className="muted">{t("{from} set it to be readable until {time}.", { from: view.from ?? "", time: when(view.expiresAt) })}</div></>}
         {view && view.state === "revoked" && <><h1>{t("Access was removed")}</h1><div className="muted">{t("{from} took back access to this message.", { from: view.from ?? "" })}</div></>}
         {view && view.state === "passcode" && (

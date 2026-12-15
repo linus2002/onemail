@@ -91,7 +91,13 @@ function MfaStep({ onDone }: { onDone: () => void }) {
               try { finish(await addPasskey(deviceName(navigator.userAgent), password)); } catch (err) { setError(mfaErrText(err)); } finally { setBusy(false); }
             }}><Fingerprint {...I} />{busy ? tr("Waiting for your device…") : tr("Use a passkey or security key")}</button>
           )}
-          <button className="btn" onClick={() => void api<{ secret: string; uri: string }>("me/mfa/setup", { method: "POST" }).then(setSetup, (e) => setError(errText(e)))}><Smartphone {...I} />{tr("Use an authenticator app")}</button>
+          <button className="btn" onClick={async () => {
+            setError(null);
+            // The server asks for the password too (as for a passkey) unless the sign-in was moments ago.
+            const password = await askPassword(tr("Your password"), { title: "Confirm it's you", ok: "Continue" });
+            if (password === null) return;
+            void api<{ secret: string; uri: string }>("me/mfa/setup", { body: { password } }).then(setSetup, (e) => setError(errText(e)));
+          }}><Smartphone {...I} />{tr("Use an authenticator app")}</button>
         </>
       ) : (
         <form style={{ display: "grid", gap: 8 }} onSubmit={async (e) => {

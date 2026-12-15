@@ -91,3 +91,21 @@ export async function requireOrgRole(userId: string, orgId: string, roles: OrgRo
   if (!m) throw new AppError("forbidden", "Administrator privileges are required");
   return m;
 }
+
+type Tx = Parameters<Parameters<ReturnType<typeof getDb>["transaction"]>[0]>[0];
+/**
+ * Someone lost access to mailboxes that aren't theirs (removed from a shared mailbox, or their account was deleted):
+ * mail must stop leaving those mailboxes on their behalf. Removes the forwarding addresses they added and turns off
+ * the filters they saved that send mail out (forward, auto-reply, auto Cc/Bcc).
+ */
+export async function dropDelegatedForwarding(db: Tx | ReturnType<typeof getDb>, userId: string, mailboxIds: string[]) {
+  if (!mailboxIds.length) return;
+  const F = schema.forwardingAddresses;
+  await db.delete(F).where(and(eq(F.createdBy, userId), inArray(F.mailboxId, mailboxIds)));
+  // Nothing confirmed left to forward to: forwarding off, so "Trash after forwarding" can't silently bin mail.
+  await db.update(schema.mailboxes).set({ forwardEnabled: false }).where(and(inArray(schema.mailboxes.id, mailboxIds), eq(schema.mailboxes.forwardEnabled, true),
+    sql`not exists (select 1 from forwarding_addresses f where f.mailbox_id = ${schema.mailboxes.id} and f.verified_at is not null)`));
+  const sends = sql`(${schema.filters.actions} @> '[{"type":"forward"}]'::jsonb or ${schema.filters.actions} @> '[{"type":"auto_reply"}]'::jsonb
+    or ${schema.filters.actions} @> '[{"type":"auto_cc"}]'::jsonb or ${schema.filters.actions} @> '[{"type":"auto_bcc"}]'::jsonb)`;
+  await db.update(schema.filters).set({ enabled: false }).where(and(eq(schema.filters.createdBy, userId), inArray(schema.filters.mailboxId, mailboxIds), sends));
+}

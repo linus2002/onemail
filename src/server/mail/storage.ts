@@ -2,10 +2,10 @@
  * Storage view: what uses a mailbox's space, and the true total.
  *
  * mailboxes.used_bytes is a running counter that quota checks read on every
- * delivery. A few paths that create mail (system-generated Sent copies,
- * for example) don't add to it, so the view recomputes the real total from
- * the messages and corrects the counter when they differ; maintenance does
- * the same for every mailbox once an hour.
+ * delivery. Paths that create or remove mail keep it up to date; should it
+ * still drift, the view recomputes the real total from the messages and
+ * corrects the counter when they differ, and maintenance does the same for
+ * every mailbox once an hour.
  */
 import { and, desc, eq, sql } from "drizzle-orm";
 import { getDb, schema } from "../db";
@@ -41,7 +41,7 @@ export async function storageOverview(mailboxId: string) {
 
   // Correct a drifted counter so quota checks use the real figure.
   const actual = Math.round(totals[0]?.bytes ?? 0);
-  if (actual !== mb.usedBytes) await db.update(schema.mailboxes).set({ usedBytes: actual }).where(eq(schema.mailboxes.id, mailboxId));
+  if (actual !== mb.usedBytes) await reconcileMailbox(mailboxId);
 
   const order = ["month", "half", "year", "two", "older"];
   const folderName = new Map(folders.map((f) => [f.id, f.name]));
@@ -55,11 +55,24 @@ export async function storageOverview(mailboxId: string) {
   };
 }
 
+/**
+ * The correction is applied as a difference: the total and the counter it is compared with are read together (one
+ * statement), and the counter is changed by what they differ by. A delivery that commits meanwhile has added to the
+ * counter but isn't in that total, so writing the total itself would lose its increment.
+ */
+async function reconcileMailbox(mailboxId: string) {
+  await getDb().execute(sql`
+    update mailboxes mb set used_bytes = greatest(0, mb.used_bytes + (t.total - t.seen))
+    from (select b.id, b.used_bytes as seen, coalesce((select sum(size_bytes) from messages m where m.mailbox_id = b.id), 0)::bigint as total
+          from mailboxes b where b.id = ${mailboxId}) t
+    where mb.id = t.id and t.seen <> t.total`);
+}
+
 /** Maintenance: bring every mailbox's counter in line with its messages. Returns how many were corrected. */
 export async function reconcileUsage(): Promise<number> {
   const r = await getDb().execute(sql`
-    update mailboxes mb set used_bytes = t.total
-    from (select b.id, coalesce((select sum(size_bytes) from messages m where m.mailbox_id = b.id), 0)::bigint as total from mailboxes b) t
-    where mb.id = t.id and mb.used_bytes <> t.total`);
+    update mailboxes mb set used_bytes = greatest(0, mb.used_bytes + (t.total - t.seen))
+    from (select b.id, b.used_bytes as seen, coalesce((select sum(size_bytes) from messages m where m.mailbox_id = b.id), 0)::bigint as total from mailboxes b) t
+    where mb.id = t.id and t.seen <> t.total`);
   return r.rowCount ?? 0;
 }

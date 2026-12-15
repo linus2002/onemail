@@ -48,6 +48,7 @@ import { addTrustedCa, listTrustedCas, removeTrustedCa } from "../mail/smime";
 import { registerDirectoryRoutes } from "../directory/routes";
 import { bimiLogoUrl } from "../mail/bimi";
 import { registerSsoRoutes } from "../sso/routes";
+import { dropDelegatedForwarding } from "../auth/authz";
 
 const uuid = z.string().uuid();
 const INVITE_TTL_MS = 7 * 86400_000;
@@ -217,7 +218,8 @@ export async function deleteUser(ctx: AdminCtx, targetId: string) {
     if (owned.length) await tx.update(schema.mailboxes).set({ disabledAt: new Date() }).where(inArray(schema.mailboxes.id, owned.map((o) => o.id)));
     await tx.delete(schema.streamMembers).where(eq(schema.streamMembers.userId, targetId));
     // Nothing keeps flowing to someone who left: shared-mailbox access, devices, webhooks, app passwords, tokens.
-    await tx.delete(schema.mailboxAccess).where(and(eq(schema.mailboxAccess.userId, targetId), ne(schema.mailboxAccess.permission, "owner")));
+    const lost = await tx.delete(schema.mailboxAccess).where(and(eq(schema.mailboxAccess.userId, targetId), ne(schema.mailboxAccess.permission, "owner"))).returning({ id: schema.mailboxAccess.mailboxId });
+    await dropDelegatedForwarding(tx, targetId, lost.map((l) => l.id));
     await tx.delete(schema.pushSubscriptions).where(eq(schema.pushSubscriptions.userId, targetId));
     await tx.update(schema.webhooks).set({ disabledAt: new Date() }).where(and(eq(schema.webhooks.userId, targetId), isNull(schema.webhooks.disabledAt)));
     await tx.delete(schema.appPasswords).where(eq(schema.appPasswords.userId, targetId));
@@ -340,7 +342,12 @@ export function registerAdminRoutes(baseRoute: RouteRegistrar) {
     const ctx = await adminContext(user.userId);
     const id = uuid.parse(params.id);
     assertMayActOnAdmin(ctx, { userId: id, role: (await memberOf(ctx, id)).role }, "sign out");
-    await db().update(schema.sessions).set({ revokedAt: new Date() }).where(and(eq(schema.sessions.userId, id), isNull(schema.sessions.revokedAt)));
+    // "Signed out everywhere" includes mail apps and scripts: app passwords and API tokens stop working too.
+    await db().transaction(async (tx) => {
+      await tx.update(schema.sessions).set({ revokedAt: new Date() }).where(and(eq(schema.sessions.userId, id), isNull(schema.sessions.revokedAt)));
+      await tx.delete(schema.appPasswords).where(eq(schema.appPasswords.userId, id));
+      await tx.delete(schema.apiTokens).where(eq(schema.apiTokens.userId, id));
+    });
     await audit({ orgId: ctx.orgId, actorUserId: ctx.userId, action: "admin.user.sign_out", targetType: "user", targetId: id });
     return { ok: true };
   });
@@ -422,7 +429,12 @@ export function registerAdminRoutes(baseRoute: RouteRegistrar) {
     const ctx = await adminContext(user.userId);
     const { name } = z.object({ name: z.string().trim().toLowerCase().regex(/^(?!-)[a-z0-9-]{1,63}(?:\.[a-z0-9-]{1,63})+$/, "Enter a valid domain such as example.com") }).parse(body);
     if (await db().query.domains.findFirst({ where: eq(schema.domains.name, name) })) throw new AppError("conflict", "This domain is already registered");
-    const [d] = await db().insert(schema.domains).values({ orgId: ctx.orgId, name, verificationToken: `relaymail-verify=${randomToken(16)}` }).returning();
+    // The check above can race another request adding the same name: the unique index decides, as a conflict.
+    const [d] = await db().insert(schema.domains).values({ orgId: ctx.orgId, name, verificationToken: `relaymail-verify=${randomToken(16)}` }).returning().catch((e: unknown) => {
+      const code = (e as { code?: string; cause?: { code?: string } }).cause?.code ?? (e as { code?: string }).code;
+      if (code === "23505") throw new AppError("conflict", "This domain is already registered");
+      throw e;
+    });
     await audit({ orgId: ctx.orgId, actorUserId: ctx.userId, action: "admin.domain.add", targetType: "domain", targetId: d!.id, meta: { name } });
     return d;
   });
@@ -519,8 +531,8 @@ export function registerAdminRoutes(baseRoute: RouteRegistrar) {
   route("PUT", "admin/audit/settings", async ({ user, body }) => setAuditSettings(await adminContext(user.userId), body));
   route("GET", "admin/audit", async ({ user, query }) => {
     const ctx = await adminContext(user.userId);
-    const before = query.get("before");
-    const action = query.get("action");
+    const before = z.string().datetime({ offset: true }).optional().parse(query.get("before") ?? undefined);
+    const action = query.get("action")?.slice(0, 100);
     const rows = await db().select({ log: schema.auditLogs, actor: schema.users.displayName, actorEmail: schema.users.email }).from(schema.auditLogs)
       .leftJoin(schema.users, eq(schema.users.id, schema.auditLogs.actorUserId))
       .where(and(eq(schema.auditLogs.orgId, ctx.orgId), before ? lt(schema.auditLogs.createdAt, new Date(before)) : undefined, action ? sql`${schema.auditLogs.action} like ${`${action.replace(/[%_\\]/g, "")}%`}` : undefined))

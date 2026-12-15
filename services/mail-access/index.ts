@@ -19,6 +19,10 @@ import { createPop3Server } from "../../src/server/access/pop3";
 import { createSubmissionServer } from "../../src/server/access/submission";
 import { createManageSieveServer } from "../../src/server/access/managesieve";
 import { getPool } from "../../src/server/db";
+import { guardProcess } from "../../src/server/access/process-guard";
+
+// One client's failed TLS handshake or reset socket must not end the service for everyone.
+guardProcess("mail-access");
 
 const e = env();
 // Refuses to start in production with MAIL_ALLOW_PLAINTEXT=true (passwords would travel unencrypted).

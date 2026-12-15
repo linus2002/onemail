@@ -20,6 +20,7 @@ import { getDb, schema, type DBOrTx } from "../db";
 import { env } from "../env";
 import { AppError, notFound } from "../platform/errors";
 import { fromWall, isValidTimeZone, wallOf } from "../../lib/time";
+import { SlidingWindow } from "../platform/rate-limit";
 import { busySpan, expand, occurrenceZone, parseRRule } from "./recurrence";
 import { announceEvent, insertEvent, prepareEvent } from "./calendar-service";
 import { publish } from "../platform/realtime";
@@ -212,15 +213,8 @@ function readToken(token: string, now = Date.now()) {
 /** Confirmation emails a page / an owner may cause per day, and per visitor address and page. */
 export const BOOKING_CAPS = { requestsPerPage: 30, requestsPerOwner: 60, requestsPerAddress: 3, bookingsPerOwner: 40 };
 const DAY_MS = 86400_000;
-const requestHits = new Map<string, number[]>();
-function takeDaily(key: string, limit: number, now = Date.now()) {
-  const recent = (requestHits.get(key) ?? []).filter((t) => now - t < DAY_MS);
-  if (recent.length >= limit) return false;
-  recent.push(now);
-  requestHits.set(key, recent);
-  if (requestHits.size > 20_000) requestHits.delete(requestHits.keys().next().value!);
-  return true;
-}
+const requestHits = new SlidingWindow(DAY_MS, 20_000);
+const takeDaily = (key: string, limit: number) => requestHits.take(key, limit);
 const tooMany = () => new AppError("rate_limited", "This booking page has had too many requests today. Try again tomorrow.");
 
 const fmtWhen = (start: Date, end: Date, tz: string) => {

@@ -62,6 +62,8 @@ export default function ResetPasswordPage({ params }: { params: Promise<{ token:
           <>
             <h1>{t("Choose a new password")}</h1>
             <div className="muted">{withBold(t("For {email}", { email: "\u0000" }), info.email)}</div>
+            {/* For password managers: the account the new password belongs to. */}
+            <input type="email" name="username" autoComplete="username" value={info.email} readOnly hidden />
             <label>{t("New password")}<input className="input" type="password" autoComplete="new-password" required value={pw} onChange={(e) => setPw(e.target.value)} autoFocus /></label>
             <PasswordStrength password={pw} />
             <label>{t("Confirm new password")}<input className="input" type="password" autoComplete="new-password" required value={pw2} onChange={(e) => setPw2(e.target.value)} /></label>

@@ -19,7 +19,12 @@ export function BookmarksApp() {
   const [all, setAll] = useState<Bm[]>([]);
   const [filter, setFilter] = useState<Filter>({ kind: "all" });
   const [q, setQ] = useState("");
-  const [edit, setEdit] = useState<Partial<Bm> | null>(null);
+  const [edit, setEditRaw] = useState<Partial<Bm> | null>(null);
+  // The editor's values when it opened: a stray click outside it (or Esc) asks before dropping what was typed.
+  const [editStart, setEditStart] = useState("");
+  const openEditor = (b: Partial<Bm> | null) => { setEditRaw(b); setEditStart(b ? JSON.stringify(b) : ""); };
+  const setEdit = (b: Partial<Bm>) => setEditRaw(b);
+  const editDirty = edit !== null && JSON.stringify(edit) !== editStart;
   const [extra, setExtra] = useEmptyNames("bookmark-collections");
   const [saving, setSaving] = useState(false);
   const [sharedList, setSharedList] = useState<SharedCollection[]>([]);
@@ -31,14 +36,21 @@ export function BookmarksApp() {
     const [list, my] = await Promise.all([api<SharedCollection[]>("bookmarks/shared"), api<string[]>("bookmarks/my-shared-collections")]);
     setSharedList(list); setMine(my);
   }, []);
+  // Only the latest load may fill the list: a slow answer for another collection or search is dropped.
+  const version = useRef(0);
   const load = useCallback(async () => {
+    const v = ++version.current;
     try {
       if (filter.kind === "shared") {
         const items = await api<Bm[]>(`bookmarks/shared/${filter.id}`);
+        if (v !== version.current) return;
         const needle = q.trim().toLowerCase();
         setSharedItems(needle ? items.filter((b) => `${b.title} ${b.url} ${b.description} ${b.tags.join(" ")}`.toLowerCase().includes(needle)) : items);
-      } else setAll(await api<Bm[]>(`bookmarks${q ? `?q=${encodeURIComponent(q)}` : ""}`));
-    } catch (e) { toast({ text: (e as Error).message, kind: "error" }); }
+      } else {
+        const items = await api<Bm[]>(`bookmarks${q ? `?q=${encodeURIComponent(q)}` : ""}`);
+        if (v === version.current) setAll(items);
+      }
+    } catch (e) { if (v === version.current) toast({ text: (e as Error).message, kind: "error" }); }
   }, [q, toast, filter]);
   useEffect(() => { const t = setTimeout(() => void load(), 200); return () => clearTimeout(t); }, [load]);
   useEffect(() => { void loadShared().catch((e: Error) => toast({ text: e.message, kind: "error" })); }, [loadShared, toast]);
@@ -67,7 +79,7 @@ export function BookmarksApp() {
     catch (e) { toast({ text: e instanceof ApiError ? e.message : String(e), kind: "error" }); }
   };
   const nav = (f: Filter, label: string, n: number) => (
-    <button key={label} className={`navitem${JSON.stringify(f) === JSON.stringify(filter) ? " active" : ""}`} onClick={() => setFilter(f)}><span>{label}</span>{n > 0 && <span className="count">{n}</span>}</button>
+    <button key={label} className={`navitem${JSON.stringify(f) === JSON.stringify(filter) ? " active" : ""}`} onClick={() => { if (JSON.stringify(f) !== JSON.stringify(filter)) setSharedItems([]); setFilter(f); }}><span>{label}</span>{n > 0 && <span className="count">{n}</span>}</button>
   );
   const save = async () => {
     if (!edit || saving) return;
@@ -75,7 +87,7 @@ export function BookmarksApp() {
     setSaving(true);
     try {
       await api(bmUrl(edit.id), { method: edit.id ? "PUT" : "POST", body });
-      setEdit(null);
+      openEditor(null);
       await load();
       toast({ text: tr("Bookmark saved") });
     } catch (e) { toast({ text: e instanceof ApiError ? e.message : String(e), kind: "error" }); }
@@ -86,7 +98,7 @@ export function BookmarksApp() {
   return (
     <div className="app-layout">
       <aside className="app-side">
-        <button className="btn btn-primary primary" disabled={!canChange} onClick={() => setEdit({ collection: filter.kind === "collection" ? filter.name : share ? share.collection : "Unsorted", tags: [] })}><BookmarkPlus size={17} strokeWidth={1.6} />{tr("New Bookmark")}</button>
+        <button className="btn btn-primary primary" disabled={!canChange} onClick={() => openEditor({ collection: filter.kind === "collection" ? filter.name : share ? share.collection : "Unsorted", tags: [] })}><BookmarkPlus size={17} strokeWidth={1.6} />{tr("New Bookmark")}</button>
         <div className="section-title">{tr("Bookmarks")}</div>
         {nav({ kind: "all" }, tr("All bookmarks"), all.length)}
         {nav({ kind: "favorite" }, tr("Favourites"), all.filter((b) => b.favorite).length)}
@@ -143,7 +155,7 @@ export function BookmarksApp() {
                     <Star size={17} strokeWidth={1.6} fill={b.favorite ? "#f5b400" : "none"} color={b.favorite ? "#f5b400" : "currentColor"} />
                   </button>}
                   <button className="icon-btn sm" title={tr("Open")} onClick={() => window.open(b.url, "_blank", "noopener,noreferrer")}><ExternalLink {...I} /></button>
-                  {canChange && <button className="icon-btn sm" title={tr("Edit")} onClick={() => setEdit(b)}><Pencil {...I} /></button>}
+                  {canChange && <button className="icon-btn sm" title={tr("Edit")} onClick={() => openEditor(b)}><Pencil {...I} /></button>}
                   {canChange && <button className="icon-btn sm" title={tr("Delete")} onClick={async () => { if (await askConfirm(tr("Delete \"{name}\"?", { name: b.title }), { ok: "Delete", danger: true })) { try { await api(bmUrl(b.id), { method: "DELETE" }); await load(); } catch (e) { toast({ text: errText(e), kind: "error" }); } } }}><Trash2 {...I} /></button>}
                 </div>
               </div>
@@ -153,7 +165,7 @@ export function BookmarksApp() {
         </div>
       </div>
       {edit && (
-        <Modal title={edit.id ? tr("Edit bookmark") : tr("New bookmark")} onClose={() => setEdit(null)}>
+        <Modal title={edit.id ? tr("Edit bookmark") : tr("New bookmark")} onClose={() => openEditor(null)} dirty={editDirty}>
           <form style={{ display: "grid", gap: 10 }} onSubmit={(e) => { e.preventDefault(); void save(); }}>
             <label className="muted">{tr("Link")}<input className="input" type="url" required placeholder="https://" value={edit.url ?? ""} onChange={(e) => setEdit({ ...edit, url: e.target.value })} autoFocus /></label>
             <label className="muted">{tr("Title")}<input className="input" placeholder={tr("Defaults to the site name")} value={edit.title ?? ""} onChange={(e) => setEdit({ ...edit, title: e.target.value })} /></label>
@@ -164,7 +176,7 @@ export function BookmarksApp() {
             </label>
             <label className="muted">{tr("Tags (comma separated)")}<input className="input" value={(edit.tags ?? []).join(", ")} onChange={(e) => setEdit({ ...edit, tags: e.target.value.split(",").map((t) => t.trim()).filter(Boolean) })} /></label>
             {filter.kind !== "shared" && <label className="row muted"><input type="checkbox" className="check" checked={Boolean(edit.favorite)} onChange={(e) => setEdit({ ...edit, favorite: e.target.checked })} /> {tr("Favourite")}</label>}
-            <div className="row" style={{ justifyContent: "flex-end" }}><button type="button" className="btn" onClick={() => setEdit(null)}>{tr("Cancel")}</button><button className="btn btn-primary" disabled={saving}>{saving ? tr("Saving…") : tr("Save")}</button></div>
+            <div className="row" style={{ justifyContent: "flex-end" }}><button type="button" className="btn" onClick={() => openEditor(null)}>{tr("Cancel")}</button><button className="btn btn-primary" disabled={saving}>{saving ? tr("Saving…") : tr("Save")}</button></div>
           </form>
         </Modal>
       )}

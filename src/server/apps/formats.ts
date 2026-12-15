@@ -4,20 +4,25 @@
  */
 import { isValidTimeZone, pad2, wallOf } from "../../lib/time";
 import { rulesFor, type TzRule } from "../access/eas/timezone";
-import { formatIcsDate, parseIcsDateTime } from "./recurrence";
+import { acceptedRRule, formatIcsDate, parseIcsDateTime } from "./recurrence";
 
 // ---------------------------------------------------------------- shared line folding
 function unfold(text: string): string[] {
   return text.replace(/\r\n[ \t]/g, "").replace(/\n[ \t]/g, "").split(/\r?\n/).filter(Boolean);
 }
-function fold(line: string): string {
+/** Folds at 75 octets (RFC 5545 §3.1) without splitting a character: emoji and accents survive. */
+export function fold(line: string): string {
   const out: string[] = [];
-  let rest = line;
-  while (rest.length > 74) { out.push(rest.slice(0, 74)); rest = " " + rest.slice(74); }
-  out.push(rest);
-  return out.join("\r\n");
+  let cur = "", bytes = 0;
+  for (const ch of line) {
+    const n = Buffer.byteLength(ch);
+    if (bytes + n > (out.length ? 74 : 75)) { out.push(cur); cur = ""; bytes = 0; }
+    cur += ch; bytes += n;
+  }
+  out.push(cur);
+  return out.join("\r\n ");
 }
-const esc = (s: string) => s.replace(/\\/g, "\\\\").replace(/;/g, "\\;").replace(/,/g, "\\,").replace(/\r?\n/g, "\\n");
+const esc = (s: string) => s.replace(/\\/g, "\\\\").replace(/;/g, "\\;").replace(/,/g, "\\,").replace(/\r\n|\r|\n/g, "\\n");
 const unesc = (s: string) => s.replace(/\\n/gi, "\n").replace(/\\([,;\\])/g, "$1");
 
 function parseLine(line: string): { name: string; params: Record<string, string>; value: string } {
@@ -140,7 +145,7 @@ function icsVevents(text: string, floatingZone = "UTC"): { event: IcsEvent; comp
       else if (name === "SUMMARY") cur.title = unesc(value).slice(0, 500);
       else if (name === "DESCRIPTION") cur.description = unesc(value).slice(0, 20000);
       else if (name === "LOCATION") cur.location = unesc(value).slice(0, 500);
-      else if (name === "RRULE") cur.rrule = value.slice(0, 500);
+      else if (name === "RRULE") cur.rrule = acceptedRRule(value); // one we can't read: the event happens once
       else if (name === "DTSTART") { const d = parseIcsDateTime(value, params, floatingZone); cur.startsAt = d.date; cur.allDay = d.allDay; cur.timeZone = d.zone; }
       else if (name === "DTEND") cur.endsAt = parseIcsDateTime(value, params, floatingZone).date;
       else if (name === "RECURRENCE-ID") cur.recurrenceId = parseIcsDateTime(value, params, floatingZone).date;
@@ -312,7 +317,8 @@ export interface ItipEvent extends IcsEvent {
 export interface ItipMessage { method: ItipMethod | null; events: ItipEvent[] }
 
 const mailto = (v: string) => v.replace(/^mailto:/i, "").trim().toLowerCase();
-const cn = (name?: string) => (name ? `;CN="${name.replace(/["\\r\n;:]/g, "")}"` : "");
+// Quotes, backslashes, line breaks and the separators can't appear in the quoted name (the letter r can).
+const cn = (name?: string) => (name ? `;CN="${name.replace(/["\\\r\n;:]/g, "")}"` : "");
 
 export function buildItip(method: ItipMethod, e: ItipEvent): string {
   const zone = icsZone(e);

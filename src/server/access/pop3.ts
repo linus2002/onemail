@@ -37,11 +37,20 @@ class PopSession {
 
   constructor(private socket: net.Socket | tls.TLSSocket, private opts: Pop3Options) {
     this.secure = Boolean(opts.implicitTls);
-    socket.on("data", (d: Buffer) => { this.buf += d.toString("latin1"); this.touch(); void this.pump(); });
-    socket.on("error", () => clearTimeout(this.timer));
-    socket.on("close", () => clearTimeout(this.timer));
+    this.listen(socket);
     this.touch();
     this.send(`+OK ${opts.hostname ?? "Relaymail"} POP3 ready`);
+  }
+  /** Data, errors and close for the connection (again on the TLS socket after STLS: an unhandled "error" would end the process). */
+  private listen(socket: net.Socket | tls.TLSSocket) {
+    socket.on("data", (d: Buffer) => {
+      this.buf += d.toString("latin1");
+      // Bytes keep arriving while a command (sign-in…) runs: don't let them pile up without limit.
+      if (this.buf.length > 64 * 1024) { this.buf = ""; socket.destroy(); return; }
+      this.touch(); void this.pump();
+    });
+    socket.on("error", () => clearTimeout(this.timer));
+    socket.on("close", () => clearTimeout(this.timer));
   }
   private touch() { clearTimeout(this.timer); this.timer = setTimeout(() => this.socket.end("-ERR Timed out\r\n"), 10 * 60_000); }
   private send(line: string | Buffer) { this.socket.write(typeof line === "string" ? `${line}\r\n` : line); }
@@ -98,7 +107,7 @@ class PopSession {
         const sock = new tls.TLSSocket(this.socket, { isServer: true, key: this.opts.tls.key, cert: this.opts.tls.cert });
         this.socket.removeAllListeners("data");
         this.socket = sock; this.secure = true;
-        sock.on("data", (d: Buffer) => { this.buf += d.toString("latin1"); this.touch(); void this.pump(); });
+        this.listen(sock);
         return;
       }
       if (!this.canAuth() && (cmd === "USER" || cmd === "PASS" || cmd === "AUTH")) return this.send("-ERR Use STLS or the SSL/TLS port to sign in");

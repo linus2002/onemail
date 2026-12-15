@@ -24,8 +24,21 @@ const COOKIE_PATH = "/api/auth/saml";
 const MAX_RESPONSE_BYTES = 1024 * 1024;
 
 const appUrl = (path: string) => new URL(path, env().APP_ORIGIN);
-const loginWithError = (message: string) => appUrl(`/login?sso_error=${encodeURIComponent(message)}`);
-const safeMessage = (e: unknown) => (e instanceof AppError && e.status < 500 ? e.message : "Single sign-on failed. Try again, or contact your administrator.");
+/**
+ * Failures go back to the sign-in page as a short code, never as text: the page shows its own translated wording,
+ * so a crafted link can't put arbitrary words on our sign-in page. The codes:
+ *   email_required, not_configured, sso_off, expired, response_invalid, no_email, foreign_domain, other_org,
+ *   no_account, address_taken, suspended, ip_blocked, logout_failed, generic.
+ */
+export const SSO_ERROR_CODES = ["email_required", "not_configured", "sso_off", "expired", "response_invalid", "no_email", "foreign_domain", "other_org",
+  "no_account", "address_taken", "suspended", "ip_blocked", "logout_failed", "generic"] as const;
+type SsoErrorCode = (typeof SSO_ERROR_CODES)[number];
+const loginWithError = (code: SsoErrorCode) => appUrl(`/login?sso_error=${code}`);
+const errorCode = (e: unknown, fallback: SsoErrorCode = "generic"): SsoErrorCode => {
+  if (e instanceof z.ZodError) return "email_required";
+  const c = e instanceof AppError && e.status < 500 ? (e.details as { ssoError?: string } | undefined)?.ssoError : undefined;
+  return (SSO_ERROR_CODES as readonly string[]).includes(c ?? "") ? c as SsoErrorCode : fallback;
+};
 
 export function registerSsoRoutes(route: RouteRegistrar) {
   route("GET", "auth/sso/start", async ({ query }) => {
@@ -37,7 +50,7 @@ export function registerSsoRoutes(route: RouteRegistrar) {
       return res;
     } catch (e) {
       if (!(e instanceof AppError) && !(e instanceof z.ZodError)) console.error("[sso] start failed", e);
-      return NextResponse.redirect(loginWithError(e instanceof z.ZodError ? "Enter your email address" : safeMessage(e)), 302);
+      return NextResponse.redirect(loginWithError(errorCode(e)), 302);
     }
   }, { public: true });
 
@@ -56,7 +69,8 @@ export function registerSsoRoutes(route: RouteRegistrar) {
       return res;
     } catch (e) {
       if (!(e instanceof AppError)) console.error("[sso] acs failed", e);
-      return done(loginWithError(safeMessage(e)));
+      // A malformed or missing sign-in response (readSamlResponse) counts as one that couldn't be verified.
+      return done(loginWithError(errorCode(e, e instanceof AppError && e.code === "invalid_input" ? "response_invalid" : "generic")));
     }
   }, { public: true, crossSite: true });
 
@@ -65,7 +79,7 @@ export function registerSsoRoutes(route: RouteRegistrar) {
     try {
       const r = await handleSlo(params.orgId!, { query: req.nextUrl.search.replace(/^\?/, "") });
       return NextResponse.redirect(r.redirect, 302);
-    } catch (e) { return NextResponse.redirect(loginWithError(safeMessage(e)), 302); }
+    } catch (e) { return NextResponse.redirect(loginWithError(errorCode(e, "logout_failed")), 302); }
   }, { public: true, crossSite: true });
   route("POST", "auth/saml/:orgId/slo", async ({ req, params }) => {
     try {
@@ -73,7 +87,7 @@ export function registerSsoRoutes(route: RouteRegistrar) {
       const text = (await readBodyLimited(req, MAX_RESPONSE_BYTES, "The logout message is too large")).toString("utf8");
       const r = await handleSlo(params.orgId!, { form: Object.fromEntries(new URLSearchParams(text)) });
       return NextResponse.redirect(r.redirect, 303);
-    } catch (e) { return NextResponse.redirect(loginWithError(safeMessage(e)), 303); }
+    } catch (e) { return NextResponse.redirect(loginWithError(errorCode(e, "logout_failed")), 303); }
   }, { public: true, crossSite: true });
 
   route("GET", "auth/saml/:orgId/metadata", async ({ params }) => {

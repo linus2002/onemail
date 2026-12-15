@@ -358,7 +358,7 @@ export function RetentionSection() {
   const [editing, setEditing] = useState<Rule | "new" | null>(null);
   const [holding, setHolding] = useState(false);
   const [loadErr, setLoadErr] = useState<string | null>(null);
-  const load = useCallback(() => { void api<NonNullable<typeof data>>("admin/retention").then((r) => { setData(r); setMinDays(r.settings.minimumDays); }, (e) => setLoadErr(errText(e))); }, [toast]);
+  const load = useCallback(() => { void api<NonNullable<typeof data>>("admin/retention").then((r) => { setData(r); setMinDays(r.settings.minimumDays); }, (e) => setLoadErr(errText(e))); }, []);
   useEffect(load, [load]);
   const run = async (fn: () => Promise<unknown>, ok: string) => { try { await fn(); toast({ text: ok }); load(); } catch (e) { toast({ text: errText(e), kind: "error" }); } };
   const nameOf = (id: string) => people.find((p) => p.mailboxId === id)?.displayName ?? tr("1 person");

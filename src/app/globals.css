@@ -586,7 +586,14 @@ textarea.editor { border: 0; resize: none; font-family: ui-monospace, Consolas, 
 .card p { margin: 0; color: var(--fg-muted); font-size: 11.5px; display: -webkit-box; -webkit-line-clamp: 5; -webkit-box-orient: vertical; overflow: hidden; }
 .card .pin { position: absolute; top: 12px; right: 12px; color: var(--fg-soft); }
 .note-yellow { background: #fff8d6; } .note-green { background: #e6f6ea; } .note-blue { background: #e7f0ff; } .note-pink { background: #fde8ef; } .note-purple { background: #f1e9fe; }
-:root[data-theme="dark"] .card[class*="note-"] { color: #1f2329; }
+/* Coloured notes are pastel in every theme (Dark, and System on a dark OS too), so their text stays dark. */
+.card[class*="note-"] { color: #1f2329; }
+.card[class*="note-"] p, .card[class*="note-"] .muted, .card[class*="note-"] .pin { color: #4b5563; }
+.note-colored { color: #1f2329; }
+.note-colored .muted { color: #4b5563; }
+.note-colored .input:not(.editor) { background: rgba(255, 255, 255, 0.75); color: #1f2329; border-color: rgba(0, 0, 0, 0.18); }
+.note-colored .input:not(.editor) option { background: #fff; color: #1f2329; }
+.note-colored .editor.input { border-color: rgba(0, 0, 0, 0.18); }
 .swatches { display: flex; gap: 8px; }
 .swatch { width: 24px; height: 24px; border-radius: 50%; border: 1px solid var(--border); cursor: pointer; }
 .swatch.on { outline: 2px solid var(--accent); outline-offset: 2px; }

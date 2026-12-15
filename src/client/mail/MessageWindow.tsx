@@ -9,7 +9,7 @@ import { applyAppearance } from "../appearance";
 import { api, ApiError } from "../api";
 import { configureRegion, fmt as fmtDate, fromInput, toInput, zone } from "../time";
 import { Reader } from "./Reader";
-import { Modal, ToastProvider, useMenu, useToast, type MenuItem } from "./ui";
+import { isModalOpen, Modal, ToastProvider, useMenu, useToast, type MenuItem } from "./ui";
 import type { Action, Folder, Mailbox, MessageDetail, Preferences, Tag } from "./types";
 import { t, useT } from "../i18n";
 
@@ -70,6 +70,8 @@ function Window() {
     }
   };
   const [snoozeFor, setSnoozeFor] = useState<string[] | null>(null);
+  /** The message left this folder (Trash, Archive, Spam…): what was done, and its Undo, before the window closes. */
+  const [gone, setGone] = useState<{ label: string; undo: (() => Promise<void>) | null } | null>(null);
 
   /** Close this window; opened directly (not by the app) the browser ignores close(), so go to Mail instead. */
   const leave = () => { window.close(); if (!window.closed) window.location.href = "/mail"; };
@@ -78,13 +80,20 @@ function Window() {
   if (!st) return <div className="muted" style={{ padding: 24 }}>{tt("Opening the message…")}</div>;
   if ("error" in st) return <div style={{ padding: 24 }}><p>{st.error}</p><a className="btn" href="/mail">{tt("Go to Mail")}</a></div>;
   const { box, folders, tags, msg } = st;
+  const canOrganize = box.permission !== "read";
+  const canSend = box.permission === "owner" || box.permission === "delegate";
 
   const onAction = async (ids: string[], action: Action, label: string) => {
     try {
-      await api(`mailboxes/${box.id}/messages/actions`, { body: { ids, action } });
+      const r = await api<{ undo?: Action & { ids: string[] } }>(`mailboxes/${box.id}/messages/actions`, { body: { ids, action } });
+      // Leaving the folder (trash, spam, move, archive, snooze): nothing more to show here, but the Undo stays
+      // offered until the window is closed (a toast would close with it).
+      if (["trash", "spam", "move", "archive", "snooze", "delete_forever"].includes(action.op)) {
+        const u = r?.undo;
+        setGone({ label: label || t("Done"), undo: u ? async () => { const { ids: uids, ...ua } = u; await api(`mailboxes/${box.id}/messages/actions`, { body: { ids: uids, action: ua } }); } : null });
+        return;
+      }
       if (label) toast({ text: label });
-      // Leaving the folder (trash, spam, move, archive, snooze): nothing more to show here.
-      if (["trash", "spam", "move", "archive", "snooze", "delete_forever"].includes(action.op)) { leave(); return; }
       setReloadKey((k) => k + 1);
     } catch (e) { toast({ text: e instanceof ApiError ? e.message : t("Action failed"), kind: "error" }); }
   };
@@ -110,14 +119,32 @@ function Window() {
     { label: t("Custom date & time…"), onClick: () => setSnoozeFor(ids) },
   ];
 
+  const folderKind = folders.find((f) => f.id === msg.folderId)?.kind;
+  /** Keyboard shortcuts, as in the main window. */
+  const onKey = (e: KeyboardEvent) => {
+    const tg = e.target as HTMLElement;
+    if (gone || snoozeFor || tg.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(tg.tagName) || e.defaultPrevented || isModalOpen() || document.querySelector(".menu[role='menu']")) return;
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    const ids = [msg.id];
+    if (e.key === "Escape") leave();
+    else if (canSend && (e.key === "r" || e.key === "a" || e.key === "f")) void onReply(msg.id, e.key === "r" ? "reply" : e.key === "a" ? "reply_all" : "forward");
+    else if (canOrganize && (e.key === "#" || e.key === "Delete") && folderKind !== "trash" && folderKind !== "spam") void onAction(ids, { op: "trash" }, t("Moved to Trash"));
+    else if (canOrganize && e.key === "e") void onAction(ids, { op: "archive" }, t("Archived"));
+    else if (canOrganize && e.key === "!") void onAction(ids, { op: "spam" }, t("Marked as spam; sender blocked"));
+    else if (e.key === "U") void onAction(ids, { op: "mark_unread" }, t("Marked as unread"));
+    else if (e.key === "I") void onAction(ids, { op: "mark_read" }, t("Marked as read"));
+  };
+
+  if (gone) return <GoneNotice label={gone.label} undo={gone.undo} onDone={leave} onUndone={() => { setGone(null); setReloadKey((k) => k + 1); }} />;
   return (
     <div style={{ display: "flex", flexDirection: "column", height: "100vh" }}>
       <Reader
         mailboxId={box.id} shared={box.kind === "shared"} messageId={msg.id} conversationId={msg.conversationId} conversationMode={st.prefs.conversation.enabled}
         folders={folders} tags={tags} prefs={st.prefs} reloadKey={reloadKey} onAction={(ids, a, l) => void onAction(ids, a, l)}
-        onReply={(id, mode) => void onReply(id, mode)} onForwardAsAttachment={(ids) => void onForwardAsAttachment(ids)} readOnly={box.permission === "read"}
+        onReply={(id, mode) => void onReply(id, mode)} onForwardAsAttachment={(ids) => void onForwardAsAttachment(ids)} readOnly={!canOrganize} noCompose={!canSend}
         onEditDraft={(m) => openDraft(box.id, m.id)} openMenu={menu.openAt} onClose={leave} snoozeItems={snoozeItems}
       />
+      <KeyShortcuts onKey={onKey} />
       {menu.node}
       {snoozeFor && <SnoozeUntil onClose={() => setSnoozeFor(null)} onPick={(d) => onAction(snoozeFor, { op: "snooze", until: d.toISOString() }, t("Snoozed until {date}", { date: fmtDate(d) }))} />}
     </div>
@@ -150,4 +177,28 @@ function SnoozeUntil({ onPick, onClose }: { onPick: (d: Date) => Promise<void>; 
       </form>
     </Modal>
   );
+}
+
+/** The message left this window's folder: say what happened, with Undo, and close on request. */
+function GoneNotice({ label, undo, onDone, onUndone }: { label: string; undo: (() => Promise<void>) | null; onDone: () => void; onUndone: () => void }) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  return (
+    <div style={{ padding: 24, display: "grid", gap: 12, maxWidth: 480 }} role="status">
+      <p style={{ margin: 0 }}>{label}</p>
+      {error && <p className="error" style={{ margin: 0 }}>{error}</p>}
+      <div className="row">
+        {undo && <button className="btn" disabled={busy} onClick={async () => { setBusy(true); try { await undo(); onUndone(); } catch (e) { setError(e instanceof Error ? e.message : String(e)); setBusy(false); } }}>{t("Undo")}</button>}
+        <button className="btn btn-primary" autoFocus onClick={onDone}>{t("Close window")}</button>
+      </div>
+    </div>
+  );
+}
+
+function KeyShortcuts({ onKey }: { onKey: (e: KeyboardEvent) => void }) {
+  useEffect(() => {
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onKey]);
+  return null;
 }

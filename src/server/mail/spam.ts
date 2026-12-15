@@ -25,8 +25,13 @@ export interface SpamInput {
   lists: { allow: string[]; block: string[]; trusted: string[]; reject: string[] };
   /** Organization spam control settings (defaults: threshold 5, score-only authentication checks). */
   policy?: Partial<SpamPolicy>;
-  /** Sender is on the organization's allow list: skip spam filtering. */
+  /**
+   * The sender's address or domain is on the organization's allow list: no spam scoring. Failed authentication is
+   * still enforced (the From may be forged: anyone can write From: ceo@partner.com).
+   */
   orgAllowed?: boolean;
+  /** The connecting server's IP is on the organization's allow list: trusted outright, authentication failures too. */
+  orgAllowedByIp?: boolean;
   /** What the organization's learned filter (spam-learning.ts) adds to the score, when it has learned enough. */
   learned?: { points: number; reason?: string };
 }
@@ -82,7 +87,7 @@ export class HeuristicClassifier implements Classifier {
   classify(input: SpamInput): SpamVerdict {
     const p = { ...DEFAULT_POLICY, ...input.policy };
     if (listHit(input.lists.reject, input.from)) return { action: "reject", score: 100, reasons: ["sender on rejected list"] };
-    if (input.orgAllowed) return { action: "deliver", score: 0, reasons: [], skipped: "allowlisted" };
+    if (input.orgAllowedByIp) return { action: "deliver", score: 0, reasons: [], skipped: "allowlisted" };
 
     // Authentication failures the organization acts on directly. These win over
     // personal allow / trusted lists, because a failed check means the From
@@ -119,6 +124,7 @@ export class HeuristicClassifier implements Classifier {
       enforce(failed("dmarc"), p.dmarcFail, `DMARC fail (organization policy: ${p.dmarcFail})`);
     }
     if (enforced !== "deliver") return { action: enforced, score: 100, reasons: enforcedReasons, ...(enforced === "reject" && smtpReason ? { smtpReason } : {}) };
+    if (input.orgAllowed) return withArc({ action: "deliver", score: 0, reasons: [], skipped: "allowlisted" });
 
     if (listHit(input.lists.trusted, input.from)) return withArc({ action: "deliver", score: 0, reasons: [], skipped: "trusted" });
     if (listHit(input.lists.block, input.from)) return withArc({ action: "spam", score: 100, reasons: ["sender on blocklist"] });

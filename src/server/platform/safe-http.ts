@@ -7,6 +7,7 @@
 import http from "node:http";
 import https from "node:https";
 import { lookup as dnsLookup, type LookupAddress } from "node:dns";
+import { isIP } from "node:net";
 import { isInternalAddress } from "../migration/source";
 
 export class ResponseTooLarge extends Error {}
@@ -16,6 +17,9 @@ export type SafeResponse = { status: number; headers: http.IncomingHttpHeaders; 
 export function safeRequest(url: string | URL, opts: { method?: "GET" | "POST"; headers?: Record<string, string>; body?: Buffer; timeoutMs?: number; maxBytes?: number; allowPrivate?: boolean } = {}): Promise<SafeResponse> {
   const u = typeof url === "string" ? new URL(url) : url;
   if (u.protocol !== "https:" && u.protocol !== "http:") return Promise.reject(new Error("Only http and https addresses"));
+  // Node connects to an IP written in the address without calling `lookup`, so those are checked here.
+  const literal = u.hostname.replace(/^\[|\]$/g, "");
+  if (isIP(literal) && !opts.allowPrivate && isInternalAddress(literal)) return Promise.reject(Object.assign(new Error("The address is on an internal network"), { code: "EINTERNAL" }));
   const maxBytes = opts.maxBytes ?? 1024 * 1024;
   const lib = u.protocol === "https:" ? https : http;
   return new Promise((resolve, reject) => {

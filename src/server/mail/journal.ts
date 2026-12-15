@@ -11,7 +11,8 @@ import { timingSafeEqual } from "node:crypto";
 import { eq, inArray } from "drizzle-orm";
 import { keyedHash } from "../security/crypto";
 import { z } from "zod";
-import { getDb, schema } from "../db";
+import { getDb, schema, type DBOrTx } from "../db";
+import { claimOnce } from "./once";
 import { blobStore } from "../platform/storage";
 import { enqueue } from "../platform/jobs";
 import { orgDomainNames } from "./policy";
@@ -64,7 +65,7 @@ export function isReport(raw: Buffer): boolean {
  * Queues a journal report for one organization, when it journals and the message is in scope.
  * `raw` is the message as sent or received; recipients are the envelope recipients (Bcc included).
  */
-export async function journal(orgId: string, raw: Buffer | { blobKey: string }, m: { sender: string; recipients: string[]; subject: string; messageId: string | null; direction: "sent" | "received" }) {
+export async function journal(orgId: string, raw: Buffer | { blobKey: string }, m: { sender: string; recipients: string[]; subject: string; messageId: string | null; direction: "sent" | "received" }, tx?: DBOrTx) {
   const s = await journalSettings(orgId);
   if (!s.address || !m.recipients.length) return;
   const bytes = Buffer.isBuffer(raw) ? raw : null;
@@ -76,7 +77,14 @@ export async function journal(orgId: string, raw: Buffer | { blobKey: string }, 
     if (!outside) return;
   }
   const blobKey = bytes ? (await blobStore().put(bytes)).key : (raw as { blobKey: string }).blobKey;
-  await enqueue(JOURNAL_QUEUE, { orgId, blobKey, ...m, to: s.address }, { maxAttempts: JOURNAL_ATTEMPTS });
+  // Each recipient is journaled once per message, also when the message is handled again (an SMTP client resending
+  // after a failure for another recipient, a retried job): the claims commit together with the queued report.
+  const queue = async (t: DBOrTx) => {
+    const fresh: string[] = [];
+    for (const r of m.recipients) if (await claimOnce(`journal:${orgId}:${m.direction}:${m.messageId ?? blobKey}:${r.toLowerCase()}`, t)) fresh.push(r);
+    if (fresh.length) await enqueue(JOURNAL_QUEUE, { orgId, blobKey, ...m, recipients: fresh, to: s.address }, { maxAttempts: JOURNAL_ATTEMPTS, tx: t });
+  };
+  await (tx ? queue(tx) : getDb().transaction(queue));
 }
 
 /** The journal report: an explanatory note plus the original as message/rfc822. */
@@ -130,7 +138,9 @@ export async function journalJob(p: Record<string, unknown>, ctx: { attempt: num
 
 /** After delivery from outside: one report per organization, listing its recipients who got it. */
 export async function journalReceived(raw: Buffer, results: { address: string; mailboxId?: string; status: string }[], m: { sender: string; subject: string; messageId: string | null }) {
-  const delivered = results.filter((r) => r.mailboxId && ["delivered", "spam", "quarantined"].includes(r.status));
+  // "duplicate": a recipient who got the message on an earlier attempt that failed before journaling (journal()
+  // reports each recipient once, so nobody is journaled twice).
+  const delivered = results.filter((r) => r.mailboxId && ["delivered", "spam", "quarantined", "duplicate"].includes(r.status));
   if (!delivered.length || isReport(raw)) return;
   const boxes = await getDb().select({ id: schema.mailboxes.id, orgId: schema.mailboxes.orgId }).from(schema.mailboxes).where(inArray(schema.mailboxes.id, [...new Set(delivered.map((d) => d.mailboxId!))]));
   const orgOf = new Map(boxes.map((b) => [b.id, b.orgId]));

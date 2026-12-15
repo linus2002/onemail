@@ -23,6 +23,7 @@ import { AppError } from "../platform/errors";
 import { audit } from "../platform/audit";
 import { hashToken, randomToken } from "../security/crypto";
 import { createMailbox } from "../org/provisioning";
+import { accessFor } from "../admin/roles";
 
 export const SCIM_PASSWORD_HASH = "!scim"; // never matches a password
 const MAX_TOKENS = 10;
@@ -81,6 +82,13 @@ export async function scimOrg(authorization: string | null): Promise<string> {
   if (!token) throw new ScimError(401, "Missing bearer token");
   const row = await getDb().query.scimTokens.findFirst({ where: and(eq(schema.scimTokens.tokenHash, hashToken(token)), isNull(schema.scimTokens.revokedAt)) });
   if (!row) throw new ScimError(401, "Invalid or revoked token");
+  // A token lasts only as long as the person who made it can still manage the directory: someone who
+  // left, or lost the role, doesn't keep provisioning power through a copy of it.
+  if (row.createdBy) {
+    const m = await getDb().query.orgMembers.findFirst({ where: and(eq(M.orgId, row.orgId), eq(M.userId, row.createdBy), eq(M.status, "active")) });
+    const u = m && await getDb().query.users.findFirst({ where: eq(U.id, row.createdBy) });
+    if (!m || !u || u.status !== "active" || !(await accessFor(m)).permissions.has("directory")) throw new ScimError(401, "This token's creator no longer manages the directory; make a new token");
+  }
   if (!row.lastUsedAt || Date.now() - row.lastUsedAt.getTime() > 60_000) await getDb().update(schema.scimTokens).set({ lastUsedAt: new Date() }).where(eq(schema.scimTokens.id, row.id));
   return row.orgId;
 }
@@ -171,6 +179,8 @@ async function setActive(orgId: string, x: Member, active: boolean) {
   const isActive = x.u.status === "active" && x.m.status === "active";
   if (active === isActive) return;
   if (!active && x.m.role === "super_admin") throw new ScimError(400, "The organization's super admin can't be deactivated through SCIM", "mutability");
+  // A SCIM token can be made by a custom directory role: it acts only on people without admin access.
+  if (!active && (x.m.role !== "user" || x.m.customRoleId)) throw new ScimError(400, "Administrators can't be deactivated through SCIM; change their access in the admin console", "mutability");
   const status = active ? "active" as const : "suspended" as const;
   await getDb().transaction(async (tx) => {
     await tx.update(M).set({ status }).where(and(eq(M.orgId, orgId), eq(M.userId, x.u.id)));

@@ -35,7 +35,9 @@ export type SourceFactory = (cfg: SourceConfig) => Promise<MailSource>;
 // ---------------------------------------------------------------- host vetting
 const internal = new BlockList();
 for (const [net, bits] of [["0.0.0.0", 8], ["10.0.0.0", 8], ["100.64.0.0", 10], ["127.0.0.0", 8], ["169.254.0.0", 16], ["172.16.0.0", 12], ["192.0.0.0", 24], ["192.168.0.0", 16], ["198.18.0.0", 15], ["224.0.0.0", 4], ["240.0.0.0", 4]] as const) internal.addSubnet(net, bits, "ipv4");
-for (const [net, bits] of [["::", 128], ["::1", 128], ["fc00::", 7], ["fe80::", 10], ["ff00::", 8]] as const) internal.addSubnet(net, bits, "ipv6");
+// Also: local-use NAT64 (64:ff9b:1::/48), Teredo (2001::/32, tunnels to an IPv4 address that can't be checked), the
+// discard prefix, documentation and ORCHID ranges, and site-local (deprecated, still routed by some hosts).
+for (const [net, bits] of [["::", 128], ["::1", 128], ["fc00::", 7], ["fe80::", 10], ["fec0::", 10], ["ff00::", 8], ["64:ff9b:1::", 48], ["2001::", 32], ["100::", 64], ["2001:db8::", 32], ["2001:10::", 28], ["2001:20::", 28]] as const) internal.addSubnet(net, bits, "ipv6");
 
 /** The 8 groups of an IPv6 address (with an embedded dotted IPv4 tail expanded), or null. */
 function ipv6Groups(ip: string): number[] | null {
@@ -61,6 +63,8 @@ export function isInternalAddress(ip: string): boolean {
       if (zero5 && g[5] === 0xffff) return internal.check(v4, "ipv4");
       if (zero5 && g[5] === 0 && (g[6]! | g[7]!) > 1) return internal.check(v4, "ipv4");
       if (g[0] === 0x64 && g[1] === 0xff9b && g.slice(2, 6).every((x) => x === 0)) return internal.check(v4, "ipv4");
+      // 6to4 (2002:aabb:ccdd::/48) carries the IPv4 address aa.bb.cc.dd.
+      if (g[0] === 0x2002) return internal.check(`${g[1]! >> 8}.${g[1]! & 255}.${g[2]! >> 8}.${g[2]! & 255}`, "ipv4") || internal.check(ip, "ipv6");
     }
     return internal.check(ip, "ipv6");
   }
@@ -93,6 +97,9 @@ export const imapSource: SourceFactory = async (cfg) => {
   const address = await vetHost(cfg.host);
   const client = new ImapFlow({
     host: address, servername: isIP(cfg.host) ? undefined : cfg.host, port: cfg.port, secure: cfg.secure,
+    // Not on the SSL/TLS port: STARTTLS is required (a server that doesn't offer it, or an attacker on the path who
+    // strips it, gets a failed connection, never the password in clear text). MIGRATION_ALLOW_PLAINTEXT=true allows it.
+    ...(cfg.secure || process.env.MIGRATION_ALLOW_PLAINTEXT === "true" ? {} : { doSTARTTLS: true }),
     auth: { user: cfg.username, pass: cfg.password }, logger: false, disableAutoIdle: true,
     connectionTimeout: 30_000, greetingTimeout: 20_000, socketTimeout: 5 * 60_000,
   } as ConstructorParameters<typeof ImapFlow>[0]);

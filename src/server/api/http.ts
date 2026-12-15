@@ -15,8 +15,16 @@ export const SESSION_COOKIE = "rm_session";
  * With TRUST_PROXY=0 (default) the header is ignored entirely. Next.js route handlers don't expose
  * the socket address, so the address is then unknown (null): put the app behind a proxy and set TRUST_PROXY.
  */
+let warnedNoProxy = false;
 export function clientIp(headers: Headers, hops = trustProxyHops()): string | null {
-  if (hops <= 0) return null;
+  if (hops <= 0) {
+    // Without client addresses, sign-in throttling and public-link limits fall back to coarser rules.
+    if (!warnedNoProxy && env().NODE_ENV === "production") {
+      warnedNoProxy = true;
+      console.warn("TRUST_PROXY is 0: client IP addresses are unknown, so per-address rate limits and the allowed-IP list can't use them. Run behind a reverse proxy and set TRUST_PROXY.");
+    }
+    return null;
+  }
   const entries = (headers.get("x-forwarded-for") ?? "").split(",").map((s) => s.trim()).filter(Boolean);
   const ip = entries[entries.length - hops];
   if (!ip) return null;

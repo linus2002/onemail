@@ -23,7 +23,9 @@ async function orgOf(userId: string) {
 export async function assigneeFor(ownerId: string, email: string | null | undefined): Promise<string | null> {
   if (!email) return null;
   const u = await getDb().query.users.findFirst({ where: eq(schema.users.email, email.trim().toLowerCase()) });
-  if (!u || (await orgOf(u.id)) !== (await orgOf(ownerId))) throw new AppError("invalid_input", "Tasks can be assigned to people in your organization");
+  // No organization on either side is not "the same organization".
+  const ownerOrg = await orgOf(ownerId);
+  if (!u || !ownerOrg || (await orgOf(u.id)) !== ownerOrg) throw new AppError("invalid_input", "Tasks can be assigned to people in your organization");
   return u.id;
 }
 

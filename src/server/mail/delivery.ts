@@ -7,7 +7,7 @@
 import { sealForwarded, type Verdict } from "./arc-seal";
 import { dnsResolver } from "../platform/dns";
 import nodemailer, { type Transporter } from "nodemailer";
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import { getDb, schema, type DBOrTx } from "../db";
 import { env } from "../env";
 import { blobStore } from "../platform/storage";
@@ -15,7 +15,7 @@ import { decryptSecret } from "../security/crypto";
 import { enqueue, PermanentJobError } from "../platform/jobs";
 import { publish } from "../platform/realtime";
 import { domainOf } from "./address";
-import { ingestRaw, resolveRecipient } from "./ingest";
+import { ingestRaw, resolveRecipient, type AuthResults } from "./ingest";
 import { recordStat } from "../reports/stats";
 import { applyStsPolicy, stsPolicyFor } from "./mta-sts";
 import { daneFor, daneTlsOptions } from "./dane";
@@ -223,8 +223,9 @@ async function dkimFor(fromAddress: string) {
 export async function deliverGroupRelay(payload: { from: string; rawKey: string; to: string[]; tries?: number; auth?: Verdict; mailFrom?: string | null; headerFrom?: string | null }): Promise<void> {
   if (!payload.to.length) return;
   const signer = await dkimFor(payload.from);
+  const marked = groupRelayRaw(await blobStore().get(payload.rawKey), payload.from);
   // ARC: what we saw when it reached the group, so outside members' servers can trust the original sender.
-  const raw = payload.auth ? await sealForwarded(await blobStore().get(payload.rawKey), signer, payload.auth, payload.mailFrom ?? null, payload.headerFrom ?? null) : await blobStore().get(payload.rawKey);
+  const raw = payload.auth ? await sealForwarded(marked, signer, payload.auth, payload.mailFrom ?? null, payload.headerFrom ?? null) : marked;
   const result = await transport.send(raw, { from: payload.from, to: payload.to }, signer);
   const retry = result.rejected.filter((r) => !r.permanent).map((r) => r.address);
   for (const r of result.rejected.filter((x) => x.permanent)) console.warn("[group.relay]", payload.from, "->", r.address, r.response);
@@ -233,6 +234,24 @@ export async function deliverGroupRelay(payload: { from: string; rawKey: string;
     const { enqueue, backoffMs } = await import("../platform/jobs");
     await enqueue("group.relay", { ...payload, to: retry, tries }, { runAt: new Date(Date.now() + backoffMs(tries)), maxAttempts: 10 });
   }
+}
+
+/**
+ * The copy relayed to outside members: the original with this group's loop marker (a copy coming back, from a member
+ * who forwards to the group, isn't relayed again: ingest.ts relayedBy) and, unless it already has them, list headers,
+ * so outside members' automatic replies (vacation, RFC 3834) don't answer the whole group.
+ */
+export function groupRelayRaw(raw: Buffer, groupAddress: string): Buffer {
+  const end = raw.indexOf("\r\n\r\n");
+  const head = raw.subarray(0, end >= 0 ? end : Math.min(raw.length, 64 * 1024)).toString("latin1");
+  const has = (name: string) => new RegExp(`^${name}:`, "im").test(head);
+  const address = groupAddress.replace(/[\r\n<>,]/g, "");
+  const lines = [
+    `X-Relaymail-Loop: ${address}`,
+    ...(has("list-id") ? [] : [`List-Id: <${address.replace("@", ".")}>`]),
+    ...(has("precedence") ? [] : ["Precedence: list"]),
+  ];
+  return Buffer.concat([Buffer.from(`${lines.join("\r\n")}\r\n`, "latin1"), raw]);
 }
 
 type BouncedMessage = { subject: string; fromAddress: string | null; messageIdHeader: string | null };
@@ -336,9 +355,18 @@ export async function deliverLocal(payload: { messageId: string; deliveryIds: st
   const db = getDb();
   const msg = await db.query.messages.findFirst({ where: eq(schema.messages.id, payload.messageId) });
   if (!msg?.rawBlobKey) return; // deleted since (its deliveries went with it)
-  const pending = await db.select().from(schema.deliveries)
-    .where(and(inArray(schema.deliveries.id, payload.deliveryIds.length ? payload.deliveryIds : [crypto.randomUUID()]), inArray(schema.deliveries.state, ["queued", "deferred", "sending"])));
-  if (!pending.length) return;
+  const ids = payload.deliveryIds.length ? payload.deliveryIds : [crypto.randomUUID()];
+  // Claimed ("sending") first: the immediate attempt and the safety-net job a minute later must not both deliver
+  // (a large group can take longer than that). A claim left by a run that died is taken over after 15 minutes.
+  const pending = await db.update(schema.deliveries).set({ state: "sending", updatedAt: new Date() })
+    .where(and(inArray(schema.deliveries.id, ids), sql`(${schema.deliveries.state} in ('queued', 'deferred') or (${schema.deliveries.state} = 'sending' and ${schema.deliveries.updatedAt} < now() - interval '15 minutes'))`))
+    .returning();
+  if (!pending.length) {
+    // Another run is delivering right now: retry later, in case it doesn't finish (a crash leaves the claim behind).
+    const busy = await db.select({ id: schema.deliveries.id }).from(schema.deliveries).where(and(inArray(schema.deliveries.id, ids), eq(schema.deliveries.state, "sending"))).limit(1);
+    if (busy.length && ctx.attempt !== undefined) throw new Error("Being delivered by another run; checking again later");
+    return;
+  }
   let results: Awaited<ReturnType<typeof ingestRaw>>;
   try {
     const raw = await blobStore().get(msg.rawBlobKey);
@@ -389,7 +417,9 @@ export async function bounce(mailboxId: string, msg: BouncedMessage, failures: F
   if (!mailbox) return;
   const host = env().SMTP_HOSTNAME;
   const boundary = `dsn-${opts.dsnId ?? crypto.randomUUID()}`;
-  const lines = failures.map((f) => `${f.address}: ${f.response}`).join("\r\n");
+  // A remote server's reply goes into the report as text only: line breaks in it could start new MIME parts.
+  const oneLine = (v: string) => v.replace(/[\r\n]+/g, " ").slice(0, 2000);
+  const lines = failures.map((f) => `${oneLine(f.address)}: ${oneLine(f.response)}`).join("\r\n");
   const status = (r: string) => /\b([245]\.\d{1,3}\.\d{1,3})\b/.exec(r)?.[1]?.replace(/^4/, "5") ?? "5.0.0";
   const raw = Buffer.from([
     `From: "Mail Delivery System" <mailer-daemon@${host}>`,
@@ -413,7 +443,7 @@ export async function bounce(mailboxId: string, msg: BouncedMessage, failures: F
     `Content-Type: message/delivery-status`,
     ``,
     `Reporting-MTA: dns; ${host}`,
-    ...failures.flatMap((f) => [``, `Final-Recipient: rfc822; ${f.address}`, `Action: failed`, `Status: ${status(f.response)}`, `Diagnostic-Code: smtp; ${f.response.replace(/[\r\n]/g, " ")}`]),
+    ...failures.flatMap((f) => [``, `Final-Recipient: rfc822; ${oneLine(f.address)}`, `Action: failed`, `Status: ${status(f.response)}`, `Diagnostic-Code: smtp; ${oneLine(f.response)}`]),
     ``,
     `--${boundary}--`,
     ``,
@@ -449,38 +479,72 @@ export async function deliverRedirect(payload: { mailboxId: string; messageId: s
   const allowed: string[] = [];
   for (const r of current) if (!(await forwardingBlocked(mailbox.id, r.address))) allowed.push(r.address);
   if (!allowed.length) return;
+  // The organization's content rules (DLP) apply to forwarded mail as to mail people send.
+  const { forwardContentBlock } = await import("./policy");
+  const blocked = await forwardContentBlock(mailbox.id, msg, allowed);
+  if (blocked) { console.warn(`[forwarding] ${mailbox.address}: not forwarded: ${blocked}`); return; }
   const raw = redirectedRaw(await blobStore().get(msg.rawBlobKey), mailbox.address, allowed);
   const local: string[] = [], remote: string[] = [];
   for (const to of allowed) ((await resolveRecipient(to, { senderOrgId: mailbox.orgId })) ? local : remote).push(to);
-  if (local.length) {
-    const verdict = msg.authResults ?? {};
-    await ingestRaw(raw, { mailFrom: mailbox.address, rcptTo: local }, { authenticator: async () => verdict });
+  // A retry (job.tries) carries only the remote addresses still to do: local ones were handled by the first run.
+  if (local.length && !payload.tries) {
+    const verdict = storedVerdict(msg.authResults ?? {});
+    // The original envelope sender (its Return-Path), so a forward target's automatic reply answers the person who
+    // wrote, not this mailbox.
+    const returnPath = /<([^<>\r\n]*)>/.exec((msg.headers ?? []).find(([k]) => k.toLowerCase() === "return-path")?.[1] ?? "")?.[1];
+    const results = await ingestRaw(raw, { mailFrom: returnPath ?? mailbox.address, rcptTo: local }, { authenticator: async () => verdict });
+    // A forward target that is full or refuses it: the mailbox owner is told (no bounce goes to the original sender).
+    const failed = local.flatMap((to) => {
+      const mine = results.filter((r) => r.address.toLowerCase() === to.toLowerCase());
+      if (mine.some((r) => r.status !== "rejected" && r.status !== "over_quota" && r.status !== "unknown")) return [];
+      const r = mine.find((x) => x.status === "rejected") ?? mine[0];
+      const response = r?.status === "over_quota" ? "552 5.2.2 The mailbox is full" : r?.status === "unknown" ? "550 5.1.1 The mailbox no longer exists" : r?.reason ?? "550 5.7.1 Refused";
+      return [{ address: to, response: `Forwarding failed: ${response}` }];
+    });
+    if (failed.length) await queueBounce(undefined, mailbox.id, msg, failed);
   }
   if (!remote.length) return;
   // ARC (mail/arc-seal.ts): records the original's authentication, so the receiver can still trust its From.
   const signer = await dkimFor(mailbox.address);
   const sealed = await sealForwarded(raw, signer, msg.authResults ?? {}, null, msg.fromAddress);
   let result: SmtpSendResult;
+  const tries = Number(payload.tries ?? 0) + 1;
   try {
     result = await transport.send(sealed, { from: mailbox.address, to: remote }, signer);
   } catch (err) {
     const info = errInfo(err);
-    if (info.permanent || attempt >= 10) {
+    if (info.permanent || attempt >= 10 || tries >= 10) {
       await queueBounce(undefined, mailbox.id, msg, remote.map((address) => ({ address, response: `Forwarding failed: ${info.response}` })));
       throw new PermanentJobError(info.response);
     }
-    throw err;
+    // Retried in a new job for the remote addresses only: running this one again would deliver the local copies again.
+    const { enqueue, backoffMs } = await import("../platform/jobs");
+    await enqueue("mail.redirect", { ...payload, to: remote, tries }, { runAt: new Date(Date.now() + backoffMs(tries)), maxAttempts: 10 });
+    return;
   }
   const failed = result.rejected.filter((r) => r.permanent);
   if (failed.length) await queueBounce(undefined, mailbox.id, msg, failed.map((r) => ({ address: r.address, response: `Forwarding failed: ${r.response}` })));
   // Temporary refusals: retry only those addresses in a new job, so accepted ones never get a second copy.
   const retry = result.rejected.filter((r) => !r.permanent);
   if (retry.length) {
-    const tries = Number((payload as { tries?: number }).tries ?? 0) + 1;
     if (tries >= 10) { await queueBounce(undefined, mailbox.id, msg, retry.map((r) => ({ address: r.address, response: `Forwarding failed: ${r.response}` }))); return; }
     const { enqueue, backoffMs } = await import("../platform/jobs");
     await enqueue("mail.redirect", { ...payload, to: retry.map((r) => r.address), tries }, { runAt: new Date(Date.now() + backoffMs(tries)), maxAttempts: 10 });
   }
+}
+
+/**
+ * A stored verdict (messages.authResults: strings only, the ARC result as text, and an ARC override recorded as
+ * dmarcOverride) as authentication results for delivering the message again. The original was accepted with any
+ * override already applied, so an excused DMARC failure counts as a pass; the ARC chain itself isn't kept.
+ */
+export function storedVerdict(stored: Record<string, string>): AuthResults {
+  const out: AuthResults = {};
+  if (stored.spf) out.spf = stored.spf;
+  if (stored.dkim) out.dkim = stored.dkim;
+  if (stored.dmarc) out.dmarc = stored.dmarcOverride && stored.dmarc === "fail" ? "pass" : stored.dmarc;
+  if (stored.dmarcPolicy) out.dmarcPolicy = stored.dmarcPolicy;
+  return out;
 }
 
 /**

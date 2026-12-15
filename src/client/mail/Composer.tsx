@@ -50,6 +50,11 @@ interface Props {
   ai?: boolean;
   /** After each draft save: the message as saved (with its draft id), to start from should the composer be mounted again. */
   onSaved?: (init: ComposeInit) => void;
+  /**
+   * Instead of closing at once and offering Undo in a toast: the pop-out window, which would close with its toast, shows
+   * the Undo itself. Called for a message that goes out later (undo send delay or a scheduled time).
+   */
+  onSent?: (r: { messageId: string; sendAt: string; scheduled: boolean }) => void;
 }
 
 type Upload = {
@@ -140,11 +145,12 @@ function RecipientField({ label, value, onChange, autoFocus, showErrors }: { lab
   );
 }
 
-export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTitle, canPopOut = true, closeSignal = 0, ai = false, onSaved }: Props) {
+export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTitle, canPopOut = true, closeSignal = 0, ai = false, onSaved, onSent }: Props) {
   const toast = useToast();
   const onSavedRef = useRef(onSaved);
   onSavedRef.current = onSaved;
-  const [from, setFrom] = useState(init.from);
+  // The draft's From as one of the addresses offered (they may differ in case); one no longer offered is still shown as it is.
+  const [from, setFrom] = useState(() => fromAddresses.find((a) => a.toLowerCase() === init.from.toLowerCase()) ?? init.from);
   const [orgSig, setOrgSig] = useState<OrgSig>(null);
   const [to, setTo] = useState(init.to ?? "");
   const [cc, setCc] = useState(init.cc ?? "");
@@ -498,18 +504,19 @@ export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTit
   // The rich editor marks itself through its input event.
   const fieldsSeen = useRef<string | null>(null);
   useEffect(() => {
-    const now = JSON.stringify([to, cc, bcc, subject, priority, receipt, plainBody, from]);
+    // Plain text ↔ rich text counts too: switching back to rich text changes no field, but must be saved.
+    const now = JSON.stringify([to, cc, bcc, subject, priority, receipt, plainBody, from, plain]);
     if (quietPlain.current) quietPlain.current = false;
     else if (fieldsSeen.current !== null && fieldsSeen.current !== now) dirty.current = true;
     fieldsSeen.current = now;
-  }, [to, cc, bcc, subject, priority, receipt, plainBody, from]);
+  }, [to, cc, bcc, subject, priority, receipt, plainBody, from, plain]);
 
   /** Something worth keeping that isn't saved yet. */
   const unsaved = useRef<() => boolean>(() => false);
   unsaved.current = () => dirty.current && Boolean(to.trim() || cc.trim() || bcc.trim() || subject.trim() || body().replace(/<[^>]+>/g, "").replace(/&nbsp;/g, " ").trim() || uploads.length);
   // An expired session doesn't navigate away from unsaved edits (api.ts), and leaving the page asks first.
   useEffect(() => {
-    const off = registerUnsavedWork(() => unsaved.current());
+    const off = registerUnsavedWork(() => unsaved.current(), "mail");
     const warn = (e: BeforeUnloadEvent) => { if (hasUnsavedWork()) { e.preventDefault(); e.returnValue = ""; } };
     window.addEventListener("beforeunload", warn);
     return () => { off(); window.removeEventListener("beforeunload", warn); };
@@ -563,8 +570,9 @@ export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTit
       };
       const r = await api<{ messageId: string; sendAt: string }>(`mailboxes/${mailboxId}/send`, { body: sendBody });
       dirty.current = false;
-      onClose();
       const seconds = Math.round((new Date(r.sendAt).getTime() - Date.now()) / 1000);
+      if (onSent && (scheduledAt || seconds > 0)) { onSent({ messageId: r.messageId, sendAt: r.sendAt, scheduled: Boolean(scheduledAt) }); return; }
+      onClose();
       if (scheduledAt) toast({ text: tr("Scheduled for {when}", { when: fmtDate(fromInput(scheduledAt)) }), action: { label: tr("Cancel"), run: () => void api(`mailboxes/${mailboxId}/send/${r.messageId}/cancel`, { method: "POST" }).then(() => toast({ text: tr("Schedule cancelled — message moved to Drafts") }), (e: Error) => toast({ text: e.message, kind: "error" })) } });
       else if (seconds > 0) {
         toast({ text: tr("Sending… ({n}s)", { n: seconds }), ttl: seconds * 1000, action: { label: tr("Undo"), run: () => void api(`mailboxes/${mailboxId}/send/${r.messageId}/cancel`, { method: "POST" }).then(() => toast({ text: tr("Sending cancelled — message moved to Drafts") }), (e: Error) => toast({ text: e.message, kind: "error" })) } });
@@ -619,14 +627,14 @@ ${tr("Send it as a download link instead? Anyone with the link can download it f
       const until = fmtDate(lf.expiresAt, "dayMonth");
       // The link goes above the signature and the quoted message (where the person is writing), not at the very end.
       if (plain) setPlainBody((cur) => {
-        const text = `${file.name} (${formatSize(file.size)}): ${lf.url}\nDownload link, available until ${until}.\n`;
+        const text = `${file.name} (${formatSize(file.size)}): ${lf.url}\n${tr("Download link, available until {date}.", { date: until })}\n`;
         const at = cur.search(/\n(?:-- \n|On .{4,200} wrote:\n|>|-{5,} Forwarded message)/);
         return at < 0 ? `${cur.replace(/\s+$/, "")}\n\n${text}` : `${cur.slice(0, at).replace(/\s+$/, "")}\n\n${text}${cur.slice(at)}`;
       });
       else if (editor.current) {
         const root = editor.current;
         const holder = document.createElement("div");
-        holder.innerHTML = `<div data-large-file="${lf.id}" style="border:1px solid #dfe3e8;border-radius:8px;padding:10px 12px;margin:10px 0;max-width:440px;font-family:Arial,sans-serif"><div style="font-weight:600">&#128206; <a href="${escapeHtml(lf.url)}">${escapeHtml(file.name)}</a></div><div style="color:#6b7280;font-size:12px">${formatSize(file.size)} · download link, available until ${escapeHtml(until)}</div></div><div><br></div>`;
+        holder.innerHTML = `<div data-large-file="${lf.id}" style="border:1px solid #dfe3e8;border-radius:8px;padding:10px 12px;margin:10px 0;max-width:440px;font-family:Arial,sans-serif"><div style="font-weight:600">&#128206; <a href="${escapeHtml(lf.url)}">${escapeHtml(file.name)}</a></div><div style="color:#6b7280;font-size:12px">${formatSize(file.size)} · ${escapeHtml(tr("download link, available until {date}", { date: until }))}</div></div><div><br></div>`;
         const own = ownNodes();
         const before = own.length ? own[own.length - 1]!.nextSibling : root.firstChild;
         for (const n of Array.from(holder.childNodes)) root.insertBefore(n, before);
@@ -933,6 +941,7 @@ ${tr("Send it as a download link instead? Anyone with the link can download it f
           <label>{tr("From")}</label>
           <select value={from} onChange={(e) => changeFrom(e.target.value)} aria-label={tr("From")} style={{ border: 0, background: "transparent", padding: "7px 0" }}>
             {fromAddresses.map((a) => <option key={a}>{a}</option>)}
+            {!fromAddresses.includes(from) && <option value={from}>{from}</option>}
           </select>
           <span />
         </div>

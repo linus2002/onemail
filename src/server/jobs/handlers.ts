@@ -33,11 +33,13 @@ import { queueNextOccurrence } from "../mail/send-repeat";
 import { mailToAppJob } from "../apps/mail-to-app";
 import { purgeAuditLogs } from "../admin/audit-log";
 import { tlsReportJob, ACCOUNT_EMAIL_QUEUE, BOUNCE_QUEUE, bounceJob, deliverAccountEmail, deliverGroupRelay, deliverLocal, deliverRedirect, deliverRemote, LOCAL_DELIVERY_QUEUE } from "../mail/delivery";
-import { LOOP_HEADER, MAX_LOOP_HOPS, REDIRECT_QUEUE } from "../mail/forwarding";
+import { LOOP_HEADER, loopHops, MAX_LOOP_HOPS, REDIRECT_QUEUE } from "../mail/forwarding";
+import { pruneOnce } from "../mail/once";
+import { purgeAuthTokens } from "../auth/recovery";
 import { REPLY_REMINDER_QUEUE, replyReminderJob } from "../mail/reply-reminders";
 import { resolveRecipient } from "../mail/ingest";
 import { purgeOldTrash } from "../mail/mailbox-service";
-import { orgDomainNames, policyForMailbox } from "../mail/policy";
+import { forwardContentBlock, orgDomainNames, policyForMailbox } from "../mail/policy";
 import { recordStat } from "../reports/stats";
 import { runRetention } from "../mail/retention";
 import { migrationJob, MIGRATION_QUEUE } from "../migration/engine";
@@ -121,7 +123,8 @@ async function sendFromOutbox(p: Record<string, unknown>, mailboxId: string, mes
       folderId: target, messageIdHeader, rawBlobKey: key, sentAt: now, receivedAt: now, sizeBytes: raw.length, scheduledSendAt: null, sendRepeat: null,
       isArchived: Boolean(p.archive), conversationId,
     }).where(eq(m.id, messageId));
-    await tx.update(schema.mailboxes).set({ usedBytes: sql`${schema.mailboxes.usedBytes} + ${raw.length}` }).where(eq(schema.mailboxes.id, mailboxId));
+    // The draft was already counted (at its own size); the sent message replaces it.
+    await tx.update(schema.mailboxes).set({ usedBytes: sql`greatest(0, ${schema.mailboxes.usedBytes} + ${raw.length - (msg.sizeBytes ?? 0)})` }).where(eq(schema.mailboxes.id, mailboxId));
     const tagIds = Array.isArray(p.tagIds) ? (p.tagIds as string[]) : [];
     if (tagIds.length) {
       const valid = await tx.select({ id: schema.tags.id }).from(schema.tags).where(and(eq(schema.tags.mailboxId, mailboxId), inArray(schema.tags.id, tagIds)));
@@ -144,12 +147,12 @@ async function sendFromOutbox(p: Record<string, unknown>, mailboxId: string, mes
     }
     const owner = await tx.query.mailboxAccess.findFirst({ where: and(eq(schema.mailboxAccess.mailboxId, mailboxId), eq(schema.mailboxAccess.permission, "owner")) });
     if (owner) await bumpRecipientStats(tx, owner.userId, [...msg.toList, ...msg.ccList, ...msg.bccList]);
+    // Journaled with the move to Sent, so a crash right after can't leave sent mail out of the archive.
+    if (sender?.orgId) await journal(sender.orgId, { blobKey: key }, { sender: envelope.from, recipients: envelope.to, subject: msg.subject, messageId: messageIdHeader, direction: "sent" }, tx);
     return job;
   });
   // From here on the message is sent: nothing below may fail the job (a retry would find it out of the Outbox anyway).
   await recordStat(sender?.orgId, mailboxId, "sent").catch(() => undefined);
-  if (sender?.orgId) await journal(sender.orgId, { blobKey: key }, { sender: envelope.from, recipients: envelope.to, subject: msg.subject, messageId: messageIdHeader, direction: "sent" })
-    .catch((e: unknown) => console.error("[journal] couldn't queue a report", e));
   await recordStat(sender?.orgId, mailboxId, "external_recipients", remote.length).catch(() => undefined);
   await messageSummary(messageId).then((m) => m && queueWebhooks("message.sent", mailboxId, { ...m, bcc: msg.bccList }))
     .catch((e: unknown) => console.error("[mail.send] queueing webhooks failed", e));
@@ -200,7 +203,13 @@ const unsnooze: JobHandler = async (p) => {
 
 const compose = composeMime;
 
-const forward: JobHandler = async (p) => {
+/**
+ * The Message-ID of an automatic message, fixed for the job that sends it: a retried job sends the same message,
+ * so local recipients and the Sent copy see a duplicate instead of getting it twice.
+ */
+const jobMessageId = (jobId: string, from: string) => `<auto-${jobId}@${domainOf(from) || "localhost"}>`;
+
+const forward: JobHandler = async (p, ctx) => {
   const db = getDb();
   const msg = await db.query.messages.findFirst({ where: and(eq(m.id, str(p.messageId)), eq(m.mailboxId, str(p.mailboxId))) });
   const mailbox = await db.query.mailboxes.findFirst({ where: eq(schema.mailboxes.id, str(p.mailboxId)) });
@@ -208,8 +217,7 @@ const forward: JobHandler = async (p) => {
   const to = str(p.to).toLowerCase();
   // Never to itself, and not round and round: the loop header travels on each forwarded copy, as with account forwarding.
   if ((await mailboxAddressSet(mailbox)).some((a) => a.toLowerCase() === to)) return;
-  const hops = (msg.headers ?? []).filter(([k]) => k.toLowerCase() === LOOP_HEADER)
-    .flatMap(([, v]) => v.replace(/^[^:]*:\s*/, "").split(",")).map((h) => h.trim().toLowerCase()).filter(Boolean);
+  const hops = loopHops((msg.headers ?? []).map(([key, line]) => ({ key, line })));
   if (hops.length >= MAX_LOOP_HOPS || hops.includes(mailbox.address.toLowerCase())) return;
   const internal = (await orgDomainNames(mailbox.orgId)).has(domainOf(to));
   const { rules } = await policyForMailbox(mailbox.id);
@@ -220,16 +228,34 @@ const forward: JobHandler = async (p) => {
     const ok = await db.query.forwardingAddresses.findFirst({ where: and(eq(schema.forwardingAddresses.mailboxId, mailbox.id), eq(schema.forwardingAddresses.address, to), isNotNull(schema.forwardingAddresses.verifiedAt)) });
     if (!ok) { console.warn(`[forward] ${mailbox.address}: ${to} isn't a confirmed forwarding address; not forwarded`); return; }
   }
+  const blocked = await forwardContentBlock(mailbox.id, msg, [to]);
+  if (blocked) { console.warn(`[forward] ${mailbox.address}: not forwarded to ${to}: ${blocked}`); return; }
   const original = await blobStore().get(msg.rawBlobKey);
   // Forward as an attached message/rfc822 to preserve the original intact (avoids SPF/DMARC breakage of re-sending as the sender).
   const raw = await compose({
-    from: mailbox.address, to: str(p.to), subject: `Fwd: ${msg.subject}`,
+    from: mailbox.address, to: str(p.to), subject: `Fwd: ${msg.subject}`, messageId: jobMessageId(ctx.jobId, mailbox.address),
     text: `Automatically forwarded message from ${msg.fromAddress ?? "unknown sender"}.`,
     headers: { "Auto-Submitted": "auto-forwarded", [LOOP_HEADER]: [...hops, mailbox.address.toLowerCase()].join(", ") },
     attachments: [{ filename: "forwarded.eml", contentType: "message/rfc822", content: original }],
   });
   await sendSystemMessage(mailbox.id, raw, mailbox.address, [str(p.to)]);
 };
+
+/**
+ * Where an automatic reply goes (RFC 3834 4: the envelope sender, recorded as Return-Path when the message
+ * arrived), or null when none may be sent. A forged From (spam that wasn't caught) then doesn't get the person it
+ * names a reply they never asked for (backscatter); mail with an empty envelope sender (bounces) gets none.
+ */
+function autoReplyTarget(msg: { fromAddress: string | null; headers: Array<[string, string]> | null; authResults?: Record<string, string> | null }, own: string): string | null {
+  if (!shouldAutoReply(msg, own)) return null;
+  if (msg.authResults?.dmarc === "fail" && !msg.authResults.dmarcOverride) return null; // the From is likely forged
+  const rp = (msg.headers ?? []).find(([k]) => k.toLowerCase() === "return-path");
+  if (!rp) return msg.fromAddress; // older messages, and mail that arrived before the envelope sender was recorded
+  const envelope = /<([^<>\s]*)>/.exec(rp[1])?.[1] ?? rp[1].replace(/^[^:]*:\s*/, "").trim();
+  if (!envelope || !envelope.includes("@") || envelope.toLowerCase() === own.toLowerCase()) return null;
+  if (/^(mailer-daemon|postmaster|no-?reply)@/i.test(envelope)) return null;
+  return envelope.toLowerCase();
+}
 
 function shouldAutoReply(msg: { fromAddress: string | null; headers: Array<[string, string]> | null }, own: string) {
   if (!msg.fromAddress || msg.fromAddress === own) return false;
@@ -242,28 +268,47 @@ function shouldAutoReply(msg: { fromAddress: string | null; headers: Array<[stri
   return true;
 }
 
-const autoReply: JobHandler = async (p) => {
+/** Claims the next automatic reply to `sender` (atomically: parallel jobs can't both send), or null when none is due. */
+async function claimReply(mailboxId: string, sender: string, due: ReturnType<typeof sql>, now: Date) {
+  const db = getDb();
+  const before = await db.query.vacationLog.findFirst({ where: and(eq(schema.vacationLog.mailboxId, mailboxId), eq(schema.vacationLog.sender, sender)) });
+  const claimed = await db.insert(schema.vacationLog).values({ mailboxId, sender, lastSentAt: now })
+    .onConflictDoUpdate({ target: [schema.vacationLog.mailboxId, schema.vacationLog.sender], set: { lastSentAt: now }, setWhere: due })
+    .returning({ at: schema.vacationLog.lastSentAt });
+  if (!claimed.length) return null;
+  // Not sent after all: undo the claim (only if it is still ours), so the job's retry sends the reply instead of
+  // finding it already "sent" and skipping it for the rest of the period.
+  return async () => {
+    const ours = and(eq(schema.vacationLog.mailboxId, mailboxId), eq(schema.vacationLog.sender, sender), eq(schema.vacationLog.lastSentAt, now));
+    await (before
+      ? db.update(schema.vacationLog).set({ lastSentAt: before.lastSentAt }).where(ours)
+      : db.delete(schema.vacationLog).where(ours)
+    ).catch((err: unknown) => console.error("[auto reply] couldn't undo the reply claim", err));
+  };
+}
+
+const autoReply: JobHandler = async (p, ctx) => {
   const db = getDb();
   const msg = await db.query.messages.findFirst({ where: and(eq(m.id, str(p.messageId)), eq(m.mailboxId, str(p.mailboxId))) });
   const mailbox = await db.query.mailboxes.findFirst({ where: eq(schema.mailboxes.id, str(p.mailboxId)) });
-  if (!msg || !mailbox || !shouldAutoReply(msg, mailbox.address)) return;
+  const to = msg && mailbox ? autoReplyTarget(msg, mailbox.address) : null;
+  if (!msg || !mailbox || !to) return;
   // At most one filter reply a day to each sender (as the vacation reply does), so forged senders can't
-  // turn this mailbox into a mail cannon. Recorded first, atomically, so parallel jobs can't both send.
-  const key = `filter:${msg.fromAddress!.toLowerCase()}`;
+  // turn this mailbox into a mail cannon.
   const now = new Date();
-  const fresh = await db.insert(schema.vacationLog).values({ mailboxId: mailbox.id, sender: key, lastSentAt: now })
-    .onConflictDoUpdate({ target: [schema.vacationLog.mailboxId, schema.vacationLog.sender], set: { lastSentAt: now }, setWhere: sql`${schema.vacationLog.lastSentAt} < now() - interval '1 day'` })
-    .returning({ at: schema.vacationLog.lastSentAt });
-  if (!fresh.length) return;
-  const raw = await compose({
-    from: mailbox.address, to: msg.fromAddress!, subject: str(p.subject) || `Re: ${msg.subject}`, text: str(p.body),
-    inReplyTo: msg.messageIdHeader ?? undefined, references: msg.messageIdHeader ?? undefined, headers: { "Auto-Submitted": "auto-replied" },
-  });
-  await sendSystemMessage(mailbox.id, raw, mailbox.address, [msg.fromAddress!]);
+  const undo = await claimReply(mailbox.id, `filter:${to}`, sql`${schema.vacationLog.lastSentAt} < now() - interval '1 day'`, now);
+  if (!undo) return;
+  try {
+    const raw = await compose({
+      from: mailbox.address, to, subject: str(p.subject) || `Re: ${msg.subject}`, text: str(p.body), messageId: jobMessageId(ctx.jobId, mailbox.address),
+      inReplyTo: msg.messageIdHeader ?? undefined, references: msg.messageIdHeader ?? undefined, headers: { "Auto-Submitted": "auto-replied" },
+    });
+    await sendSystemMessage(mailbox.id, raw, mailbox.address, [to], { subject: str(p.subject) || `Re: ${msg.subject}` });
+  } catch (e) { await undo(); throw e; }
 };
 
 /** Vacation responder: date window, audience (org/external/contacts), interval per sender. */
-const vacation: JobHandler = async (p) => {
+const vacation: JobHandler = async (p, ctx) => {
   const db = getDb();
   const mailboxId = str(p.mailboxId);
   const v = await db.query.vacationResponders.findFirst({ where: eq(schema.vacationResponders.mailboxId, mailboxId) });
@@ -281,18 +326,21 @@ const vacation: JobHandler = async (p) => {
   }
   const msg = await db.query.messages.findFirst({ where: and(eq(m.id, str(p.messageId)), eq(m.mailboxId, mailboxId)) });
   const mailbox = await db.query.mailboxes.findFirst({ where: eq(schema.mailboxes.id, mailboxId) });
-  if (!msg || !mailbox || !shouldAutoReply(msg, mailbox.address)) return;
+  const replyTo = msg && mailbox ? autoReplyTarget(msg, mailbox.address) : null;
+  if (!msg || !mailbox || !replyTo) return;
   if (v.activeDays?.length && v.activeDays.length < 7) {
     // Day of the week on the owner's clock.
     const owner = await db.query.mailboxAccess.findFirst({ where: and(eq(schema.mailboxAccess.mailboxId, mailboxId), eq(schema.mailboxAccess.permission, "owner")) });
     if (!v.activeDays.includes(wallOf(now, (await regionFor(owner?.userId)).timeZone).dow)) return;
   }
-  const sender = msg.fromAddress!;
+  // Replied to at the envelope sender (replyTo); who it is from (inside the organization, a contact) is the From.
+  const sender = replyTo;
+  const author = msg.fromAddress!;
   if (v.directOnly) {
     const mine = new Set(await mailboxAddressSet(mailbox));
     if (!msg.toList.some((a) => mine.has(a.address.toLowerCase()))) return;
   }
-  const senderOrgDomain = await db.query.domains.findFirst({ where: and(eq(schema.domains.name, domainOf(sender)), eq(schema.domains.orgId, mailbox.orgId)) });
+  const senderOrgDomain = await db.query.domains.findFirst({ where: and(eq(schema.domains.name, domainOf(author)), eq(schema.domains.orgId, mailbox.orgId)) });
   const isInternal = Boolean(senderOrgDomain);
   if (isInternal && !v.replyToOrg) return;
   if (!isInternal) {
@@ -301,7 +349,7 @@ const vacation: JobHandler = async (p) => {
       const owner = await db.query.mailboxAccess.findFirst({ where: and(eq(schema.mailboxAccess.mailboxId, mailboxId), eq(schema.mailboxAccess.permission, "owner")) });
       // Addresses are compared without case: a contact saved as "Ann@Example.com" is the same person as ann@example.com.
       const known = owner ? await db.execute(sql`select 1 from contacts where owner_user_id = ${owner.userId} and deleted_at is null
-        and exists (select 1 from jsonb_array_elements_text(emails) e where lower(e) = ${sender.toLowerCase()}) limit 1`) : { rows: [] };
+        and exists (select 1 from jsonb_array_elements_text(emails) e where lower(e) = ${author.toLowerCase()}) limit 1`) : { rows: [] };
       const inContacts = known.rows.length > 0;
       if (v.externalScope === "contacts" && !inContacts) return;
       if (v.externalScope === "non_contacts" && inContacts) return;
@@ -315,29 +363,17 @@ const vacation: JobHandler = async (p) => {
   const due = v.intervalDays > 0
     ? sql`${lastAt} < ${new Date(now.getTime() - v.intervalDays * 86400_000).toISOString()}::timestamptz`
     : periodStart ? sql`${lastAt} < ${periodStart.toISOString()}::timestamptz` : sql`false`;
-  // The previous reply time, put back if sending fails (below).
-  const before = await db.query.vacationLog.findFirst({ where: and(eq(schema.vacationLog.mailboxId, mailboxId), eq(schema.vacationLog.sender, sender)) });
-  const claimed = await db.insert(schema.vacationLog).values({ mailboxId, sender, lastSentAt: now })
-    .onConflictDoUpdate({ target: [schema.vacationLog.mailboxId, schema.vacationLog.sender], set: { lastSentAt: now }, setWhere: due })
-    .returning({ at: schema.vacationLog.lastSentAt });
-  if (!claimed.length) return;
+  const undo = await claimReply(mailboxId, sender, due, now);
+  if (!undo) return;
   try {
     const body = !isInternal && v.externalBody ? v.externalBody : v.body;
+    const subject = v.subject || `Out of office: ${msg.subject}`;
     const raw = await compose({
-      from: mailbox.address, to: sender, subject: v.subject || `Out of office: ${msg.subject}`, html: body,
+      from: mailbox.address, to: sender, subject, html: body, messageId: jobMessageId(ctx.jobId, mailbox.address),
       inReplyTo: msg.messageIdHeader ?? undefined, references: msg.messageIdHeader ?? undefined, headers: { "Auto-Submitted": "auto-replied" },
     });
-    await sendSystemMessage(mailbox.id, raw, mailbox.address, [sender]);
-  } catch (e) {
-    // Not sent: undo the claim (only if it is still ours), so the job's retry sends the reply instead of
-    // finding it already "sent" and skipping it for the rest of the period.
-    const ours = and(eq(schema.vacationLog.mailboxId, mailboxId), eq(schema.vacationLog.sender, sender), eq(schema.vacationLog.lastSentAt, now));
-    await (before
-      ? db.update(schema.vacationLog).set({ lastSentAt: before.lastSentAt }).where(ours)
-      : db.delete(schema.vacationLog).where(ours)
-    ).catch((err: unknown) => console.error("[vacation] couldn't undo the reply claim", err));
-    throw e;
-  }
+    await sendSystemMessage(mailbox.id, raw, mailbox.address, [sender], { subject });
+  } catch (e) { await undo(); throw e; }
 };
 
 /** "Delete after N days" filter action. */
@@ -346,12 +382,24 @@ const expire: JobHandler = async (p) => {
   const msg = await db.query.messages.findFirst({ where: and(eq(m.id, str(p.messageId)), eq(m.mailboxId, str(p.mailboxId))) });
   if (!msg) return;
   const trash = await folderByKind(db, msg.mailboxId, "trash");
+  if (msg.folderId === trash.id) return; // already in Trash (its own clock runs there)
+  // Only where the filter left it: moved somewhere else since, it was kept on purpose.
+  if (typeof p.folderId === "string" && p.folderId && msg.folderId !== p.folderId) return;
+  // And only while one of the filters that set it still exists and is on.
+  const filterIds = Array.isArray(p.filterIds) ? p.filterIds.map(String) : [];
+  if (filterIds.length) {
+    const live = await db.select({ id: schema.filters.id }).from(schema.filters)
+      .where(and(inArray(schema.filters.id, filterIds), eq(schema.filters.mailboxId, msg.mailboxId), eq(schema.filters.enabled, true))).limit(1);
+    if (!live.length) return;
+  }
   await db.update(m).set({ folderId: trash.id, trashedAt: new Date(), trashedFromFolderId: msg.folderId }).where(eq(m.id, msg.id));
   await publish({ type: "mail.changed", mailboxId: msg.mailboxId, messageIds: [msg.id] });
 };
 
 /** Each part of maintenance runs on its own: one failing is logged and doesn't stop the others (or the hourly chain). */
-async function step(name: string, fn: () => Promise<unknown>) {
+async function runStep(name: string, fn: () => Promise<unknown>, signal?: AbortSignal) {
+  // Past the job's time limit the run is abandoned and retried: stop here rather than run alongside the retry.
+  if (signal?.aborted) throw new Error(`Maintenance stopped before "${name}": it ran past its time limit`);
   try {
     await fn();
   } catch (e) {
@@ -359,7 +407,8 @@ async function step(name: string, fn: () => Promise<unknown>) {
   }
 }
 
-const maintenance: JobHandler = async () => {
+const maintenance: JobHandler = async (_p, ctx) => {
+  const step = (name: string, fn: () => Promise<unknown>) => runStep(name, fn, ctx.signal);
   await step("trash cleanup", () => purgeOldTrash(30));
   await step("retention rules", () => runRetention());
   await step("finished jobs purge", () => getDb().execute(sql`delete from jobs where status in ('done') and finished_at < now() - interval '7 days'`));
@@ -391,6 +440,8 @@ const maintenance: JobHandler = async () => {
   await step("webhook delivery history prune", () => pruneDeliveries());
   await step("expired API tokens purge", () => purgeExpiredTokens());
   await step("service heartbeat prune", () => pruneHeartbeats());
+  await step("once-only claims prune", () => pruneOnce());
+  await step("expired sign-in links purge", () => purgeAuthTokens());
   return { requeueAt: new Date(Date.now() + 3600_000) };
 };
 

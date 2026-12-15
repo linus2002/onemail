@@ -120,22 +120,44 @@ export function StreamsApp({ tick, focusGroupId }: { tick: number; focusGroupId:
   const loadGroups = useCallback(() => api<Group[]>("streams/groups").then(setGroups, (e: Error) => toast({ text: e.message, kind: "error" })), [toast]);
   // Each load gets a number: an answer for a group that is no longer shown (switching quickly) is dropped.
   const feedVersion = useRef(0);
-  const loadFeed = useCallback(async (more = false) => {
-    const qs = new URLSearchParams({ ...(groupId ? { groupId } : {}), ...(more && nextBefore ? { before: nextBefore } : {}) });
-    const version = more ? feedVersion.current : ++feedVersion.current;
+  const shownCount = useRef(0);
+  useEffect(() => { shownCount.current = posts.length; });
+  /**
+   * "reset": the first page (another group). "more": the next older page. "refresh": as many pages as are shown now,
+   * so a new post (or a change) doesn't drop the older posts already loaded with "Load older posts".
+   */
+  const loadFeed = useCallback(async (mode: "reset" | "more" | "refresh" = "refresh") => {
+    const version = mode === "more" ? feedVersion.current : ++feedVersion.current;
+    const want = mode === "refresh" ? shownCount.current : 0;
     try {
-      const r = await api<{ posts: Post[]; nextBefore: string | null }>(`streams/feed?${qs}`);
-      if (version !== feedVersion.current) return;
-      setPosts((cur) => (more ? [...cur, ...r.posts] : r.posts));
-      setNextBefore(r.nextBefore);
+      let before = mode === "more" ? nextBefore : null;
+      let got: Post[] = [];
+      let next: string | null = null;
+      for (let page = 0; page < 20; page++) {
+        const qs = new URLSearchParams({ ...(groupId ? { groupId } : {}), ...(before ? { before } : {}) });
+        const r = await api<{ posts: Post[]; nextBefore: string | null }>(`streams/feed?${qs}`);
+        if (version !== feedVersion.current) return;
+        got = [...got, ...r.posts.filter((p) => !got.some((x) => x.id === p.id))];
+        next = r.nextBefore; before = r.nextBefore;
+        if (mode !== "refresh" || !next || got.length >= want) break;
+      }
+      setPosts((cur) => (mode === "more" ? [...cur, ...got.filter((p) => !cur.some((x) => x.id === p.id))] : got));
+      setNextBefore(next);
     } catch (e) { toast({ text: (e as Error).message, kind: "error" }); if (groupId) setGroupId(null); }
   }, [groupId, nextBefore, toast]);
 
   useEffect(() => { if (focusGroupId) setGroupId(focusGroupId); }, [focusGroupId]);
   useEffect(() => { void loadGroups(); }, [loadGroups, tick]);
   useEffect(() => { setPosts([]); setNextBefore(null); }, [groupId]); // another group's posts never show under this one
-  useEffect(() => { void loadFeed(false); }, [groupId, tick]); // eslint-disable-line react-hooks/exhaustive-deps
-  const target = groupId ?? postGroup;
+  const feedGroup = useRef(groupId);
+  useEffect(() => {
+    const mode = feedGroup.current === groupId ? "refresh" : "reset";
+    feedGroup.current = groupId;
+    void loadFeed(mode);
+  }, [groupId, tick]); // eslint-disable-line react-hooks/exhaustive-deps
+  // The group "My Streams" posts to: the one picked, while I'm still in it, else the first of my groups.
+  const postTo = groups.some((g) => g.id === postGroup) ? postGroup : groups[0]?.id ?? "";
+  const target = groupId ?? postTo;
   useEffect(() => {
     if (!target) { setMembers([]); return; }
     api<{ members: Member[] }>(`streams/groups/${target}`).then((g) => setMembers(g.members), () => setMembers([]));
@@ -143,7 +165,6 @@ export function StreamsApp({ tick, focusGroupId }: { tick: number; focusGroupId:
   useEffect(() => {
     if (groupId) void api(`streams/groups/${groupId}/read`, { method: "POST" }).then(() => setGroups((gs) => gs.map((g) => (g.id === groupId ? { ...g, unread: 0 } : g))), () => undefined);
   }, [groupId, tick]);
-  useEffect(() => { if (!postGroup && groups[0]) setPostGroup(groups[0].id); }, [groups, postGroup]);
 
   const [posting, setPosting] = useState(false);
   async function publishPost() {
@@ -160,7 +181,7 @@ export function StreamsApp({ tick, focusGroupId }: { tick: number; focusGroupId:
       // Nothing to show: no text and no file made it.
       if (!draft.trim() && failed.length === pending.length) await api(`streams/posts/${post.id}`, { method: "DELETE" }).catch(() => undefined);
       setDraft(""); setMentions([]); setPending([]);
-      await loadFeed(false);
+      await loadFeed("refresh");
     } catch (e) { toast({ text: e instanceof ApiError ? e.message : String(e), kind: "error" }); }
     finally { setPosting(false); }
   }
@@ -215,7 +236,7 @@ export function StreamsApp({ tick, focusGroupId }: { tick: number; focusGroupId:
             {groups.length > 0 && (
               <div className="post-card composer-card">
                 {!groupId && (
-                  <select className="input" style={{ width: "auto" }} value={postGroup} onChange={(e) => setPostGroup(e.target.value)} aria-label={tr("Post to group")}>
+                  <select className="input" style={{ width: "auto" }} value={postTo} onChange={(e) => setPostGroup(e.target.value)} aria-label={tr("Post to group")}>
                     {groups.map((g) => <option key={g.id} value={g.id}>{tr("Post to {name}", { name: g.name })}</option>)}
                   </select>
                 )}
@@ -230,29 +251,43 @@ export function StreamsApp({ tick, focusGroupId }: { tick: number; focusGroupId:
                 </div>
               </div>
             )}
-            {posts.map((p) => <PostCard key={p.id} post={p} showGroup={!groupId} members={members} onChanged={() => loadFeed(false)} onEdit={() => setEditing(p)} openMenu={menu.openAt} />)}
+            {posts.map((p) => <PostCard key={p.id} post={p} showGroup={!groupId} compact={compact} members={groupId ? members : null} onChanged={() => loadFeed("refresh")} onEdit={() => setEditing(p)} openMenu={menu.openAt} />)}
             {posts.length === 0 && <div className="empty"><Users size={34} strokeWidth={1.4} /><div>{groups.length ? tr("No posts yet. Start the conversation.") : tr("You are not in any group yet.")}</div></div>}
-            {nextBefore && <button className="btn" style={{ justifySelf: "center" }} onClick={() => void loadFeed(true)}>{tr("Load older posts")}</button>}
+            {nextBefore && <button className="btn" style={{ justifySelf: "center" }} onClick={() => void loadFeed("more")}>{tr("Load older posts")}</button>}
           </div>
         </div>
       </div>
       {creating && <CreateGroup onClose={() => setCreating(false)} onCreated={async (id) => { setCreating(false); await loadGroups(); setGroupId(id); }} />}
       {managing && group && <ManageMembers group={group} members={members} onClose={() => setManaging(false)} onChanged={async () => { await loadGroups(); const g = await api<{ members: Member[] }>(`streams/groups/${group.id}`); setMembers(g.members); }} />}
       {emailing && group && <PostByEmail group={group} onClose={() => setEmailing(false)} onChanged={loadGroups} />}
-      {editing && <EditPost post={editing} members={members} onClose={() => setEditing(null)} onSaved={async () => { setEditing(null); await loadFeed(false); }} />}
+      {editing && <EditPost post={editing} members={groupId === editing.groupId ? members : null} onClose={() => setEditing(null)} onSaved={async () => { setEditing(null); await loadFeed("refresh"); }} />}
       {menu.node}
     </div>
   );
 }
 
-function PostCard({ post, showGroup, members, onChanged, onEdit, openMenu }: {
-  post: Post; showGroup: boolean; members: Member[]; onChanged: () => Promise<void>; onEdit: () => void; openMenu: (el: HTMLElement, items: { label: string; onClick?: () => void; danger?: boolean }[]) => void;
+/** The members of a post's group, for @mentions: `given` when the feed shows that one group, else loaded once needed. */
+function useGroupMembers(groupId: string, given: Member[] | null, needed: boolean): Member[] {
+  const [loaded, setLoaded] = useState<Member[] | null>(null);
+  useEffect(() => {
+    if (given || !needed || loaded) return;
+    let live = true;
+    api<{ members: Member[] }>(`streams/groups/${groupId}`).then((g) => { if (live) setLoaded(g.members); }, () => { if (live) setLoaded([]); });
+    return () => { live = false; };
+  }, [groupId, given, needed, loaded]);
+  return given ?? loaded ?? [];
+}
+
+function PostCard({ post, showGroup, compact, members: given, onChanged, onEdit, openMenu }: {
+  post: Post; showGroup: boolean; compact: boolean; members: Member[] | null; onChanged: () => Promise<void>; onEdit: () => void; openMenu: (el: HTMLElement, items: { label: string; onClick?: () => void; danger?: boolean }[]) => void;
 }) {
   const toast = useToast();
   const [comment, setComment] = useState("");
   const [mentions, setMentions] = useState<string[]>([]);
   const [showComments, setShowComments] = useState(post.comments.length > 0 && post.comments.length <= 3);
   const [open, setOpen] = useState(false);
+  // In "My Streams" posts come from several groups: comments mention people of the post's own group.
+  const members = useGroupMembers(post.groupId, given, showComments);
   const fail = useCallback((e: unknown) => toast({ text: errText(e), kind: "error" }), [toast]);
   const items = useMemo(() => [
     ...(post.canModerate ? [{ label: post.pinned ? tr("Unpin post") : tr("Pin to top"), onClick: () => void api(`streams/posts/${post.id}/pin`, { body: { pinned: !post.pinned } }).then(onChanged, fail) }] : []),
@@ -270,7 +305,8 @@ function PostCard({ post, showGroup, members, onChanged, onEdit, openMenu }: {
     finally { setSending(false); }
   };
   return (
-    <article className={`post-card${open ? " open" : ""}`} onClick={(e) => { if (!open && (e.currentTarget.closest(".compact")) && !(e.target as HTMLElement).closest("a,button,textarea,input")) setOpen(true); }}>
+    <article className={`post-card${open ? " open" : ""}`} onClick={(e) => { if (!open && compact && !(e.target as HTMLElement).closest("a,button,textarea,input")) setOpen(true); }}
+      {...(compact && !open ? { tabIndex: 0, role: "button", "aria-expanded": false, "aria-label": tr("Open post by {name}", { name: post.authorName ?? tr("Former member") }), onKeyDown: (e: React.KeyboardEvent) => { if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); setOpen(true); } } } : {})}>
       <div className="row">
         <div className="initials">{initials(post.authorName)}</div>
         <div style={{ flex: 1, minWidth: 0 }}>
@@ -309,7 +345,7 @@ function PostCard({ post, showGroup, members, onChanged, onEdit, openMenu }: {
             </div>
           ))}
           <div className="row" style={{ alignItems: "flex-start" }}>
-            <div style={{ flex: 1 }}><MentionInput value={comment} onChange={setComment} members={members.length ? members : []} onMentions={setMentions} placeholder={tr("Write a comment")} rows={1} onSubmit={() => void send()} /></div>
+            <div style={{ flex: 1 }}><MentionInput value={comment} onChange={setComment} members={members} onMentions={setMentions} placeholder={tr("Write a comment")} rows={1} onSubmit={() => void send()} /></div>
             <button className="btn" disabled={!comment.trim()} onClick={() => void send()}><Send size={15} strokeWidth={1.6} /></button>
           </div>
         </div>
@@ -359,7 +395,7 @@ function CreateGroup({ onClose, onCreated }: { onClose: () => void; onCreated: (
   const [busy, setBusy] = useState(false);
   useEffect(() => { const t = setTimeout(() => void api<typeof people>(`streams/org-users?q=${encodeURIComponent(q)}`).then(setPeople, () => setPeople([])), 150); return () => clearTimeout(t); }, [q]);
   return (
-    <Modal title={tr("New group")} onClose={onClose}>
+    <Modal title={tr("New group")} onClose={onClose} dirty={!busy && Boolean(name.trim() || description.trim() || picked.length)}>
       <form style={{ display: "grid", gap: 10 }} onSubmit={async (e) => {
         e.preventDefault();
         if (busy) return;
@@ -418,14 +454,18 @@ function ManageMembers({ group, members, onClose, onChanged }: { group: Group; m
   );
 }
 
-function EditPost({ post, members, onClose, onSaved }: { post: Post; members: Member[]; onClose: () => void; onSaved: () => void }) {
+function EditPost({ post, members: given, onClose, onSaved }: { post: Post; members: Member[] | null; onClose: () => void; onSaved: () => void }) {
   const toast = useToast();
   const [text, setText] = useState(post.text);
-  const [mentions, setMentions] = useState<string[]>(members.filter((m) => post.text.includes(`@${m.displayName}`)).map((m) => m.userId));
+  const members = useGroupMembers(post.groupId, given, true);
+  /** People mentioned by the post as it was, once its group's members are known. */
+  const original = members.filter((m) => post.text.includes(`@${m.displayName}`)).map((m) => m.userId);
+  const [added, setMentions] = useState<string[] | null>(null);
+  const mentions = added ?? original;
   const [busy, setBusy] = useState(false);
   return (
     <Modal title={tr("Edit post")} onClose={onClose} dirty={text !== post.text && !busy}>
-      <MentionInput value={text} onChange={setText} members={members} onMentions={(ids) => setMentions((cur) => [...new Set([...cur.filter((id) => text.includes(`@${members.find((m) => m.userId === id)?.displayName}`)), ...ids])])} placeholder="" rows={5} />
+      <MentionInput value={text} onChange={setText} members={members} onMentions={(ids) => setMentions((cur) => [...new Set([...(cur ?? original).filter((id) => text.includes(`@${members.find((m) => m.userId === id)?.displayName}`)), ...ids])])} placeholder="" rows={5} />
       <div className="row" style={{ justifyContent: "flex-end" }}>
         <button className="btn" onClick={onClose}>{tr("Cancel")}</button>
         <button className="btn btn-primary" disabled={busy} onClick={async () => { if (busy) return; setBusy(true); try { await api(`streams/posts/${post.id}`, { method: "PATCH", body: { text, mentions } }); onSaved(); } catch (e) { toast({ text: (e as Error).message, kind: "error" }); } finally { setBusy(false); } }}>{busy ? tr("Saving…") : tr("Save")}</button>

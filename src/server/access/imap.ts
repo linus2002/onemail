@@ -14,7 +14,7 @@ import tls from "node:tls";
 import { limitConnections } from "./limits";
 import { AppError } from "../platform/errors";
 import { subscribe, type StampedEvent } from "../platform/realtime";
-import { authenticateClient, ClientAuthError, type ClientUser } from "./auth";
+import { authenticateClient, ClientAuthError, clientCredentialStamp, type ClientUser } from "./auth";
 import * as store from "./imap-store";
 import { bodyStructure, envelope, findPart, headerFields, iliteral, inSet, istr, joinParts, parseMime, parseSequenceSet, toSequenceSet, type MimePart } from "./mime";
 
@@ -170,7 +170,12 @@ function parseQresync(t: Tok | undefined): Qresync {
 }
 
 class Session {
-  private buf = Buffer.alloc(0);
+  private buf: Buffer = Buffer.alloc(0);
+  /** Chunks received since the last parse, joined once when enough has arrived (joining on every chunk copies a 40 MB APPEND thousands of times). */
+  private chunks: Buffer[] = [];
+  private chunkBytes = 0;
+  /** Bytes the command being received needs before parsing it again is worth it (the end of the literal it is waiting for). */
+  private needBytes = 0;
   private busy = false;
   private pendingLiteralAck = -1;
   private user: ClientUser | null = null;
@@ -178,6 +183,8 @@ class Session {
   private idle: { tag: string; stop: () => void } | null = null;
   private authWait: { tag: string } | null = null;
   private failures = 0;
+  /** What the sign-in was checked against, re-checked now and then: a suspension or a revoked app password ends the session. */
+  private cred: { password: string; stamp: string | null; checkedAt: number } | null = null;
   private timer: ReturnType<typeof setTimeout> | undefined;
   private secure: boolean;
   private closed = false;
@@ -213,17 +220,38 @@ class Session {
   }
   private close() { if (this.closed) return; this.closed = true; clearTimeout(this.timer); this.idle?.stop(); this.idle = null; }
 
+  /**
+   * Most a client may have waiting to be read: before sign-in one line with its small literals, after it one message's
+   * worth (one APPEND) plus its line. Bytes sent while a command runs, or literal after literal, count too.
+   */
+  private maxBuffered() { return this.user ? (this.opts.maxMessageBytes ?? 40 * 1024 * 1024) + MAX_LINE : MAX_LINE; }
   private onData(d: Buffer) {
-    this.buf = Buffer.concat([this.buf, d]);
+    if (this.closed) return;
+    this.chunks.push(d);
+    this.chunkBytes += d.length;
+    if (this.buf.length + this.chunkBytes > this.maxBuffered()) {
+      this.write("* BYE Too much data\r\n");
+      this.socket.destroy();
+      this.close();
+      return;
+    }
     this.touch();
+    if (this.buf.length + this.chunkBytes < this.needBytes) return; // still inside a literal: nothing new to parse
     void this.pump();
+  }
+  /** Joins what arrived since the last parse onto the buffer. */
+  private takeChunks() {
+    if (!this.chunks.length) return;
+    this.buf = this.buf.length ? Buffer.concat([this.buf, ...this.chunks]) : this.chunks.length === 1 ? this.chunks[0]! : Buffer.concat(this.chunks);
+    this.chunks = [];
+    this.chunkBytes = 0;
   }
 
   private async pump() {
     if (this.busy) return;
     this.busy = true;
     try {
-      while (!this.closed && this.buf.length) {
+      for (this.takeChunks(); !this.closed && this.buf.length; this.takeChunks()) {
         // IDLE and AUTHENTICATE continuations are plain lines.
         if (this.idle || this.authWait) {
           const nl = this.buf.indexOf("\n");
@@ -247,10 +275,12 @@ class Session {
           continue;
         }
         if (r instanceof NeedMore) {
+          this.needBytes = r.literal ? r.literal.at + r.literal.size : 0;
           if (r.literal?.sync && this.pendingLiteralAck !== r.literal.at) { this.pendingLiteralAck = r.literal.at; this.write("+ Ready for literal data\r\n"); }
           break;
         }
         this.pendingLiteralAck = -1;
+        this.needBytes = 0;
         this.buf = this.buf.subarray(r.used);
         await this.run(r.toks);
       }
@@ -265,6 +295,7 @@ class Session {
     const args = toks.slice(2);
     if (!tag || !cmd || toks[0]!.t !== "atom") return this.write(`${tag || "*"} BAD Missing command\r\n`);
     try {
+      if (this.user && !(await this.stillSignedIn())) return;
       await this.dispatch(tag, cmd, args);
     } catch (e) {
       if (e instanceof ParseError) this.write(`${tag} BAD ${e.message}\r\n`);
@@ -272,6 +303,19 @@ class Session {
       else if (e instanceof AppError) this.write(`${tag} NO ${e.code === "quota_exceeded" ? "[OVERQUOTA] " : e.code === "forbidden" ? "[NOPERM] " : e.code === "not_found" ? "[NONEXISTENT] " : ""}${e.message}\r\n`);
       else { console.error("[imap]", e); this.write(`${tag} NO [SERVERBUG] Something went wrong\r\n`); }
     }
+  }
+
+  /** False (and the connection closed) once the account or app password no longer allows this session. Checked at most once a minute. */
+  private async stillSignedIn(): Promise<boolean> {
+    const c = this.cred;
+    if (!c || !this.user || Date.now() - c.checkedAt < 60_000) return true;
+    c.checkedAt = Date.now();
+    const stamp = await clientCredentialStamp(this.user.userId, c.password);
+    if (stamp !== null && stamp === c.stamp) return true;
+    this.write("* BYE Your sign-in is no longer valid; sign in again\r\n");
+    this.socket.end();
+    this.close();
+    return false;
   }
 
   private need(state: "auth" | "selected") {
@@ -283,6 +327,7 @@ class Session {
     if (!this.secure && !this.opts.allowPlaintext) throw new ParseError("Use STARTTLS or the SSL/TLS port to sign in");
     try {
       this.user = await authenticateClient(user, pass, "imap", this.socket.remoteAddress ?? null);
+      this.cred = { password: pass, stamp: await clientCredentialStamp(this.user.userId, pass), checkedAt: Date.now() };
     } catch (e) {
       if (++this.failures >= 3) { this.write(`${tag} NO [AUTHENTICATIONFAILED] ${(e as Error).message}\r\n* BYE Too many failed attempts\r\n`); this.socket.end(); return; }
       throw e;
@@ -321,6 +366,7 @@ class Session {
         if (this.secure || !this.opts.tls) throw new ParseError("STARTTLS isn't available");
         this.write(`${tag} OK Begin TLS negotiation\r\n`);
         this.buf = Buffer.alloc(0);
+        this.chunks = []; this.chunkBytes = 0; this.needBytes = 0;
         const sock = new tls.TLSSocket(this.socket, { isServer: true, key: this.opts.tls.key, cert: this.opts.tls.cert });
         this.socket.removeAllListeners("data");
         this.socket = sock;
@@ -381,7 +427,11 @@ class Session {
     this.need("selected");
     switch (cmd) {
       case "CLOSE": {
-        if (!this.sel!.readOnly) await store.removeMessages(this.sel!.box, this.sel!.snap.filter((s) => s.deleted).map((s) => s.uid), userId).catch(() => []);
+        // What is flagged \Deleted now, not in this session's last snapshot (another client may have undeleted it since).
+        if (!this.sel!.readOnly) {
+          const fresh = await store.snapshot(this.sel!.box.folderId!).catch(() => []);
+          await store.removeMessages(this.sel!.box, fresh.filter((s) => s.deleted).map((s) => s.uid), userId).catch(() => []);
+        }
         this.sel = null; this.write(`${tag} OK Closed\r\n`); return;
       }
       case "UNSELECT": this.sel = null; this.write(`${tag} OK Done\r\n`); return;
@@ -792,8 +842,12 @@ class Session {
     const mailboxId = this.sel?.box.mailboxId;
     const kick = () => { clearTimeout(t); t = setTimeout(() => { if (this.idle && this.sel) void this.sync().catch(() => undefined); }, 300); };
     const unsub = await subscribe((ev: StampedEvent) => { if ("mailboxId" in ev && ev.mailboxId === mailboxId) kick(); });
-    const poll = setInterval(kick, 120_000); // fallback if a notification is missed
-    this.idle = { tag, stop: () => { clearTimeout(t); clearInterval(poll); unsub(); } };
+    // fallback if a notification is missed; also where a long IDLE notices the sign-in was revoked
+    const poll = setInterval(() => { void this.stillSignedIn().then((ok) => { if (ok) kick(); }, () => undefined); }, 120_000);
+    const stop = () => { clearTimeout(t); clearInterval(poll); unsub(); };
+    // The connection may have gone while subscribing: close() has run already, so nothing else would stop these.
+    if (this.closed) { stop(); return; }
+    this.idle = { tag, stop };
     this.touch();
   }
 }

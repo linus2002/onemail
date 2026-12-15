@@ -29,12 +29,12 @@ export function LanguageRegion({ prefs, update, Row }: { prefs: Preferences; upd
   const region = { timeZone: effectiveZone, locale: effectiveLocale, hour12: !prefs.reading.time24h, dateOrder: r.dateOrder };
   const filtered = allZones.filter((z) => !q || z.toLowerCase().replace(/_/g, " ").includes(q.toLowerCase())).slice(0, 400);
   const weekdays = ["Sunday", "Monday", "Saturday"];
-  const autoWeek = weekdays[[0, 1, 6].indexOf(localeWeekStart(effectiveLocale))] ?? "Monday";
+  const autoWeek = t(weekdays[[0, 1, 6].indexOf(localeWeekStart(effectiveLocale))] ?? "Monday");
 
   return (
     <>
       <h2>{t("Language & region")}</h2>
-      <div className="muted">How dates, times and numbers are shown, and which time zone the times you type mean. Mail you send isn&apos;t affected: recipients see times in their own settings.</div>
+      <div className="muted">{t("How dates, times and numbers are shown, and which time zone the times you type mean. Mail you send isn't affected: recipients see times in their own settings.")}</div>
 
       <Row label={t("Display language")}>
         <div style={{ display: "grid", gap: 4 }}>
@@ -48,43 +48,43 @@ export function LanguageRegion({ prefs, update, Row }: { prefs: Preferences; upd
 
       <Row label="Time zone">
         <div style={{ display: "grid", gap: 6, maxWidth: 420 }}>
-          <label className="row" style={{ display: "flex" }}><input type="radio" checked={r.timeZone === "auto"} onChange={() => void update({ region: { timeZone: "auto" } })} />Use my device&apos;s time zone ({device}, {offsetLabel(device)})</label>
-          <label className="row" style={{ display: "flex" }}><input type="radio" checked={r.timeZone !== "auto"} onChange={() => void update({ region: { timeZone: device } })} />Always use a specific time zone</label>
+          <label className="row" style={{ display: "flex" }}><input type="radio" checked={r.timeZone === "auto"} onChange={() => void update({ region: { timeZone: "auto" } })} />{t("Use my device's time zone ({zone}, {offset})", { zone: device, offset: offsetLabel(device) })}</label>
+          <label className="row" style={{ display: "flex" }}><input type="radio" checked={r.timeZone !== "auto"} onChange={() => void update({ region: { timeZone: device } })} />{t("Always use a specific time zone")}</label>
           {r.timeZone !== "auto" && (
             <>
-              <input className="input" placeholder="Search, e.g. Berlin or New York" value={q} onChange={(e) => setQ(e.target.value)} />
-              <select className="input" size={6} value={r.timeZone} onChange={(e) => { if (isValidTimeZone(e.target.value)) void update({ region: { timeZone: e.target.value } }); }}>
+              <input className="input" placeholder={t("Search, e.g. Berlin or New York")} aria-label={t("Search time zones")} value={q} onChange={(e) => setQ(e.target.value)} />
+              <select className="input" size={6} aria-label={t("Time zone")} value={r.timeZone} onChange={(e) => { if (isValidTimeZone(e.target.value)) void update({ region: { timeZone: e.target.value } }); }}>
                 {!filtered.includes(r.timeZone) && <option value={r.timeZone}>{r.timeZone.replace(/_/g, " ")} ({offsetLabel(r.timeZone)})</option>}
                 {filtered.map((z) => <option key={z} value={z}>{z.replace(/_/g, " ")} ({offsetLabel(z)})</option>)}
               </select>
-              {r.timeZone !== device && <div className="muted" style={{ fontSize: 11.5 }}>Your device is set to {device}. Times here use {r.timeZone}.</div>}
+              {r.timeZone !== device && <div className="muted" style={{ fontSize: 11.5 }}>{t("Your device is set to {device}. Times here use {zone}.", { device, zone: r.timeZone })}</div>}
             </>
           )}
         </div>
       </Row>
 
       <Row label="Date and number format">
-        <select className="input" style={{ maxWidth: 360 }} value={r.locale} onChange={(e) => void update({ region: { locale: e.target.value } })}>
-          <option value="auto">Same as my browser</option>
+        <select className="input" style={{ maxWidth: 360 }} aria-label={t("Date and number format")} value={r.locale} onChange={(e) => void update({ region: { locale: e.target.value } })}>
+          <option value="auto">{t("Same as my browser")}</option>
           {LOCALES.map((l) => <option key={l} value={l}>{label(l)}</option>)}
         </select>
       </Row>
       <Row label="Short date order">
-        <select className="input" style={{ maxWidth: 260 }} value={r.dateOrder} onChange={(e) => void update({ region: { dateOrder: e.target.value } })}>
-          <option value="auto">From the format above ({formatDate(sample, "date", { ...region, dateOrder: "auto" })})</option>
-          <option value="dmy">Day / month / year (31/12/2025)</option>
-          <option value="mdy">Month / day / year (12/31/2025)</option>
-          <option value="ymd">Year-month-day (2025-12-31)</option>
+        <select className="input" style={{ maxWidth: 260 }} aria-label={t("Short date order")} value={r.dateOrder} onChange={(e) => void update({ region: { dateOrder: e.target.value } })}>
+          <option value="auto">{t("From the format above ({example})", { example: formatDate(sample, "date", { ...region, dateOrder: "auto" }) })}</option>
+          <option value="dmy">{t("Day / month / year ({example})", { example: "31/12/2025" })}</option>
+          <option value="mdy">{t("Month / day / year ({example})", { example: "12/31/2025" })}</option>
+          <option value="ymd">{t("Year-month-day ({example})", { example: "2025-12-31" })}</option>
         </select>
       </Row>
       <Row label="Time format">
-        <select className="input" style={{ maxWidth: 260 }} value={prefs.reading.time24h ? "24" : "12"} onChange={(e) => void update({ reading: { time24h: e.target.value === "24" } })}>
-          <option value="12">12-hour (2:30 PM)</option><option value="24">24-hour (14:30)</option>
+        <select className="input" style={{ maxWidth: 260 }} aria-label={t("Time format")} value={prefs.reading.time24h ? "24" : "12"} onChange={(e) => void update({ reading: { time24h: e.target.value === "24" } })}>
+          <option value="12">{t("12-hour ({example})", { example: "2:30 PM" })}</option><option value="24">{t("24-hour ({example})", { example: "14:30" })}</option>
         </select>
       </Row>
       <Row label="Week starts on">
-        <select className="input" style={{ maxWidth: 260 }} value={r.weekStart} onChange={(e) => void update({ region: { weekStart: e.target.value } })}>
-          <option value="auto">From the format above ({autoWeek})</option><option value="1">Monday</option><option value="0">Sunday</option><option value="6">Saturday</option>
+        <select className="input" style={{ maxWidth: 260 }} aria-label={t("Week starts on")} value={r.weekStart} onChange={(e) => void update({ region: { weekStart: e.target.value } })}>
+          <option value="auto">{t("From the format above ({example})", { example: autoWeek })}</option><option value="1">{t("Monday")}</option><option value="0">{t("Sunday")}</option><option value="6">{t("Saturday")}</option>
         </select>
       </Row>
       <Row label="Preview">

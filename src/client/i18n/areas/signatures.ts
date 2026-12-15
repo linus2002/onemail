@@ -61,10 +61,10 @@ const ROWS: [string, string, string, string, string, string][] = [
     "Signaturvorlage „{name}“ löschen? Sie wird sofort nicht mehr zu Nachrichten hinzugefügt.",
     "Excluir o modelo de assinatura “{name}”? Ele deixa de ser adicionado às mensagens imediatamente.",
     "Burahin ang signature template na “{name}”? Agad itong hindi na idadagdag sa mga mensahe."],
-  ["Signature template", "Plantilla de firma", "Modèle de signature", "Signaturvorlage", "Modelo de assinatura", "Signature template"],
+  ["Signature template", "Plantilla de firma", "Modèle de signature", "Signaturvorlage", "Modelo de assinatura", "Template ng lagda"],
   ["New signature template", "Nueva plantilla de firma", "Nouveau modèle de signature", "Neue Signaturvorlage", "Novo modelo de assinatura", "Bagong signature template"],
   ["e.g. Company signature", "p. ej., Firma de la empresa", "ex. : Signature de l'entreprise", "z. B. Firmensignatur", "ex.: Assinatura da empresa", "hal. Signature ng kumpanya"],
-  ["Signature", "Firma", "Signature", "Signatur", "Assinatura", "Signature"],
+  ["Signature", "Firma", "Signature", "Signatur", "Assinatura", "Lagda"],
   ["Formatting", "Formato", "Mise en forme", "Formatierung", "Formatação", "Pag-format"],
   ["Text color", "Color del texto", "Couleur du texte", "Textfarbe", "Cor do texto", "Kulay ng teksto"],
   ["Text size", "Tamaño del texto", "Taille du texte", "Textgröße", "Tamanho do texto", "Laki ng teksto"],
@@ -90,8 +90,8 @@ const ROWS: [string, string, string, string, string, string][] = [
   ["…the message…", "…el mensaje…", "…le message…", "…die Nachricht…", "…a mensagem…", "…ang mensahe…"],
 
   // Work details
-  ["Department", "Departamento", "Service", "Abteilung", "Departamento", "Department"],
-  ["Mobile phone", "Teléfono móvil", "Téléphone portable", "Mobiltelefon", "Celular", "Mobile phone"],
+  ["Department", "Departamento", "Service", "Abteilung", "Departamento", "Departamento"],
+  ["Mobile phone", "Teléfono móvil", "Téléphone portable", "Mobiltelefon", "Celular", "Mobile na telepono"],
   ["Office phone", "Teléfono de la oficina", "Téléphone du bureau", "Bürotelefon", "Telefone comercial", "Telepono sa opisina"],
   ["Edit work details…", "Editar datos laborales…", "Modifier les informations professionnelles…", "Arbeitsangaben bearbeiten…", "Editar dados de trabalho…", "I-edit ang work details…"],
   ["Work details for {name}", "Datos laborales de {name}", "Informations professionnelles de {name}", "Arbeitsangaben von {name}", "Dados de trabalho de {name}", "Work details ni {name}"],

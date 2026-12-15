@@ -118,7 +118,7 @@ const ROWS: [string, string, string, string, string, string][] = [
   ["Toggle folder pane", "Mostrar u ocultar el panel de carpetas", "Afficher ou masquer le volet des dossiers", "Ordnerbereich ein-/ausblenden", "Mostrar ou ocultar o painel de pastas", "Ipakita o itago ang folder pane"],
   ["Organization logo", "Logotipo de la organización", "Logo de l'organisation", "Logo der Organisation", "Logotipo da organização", "Logo ng organisasyon"],
   ["Dismiss announcement", "Descartar aviso", "Masquer l'annonce", "Ankündigung ausblenden", "Dispensar aviso", "Isara ang anunsyo"],
-  ["Navigation", "Navegación", "Navigation", "Navigation", "Navegação", "Navigation"],
+  ["Navigation", "Navegación", "Navigation", "Navigation", "Navegação", "Nabigasyon"],
   ["Remove “{query}” from history", "Quitar «{query}» del historial", "Retirer « {query} » de l'historique", "„{query}“ aus dem Verlauf entfernen", "Remover “{query}” do histórico", "Alisin ang “{query}” sa history"],
   ["Search in: {scope}", "Buscar en: {scope}", "Rechercher dans : {scope}", "Suchen in: {scope}", "Pesquisar em: {scope}", "Maghanap sa: {scope}"],
   ["Applications", "Aplicaciones", "Applications", "Anwendungen", "Aplicativos", "Mga application"],

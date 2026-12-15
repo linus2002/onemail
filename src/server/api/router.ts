@@ -72,6 +72,8 @@ import { setMuted } from "../mail/mute";
 import { attachmentPreview } from "../mail/attachment-preview";
 import { adminContext } from "../admin/admin";
 import * as groupDelivery from "../mail/group-delivery";
+import { SlidingWindow } from "../platform/rate-limit";
+import { createHash } from "node:crypto";
 
 type Ctx = { req: NextRequest; params: Record<string, string>; user: SessionUser; body: unknown; query: URLSearchParams };
 type Handler = (ctx: Ctx) => Promise<unknown>;
@@ -119,7 +121,11 @@ route("POST", "auth/login", async ({ req, body }) => {
 }, { public: true });
 
 // Passwordless: sign in with a passkey alone (see auth/passkey-login.ts).
-route("POST", "auth/passkey/options", async () => {
+// Each call stores a challenge row: limited per client address (a generous shared allowance when it's unknown).
+const passkeyOptionHits = new SlidingWindow(60_000);
+route("POST", "auth/passkey/options", async ({ req }) => {
+  const ip = clientInfo(req).ip;
+  if (!passkeyOptionHits.take(ip ?? "?", ip ? 30 : 600)) throw new AppError("rate_limited", "Too many sign-in attempts. Wait a minute and try again.");
   const { options, challengeId } = await passkeyLogin.passkeyLoginOptions();
   const res = NextResponse.json(options, { headers: { "Cache-Control": "private, no-store" } });
   res.cookies.set(passkeyLogin.PASSKEY_CHALLENGE_COOKIE, challengeId, { httpOnly: true, sameSite: "strict", secure: env().NODE_ENV === "production", path: "/api/auth/passkey", maxAge: 300 });
@@ -184,8 +190,14 @@ route("POST", "auth/logout-all", async ({ req }) => {
 }, { public: true });
 
 // ---------------------------------------------------------------- recovery (public; the emailed token is the credential)
+/** The forgot-password answer takes about this long either way, so its timing doesn't tell whether the account exists. */
+const FORGOT_MIN_MS = 600;
 route("POST", "auth/password/forgot", async ({ req, body }) => {
-  await recovery.requestPasswordReset(z.object({ email: z.string().max(320) }).parse(body).email, clientInfo(req));
+  const started = Date.now();
+  const email = z.object({ email: z.string().max(320) }).parse(body).email;
+  await recovery.requestPasswordReset(email, clientInfo(req)).catch((e: unknown) => console.error("password reset request failed", e));
+  const wait = FORGOT_MIN_MS + Math.random() * 100 - (Date.now() - started);
+  if (wait > 0) await new Promise((r) => setTimeout(r, wait));
   return { ok: true }; // same answer whether or not the account exists
 }, { public: true });
 route("GET", "auth/password/reset/:token", async ({ params }) => recovery.lookupReset(params.token!), { public: true });
@@ -197,7 +209,9 @@ route("GET", "auth/forwarding/:token", async ({ params }) => forwarding.lookupCo
 route("POST", "auth/forwarding/confirm", async ({ body }) => forwarding.confirmForwarding(z.object({ token: z.string().min(10).max(200) }).parse(body).token), { public: true });
 route("POST", "auth/verify-email", async ({ body }) => recovery.verifyRecoveryEmail(z.object({ token: z.string().min(10).max(200) }).parse(body).token), { public: true });
 
-route("GET", "me", async ({ user }) => ({
+route("GET", "me", async ({ user }) => {
+  const member = await getDb().query.orgMembers.findFirst({ where: eq(schema.orgMembers.userId, user.userId) });
+  return {
   user: { id: user.userId, email: user.email, displayName: user.displayName },
   /** Until when this sign-in can still be good unused: the offline copy of mail isn't shown after it (public/sw.js). */
   sessionValidUntil: user.validUntil?.toISOString() ?? null,
@@ -205,10 +219,10 @@ route("GET", "me", async ({ user }) => ({
   passwordRules: passwordRules((user.security ?? DEFAULT_SECURITY).password),
   /** Which integrations the organization allows (Admin console → Security policies). */
   integrations: (user.security ?? DEFAULT_SECURITY).integrations,
-  orgRole: (await getDb().query.orgMembers.findFirst({ where: eq(schema.orgMembers.userId, user.userId) }))?.role ?? "user",
+  orgRole: member?.role ?? "user",
   adminAccess: await adminContext(user.userId).then(() => true, () => false),
   // Organization logo (version for caching) and the current announcement banner.
-  branding: await getDb().query.orgMembers.findFirst({ where: eq(schema.orgMembers.userId, user.userId) }).then((m) => (m ? publicBranding(m.orgId) : null)),
+  branding: member ? await publicBranding(member.orgId) : null,
   // Each mailbox carries its verified Send-mail-as addresses for the composer's From list.
   mailboxes: await Promise.all((await listAccessibleMailboxes(user.userId)).map(async (m) => {
     const own = [m.address, ...m.aliases].map((a) => a.toLowerCase());
@@ -218,13 +232,14 @@ route("GET", "me", async ({ user }) => ({
   preferences: await getPreferences(user.userId),
   /** AI help (mail/ai.ts): set up on the server and allowed by the organization. */
   ai: await ai.aiAvailable(user.userId),
-}), { restricted: true });
+  };
+}, { restricted: true });
 route("PATCH", "me/preferences", async ({ user, body }) => updatePreferences(user.userId, body));
 route("GET", "me/sessions", async ({ user }) => ({ current: user.sessionId, sessions: await auth.listSessions(user.userId) }));
 route("DELETE", "me/sessions/:id", async ({ user, params }) => { await auth.revokeSession(user.userId, uuid.parse(params.id)); return { ok: true }; });
 route("GET", "me/login-history", async ({ user }) => auth.loginHistory(user.userId));
 route("POST", "me/password", async ({ user, body }) => {
-  const { current, next } = z.object({ current: z.string(), next: z.string() }).parse(body);
+  const { current, next } = z.object({ current: z.string().max(1024), next: z.string().max(1024) }).parse(body);
   await auth.changePassword(user.userId, current, next, user.sessionId);
   return { ok: true };
 }, { restricted: true });
@@ -328,7 +343,7 @@ route("DELETE", "webhooks/:id", async ({ user, params }) => { await webhooks.del
 route("POST", "webhooks/:id/secret", async ({ user, params }) => webhooks.rotateSecret(user.userId, uuid.parse(params.id)));
 route("POST", "webhooks/:id/test", async ({ user, params }) => webhooks.testWebhook(user.userId, uuid.parse(params.id)));
 route("GET", "webhooks/:id/deliveries", async ({ user, params }) => webhooks.listDeliveries(user.userId, uuid.parse(params.id)));
-route("POST", "me/mfa/setup", async ({ user }) => auth.beginTotpSetup(user.userId), { restricted: true });
+route("POST", "me/mfa/setup", async ({ user, body }) => auth.beginTotpSetup(user.userId, { sessionId: user.sessionId, password: z.object({ password: z.string().max(1024).optional() }).optional().parse(body)?.password }), { restricted: true });
 route("POST", "me/mfa/confirm", async ({ user, body }) => ({ ok: true, ...(await auth.confirmTotpSetup(user.userId, z.object({ code: z.string() }).parse(body).code)) }), { restricted: true });
 // ---------------------------------------------------------------- two-factor: overview, passkeys, recovery codes
 route("GET", "me/security", async ({ user }) => mfa.mfaStatus(user.userId), { restricted: true });
@@ -375,7 +390,7 @@ route("DELETE", "mailboxes/:mb/folders/:id", async (c) => { const x = await mb(c
 route("POST", "mailboxes/:mb/folders/:id/empty", async (c) => { const x = await mb(c, "write"); await mail.emptyFolder(x.mailboxId, uuid.parse(c.params.id), c.user); return { ok: true }; });
 route("POST", "mailboxes/:mb/folders/:id/mark-read", async (c) => { const x = await mb(c, "write"); return { ok: true, ...await mail.markFolderRead(x.mailboxId, uuid.parse(c.params.id)) }; });
 route("POST", "mailboxes/:mb/tags", async (c) => { const x = await mb(c, "write"); return mail.createTag(x.mailboxId, z.object({ name: z.string(), color: z.string() }).parse(c.body)); });
-route("PATCH", "mailboxes/:mb/tags/:id", async (c) => { const x = await mb(c, "write"); await mail.updateTag(x.mailboxId, uuid.parse(c.params.id), c.body as never); return { ok: true }; });
+route("PATCH", "mailboxes/:mb/tags/:id", async (c) => { const x = await mb(c, "write"); await mail.updateTag(x.mailboxId, uuid.parse(c.params.id), z.object({ position: z.number().int().min(0).max(100000).optional() }).passthrough().parse(c.body) as never); return { ok: true }; });
 route("DELETE", "mailboxes/:mb/tags/:id", async (c) => { const x = await mb(c, "write"); await mail.deleteTag(x.mailboxId, uuid.parse(c.params.id)); return { ok: true }; });
 
 // ---------------------------------------------------------------- saved searches (shared by everyone with access to the mailbox)
@@ -395,7 +410,13 @@ route("POST", "mailboxes/:mb/external-accounts/:id/sync", async (c) => { await e
 // ---------------------------------------------------------------- account forwarding (changing it needs "send": it sends mail out of the mailbox)
 route("GET", "mailboxes/:mb/forwarding", async (c) => forwarding.forwardingOverview(await mb(c, "read")));
 route("PUT", "mailboxes/:mb/forwarding", async (c) => { await forwarding.updateForwarding(await mb(c, "send"), c.user.userId, c.body); return { ok: true }; });
-route("POST", "mailboxes/:mb/forwarding/addresses", async (c) => forwarding.addForwardingAddress(await mb(c, "send"), c.user.userId, z.object({ address: z.string().max(320) }).parse(c.body).address));
+route("POST", "mailboxes/:mb/forwarding/addresses", async (c) => {
+  const x = await mb(c, "send");
+  const row = await forwarding.addForwardingAddress(x, c.user.userId, z.object({ address: z.string().max(320) }).parse(c.body).address);
+  // Remembered so a delegate's forwarding ends with their access (auth/authz.ts dropDelegatedForwarding).
+  await getDb().update(schema.forwardingAddresses).set({ createdBy: c.user.userId }).where(and(eq(schema.forwardingAddresses.id, row.id), eq(schema.forwardingAddresses.mailboxId, x.mailboxId)));
+  return row;
+});
 route("POST", "mailboxes/:mb/forwarding/addresses/:id/resend", async (c) => { await forwarding.resendConfirmation(await mb(c, "send"), c.user.userId, uuid.parse(c.params.id)); return { ok: true }; });
 route("DELETE", "mailboxes/:mb/forwarding/addresses/:id", async (c) => { await forwarding.removeForwardingAddress(await mb(c, "send"), c.user.userId, uuid.parse(c.params.id)); return { ok: true }; });
 
@@ -435,8 +456,8 @@ route("GET", "mailboxes/:mb/merges", async (c) => merge.listMerges(await mb(c, "
 route("GET", "mailboxes/:mb/merges/:id", async (c) => merge.mergeReport(await mb(c, "read"), uuid.parse(c.params.id)));
 route("POST", "mailboxes/:mb/merges/:id/cancel", async (c) => merge.cancelMerge(await mb(c, "send"), uuid.parse(c.params.id)));
 route("GET", "mailboxes/:mb/messages/:id/notes", async (c) => assignment.listNotes(await mb(c, "read"), uuid.parse(c.params.id)));
-route("POST", "mailboxes/:mb/messages/:id/notes", async (c) => assignment.addNote(await mb(c, "read"), c.user.userId, uuid.parse(c.params.id), z.object({ body: z.string().max(10_000) }).parse(c.body).body));
-route("DELETE", "mailboxes/:mb/notes/:id", async (c) => { await assignment.deleteNote(await mb(c, "read"), c.user.userId, uuid.parse(c.params.id)); return { ok: true }; });
+route("POST", "mailboxes/:mb/messages/:id/notes", async (c) => assignment.addNote(await mb(c, "write"), c.user.userId, uuid.parse(c.params.id), z.object({ body: z.string().max(10_000) }).parse(c.body).body));
+route("DELETE", "mailboxes/:mb/notes/:id", async (c) => { await assignment.deleteNote(await mb(c, "write"), c.user.userId, uuid.parse(c.params.id)); return { ok: true }; });
 route("GET", "mailboxes/:mb/team-stats", async (c) => assignment.teamStats((await mb(c, "read")).mailboxId, z.coerce.number().int().min(1).max(365).default(30).parse(c.query.get("days") ?? undefined)));
 route("GET", "mailboxes/:mb/messages/:id", async (c) => { const x = await mb(c, "read"); return mail.getMessage(x.mailboxId, uuid.parse(c.params.id)); });
 route("GET", "mailboxes/:mb/conversations/:id", async (c) => { const x = await mb(c, "read"); return mail.getConversation(x.mailboxId, uuid.parse(c.params.id)); });
@@ -451,8 +472,10 @@ route("POST", "mailboxes/:mb/messages/:id/share", async (c) => share.createShare
 route("GET", "mailboxes/:mb/messages/:id/shares", async (c) => share.listShares(await mb(c, "read"), uuid.parse(c.params.id)));
 route("DELETE", "mailboxes/:mb/shares/:id", async (c) => { await share.revokeShare(await mb(c, "send"), c.user.userId, uuid.parse(c.params.id)); return { ok: true }; });
 /** The viewer may be signed in (needed for organization-only links) or not. */
+/** The signed-in viewer of a public link, if any. Same checks as any signed-in request (allowed networks, required
+ *  account actions): someone those block counts as not signed in, so links limited to the organization don't open. */
 const optionalViewer = async (req: NextRequest) => {
-  const u = await auth.resolveSession(req.cookies.get(SESSION_COOKIE)?.value).catch(() => null);
+  const u = await sessionUser(req).catch(() => null);
   return u ? { userId: u.userId } : null;
 };
 /** Small styles shared by the public link pages (light and dark, phone-sized). */
@@ -607,21 +630,17 @@ route("GET", "mta-sts/policy", async ({ req }) => {
  * confirms by email). Limited per address and page; when the address isn't known (TRUST_PROXY off behind a
  * proxy) per page instead, with a larger allowance, so one page's visitors can't use up everyone's.
  */
-const bookingHits = new Map<string, number[]>();
+const bookingHits = { view: new SlidingWindow(600_000), book: new SlidingWindow(3600_000), confirm: new SlidingWindow(3600_000) };
 function bookingRateLimit(kind: "view" | "book" | "confirm", ip: string | null, slug: string) {
   const s = slug.toLowerCase().slice(0, 60);
-  const [windowMs, perIp, perPage] = { view: [600_000, 120, 600], book: [3600_000, 10, 30], confirm: [3600_000, 30, 120] }[kind] as [number, number, number];
-  const key = ip ? `${kind}:${ip}:${s}` : `${kind}:?:${s}`, limit = ip ? perIp : perPage, now = Date.now();
-  const recent = (bookingHits.get(key) ?? []).filter((t) => now - t < windowMs);
-  if (recent.length >= limit) throw new AppError("rate_limited", kind === "view" ? "Too many requests. Wait a few minutes." : "Too many bookings from this address. Try again later.");
-  recent.push(now);
-  bookingHits.set(key, recent);
-  if (bookingHits.size > 10_000) bookingHits.delete(bookingHits.keys().next().value!);
+  const [perIp, perPage] = { view: [120, 600], book: [10, 30], confirm: [30, 120] }[kind] as [number, number];
+  const key = ip ? `${ip}:${s}` : `?:${s}`, limit = ip ? perIp : perPage;
+  if (!bookingHits[kind].take(key, limit)) throw new AppError("rate_limited", kind === "view" ? "Too many requests. Wait a few minutes." : "Too many bookings from this address. Try again later.");
 }
 route("GET", "book/:slug", async ({ req, params, query }) => {
   bookingRateLimit("view", clientInfo(req).ip, params.slug!);
   const from = new Date(query.get("from") ?? Date.now());
-  return bookingPagesApi.publicPage(params.slug!, Number.isNaN(from.getTime()) ? new Date() : from, Math.min(31, Number(query.get("days") ?? 14) || 14));
+  return bookingPagesApi.publicPage(params.slug!, Number.isNaN(from.getTime()) ? new Date() : from, Math.max(1, Math.min(31, Math.trunc(Number(query.get("days") ?? 14)) || 14)));
 }, { public: true });
 route("POST", "book/:slug", async ({ req, params, body }) => {
   bookingRateLimit("book", clientInfo(req).ip, params.slug!);
@@ -636,24 +655,26 @@ route("POST", "book/:slug/confirm", async ({ req, params, body }) => {
   return bookingPagesApi.confirmBooking(params.slug!, z.object({ token: z.string().max(8000) }).parse(body).token);
 }, { public: true });
 
-/** Confidential mail (mail/confidential.ts): the recipient's viewer. The link is the key; codes when asked for. */
-const secureHits = new Map<string, number[]>();
-function secureRateLimit(ip: string | null, limit: number) {
-  const key = ip ?? "?", now = Date.now();
-  const recent = (secureHits.get(key) ?? []).filter((t) => now - t < 600_000);
-  if (recent.length >= limit) throw new AppError("rate_limited", "Too many attempts. Wait a few minutes.");
-  recent.push(now);
-  secureHits.set(key, recent);
-  if (secureHits.size > 10_000) secureHits.delete(secureHits.keys().next().value!);
+/**
+ * Confidential mail (mail/confidential.ts): the recipient's viewer. The link is the key; codes when asked for.
+ * Limited per link and client address (so guessing one link's code is slow, and one script can't make every
+ * recipient's links unreadable), plus per address across links when the address is known.
+ */
+const secureHits = { view: new SlidingWindow(600_000), code: new SlidingWindow(600_000), verify: new SlidingWindow(600_000), ip: new SlidingWindow(600_000) };
+const SECURE_LIMITS = { view: 120, code: 20, verify: 30 } as const;
+function secureRateLimit(kind: keyof typeof SECURE_LIMITS, ip: string | null, token: string) {
+  const link = createHash("sha256").update(token).digest("base64url").slice(0, 22);
+  const ok = secureHits[kind].take(`${link}:${ip ?? "?"}`, SECURE_LIMITS[kind]) && (!ip || secureHits.ip.take(`${kind}:${ip}`, SECURE_LIMITS[kind] * 5));
+  if (!ok) throw new AppError("rate_limited", "Too many attempts. Wait a few minutes.");
 }
 route("GET", "secure/:token", async ({ req, params }) => {
-  secureRateLimit(clientInfo(req).ip, 120);
+  secureRateLimit("view", clientInfo(req).ip, params.token!);
   const r = await confidential.viewSecure(params.token!, req.headers.get("x-secure-access"));
   return NextResponse.json(r, { headers: { "Cache-Control": "no-store", "X-Robots-Tag": "noindex" } });
 }, { public: true, raw: true });
-route("POST", "secure/:token/code", async ({ req, params }) => { secureRateLimit(clientInfo(req).ip, 20); return confidential.sendCode(params.token!); }, { public: true });
+route("POST", "secure/:token/code", async ({ req, params }) => { secureRateLimit("code", clientInfo(req).ip, params.token!); return confidential.sendCode(params.token!); }, { public: true });
 route("POST", "secure/:token/verify", async ({ req, params, body }) => {
-  secureRateLimit(clientInfo(req).ip, 30);
+  secureRateLimit("verify", clientInfo(req).ip, params.token!);
   return confidential.verifyCode(params.token!, z.object({ code: z.string().max(20) }).parse(body).code);
 }, { public: true });
 /** The sender's view: which recipients have opened a confidential message. */
@@ -914,7 +935,8 @@ route("GET", "mailboxes/:mb/attachments/:id", async (c) => {
 }, { raw: true });
 route("GET", "mailboxes/:mb/attachments", async (c) => {
   const x = await mb(c, "read");
-  const q = c.query.get("q") ?? "";
+  // % and _ typed in the search box are literal characters, not wildcards.
+  const q = (c.query.get("q") ?? "").slice(0, 200).replace(/[%_\\]/g, (ch) => `\\${ch}`);
   return getDb().select({
     id: schema.attachments.id, filename: schema.attachments.filename, contentType: schema.attachments.contentType, sizeBytes: schema.attachments.sizeBytes,
     scanStatus: schema.attachments.scanStatus, messageId: schema.attachments.messageId, createdAt: schema.attachments.createdAt, subject: schema.messages.subject, fromAddress: schema.messages.fromAddress,
@@ -946,7 +968,7 @@ route("POST", "mailboxes/:mb/send/:id/cancel", async (c) => { await compose.canc
 route("POST", "mailboxes/:mb/messages/:id/recall", async (c) => recallMessage(await mb(c, "send"), uuid.parse(c.params.id), c.user.userId, z.object({ notify: z.boolean().default(false) }).parse(c.body ?? {})));
 route("POST", "mailboxes/:mb/prepare/forward-as-attachment", async (c) => {
   const { ids } = z.object({ ids: z.array(uuid).min(1).max(compose.MAX_FORWARD_AS_ATTACHMENT) }).parse(c.body);
-  return compose.prepareForwardAsAttachment(await mb(c, "read"), ids);
+  return compose.prepareForwardAsAttachment(await mb(c, "write"), ids); // stores attachment copies for a draft
 });
 route("GET", "mailboxes/:mb/prepare/:id", async (c) => {
   const mode = z.enum(["reply", "reply_all", "forward"]).parse(c.query.get("mode"));
@@ -962,14 +984,18 @@ route("GET", "mailboxes/:mb/filters", async (c) => {
 route("POST", "mailboxes/:mb/filters", async (c) => {
   const x = await mb(c, "send");
   const f = filterInputSchema.parse(c.body);
-  const [{ max }] = (await getDb().execute<{ max: number }>(sql`select coalesce(max(position), -1)::int as max from filters where mailbox_id = ${x.mailboxId} and direction = ${f.direction}`)).rows as [{ max: number }];
-  const [row] = await getDb().insert(schema.filters).values({ mailboxId: x.mailboxId, ...f, position: max + 1 }).returning();
-  return row;
+  // Locked per mailbox, so two filters made at once don't get the same place in the order.
+  return getDb().transaction(async (tx) => {
+    await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${"filters:" + x.mailboxId}))`);
+    const [{ max }] = (await tx.execute<{ max: number }>(sql`select coalesce(max(position), -1)::int as max from filters where mailbox_id = ${x.mailboxId} and direction = ${f.direction}`)).rows as [{ max: number }];
+    const [row] = await tx.insert(schema.filters).values({ mailboxId: x.mailboxId, ...f, position: max + 1, createdBy: c.user.userId }).returning();
+    return row;
+  });
 });
 route("PUT", "mailboxes/:mb/filters/:id", async (c) => {
   const x = await mb(c, "send");
   const f = filterInputSchema.parse(c.body);
-  const res = await getDb().update(schema.filters).set(f).where(and(eq(schema.filters.id, uuid.parse(c.params.id)), eq(schema.filters.mailboxId, x.mailboxId))).returning();
+  const res = await getDb().update(schema.filters).set({ ...f, createdBy: c.user.userId }).where(and(eq(schema.filters.id, uuid.parse(c.params.id)), eq(schema.filters.mailboxId, x.mailboxId))).returning();
   if (!res.length) throw notFound("Filter");
   return res[0];
 });
@@ -1037,14 +1063,18 @@ route("PUT", "mailboxes/:mb/vacation", async (c) => {
 route("GET", "signatures", async ({ user }) => getDb().select().from(schema.signatures).where(eq(schema.signatures.userId, user.userId)));
 const sigSchema = z.object({ name: z.string().trim().min(1).max(100), html: z.string().max(100_000), defaultForNew: z.array(z.string().email()).max(50), defaultForReply: z.array(z.string().email()).max(50) });
 /** One default signature per address and kind: a signature taking an address drops it from the person's others. */
+/** One person's signature changes, one at a time, all or nothing: two saves can't leave two defaults for an address. */
 async function releaseDefaults(userId: string, keepId: string, v: { defaultForNew: string[]; defaultForReply: string[] }) {
-  const others = await getDb().select().from(schema.signatures).where(and(eq(schema.signatures.userId, userId), sql`${schema.signatures.id} <> ${keepId}`));
-  const lower = (l: string[]) => new Set(l.map((a) => a.toLowerCase()));
-  const nw = lower(v.defaultForNew), rp = lower(v.defaultForReply);
-  for (const o of others) {
-    const dn = o.defaultForNew.filter((a) => !nw.has(a.toLowerCase())), dr = o.defaultForReply.filter((a) => !rp.has(a.toLowerCase()));
-    if (dn.length !== o.defaultForNew.length || dr.length !== o.defaultForReply.length) await getDb().update(schema.signatures).set({ defaultForNew: dn, defaultForReply: dr }).where(eq(schema.signatures.id, o.id));
-  }
+  await getDb().transaction(async (tx) => {
+    await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${"signatures:" + userId}))`);
+    const others = await tx.select().from(schema.signatures).where(and(eq(schema.signatures.userId, userId), sql`${schema.signatures.id} <> ${keepId}`));
+    const lower = (l: string[]) => new Set(l.map((a) => a.toLowerCase()));
+    const nw = lower(v.defaultForNew), rp = lower(v.defaultForReply);
+    for (const o of others) {
+      const dn = o.defaultForNew.filter((a) => !nw.has(a.toLowerCase())), dr = o.defaultForReply.filter((a) => !rp.has(a.toLowerCase()));
+      if (dn.length !== o.defaultForNew.length || dr.length !== o.defaultForReply.length) await tx.update(schema.signatures).set({ defaultForNew: dn, defaultForReply: dr }).where(eq(schema.signatures.id, o.id));
+    }
+  });
 }
 route("POST", "signatures", async ({ user, body }) => {
   const v = sigSchema.parse(body);

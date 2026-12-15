@@ -101,12 +101,12 @@ function SharedDetail({ id, onBack }: { id: string; onBack: () => void }) {
   const [adding, setAdding] = useState(false);
   const base = `admin/shared-mailboxes/${id}`;
   const [loadErr, setLoadErr] = useState<string | null>(null);
-  const load = useCallback(() => { void api<Detail>(base).then(setD, (e) => setLoadErr(errText(e))); }, [base, toast]);
+  const load = useCallback(() => { void api<Detail>(base).then(setD, (e) => setLoadErr(errText(e))); }, [base]);
   useEffect(load, [load]);
   /** Resolves true when the change was made (errors are shown as a toast). */
   const run = async (fn: () => Promise<unknown>, ok: string): Promise<boolean> => { try { await fn(); toast({ text: ok }); load(); return true; } catch (e) { toast({ text: errText(e), kind: "error" }); return false; } };
   const memberIds = useMemo(() => new Set(d?.members.map((m) => m.userId) ?? []), [d]);
-  if (loadErr && (!d)) return <LoadError error={loadErr} onRetry={() => { setLoadErr(null); load(); }} />;
+  if (loadErr && (!d)) return <LoadError error={loadErr} onRetry={() => { setLoadErr(null); load(); }} what="the shared mailbox" onBack={onBack} backLabel={t("All shared mailboxes")} />;
   if (!d) return <LoadingMail />;
   return (
     <div className="admin-page">

@@ -12,6 +12,8 @@ import { Composer, type ComposeInit } from "./Composer";
 import { ToastProvider } from "./ui";
 import type { Mailbox, MessageDetail, Preferences } from "./types";
 import { t, useT } from "../i18n";
+import { fmt as fmtDate } from "../time";
+import { formatAddressList } from "./types";
 
 type Me = { user?: { id: string }; mailboxes: Mailbox[]; preferences: Preferences; ai?: boolean };
 
@@ -35,7 +37,7 @@ function Window() {
       let init: ComposeInit = { key: "popout", from: box.address };
       if (draft) {
         const m = await api<MessageDetail>(`mailboxes/${box.id}/messages/${draft}`);
-        const fmt = (l: { name?: string; address: string }[]) => l.map((a) => (a.name ? `"${a.name}" <${a.address}>` : a.address)).join(", ");
+        const fmt = formatAddressList;
         init = {
           key: `popout-${m.id}`, draftId: m.id, from: m.fromAddress ?? box.address, to: fmt(m.toList), cc: fmt(m.ccList), bcc: fmt(m.bccList), subject: m.subject,
           html: m.htmlBody ?? m.textBody ?? "", plainText: !m.htmlBody && Boolean(m.textBody),
@@ -54,14 +56,50 @@ function Window() {
   if (prefs) configureRegion(prefs as unknown as Parameters<typeof configureRegion>[0]);
 
   const done = () => { window.close(); window.location.href = "/mail"; }; // close() is ignored for windows the browser didn't let us open
+  // Sent with an undo delay or for later: this window stays open with the Undo (a toast would close with it).
+  const [sent, setSent] = useState<{ messageId: string; sendAt: string; scheduled: boolean } | null>(null);
   // Rendered on the server too: useT() starts in English so hydration matches.
   if (!state) return <div className="muted" style={{ padding: 24 }}>{tt("Opening the draft…")}</div>;
   if ("error" in state) return <div style={{ padding: 24 }}><p>{state.error}</p><a className="btn" href="/mail">{tt("Go to Mail")}</a></div>;
   const { box, init } = state;
+  if (sent) return <SentNotice sent={sent} mailboxId={box.id} onDone={done} />;
   return (
     <div style={{ display: "flex", flexDirection: "column", height: "100dvh", minHeight: 0 }}>
       <Composer init={init} mailboxId={box.id} ai={Boolean(state.me.ai)} fromAddresses={[box.address, ...(box.aliases ?? []), ...(box.domainAliasAddresses ?? []), ...(box.sendAs ?? [])]}
-        prefs={state.me.preferences} onClose={done} onTitle={setTitle} canPopOut={false} />
+        prefs={state.me.preferences} onClose={done} onTitle={setTitle} canPopOut={false} onSent={setSent} />
+    </div>
+  );
+}
+
+/** After Send in the pop-out: the message is on its way (or scheduled); Undo puts it back in Drafts and reopens it here. */
+function SentNotice({ sent, mailboxId, onDone }: { sent: { messageId: string; sendAt: string; scheduled: boolean }; mailboxId: string; onDone: () => void }) {
+  const [left, setLeft] = useState(() => Math.max(0, Math.round((new Date(sent.sendAt).getTime() - Date.now()) / 1000)));
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    if (sent.scheduled) return;
+    const tick = setInterval(() => {
+      const s = Math.max(0, Math.round((new Date(sent.sendAt).getTime() - Date.now()) / 1000));
+      setLeft(s);
+      if (s <= 0) { clearInterval(tick); onDone(); }
+    }, 500);
+    return () => clearInterval(tick);
+  }, [sent, onDone]);
+  const undo = async () => {
+    setBusy(true);
+    try {
+      await api(`mailboxes/${mailboxId}/send/${sent.messageId}/cancel`, { method: "POST" });
+      window.location.href = `/mail/compose?mb=${encodeURIComponent(mailboxId)}&draft=${encodeURIComponent(sent.messageId)}`;
+    } catch (e) { setBusy(false); setError(e instanceof Error ? e.message : String(e)); }
+  };
+  return (
+    <div style={{ padding: 24, display: "grid", gap: 12, maxWidth: 480 }} role="status">
+      <p style={{ margin: 0 }}>{sent.scheduled ? t("Scheduled for {when}", { when: fmtDate(sent.sendAt) }) : t("Sending… ({n}s)", { n: left })}</p>
+      {error && <p className="error" style={{ margin: 0 }}>{error}</p>}
+      <div className="row">
+        <button className="btn btn-primary" disabled={busy} onClick={() => void undo()}>{sent.scheduled ? t("Cancel") : t("Undo")}</button>
+        <button className="btn" onClick={onDone}>{t("Close")}</button>
+      </div>
     </div>
   );
 }

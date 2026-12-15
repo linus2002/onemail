@@ -117,13 +117,17 @@ function Sticky({ note, onDelete, onError }: { note: Note; onDelete: (text: stri
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const pending = useRef<string | null>(null);
 
+  // The parent passes a new onError on every render: read it through a ref, so flush (and the unmount save below)
+  // stays the same function instead of saving early on every re-render.
+  const onErrorRef = useRef(onError);
+  useEffect(() => { onErrorRef.current = onError; }, [onError]);
   const flush = useCallback(() => {
     clearTimeout(timer.current);
     const v = pending.current;
     if (v === null) return;
     pending.current = null;
-    api(`notes/${note.id}`, { method: "PATCH", body: { title: v.split("\n")[0]!.slice(0, 120), html: toHtml(v) } }).catch(onError);
-  }, [note.id, onError]);
+    api(`notes/${note.id}`, { method: "PATCH", body: { title: v.split("\n")[0]!.slice(0, 120), html: toHtml(v) } }).catch((e) => onErrorRef.current(e));
+  }, [note.id]);
   // Save what was typed when the panel closes.
   useEffect(() => () => flush(), [flush]);
 

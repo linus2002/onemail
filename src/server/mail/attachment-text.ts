@@ -110,24 +110,39 @@ function officeText(content: Buffer): string | null {
 
 // ---------------------------------------------------------------- PDF
 
-async function pdfText(content: Buffer): Promise<string | null> {
+/** Rejects once `deadline` passes: the time budget holds even for one slow step (opening the file, one page). */
+function before<T>(p: Promise<T>, deadline: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("PDF reading took too long")), Math.max(0, deadline - Date.now())); });
+  return Promise.race([p, late]).finally(() => clearTimeout(timer));
+}
+
+async function pdfText(content: Buffer, budgetMs = PDF_BUDGET_MS): Promise<string | null> {
   if (content.length > MAX_DOC_INPUT || content.subarray(0, 1024).indexOf("%PDF-") < 0) return null;
   const { getDocumentProxy } = await import("unpdf");
-  const started = Date.now();
-  const doc = await getDocumentProxy(new Uint8Array(content), { isEvalSupported: false, stopAtErrors: false } as never);
+  const deadline = Date.now() + budgetMs;
+  const loading = getDocumentProxy(new Uint8Array(content), { isEvalSupported: false, stopAtErrors: false } as never);
+  const doc = await before(loading, deadline).catch(async (e: unknown) => {
+    // Too slow to open: cleaned up whenever it does finish.
+    void loading.then((d) => (d as unknown as { destroy?: () => Promise<void> }).destroy?.(), () => undefined);
+    throw e;
+  });
+  const out: string[] = [];
   try {
-    const out: string[] = [];
     let size = 0;
     for (let i = 1; i <= Math.min(doc.numPages, MAX_PDF_PAGES); i++) {
-      if (Date.now() - started > PDF_BUDGET_MS || size > MAX_OUTPUT) break;
-      const page = await doc.getPage(i);
-      const tc = await page.getTextContent();
+      if (Date.now() > deadline || size > MAX_OUTPUT) break;
+      const page = await before(doc.getPage(i), deadline);
+      const tc = await before(page.getTextContent(), deadline);
       const text = tc.items.map((it) => ("str" in it ? `${it.str}${it.hasEOL ? "\n" : " "}` : "")).join("");
       out.push(text);
       size += text.length;
       page.cleanup();
     }
     return tidy(out.join("\n"));
+  } catch (e) {
+    if (out.length) return tidy(out.join("\n")); // out of time part-way: the pages read so far
+    throw e;
   } finally {
     await (doc as unknown as { destroy?: () => Promise<void> }).destroy?.().catch(() => undefined);
   }
@@ -136,10 +151,10 @@ async function pdfText(content: Buffer): Promise<string | null> {
 // ----------------------------------------------------------------
 
 /** Searchable text of an attachment, or null when it has none we can read. */
-export async function attachmentText(content: Buffer, contentType: string, filename: string): Promise<string | null> {
+export async function attachmentText(content: Buffer, contentType: string, filename: string, opts: { pdfBudgetMs?: number } = {}): Promise<string | null> {
   if (!content.length) return null;
   try {
-    if (/^application\/pdf$/i.test(contentType) || PDF_EXT.test(filename)) return await pdfText(content);
+    if (/^application\/pdf$/i.test(contentType) || PDF_EXT.test(filename)) return await pdfText(content, opts.pdfBudgetMs);
     if (OFFICE_EXT.test(filename) || /officedocument|opendocument|ms-(excel|word|powerpoint)\.[a-z.]*macro/i.test(contentType)) return officeText(content);
     if (TEXT_TYPES.test(contentType) || TEXT_EXT.test(filename)) return plainText(content, contentType, filename);
   } catch { /* unreadable: no searchable text */ }
@@ -150,7 +165,9 @@ export async function attachmentText(content: Buffer, contentType: string, filen
  * Maintenance: give older PDF and Office attachments (stored before documents were read) their searchable text.
  * A batch per run; an attachment with no readable text gets "" so it isn't tried again.
  */
-export async function backfillDocumentText(limit = 200): Promise<number> {
+export async function backfillDocumentText(limit = 200, budgetMs = 10 * 60_000): Promise<number> {
+  // A batch takes at most budgetMs (the rest waits for the next run), well inside the maintenance job's time limit.
+  const stopAt = Date.now() + budgetMs;
   const { getDb } = await import("../db");
   const { blobStore } = await import("../platform/storage");
   const { sql } = await import("drizzle-orm");
@@ -160,6 +177,7 @@ export async function backfillDocumentText(limit = 200): Promise<number> {
     order by created_at desc limit ${limit}`)).rows as { id: string; blob_key: string; content_type: string; filename: string }[];
   let done = 0;
   for (const r of rows) {
+    if (Date.now() > stopAt) break;
     const data = await blobStore().get(r.blob_key).catch(() => null);
     const text = data ? await attachmentText(data, r.content_type, r.filename) : null;
     await getDb().execute(sql`update attachments set text_content = ${text ?? ""} where id = ${r.id} and text_content is null`);

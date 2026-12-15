@@ -12,6 +12,27 @@ type Methods = { totp: boolean; passkey: boolean; recoveryCode: boolean };
 type Step = "password" | "mfa" | "sso";
 
 /** The sign-in form; page.tsx sends people who are already signed in straight to Mail. */
+/**
+ * The server's single sign-on error codes (SSO_ERROR_CODES in src/server/sso/routes.ts; copied, since server code
+ * isn't imported here) and what each says. An unknown or missing code gets the generic message.
+ */
+const SSO_ERRORS: Record<string, string> = {
+  email_required: "Enter your email address",
+  not_configured: "Single sign-on isn't set up for this email address. Sign in with your password.",
+  sso_off: "Single sign-on isn't turned on for this organization",
+  expired: "Your sign-in took too long or was started in another browser. Try again.",
+  response_invalid: "Single sign-on failed: the identity provider's response couldn't be verified. Try again, or contact your administrator.",
+  no_email: "The identity provider didn't send an email address",
+  foreign_domain: "This email address isn't on one of your organization's domains.",
+  other_org: "This account can't sign in with your organization's single sign-on.",
+  no_account: "You don't have an account yet. Ask your administrator to add you.",
+  address_taken: "This address is used by a shared mailbox, alias or group, so it can't be a person's account.",
+  suspended: "This account is suspended. Contact your administrator.",
+  ip_blocked: "You can't sign in from this network.",
+  logout_failed: "Single sign-out failed",
+  generic: "Single sign-on failed. Try again, or contact your administrator.",
+};
+
 export default function LoginForm() {
   const t = useT();
   const [email, setEmail] = useState("");
@@ -47,7 +68,9 @@ export default function LoginForm() {
     setReturnTo(safeReturnTo(q.get("returnTo")));
     if (q.get("mfa") === "1") void api<Methods>("auth/mfa/methods").then(toMfa, handle);
     const ssoError = q.get("sso_error");
-    if (ssoError) { setStep("sso"); setError(ssoError.slice(0, 300)); }
+    // Only a known code picks the message, never text from the address: anyone can send a link to
+    // /login?sso_error=<anything>, and that text must not appear as if this site said it.
+    if (ssoError) { setStep("sso"); setError(t(Object.hasOwn(SSO_ERRORS, ssoError) ? SSO_ERRORS[ssoError]! : SSO_ERRORS.generic!)); }
     if (q.has("mfa") || q.has("sso_error")) window.history.replaceState(null, "", "/login");
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);

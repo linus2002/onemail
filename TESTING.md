@@ -2,32 +2,30 @@
 
 | Layer | Command | What it covers |
 |---|---|---|
-| Types | `npm run typecheck` | Strict TS across app, services, tests |
-| Unit | `npm test` (`tests/engines.test.ts`) | Rules engine semantics; search parser; threading; HTML sanitization (XSS, remote images, cid); address parsing / header injection; spam scoring and lists; priority headers; scrypt; AES-GCM tamper detection; RFC 4226/6238 TOTP vectors; job backoff |
-| Integration | `npm test` (`tests/mail-flow.test.ts`) | Real Postgres (`relaymail_test`) and the real ingest/send/worker handlers |
+| Lint | `npm run lint` | ESLint (Next core-web-vitals + TypeScript) |
+| Types | `npm run typecheck` | Strict TS across app, services and tests |
+| Tests | `npm test` | About 150 files and 880 tests in `tests/` (Vitest, Node environment) |
+| All of the above | `npm run check` | What CI runs (`.github/workflows/ci.yml`) |
 
-**What the integration suite exercises.**
-- Login, throttling, TOTP flow and tenant isolation.
-- Local send/receive and reply threading on both sides.
-- Undo send, send-as enforcement and header injection.
-- Filters (move + tag + history) and operator search.
-- Trash/undo, spam blocklisting and not-spam, archive, and snooze with its return job.
-- MIME parse, sanitize, attachments, Message-ID dedupe, and DMARC failure → Spam.
-- Remote delivery (Bcc envelope-only) and 550 → bounce DSN.
-- Vacation once-per-sender.
+**What the tests cover.** Most files are integration tests against a real PostgreSQL database (`relaymail_test`) using the real ingest, send and job handlers. A smaller set are pure unit tests that need no database (i18n catalogs, parsers, recurrence, crypto, the SSRF guard in `safe-http.test.ts` and similar). Areas covered include:
+- Sign-in, throttling, two-factor (TOTP, passkeys, recovery codes), sessions, SAML (including single logout), API tokens and tenant isolation.
+- Mail: send and receive, threading, undo and scheduled send, filters and Sieve, search, spam and DMARC, ARC, S/MIME, OpenPGP, confidential mail, large files, forwarding, imports (mbox, PST, IMAP/POP3 accounts, migration).
+- Apps: calendar (recurrence, sharing, rooms, booking pages, invitations), contacts, tasks, notes, Streams.
+- Admin: directory sync, groups, roles, policies, retention, reports, eDiscovery, backups.
+- Protocols: IMAP, POP3, submission, ManageSieve, JMAP, Exchange ActiveSync, CalDAV/CardDAV.
 
-**Integration setup.**
-- `drainJobs()` in `tests/helpers.ts` stands in for the worker deterministically.
-- Remote SMTP uses an injected `Transport`; this is the only substitute in the suite.
-- Prerequisite: `npm run db:dev` running and the test DB migrated:
+**Running the database tests.**
+- `drainJobs()` in `tests/helpers.ts` stands in for the worker deterministically. Remote SMTP uses an injected `Transport`.
+- Start the database and leave it running: `npm run db:dev` (it creates `relaymail` and `relaymail_test` on port 54329).
+- Migrate the test database once, and again after new migrations:
   `DATABASE_URL=postgres://relaymail:relaymail@127.0.0.1:54329/relaymail_test npm run db:migrate`.
-
-**Live smoke.** Start `next start`, `npm run worker` and `npm run smtp`, then run a script that drives HTTP + SMTP + SSE end to end (session 1 used a scratch script; promote it into `scripts/smoke.ts`).
+- `TEST_DATABASE_URL` points the tests at another database (CI uses a Postgres service container).
+- Without a running database, every database-backed file fails with `ECONNREFUSED 127.0.0.1:54329`; only the pure unit tests pass.
+- On Windows, run the tests from a path that starts with an uppercase drive letter (`C:\...`); a lowercase `c:\` can make Vitest report "failed to find the runner".
 
 **Pending.**
-- Playwright E2E for the browser UI. The UI has not been click-tested yet; this is the top priority.
+- No tests for the browser UI: there is no jsdom/testing-library setup and no Playwright end-to-end suite. The React code in `src/client` is covered only by typecheck and lint.
 - axe accessibility checks.
 - A load test seeding 100k messages in one mailbox to verify list, search and count latency.
-- Security tests: an XSS corpus against the sanitizer, and authz fuzzing of every mailbox route with a foreign mailbox id.
-
-Results at the last checkpoint: 37/37 tests passing; 15/15 live smoke checks passing.
+- An XSS corpus against the sanitizer, and authorization fuzzing of every mailbox route with a foreign mailbox id.
+- The service entry points (`services/*/index.ts`) are not tested directly.

@@ -29,13 +29,14 @@ export default function InvitePage({ params }: { params: Promise<{ token: string
 
   async function accept(e: React.FormEvent) {
     e.preventDefault();
+    if (busy) return;
     if (pw !== pw2) return setError(t("The passwords don't match."));
     setBusy(true); setError(null);
     try {
       await api(`invite/${encodeURIComponent(token)}/accept`, { body: { password: pw, displayName: name } });
+      // Leaving for the mailbox: the button stays disabled, so a second click can't use the invitation twice.
       window.location.href = "/mail";
-    } catch (err) { setError(err instanceof ApiError ? err.message : t("Could not accept the invitation")); }
-    finally { setBusy(false); }
+    } catch (err) { setError(err instanceof ApiError ? err.message : t("Could not accept the invitation")); setBusy(false); }
   }
 
   // The organization's rules (older servers don't send them: fall back to the general minimum).
@@ -56,6 +57,8 @@ export default function InvitePage({ params }: { params: Promise<{ token: string
             <h1>{t("Join {org}", { org: info.orgName })}</h1>
             <div className="muted">{withBold(t("Your email address will be {address}", { address: "\u0000" }), info.address)}</div>
             <label>{t("Your name")}<input className="input" required value={name} onChange={(e) => setName(e.target.value)} /></label>
+            {/* For password managers: the account the new password belongs to. */}
+            <input type="email" name="username" autoComplete="username" value={info.address} readOnly hidden />
             <label>{t("Choose a password")}<input className="input" type="password" autoComplete="new-password" minLength={minLength} required value={pw} onChange={(e) => setPw(e.target.value)} autoFocus /></label>
             <PasswordStrength password={pw} />
             <label>{t("Confirm password")}<input className="input" type="password" autoComplete="new-password" minLength={minLength} required value={pw2} onChange={(e) => setPw2(e.target.value)} /></label>

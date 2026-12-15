@@ -6,7 +6,7 @@
 import { createHash } from "node:crypto";
 import { and, asc, eq, inArray, notInArray, sql, type SQL } from "drizzle-orm";
 import { getDb, schema } from "../../db";
-import { formatRRule, occurrenceZone, parseRRule, sameClock, sameRecurrence, type RRule } from "../../apps/recurrence";
+import { formatRRule, occurrenceZone, parseRRule, sameClock, sameRecurrence, untilInstant, type RRule } from "../../apps/recurrence";
 import { fromWall, isValidTimeZone, wallOf } from "../../../lib/time";
 import { el, opt, child, kids, textOf, type WNode } from "./wbxml";
 import { decodeTimeZone, encodeTimeZone, zoneFromDevice } from "./timezone";
@@ -317,7 +317,7 @@ function recurrenceData(e: Pick<EventRow, "startsAt" | "allDay" | "rrule">, rule
       : type === 0 && rule.byDay?.length ? el("Calendar:DayOfWeek", dayMask(rule.byDay)) : nth ? el("Calendar:DayOfWeek", nth.mask) : null,
     type === 5 || type === 6 ? el("Calendar:MonthOfYear", nth?.month ?? w.mo) : null,
     // An all-day series' last date as the device has its dates: midnight in the zone sent with it (as StartTime).
-    rule.until ? el("Calendar:Until", compact(e.allDay ? localMidnight(rule.until, zone) : rule.until)) : null,
+    rule.until ? el("Calendar:Until", compact(e.allDay ? localMidnight(rule.until, zone) : untilInstant(rule, zone)!)) : null,
     type === 2 || type === 5 ? el("Calendar:DayOfMonth", w.d) : null,
   ];
 }
@@ -373,6 +373,9 @@ export function recurrenceFromData(rec: WNode, allDayZone?: string): string {
     freq, interval: Math.max(1, Number(textOf(rec, "Calendar:Interval") ?? 1) || 1),
     ...(until ? { until } : {}), ...(count > 0 ? { count } : {}),
     ...(freq === "WEEKLY" && days.length ? { byDay: days } : {}),
+    // ActiveSync weeks start on Sunday unless the device says otherwise (FirstDayOfWeek, not read here); it only
+    // matters for "every n weeks" on several days, where our rules' default (RFC 5545) is Monday.
+    ...(freq === "WEEKLY" && days.length > 1 && Number(textOf(rec, "Calendar:Interval") ?? 1) > 1 ? { wkst: 0 } : {}),
   });
   if (type === 3 || type === 6) {
     const week = Number(textOf(rec, "Calendar:WeekOfMonth") ?? 1) || 1;

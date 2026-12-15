@@ -105,6 +105,9 @@ export async function saveDraft(ctx: MailboxContext, raw: ComposeInput): Promise
       const draftFolders = [folder.id, (await folderByKind(tx, ctx.mailboxId, "drafts")).id];
       if (!draftFolders.includes(existing.folderId)) throw new AppError("conflict", "This message is no longer a draft");
       await tx.update(m).set({ ...values, inReplyTo: existing.inReplyTo, references: existing.references }).where(eq(m.id, id));
+      // The storage counter follows the draft's size (quota checks read the counter, not the messages).
+      const delta = values.sizeBytes - existing.sizeBytes;
+      if (delta) await tx.update(schema.mailboxes).set({ usedBytes: sql`greatest(0, ${schema.mailboxes.usedBytes} + ${delta})` }).where(eq(schema.mailboxes.id, ctx.mailboxId));
     } else {
       let inReplyTo: string | null = null;
       let refs: string[] = [];
@@ -120,6 +123,7 @@ export async function saveDraft(ctx: MailboxContext, raw: ComposeInput): Promise
       }
       const [row] = await tx.insert(m).values({ ...values, inReplyTo, references: refs, conversationId }).returning({ id: m.id });
       id = row!.id;
+      await tx.update(schema.mailboxes).set({ usedBytes: sql`${schema.mailboxes.usedBytes} + ${values.sizeBytes}` }).where(eq(schema.mailboxes.id, ctx.mailboxId));
     }
     // Attachments removed in the editor leave the draft (otherwise they would still be sent with it).
     await tx.update(schema.attachments).set({ messageId: null })
@@ -221,6 +225,9 @@ export async function sendMessage(ctx: MailboxContext, raw: ComposeInput, opts: 
       const outside = [...extraCc, ...extraBcc].filter((a) => !addressInScope(rules.sending, a.address, internal));
       if (outside.length) throw new AppError("forbidden", `An outgoing filter adds ${outside[0]!.address}, which your organization's mail policy does not allow sending to`);
     }
+    // Recipients a filter adds count too: the policy (content rules for outside recipients, recipient limit) is
+    // checked again with them.
+    if (extraCc.length || extraBcc.length) await checkOutbound(ctx.mailboxId, [...all, ...extraCc, ...extraBcc].map((a) => a.address), atts, content);
     // Organization signature set to "auto" or "locked" (Admin → Signatures): always added here, after the person's own text.
     const signer = opts.actorUserId ?? (await smimeUserIds(ctx.mailboxId, null))[0];
     // "Also in replies" is about answering someone; a forward is a new message to new people and gets the signature.

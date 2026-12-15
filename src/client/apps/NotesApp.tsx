@@ -5,7 +5,7 @@ import { api } from "../api";
 import { AppFiles } from "./AppFiles";
 import { useDialogFocus, useToast, pressable } from "../mail/ui";
 import { fmt as fmtDate, fromInput, toInput } from "../time";
-import { askConfirm, askPrompt, errText } from "./dialogs";
+import { askConfirm, askPrompt, errText, useUnsavedGuard } from "./dialogs";
 import { useEmptyNames } from "./emptyNames";
 import { t } from "../i18n";
 
@@ -29,6 +29,8 @@ export function NotesApp({ openItemId, onOpenedItem }: { openItemId?: string | n
   const [extraBooks, setExtraBooks] = useEmptyNames("notebooks");
   const [creating, setCreating] = useState(false);
   const [open, setOpen] = useState<Note | null>(null);
+  /** The open note was just made with "New Note": closed untouched, it is removed again instead of left behind empty. */
+  const [fresh, setFresh] = useState(false);
   /** The search the list was last loaded for (null until the first load succeeds). */
   const [loadedFor, setLoadedFor] = useState<string | null>(null);
   const version = useRef(0); // a slow answer for an earlier search is dropped
@@ -45,7 +47,7 @@ export function NotesApp({ openItemId, onOpenedItem }: { openItemId?: string | n
     if (loadedFor !== "") return;
     handled.current = openItemId;
     const n = notes.find((x) => x.id === openItemId);
-    if (n) { setOpen(n); setBook(null); setOnly("all"); } else toast({ text: t("That note wasn't found. It may have been deleted.") });
+    if (n) { setFresh(false); setOpen(n); setBook(null); setOnly("all"); } else toast({ text: t("That note wasn't found. It may have been deleted.") });
     onOpenedItem?.();
   }, [openItemId, loadedFor, q]); // eslint-disable-line react-hooks/exhaustive-deps
   // Once a saved-empty notebook has notes on the server, it no longer needs remembering here.
@@ -57,6 +59,7 @@ export function NotesApp({ openItemId, onOpenedItem }: { openItemId?: string | n
     try {
       const n = await api<Note>("notes", { body: { title: "", html: "", notebook: book ?? "Notes" } });
       setOpen(n);
+      setFresh(true);
       void load();
     } catch (e) { toast({ text: errText(e), kind: "error" }); } finally { setCreating(false); }
   };
@@ -103,7 +106,7 @@ export function NotesApp({ openItemId, onOpenedItem }: { openItemId?: string | n
         <div className="app-body">
           <div className="card-grid">
             {shown.map((n) => (
-              <div key={n.id} className={`card${n.color !== "default" ? ` note-${n.color}` : ""}`} {...pressable(() => setOpen(n))}>
+              <div key={n.id} className={`card${n.color !== "default" ? ` note-${n.color}` : ""}`} {...pressable(() => { setFresh(false); setOpen(n); })}>
                 {n.pinned && <Pin size={16} strokeWidth={1.6} className="pin" />}
                 <h4>{n.title || t("Untitled note")}</h4>
                 <p>{n.text || t("Empty note")}</p>
@@ -114,12 +117,12 @@ export function NotesApp({ openItemId, onOpenedItem }: { openItemId?: string | n
           {shown.length === 0 && <div className="empty"><NotebookPen size={34} strokeWidth={1.4} /><div>{q ? t("No notes match your search.") : t("No notes yet.")}</div></div>}
         </div>
       </div>
-      {open && <NoteEditor note={open} allBooks={books} onClose={() => { setOpen(null); void load(); }} onDeleted={() => { setOpen(null); void load(); toast({ text: t("Note deleted") }); }} />}
+      {open && <NoteEditor key={open.id} note={open} fresh={fresh} allBooks={books} onClose={() => { setOpen(null); void load(); }} onDeleted={() => { setOpen(null); void load(); toast({ text: t("Note deleted") }); }} />}
     </div>
   );
 }
 
-function NoteEditor({ note, allBooks, onClose, onDeleted }: { note: Note; allBooks: string[]; onClose: () => void; onDeleted: () => void }) {
+function NoteEditor({ note, fresh, allBooks, onClose, onDeleted }: { note: Note; fresh: boolean; allBooks: string[]; onClose: () => void; onDeleted: () => void }) {
   const [title, setTitle] = useState(note.title);
   const [color, setColor] = useState(note.color);
   const [pinned, setPinned] = useState(note.pinned);
@@ -131,28 +134,54 @@ function NoteEditor({ note, allBooks, onClose, onDeleted }: { note: Note; allBoo
   const owner = role === "owner", ro = role === "viewer";
   const ed = useRef<HTMLDivElement>(null);
   const timer = useRef<ReturnType<typeof setTimeout>>(undefined);
-  useEffect(() => { if (ed.current) ed.current.innerHTML = note.html; }, [note.html]);
+  // The body is kept here as well as in the editor, so a save that runs after the editor is gone (leaving the app
+  // with Back, a timer firing late) still sends the text instead of an empty note.
+  const html = useRef(note.html);
+  useEffect(() => { html.current = note.html; if (ed.current) ed.current.innerHTML = note.html; }, [note.html]);
+  /** Edits not saved yet (set on every change, cleared once a save that included them succeeds). */
+  const dirty = useRef(false);
+  const touched = useRef(false);
+  const edited = () => { dirty.current = true; touched.current = true; if (ed.current) html.current = ed.current.innerHTML; };
 
   // The autosave timer runs a save made several keystrokes earlier, so it reads the fields from here, not from its closure.
   const latest = useRef({ title, color, pinned });
-  latest.current = { title, color, pinned };
+  useEffect(() => { latest.current = { title, color, pinned }; });
   /** True when saved (or nothing to save). */
   const save = useCallback(async (extra: Record<string, unknown> = {}): Promise<boolean> => {
     if (ro) return true;
     setStatus(t("Saving…"));
     const { title, color, pinned } = latest.current;
+    const body = html.current;
+    dirty.current = false;
     try {
-      await api(`notes/${note.id}`, { method: "PATCH", body: owner ? { title, html: ed.current?.innerHTML ?? "", color, pinned, ...extra } : { title, html: ed.current?.innerHTML ?? "" } });
+      await api(`notes/${note.id}`, { method: "PATCH", body: owner ? { title, html: body, color, pinned, ...extra } : { title, html: body } });
       setStatus(t("Saved"));
       return true;
-    } catch (e) { setStatus(t("Not saved: {error}", { error: (e as Error).message })); return false; }
+    } catch (e) { dirty.current = true; setStatus(t("Not saved: {error}", { error: (e as Error).message })); return false; }
   }, [note.id, owner, ro]);
-  const schedule = () => { clearTimeout(timer.current); timer.current = setTimeout(() => void save(), 800); };
+  const schedule = () => { edited(); clearTimeout(timer.current); timer.current = setTimeout(() => void save(), 800); };
   const exec = (c: string, v?: string) => { ed.current?.focus(); document.execCommand(c, false, v); schedule(); };
+  /** A note made with "New Note" and closed without anything in it. */
+  const leftEmpty = () => fresh && !touched.current && !latest.current.title.trim() && !html.current.replace(/<[^>]*>|&nbsp;/g, "").trim();
+  // Leaving without closing (Back, switching app): save what's pending, or remove the untouched new note.
+  const live = useRef({ save, leftEmpty });
+  useEffect(() => { live.current = { save, leftEmpty }; });
+  useEffect(() => () => {
+    clearTimeout(timer.current);
+    if (live.current.leftEmpty()) void api(`notes/${note.id}`, { method: "DELETE" }).catch(() => undefined);
+    else if (dirty.current) void live.current.save();
+  }, [note.id]);
+  useUnsavedGuard(() => dirty.current);
   // A failed save keeps the editor open (with the reason shown), unless the person chooses to lose the changes.
   const close = async () => {
     clearTimeout(timer.current);
-    if (await save() || await askConfirm(t("The note couldn't be saved. Close it and lose the changes?"), { title: "Not saved", ok: "Close without saving", danger: true })) onClose();
+    if (leftEmpty()) {
+      try { await api(`notes/${note.id}`, { method: "DELETE" }); } catch { /* left behind empty: harmless */ }
+      touched.current = true; // the unmount cleanup mustn't delete it a second time
+      onClose();
+      return;
+    }
+    if (await save() || await askConfirm(t("The note couldn't be saved. Close it and lose the changes?"), { title: "Not saved", ok: "Close without saving", danger: true })) { dirty.current = false; onClose(); }
   };
   const box = useRef<HTMLDivElement>(null);
   const trap = useDialogFocus(box, () => void close());
@@ -160,11 +189,12 @@ function NoteEditor({ note, allBooks, onClose, onDeleted }: { note: Note; allBoo
 
   return (
     <div className="modal-back" onMouseDown={(e) => e.target === e.currentTarget && void close()}>
-      <div ref={box} className="modal" style={{ maxWidth: 760, background: bg, color: color === "default" ? undefined : "#1f2329" }} role="dialog" aria-modal="true" aria-label={t("Edit note")} tabIndex={-1} onKeyDown={trap}>
+      <div ref={box} className={`modal${color === "default" ? "" : " note-colored"}`} style={{ maxWidth: 760, background: bg }} role="dialog" aria-modal="true" aria-label={t("Edit note")} tabIndex={-1} onKeyDown={trap}
+        onChangeCapture={() => { touched.current = true; }} onDropCapture={() => { touched.current = true; }}>
         <div className="row">
-          <input className="input" style={{ fontSize: 15, border: 0, background: "transparent", padding: 0 }} placeholder={t("Title")} value={title} readOnly={ro} onChange={(e) => { setTitle(e.target.value); schedule(); }} autoFocus={!note.title} />
+          <input className="input" style={{ fontSize: 15, border: 0, background: "transparent", padding: 0 }} placeholder={t("Title")} value={title} readOnly={ro} onChange={(e) => { setTitle(e.target.value); latest.current = { ...latest.current, title: e.target.value }; schedule(); }} autoFocus={!note.title} />
           {owner && <button className="icon-btn" title={t("Share")} onClick={() => setSharing(!sharing)}><Share2 {...I} /></button>}
-          {owner && <button className="icon-btn" title={pinned ? t("Unpin") : t("Pin")} onClick={() => { setPinned(!pinned); void save({ pinned: !pinned }); }}>{pinned ? <PinOff {...I} /> : <Pin {...I} />}</button>}
+          {owner && <button className="icon-btn" title={pinned ? t("Unpin") : t("Pin")} onClick={() => { touched.current = true; setPinned(!pinned); void save({ pinned: !pinned }); }}>{pinned ? <PinOff {...I} /> : <Pin {...I} />}</button>}
           <button className="icon-btn" title={t("Close")} onClick={() => void close()}><X {...I} /></button>
         </div>
         {!owner && note.owner && <div className="muted" style={{ fontSize: 12 }}>{t(ro ? "{name} shared this note with you to view." : "{name} shared this note with you to edit.", { name: note.owner.name || note.owner.email })}</div>}
@@ -193,7 +223,7 @@ function NoteEditor({ note, allBooks, onClose, onDeleted }: { note: Note; allBoo
             {[...new Set([notebook, ...allBooks])].map((b) => <option key={b} value={b}>{bookName(b)}</option>)}
             <option value="__new">{t("New notebook…")}</option>
           </select>
-          <div className="swatches" role="group" aria-label={t("Note colour")}>{COLORS.map(([k, c]) => <button type="button" key={k} title={t(COLOR_NAME[k] ?? k)} aria-label={t(COLOR_NAME[k] ?? k)} aria-pressed={color === k} className={`swatch${color === k ? " on" : ""}`} style={{ background: c }} onClick={() => { setColor(k); void save({ color: k }); }} />)}</div>
+          <div className="swatches" role="group" aria-label={t("Note colour")}>{COLORS.map(([k, c]) => <button type="button" key={k} title={t(COLOR_NAME[k] ?? k)} aria-label={t(COLOR_NAME[k] ?? k)} aria-pressed={color === k} className={`swatch${color === k ? " on" : ""}`} style={{ background: c }} onClick={() => { touched.current = true; setColor(k); void save({ color: k }); }} />)}</div>
           <span className="muted" style={{ fontSize: 11 }}>{status}</span>
           <button className="btn btn-danger" onClick={async () => { if (await askConfirm(t("Delete this note?"), { ok: "Delete", danger: true })) { clearTimeout(timer.current); try { await api(`notes/${note.id}`, { method: "DELETE" }); onDeleted(); } catch (e) { setStatus(errText(e)); } } }}><Trash2 {...I} />{t("Delete")}</button>
         </div>}

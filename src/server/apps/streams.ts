@@ -45,14 +45,32 @@ async function resolveOrgUsers(orgId: string, emails: string[]) {
   return { found: rows, missing: clean.filter((e) => !rows.some((r) => r.email.toLowerCase() === e)) };
 }
 
-/** Renders the Markdown subset (escaped, links only http/https; see markdown.ts), then highlights @mentions of the given members. */
+/**
+ * Renders the Markdown subset (escaped, links only http/https; see markdown.ts), then highlights @mentions of the
+ * given members. Only text between tags is touched, and not inside code: a name in a link's address, in an
+ * attribute or in a code sample stays as it is (a span there would break the markup).
+ */
 export function renderPostHtml(text: string, mentioned: { displayName: string }[]): string {
-  let html = renderMarkdown(text);
-  for (const m of [...mentioned].sort((a, b) => b.displayName.length - a.displayName.length)) {
-    const escaped = m.displayName.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
-    html = html.split(`@${escaped}`).join(`<span class="mention">@${escaped}</span>`);
-  }
-  return html;
+  const html = renderMarkdown(text);
+  const names = [...mentioned].sort((a, b) => b.displayName.length - a.displayName.length)
+    .map((m) => `@${m.displayName.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;")}`);
+  if (!names.length) return html;
+  let inCode = 0;
+  // Tags and the text between them; the markup comes from renderMarkdown, so a "<" in text is always escaped.
+  return html.split(/(<[^>]*>)/).map((part) => {
+    if (part.startsWith("<")) {
+      const tag = /^<(\/?)(code|pre)\b/i.exec(part);
+      if (tag) inCode = Math.max(0, inCode + (tag[1] ? -1 : 1));
+      return part;
+    }
+    if (inCode || !part) return part;
+    // Longest names first, so "@Ann Lee" wins over "@Ann"; a highlighted name isn't looked at again.
+    let out = [part];
+    for (const n of names) {
+      out = out.flatMap((seg) => (seg.startsWith('<span class="mention">') ? [seg] : seg.split(n).flatMap((x, i) => (i ? [`<span class="mention">${n}</span>`, x] : [x]))));
+    }
+    return out.join("");
+  }).join("");
 }
 
 async function validMentions(groupId: string, ids: string[]) {

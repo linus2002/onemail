@@ -2,7 +2,7 @@
  * Calendar recurrence engine (pure). Supports the RFC 5545 RRULE subset used by
  * the UI and by phones (ActiveSync) and other calendars: FREQ=DAILY|WEEKLY|MONTHLY|YEARLY, INTERVAL, COUNT,
  * UNTIL, BYDAY (weekly days, or "2TU" / "-1FR" style ordinal days for monthly and yearly rules), BYSETPOS,
- * BYMONTHDAY and BYMONTH.
+ * BYMONTHDAY, BYMONTH and WKST.
  * Expansion runs on the event's wall clock in its own time zone, so "every
  * Monday 9:00" in New York stays at 9:00 across daylight-saving changes.
  */
@@ -13,6 +13,13 @@ export interface RRule {
   interval: number;
   count?: number;
   until?: Date;
+  /**
+   * UNTIL without "Z" (a local date-time, or a date): RFC 5545 reads it in the event's own time zone, so `until`
+   * then holds that wall-clock time (as if it were UTC) and is compared on the event's wall clock.
+   */
+  untilFloating?: boolean;
+  /** WKST, the day weeks start on (0=SU … 6=SA); RFC 5545's default is Monday. Only matters for weekly rules with INTERVAL > 1 and BYDAY. */
+  wkst?: number;
   byDay?: number[]; // 0=SU … 6=SA
   /** Monthly/yearly "the 2nd Tuesday" (n 1-5) or "the last Friday" (n -1…-5): BYDAY=2TU. */
   byDayN?: { day: number; n: number }[];
@@ -36,7 +43,20 @@ export function parseRRule(s: string): RRule {
   const interval = Math.max(1, Math.min(1000, Number(parts.INTERVAL ?? 1) || 1));
   const rule: RRule = { freq, interval };
   if (parts.COUNT) rule.count = Math.max(1, Math.min(5000, Number(parts.COUNT)));
-  if (parts.UNTIL) rule.until = parseIcsDate(parts.UNTIL);
+  if (parts.UNTIL) {
+    const u = parts.UNTIL.trim();
+    rule.until = parseIcsDate(u);
+    if (!u.endsWith("Z")) {
+      rule.untilFloating = true;
+      // A date: the whole of that day (on the event's clock).
+      if (/^\d{8}$/.test(u)) rule.until = new Date(rule.until.getTime() + 86400_000 - 1000);
+    }
+  }
+  if (parts.WKST) {
+    const d = DAYS.indexOf(parts.WKST.trim());
+    if (d < 0) throw new Error("Invalid WKST");
+    rule.wkst = d;
+  }
   if (parts.BYDAY) {
     const plain: number[] = [];
     const nth: { day: number; n: number }[] = [];
@@ -66,13 +86,32 @@ export function formatRRule(r: RRule): string {
   const out = [`FREQ=${r.freq}`];
   if (r.interval > 1) out.push(`INTERVAL=${r.interval}`);
   if (r.count) out.push(`COUNT=${r.count}`);
-  if (r.until) out.push(`UNTIL=${formatIcsDate(r.until)}`);
+  if (r.until) out.push(`UNTIL=${r.untilFloating ? formatIcsDate(r.until).replace(/Z$/, "") : formatIcsDate(r.until)}`);
   const byDay = [...(r.byDayN ?? []).map((x) => `${x.n}${DAYS[x.day]}`), ...(r.byDay ?? []).map((d) => DAYS[d])];
   if (byDay.length) out.push(`BYDAY=${byDay.join(",")}`);
   if (r.byMonthDay?.length) out.push(`BYMONTHDAY=${r.byMonthDay.join(",")}`);
   if (r.byMonth?.length) out.push(`BYMONTH=${r.byMonth.join(",")}`);
   if (r.bySetPos?.length) out.push(`BYSETPOS=${r.bySetPos.join(",")}`);
+  if (r.wkst !== undefined) out.push(`WKST=${DAYS[r.wkst]}`);
   return out.join(";");
+}
+
+/** The rule, or null when it can't be read: a stored rule we don't understand shows the event once rather than failing the whole calendar. */
+export function safeRRule(s: string | null | undefined): RRule | null {
+  if (!s) return null;
+  try { return parseRRule(s); } catch { return null; }
+}
+
+/** A rule from another calendar (invitation, file, device) as we keep it: as given when we can read it, else none (the event then happens once). */
+export function acceptedRRule(s: string | null | undefined): string | null {
+  return s && s.length <= 500 && safeRRule(s) ? s : null;
+}
+
+/** The real instant a rule ends, for an event in `timeZone` (floating UNTIL is that zone's wall clock). */
+export function untilInstant(rule: RRule, timeZone = "UTC"): Date | undefined {
+  if (!rule.until || !rule.untilFloating || timeZone === "UTC" || timeZone === "Etc/UTC") return rule.until;
+  const u = rule.until;
+  return fromWall(timeZone, u.getUTCFullYear(), u.getUTCMonth() + 1, u.getUTCDate(), u.getUTCHours(), u.getUTCMinutes(), u.getUTCSeconds());
 }
 
 /** A date or date-time value read as if it were UTC (no TZID handling: use parseIcsDateTime for properties). */
@@ -263,7 +302,7 @@ export function expand(start: Date, rule: RRule, from: Date, to: Date, durationM
   const real = (fake: Date) => (utcZone ? fake : fromWall(timeZone, fake.getUTCFullYear(), fake.getUTCMonth() + 1, fake.getUTCDate(), fake.getUTCHours(), fake.getUTCMinutes(), fake.getUTCSeconds()));
   const emit = (fake: Date): boolean => {
     const d = real(fake);
-    if (rule.until && d > rule.until) return false;
+    if (rule.until && (rule.untilFloating ? fake > rule.until : d > rule.until)) return false;
     if (rule.count && produced >= rule.count) return false;
     produced++;
     if (d.getTime() + durationMs > from.getTime() && d < to && !ex.has(d.getTime())) out.push(d);
@@ -271,9 +310,12 @@ export function expand(start: Date, rule: RRule, from: Date, to: Date, durationM
   };
 
   if (rule.freq === "WEEKLY" && rule.byDay?.length) {
-    const days = [...rule.byDay].sort();
+    // Days counted from the week's first day (WKST, Monday unless the rule says otherwise): with INTERVAL > 1,
+    // "every 2 weeks on Monday and Sunday" depends on which week a Sunday belongs to.
+    const wk = rule.wkst ?? 1;
+    const days = [...rule.byDay].map((d) => (d - wk + 7) % 7).sort((a, b) => a - b);
     const weekStart = new Date(wallStart);
-    weekStart.setUTCDate(wallStart.getUTCDate() - wallStart.getUTCDay());
+    weekStart.setUTCDate(wallStart.getUTCDate() - ((wallStart.getUTCDay() - wk + 7) % 7));
     for (let w = 0; w < 100_000; w += rule.interval) {
       for (const day of days) {
         const d = new Date(weekStart);

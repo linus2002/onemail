@@ -57,7 +57,9 @@ export async function noteShares(userId: string, id: string) {
 export async function shareNote(ownerId: string, id: string, email: string, canEdit: boolean) {
   const note = await ownNote(ownerId, id);
   const u = await getDb().query.users.findFirst({ where: eq(schema.users.email, email.trim().toLowerCase()) });
-  if (!u || (await orgOf(u.id)) !== (await orgOf(ownerId))) throw new AppError("invalid_input", "Notes can be shared with people in your organization");
+  // No organization on either side is not "the same organization".
+  const ownerOrg = await orgOf(ownerId);
+  if (!u || !ownerOrg || (await orgOf(u.id)) !== ownerOrg) throw new AppError("invalid_input", "Notes can be shared with people in your organization");
   if (u.id === ownerId) throw new AppError("invalid_input", "This is your own note");
   const existing = await getDb().query.noteShares.findFirst({ where: and(eq(schema.noteShares.noteId, id), eq(schema.noteShares.userId, u.id)) });
   if (!existing && (await getDb().select().from(schema.noteShares).where(eq(schema.noteShares.noteId, id))).length >= MAX_NOTE_SHARES) {

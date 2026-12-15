@@ -56,6 +56,13 @@ describe("API tokens", () => {
     expect(tokenAllowedRoute("mailboxes/:mb/filters/:id")).toBe(false);
     expect(tokenAllowedRoute("mailboxes/:mb/messages")).toBe(true);
   });
+  it("can't make large-file download links (they outlive the token), but can list and remove them", () => {
+    expect(tokenAllowedRoute("mailboxes/:mb/large-files", "POST")).toBe(false);
+    expect(tokenAllowedRoute("mailboxes/:mb/large-files/:id/chunk", "PUT")).toBe(false);
+    expect(tokenAllowedRoute("mailboxes/:mb/large-files/:id/finish", "POST")).toBe(false);
+    expect(tokenAllowedRoute("mailboxes/:mb/large-files", "GET")).toBe(true);
+    expect(tokenAllowedRoute("mailboxes/:mb/large-files/:id", "DELETE")).toBe(true);
+  });
 });
 
 describe("copying messages", () => {
@@ -90,8 +97,12 @@ describe("jobs", () => {
       const outcome = await runJob(job!, (_p, ctx) => new Promise(() => { ctx.signal?.addEventListener("abort", () => { aborted = true; }); }));
       expect(outcome).toBe("retry");
       expect(aborted).toBe(true);
-      const row = (await getDb().query.jobs.findFirst({ where: eq(schema.jobs.id, job!.id) }))!;
-      expect(row).toMatchObject({ status: "pending", lastError: expect.stringMatching(/Ran longer than/) });
+      const row = async () => (await getDb().query.jobs.findFirst({ where: eq(schema.jobs.id, job!.id) }))!;
+      // Held while the abandoned run might still be working (so its retry can't run alongside it)…
+      expect((await row()).status).toBe("running");
+      // …and back in the queue once another time limit has passed without it settling.
+      await new Promise((r) => setTimeout(r, 400));
+      expect(await row()).toMatchObject({ status: "pending", lastError: expect.stringMatching(/Ran longer than/) });
     } finally { delete process.env.JOB_TIMEOUT_MINUTES; }
   });
 

@@ -238,15 +238,15 @@ describe("HTTP routes", () => {
     expect(acs.headers.get("location")).toMatch(/\/mail\/x$/);
     expect((await resolveSession(acs.cookies.get("rm_session")!.value))?.userId).toBe(benId);
 
-    // Errors land on the sign-in page with a readable message.
+    // Errors land on the sign-in page as a short code (the page shows its own wording for it).
     const again = await dispatch(new NextRequest(`${origin}/api/auth/saml/${orgId}/acs`, {
       method: "POST", body, headers: { "content-type": "application/x-www-form-urlencoded", origin: "https://idp.sso.test", cookie: `rm_sso=${cookie.value}` },
     }), ["auth", "saml", orgId, "acs"]);
-    expect(again.headers.get("location")).toMatch(/\/login\?sso_error=/);
+    expect(again.headers.get("location")).toMatch(/\/login\?sso_error=response_invalid$/);
     expect(again.cookies.get("rm_session")).toBeUndefined();
 
     const noSso = await dispatch(new NextRequest(`${origin}/api/auth/sso/start?email=x%40nowhere.example`), ["auth", "sso", "start"]);
-    expect(decodeURIComponent(noSso.headers.get("location")!)).toMatch(/isn't set up/);
+    expect(noSso.headers.get("location")).toMatch(/\/login\?sso_error=not_configured$/);
   });
 
   it("other routes still refuse cross-site posts", async () => {

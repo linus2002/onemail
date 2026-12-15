@@ -128,7 +128,7 @@ export const sessions = pgTable("sessions", {
   samlNameId: text("saml_name_id"),
   samlNameIdFormat: text("saml_name_id_format"),
   samlSessionIndex: text("saml_session_index"),
-}, (t) => [index("sessions_user_idx").on(t.userId)]);
+}, (t) => [index("sessions_user_idx").on(t.userId), index("sessions_saml_idx").on(t.samlOrgId, t.samlNameId)]);
 
 /**
  * Passkeys and security keys (WebAuthn), used as a second factor. The credential id and COSE public key
@@ -162,7 +162,7 @@ export const webauthnLoginChallenges = pgTable("webauthn_login_challenges", {
   id: id(),
   challenge: text("challenge").notNull(),
   expiresAt: ts("expires_at").notNull(),
-});
+}, (t) => [index("webauthn_login_challenges_expires_idx").on(t.expiresAt)]);
 
 export const loginEvents = pgTable("login_events", {
   id: id(),
@@ -193,7 +193,12 @@ export const authTokens = pgTable("auth_tokens", {
   expiresAt: ts("expires_at").notNull(),
   usedAt: ts("used_at"),
   createdAt: createdAt(),
-});
+}, (t) => [
+  index("auth_tokens_user_kind_idx").on(t.kind, t.userId, t.createdAt),
+  index("auth_tokens_org_kind_idx").on(t.orgId, t.kind),
+  index("auth_tokens_email_kind_idx").on(t.kind, t.email),
+  index("auth_tokens_expires_idx").on(t.expiresAt),
+]);
 
 export const userPreferences = pgTable("user_preferences", {
   userId: uuid("user_id").primaryKey().references(() => users.id, { onDelete: "cascade" }),
@@ -496,6 +501,8 @@ export const forwardingAddresses = pgTable("forwarding_addresses", {
   mailboxId: uuid("mailbox_id").notNull().references((): AnyPgColumn => mailboxes.id, { onDelete: "cascade" }),
   address: citext("address").notNull(),
   verifiedAt: ts("verified_at"),
+  /** Who added it: a delegate's forwarding stops when their access to the mailbox does. */
+  createdBy: uuid("created_by").references((): AnyPgColumn => users.id, { onDelete: "set null" }),
   createdAt: createdAt(),
 }, (t) => [uniqueIndex("forwarding_addresses_unique").on(t.mailboxId, t.address)]);
 
@@ -602,7 +609,7 @@ export const mailboxAliases = pgTable("mailbox_aliases", {
   address: citext("address").primaryKey(),
   mailboxId: uuid("mailbox_id").notNull().references(() => mailboxes.id, { onDelete: "cascade" }),
   createdAt: createdAt(),
-});
+}, (t) => [index("mailbox_aliases_mailbox_idx").on(t.mailboxId)]);
 
 /**
  * Group (distribution list) addresses. Mail sent to the address is delivered
@@ -1047,6 +1054,8 @@ export const filters = pgTable("filters", {
   matchCount: integer("match_count").notNull().default(0),
   /** Made from this Sieve script (mail/sieve.ts): replaced whenever the script changes, removed with it. */
   sieveScriptId: uuid("sieve_script_id").references((): AnyPgColumn => sieveScripts.id, { onDelete: "cascade" }),
+  /** Who last saved it: a delegate's forwarding and auto-reply filters stop when their access to the mailbox does. */
+  createdBy: uuid("created_by").references((): AnyPgColumn => users.id, { onDelete: "set null" }),
   createdAt: createdAt(),
 }, (t) => [index("filters_mailbox_idx").on(t.mailboxId, t.direction, t.position)]);
 
@@ -2021,3 +2030,9 @@ export const pgpPublicKeys = pgTable("pgp_public_keys", {
   source: text("source").$type<"autocrypt" | "import" | "wkd">().notNull(),
   lastSeenAt: ts("last_seen_at").notNull().defaultNow(),
 }, (t) => [uniqueIndex("pgp_public_keys_idx").on(t.orgId, t.email, t.fingerprint)]);
+
+/** Side effects of handling one message that must happen once even when it is handled again (mail/once.ts). */
+export const mailOnce = pgTable("mail_once", {
+  key: text("key").primaryKey(),
+  createdAt: createdAt(),
+}, (t) => [index("mail_once_created_idx").on(t.createdAt)]);

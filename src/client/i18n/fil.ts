@@ -57,7 +57,7 @@ const fil: Record<string, string> = {
   "Appearance & layout": "Itsura at layout", "Language & region": "Wika at rehiyon", "Mail view options": "Mga opsyon sa pagtingin ng mail", "Compose": "Pagsulat", "Signatures": "Mga Lagda",
   "Filters": "Mga Filter", "Auto-archive": "Awtomatikong pag-archive", "Group moderation": "Pag-moderate ng grupo", "Vacation reply": "Sagot habang wala", "Anti-spam lists": "Mga listahang anti-spam",
   "Send mail as": "Magpadala ng mail bilang", "Forwarding": "Pag-forward", "External accounts": "Mga panlabas na account", "API & webhooks": "API at webhook",
-  "S/MIME": "S/MIME", "Mail merges": "Mga mail merge", "Storage": "Storage", "Import mail": "Mag-import ng mail", "Large files": "Malalaking file", "Security & sessions": "Seguridad at mga session",
+  "S/MIME": "S/MIME", "Mail merges": "Mga mail merge", "Storage": "Imbakan", "Import mail": "Mag-import ng mail", "Large files": "Malalaking file", "Security & sessions": "Seguridad at mga session",
   "Display language": "Wika ng interface", "Same as my browser": "Kapareho ng aking browser",
   "Menus, buttons and messages in Relaymail. Parts not translated yet are shown in English.": "Mga menu, button at mensahe sa Relaymail. Ang mga bahaging hindi pa naisasalin ay ipinapakita sa English.",
   // Sign in
@@ -87,7 +87,7 @@ const fil: Record<string, string> = {
   "High priority": "Mataas na priyoridad", "Normal priority": "Karaniwang priyoridad", "Low priority": "Mababang priyoridad", "No reply reminder": "Walang paalala sa sagot",
   "Remind if no reply in 1 day": "Paalalahanan kung walang sagot sa loob ng 1 araw", "Remind if no reply in 3 days": "Paalalahanan kung walang sagot sa loob ng 3 araw",
   "Remind if no reply in a week": "Paalalahanan kung walang sagot sa loob ng isang linggo", "Remind if no reply in 2 weeks": "Paalalahanan kung walang sagot sa loob ng 2 linggo",
-  "Ask receipt": "Humingi ng read receipt", "Sign": "Lagdaan", "Encrypt": "I-encrypt", "Rich text": "Rich text", "Plain text": "Plain text",
+  "Ask receipt": "Humingi ng read receipt", "Sign": "Lagdaan", "Encrypt": "I-encrypt", "Rich text": "Rich text", "Plain text": "Payak na text",
   "Save draft (Ctrl+S)": "I-save ang draft (Ctrl+S)", "Save": "I-save", "Mail merge…": "Mail merge…", "Save as template": "I-save bilang template", "Saved to Templates": "Na-save sa Mga Template",
   "Draft discarded": "Itinapon ang draft", "Continue in a separate window": "Ituloy sa hiwalay na window", "Pop out": "Ihiwalay", "Close (saves draft)": "Isara (sine-save ang draft)", "Close": "Isara", "Discard": "Itapon",
   // Reading pane, dialogs, compose toolbar, search and shortcuts

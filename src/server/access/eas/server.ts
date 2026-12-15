@@ -60,7 +60,9 @@ export function parseQuery(q: string): { cmd: string; deviceId: string; deviceTy
     const get = (k: string) => [...p.entries()].find(([x]) => x.toLowerCase() === k.toLowerCase())?.[1] ?? "";
     return { cmd: get("Cmd"), deviceId: get("DeviceId"), deviceType: get("DeviceType"), params: Object.fromEntries(p.entries()) };
   }
-  const b = Buffer.from(decodeURIComponent(s), "base64");
+  let decoded: string;
+  try { decoded = decodeURIComponent(s); } catch { return { cmd: "", deviceId: "", deviceType: "", params: {} }; } // bad %-escapes: answered 400
+  const b = Buffer.from(decoded, "base64");
   if (b.length < 6) return { cmd: "", deviceId: "", deviceType: "", params: {} };
   let i = 0;
   const version = (b[i++]! / 10).toFixed(1);
@@ -141,6 +143,11 @@ export async function handleEas(req: EasRequest): Promise<EasResponse> {
     throw e;
   }
   const deviceId = q.deviceId.slice(0, 64);
+  // Device ids are the device's own choice: a new one is refused once the person has many in use, so one account
+  // can't open endless device "slots" (each with its own waiting Ping and sync state).
+  if (!(await knownDevice(user.userId, deviceId)) && (await devicesInUse(user.userId)) >= MAX_DEVICES_PER_USER) {
+    return { status: 403, headers: BASE_HEADERS };
+  }
   await getDb().insert(schema.easDevices).values({ userId: user.userId, deviceId, deviceType: q.deviceType.slice(0, 64), userAgent: req.headers.get("user-agent")?.slice(0, 300) ?? null })
     .onConflictDoUpdate({ target: [schema.easDevices.userId, schema.easDevices.deviceId], set: { lastSeenAt: new Date(), deviceType: q.deviceType.slice(0, 64) } });
   const ctx: Ctx = {
@@ -689,6 +696,21 @@ async function estimate(ctx: Ctx, doc: WNode | null) {
 const liveWaits = new Map<string, () => void>();
 const waitSlot = (ctx: Ctx) => `${ctx.user.userId}:${ctx.deviceId}`;
 function endOlderWait(ctx: Ctx) { liveWaits.get(waitSlot(ctx))?.(); }
+/** Most waits one person may have open at once (all devices together); a new one ends their oldest. */
+export const MAX_WAITS_PER_USER = 10;
+function endOldestWaitsOver(userId: string, max: number) {
+  const mine = [...liveWaits.keys()].filter((k) => k.startsWith(`${userId}:`)); // in the order they started
+  for (const k of mine.slice(0, Math.max(0, mine.length - max + 1))) liveWaits.get(k)?.();
+}
+/** Most devices one person may use at once (seen in the last 30 days); older ones don't count. */
+export const MAX_DEVICES_PER_USER = 30;
+async function knownDevice(userId: string, deviceId: string) {
+  return Boolean(await getDb().query.easDevices.findFirst({ where: and(eq(schema.easDevices.userId, userId), eq(schema.easDevices.deviceId, deviceId)), columns: { deviceId: true } }));
+}
+async function devicesInUse(userId: string): Promise<number> {
+  const { rows } = await getDb().execute(sql`select count(*)::int as n from eas_devices where user_id = ${userId} and last_seen_at > now() - interval '30 days'`);
+  return Number((rows[0] as { n: number } | undefined)?.n ?? 0);
+}
 
 /**
  * Waits up to `seconds` for `check` to find a change. It looks when the person's mailbox announces a change
@@ -698,10 +720,12 @@ function endOlderWait(ctx: Ctx) { liveWaits.get(waitSlot(ctx))?.(); }
 async function waitForChange(ctx: Ctx, seconds: number, check: () => Promise<boolean>): Promise<"changed" | "timeout" | "ended" | "revoked"> {
   const slot = waitSlot(ctx);
   liveWaits.get(slot)?.();
+  endOldestWaitsOver(ctx.user.userId, MAX_WAITS_PER_USER);
   let ended = false, woken = false;
   let wake: (() => void) | null = null;
   const poke = () => { woken = true; const w = wake; wake = null; w?.(); };
-  const end = () => { ended = true; poke(); };
+  // Leaves the list of waits at once, so the per-person count is right before this wait's own cleanup has run.
+  const end = () => { ended = true; if (liveWaits.get(slot) === end) liveWaits.delete(slot); poke(); };
   liveWaits.set(slot, end);
   ctx.signal?.addEventListener("abort", end);
   let debounce: ReturnType<typeof setTimeout> | null = null;
@@ -871,9 +895,14 @@ async function compose(ctx: Ctx, cmd: "SendMail" | "SmartReply" | "SmartForward"
       const original = /^[0-9a-f-]{36}$/i.test(itemId) ? await getDb().query.messages.findFirst({ where: and(eq(schema.messages.id, itemId), eq(schema.messages.mailboxId, ctx.user.mailboxId)) }) : undefined;
       if (!original) return fail(150);
       if (!child(doc, "ComposeMail:ReplaceMime")) raw = await withOriginal(cmd, parsed, original);
-      await getDb().update(schema.messages).set(cmd === "SmartReply" ? { isAnswered: true } : { isForwarded: true }).where(eq(schema.messages.id, original.id));
     }
     await submitRaw(ctx.user, from, rcpts, raw);
+    // Marked replied / forwarded only once it is on its way (a refused send leaves the original as it was).
+    if (cmd !== "SendMail") {
+      const itemId = textOf(child(doc, "ComposeMail:Source"), "ComposeMail:ItemId") ?? ctx.params.ItemId ?? "";
+      await getDb().update(schema.messages).set(cmd === "SmartReply" ? { isAnswered: true } : { isForwarded: true })
+        .where(and(eq(schema.messages.id, itemId), eq(schema.messages.mailboxId, ctx.user.mailboxId)));
+    }
     // Success is an empty answer (MS-ASCMD 2.2.2.17).
     return { status: 200, headers: BASE_HEADERS };
   } catch (e) {

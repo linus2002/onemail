@@ -43,7 +43,9 @@ export async function shareCollection(ownerId: string, raw: unknown) {
   const v = z.object({ collection: collectionPath, email: z.string().trim().toLowerCase().email(), canEdit: z.boolean().default(false) }).parse(raw);
   const db = getDb();
   const u = await db.query.users.findFirst({ where: eq(schema.users.email, v.email) });
-  if (!u || (await orgOf(u.id)) !== (await orgOf(ownerId))) throw new AppError("invalid_input", "Collections can be shared with people in your organization");
+  // No organization on either side is not "the same organization".
+  const ownerOrg = await orgOf(ownerId);
+  if (!u || !ownerOrg || (await orgOf(u.id)) !== ownerOrg) throw new AppError("invalid_input", "Collections can be shared with people in your organization");
   if (u.id === ownerId) throw new AppError("invalid_input", "This is your own collection");
   const existing = await db.query.bookmarkShares.findFirst({ where: and(eq(S.ownerId, ownerId), eq(S.collection, v.collection), eq(S.userId, u.id)) });
   if (!existing && (await db.select({ id: S.id }).from(S).where(and(eq(S.ownerId, ownerId), eq(S.collection, v.collection)))).length >= MAX_BOOKMARK_SHARES) {

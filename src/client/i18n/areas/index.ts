@@ -16,7 +16,10 @@ import auditDec2026 from "./audit-dec-2026";
 import uxMail from "./ux-mail";
 import uxAdmin from "./ux-admin";
 import uxCompose from "./ux-compose";
+import r4Mail from "./r4-mail";
+import r4Apps from "./r4-apps";
+import r4Server from "./r4-server";
 
 export type AreaCatalog = { es: Record<string, string>; fr: Record<string, string>; de: Record<string, string>; pt: Record<string, string>; fil: Record<string, string> };
 
-export const AREAS: AreaCatalog[] = [calendarStreams, appsSmall, adminShell, adminMigrationReports, adminPoliciesSecurity, adminDirectory, features, fixesCalendar, fixesSync, fixesMail, fixesUi, toolbar, signatures, auditDec2026, uxMail, uxAdmin, uxCompose];
+export const AREAS: AreaCatalog[] = [calendarStreams, appsSmall, adminShell, adminMigrationReports, adminPoliciesSecurity, adminDirectory, features, fixesCalendar, fixesSync, fixesMail, fixesUi, toolbar, signatures, auditDec2026, uxMail, uxAdmin, uxCompose, r4Mail, r4Apps, r4Server];

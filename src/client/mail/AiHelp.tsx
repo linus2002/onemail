@@ -13,7 +13,8 @@ import { useMenu } from "./ui";
 
 const I = { size: 16, strokeWidth: 1.6 } as const;
 
-export function AiReaderPanel({ mailboxId, messageId, onReply }: { mailboxId: string; messageId: string; onReply: (text: string) => void }) {
+/** onReply: none where the person can't send from this mailbox (no suggested replies then, only the summary). */
+export function AiReaderPanel({ mailboxId, messageId, onReply }: { mailboxId: string; messageId: string; onReply?: (text: string) => void }) {
   const [busy, setBusy] = useState<"summary" | "replies" | null>(null);
   const [summary, setSummary] = useState<string | null>(null);
   const [replies, setReplies] = useState<string[] | null>(null);
@@ -35,9 +36,9 @@ export function AiReaderPanel({ mailboxId, messageId, onReply }: { mailboxId: st
         <button className="btn" disabled={busy !== null} onClick={() => void run("summary")} title={tr("Sends this conversation to your organization's AI service")}>
           {busy === "summary" ? tr("Summarizing…") : tr("Summarize")}
         </button>
-        <button className="btn" disabled={busy !== null} onClick={() => void run("replies")} title={tr("Sends this conversation to your organization's AI service")}>
+        {onReply && <button className="btn" disabled={busy !== null} onClick={() => void run("replies")} title={tr("Sends this conversation to your organization's AI service")}>
           {busy === "replies" ? tr("Thinking…") : tr("Suggest replies")}
-        </button>
+        </button>}
       </div>
       {error && <div className="ai-error" role="alert">{error}</div>}
       {summary && (
@@ -47,7 +48,7 @@ export function AiReaderPanel({ mailboxId, messageId, onReply }: { mailboxId: st
           <div className="ai-text">{summary}</div>
         </div>
       )}
-      {replies && (
+      {replies && onReply && (
         <div className="ai-replies" aria-live="polite">
           {replies.map((r, i) => <button key={i} className="ai-reply" onClick={() => onReply(r)} title={tr("Reply with this text (you can edit it first)")}>{r}</button>)}
           <button className="icon-btn" aria-label={tr("Close")} onClick={() => setReplies(null)}><X size={14} /></button>

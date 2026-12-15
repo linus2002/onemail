@@ -112,7 +112,7 @@ const ROWS: [string, string, string, string, string, string][] = [
   ["Load external images", "Cargar imágenes externas", "Charger les images externes", "Externe Bilder laden", "Carregar imagens externas", "I-load ang mga panlabas na larawan"],
   ["Ask me", "Preguntarme", "Me demander", "Nachfragen", "Perguntar", "Tanungin ako"],
   ["Always", "Siempre", "Toujours", "Immer", "Sempre", "Palagi"],
-  ["Conversation view", "Vista de conversación", "Vue par conversation", "Konversationsansicht", "Visualização de conversa", "Conversation view"],
+  ["Conversation view", "Vista de conversación", "Vue par conversation", "Konversationsansicht", "Visualização de conversa", "Pagtingin bilang usapan"],
   ["Group emails into conversations", "Agrupar los correos en conversaciones", "Regrouper les e-mails en conversations", "E-Mails zu Konversationen gruppieren", "Agrupar e-mails em conversas", "Pagsamahin ang mga email bilang mga usapan"],
   ["Conversation order", "Orden de la conversación", "Ordre des conversations", "Reihenfolge in Konversationen", "Ordem da conversa", "Pagkakasunod ng usapan"],
   ["Latest on top", "Los más recientes arriba", "Plus récents en haut", "Neueste oben", "Mais recentes no topo", "Pinakabago sa itaas"],

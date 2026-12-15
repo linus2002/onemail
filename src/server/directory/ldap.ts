@@ -79,7 +79,14 @@ const friendly = (e: unknown) => {
   if (err.name === "InvalidCredentialsError") return new AppError("invalid_input", "The directory rejected the service account's DN or password");
   if (err.name === "NoSuchObjectError") return new AppError("invalid_input", "The base DN doesn't exist in the directory");
   if (e instanceof AppError) return e;
-  return new AppError("invalid_input", `Couldn't reach the directory: ${err.message ?? err.code ?? "connection failed"}`);
+  // A short reason, not the raw socket error (which would describe hosts and ports beyond the directory itself).
+  const msg = `${err.code ?? ""} ${err.message ?? ""}`;
+  const reason = /ENOTFOUND|EAI_AGAIN/.test(msg) ? "the server name couldn't be found"
+    : /ECONNREFUSED/.test(msg) ? "the connection was refused"
+    : /ETIMEDOUT|timeout/i.test(msg) ? "the connection timed out"
+    : /certificate|TLS|SSL|self[- ]signed/i.test(msg) ? "the secure connection failed (check the certificate)"
+    : "the connection failed";
+  return new AppError("invalid_input", `Couldn't reach the directory: ${reason}`);
 };
 
 export const ldaptsFactory: DirectoryFactory = {

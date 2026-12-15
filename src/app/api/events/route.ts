@@ -59,11 +59,12 @@ export async function GET(req: NextRequest) {
         if (ev.type === "access.changed") {
           // Access was granted or removed: recompute before anything else is sent, so a removed
           // mailbox's events (which include subjects) stop at once.
-          if (ev.userId === userId) void listAccessibleMailboxes(userId).then((rows) => { allowed = new Set(rows.map((m) => m.id)); emit(); });
+          // If the new access can't be read, end the stream (the client reconnects) rather than keep the old list.
+          if (ev.userId === userId) void listAccessibleMailboxes(userId).then((rows) => { allowed = new Set(rows.map((m) => m.id)); emit(); }, () => close());
           return;
         }
         if (ev.type === "stream.changed") {
-          void isMember(ev.groupId).then((ok) => ok && emit());
+          void isMember(ev.groupId).then((ok) => ok && emit(), () => undefined);
           return;
         }
         const visible = "mailboxId" in ev ? allowed.has(ev.mailboxId) : ev.userId === user.userId;

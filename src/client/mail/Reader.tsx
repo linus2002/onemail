@@ -66,6 +66,8 @@ interface Props {
   readOnly?: boolean;
   /** Hide Snooze (e.g. where no snooze choices are available). */
   noSnooze?: boolean;
+  /** No permission to send from this mailbox: no Reply, Reply all or Forward (a reply could never be saved or sent). */
+  noCompose?: boolean;
 }
 
 function buildSrcDoc(html: string, allowRemote: boolean): string {
@@ -123,10 +125,10 @@ export function InvitationCard({ mailboxId, messageId }: { mailboxId: string; me
           try { await api(`mailboxes/${mailboxId}/messages/${messageId}/propose`, { body: { startsAt: s.toISOString(), endsAt: en.toISOString(), comment: proposing.comment || undefined } }); toast({ text: tr("Your proposal was sent to the organizer") }); setProposing(null); }
           catch (err) { toast({ text: (err as Error).message, kind: "error" }); } finally { setBusy(false); }
         }}>
-          <input className="input" style={{ width: "auto" }} type="datetime-local" value={proposing.start} onChange={(e) => setProposing({ ...proposing, start: e.target.value })} />
+          <input className="input" style={{ width: "auto" }} type="datetime-local" aria-label={tr("Proposed start")} value={proposing.start} onChange={(e) => setProposing({ ...proposing, start: e.target.value })} />
           <span className="muted">{tr("to")}</span>
-          <input className="input" style={{ width: "auto" }} type="datetime-local" value={proposing.end} onChange={(e) => setProposing({ ...proposing, end: e.target.value })} />
-          <input className="input" style={{ flex: 1, minWidth: 160 }} placeholder={tr("Note for the organizer (optional)")} maxLength={1000} value={proposing.comment} onChange={(e) => setProposing({ ...proposing, comment: e.target.value })} />
+          <input className="input" style={{ width: "auto" }} type="datetime-local" aria-label={tr("Proposed end")} value={proposing.end} onChange={(e) => setProposing({ ...proposing, end: e.target.value })} />
+          <input className="input" style={{ flex: 1, minWidth: 160 }} placeholder={tr("Note for the organizer (optional)")} aria-label={tr("Note for the organizer (optional)")} maxLength={1000} value={proposing.comment} onChange={(e) => setProposing({ ...proposing, comment: e.target.value })} />
           <button className="btn btn-primary" disabled={busy}>{tr("Send proposal")}</button>
           <button type="button" className="btn btn-ghost" onClick={() => setProposing(null)}>{tr("Cancel")}</button>
         </form>
@@ -411,7 +413,7 @@ export function Reader(p: Props) {
       { label: tr("Flag for follow-up"), onClick: () => p.onAction([m.id], { op: "flag", flag: "followup" }, tr("Flagged")) },
       { label: tr("Clear flag"), onClick: () => p.onAction([m.id], { op: "flag", flag: "none" }, tr("Flag cleared")) },
     ] }]),
-    ...(isDraft ? [] : [{ label: tr("Forward as attachment"), onClick: () => p.onForwardAsAttachment([m.id]) }]),
+    ...(isDraft || p.noCompose ? [] : [{ label: tr("Forward as attachment"), onClick: () => p.onForwardAsAttachment([m.id]) }]),
     ...(!isDraft && m.direction === "outbound" ? [{ label: tr(m.replyReminder?.status === "pending" ? "Change reply reminder…" : "Remind me if no reply…"), onClick: () => setReminding(m) }] : []),
     ...(!ro && !isDraft && m.conversationId ? [{ label: tr(muted ? "Unmute conversation" : "Mute conversation"), onClick: () => void toggleMute() }] : []),
     ...(canUnsubscribe(m) ? [{ label: tr("Unsubscribe…"), onClick: () => setUnsubscribing(m) }] : []),
@@ -463,7 +465,7 @@ export function Reader(p: Props) {
       <div className="msg" style={{ borderBottom: 0, paddingBottom: 0 }}>
         <h2>{primary.subject ? highlight(primary.subject, p.highlight?.subject) : tr("(no subject)")} {primary.tagIds.map((t) => tagById.get(t)).filter(Boolean).map((t) => <span key={t!.id} className="chip" style={{ background: t!.color }}>{t!.name}</span>)}</h2>
       </div>
-      {p.ai && !isDraft && <AiReaderPanel key={primary.id} mailboxId={p.mailboxId} messageId={primary.id} onReply={(text) => p.onReply(primary.id, "reply", text)} />}
+      {p.ai && !isDraft && <AiReaderPanel key={primary.id} mailboxId={p.mailboxId} messageId={primary.id} onReply={p.noCompose ? undefined : (text) => p.onReply(primary.id, "reply", text)} />}
       {messages.map((m) => {
         const open = expanded.has(m.id) || messages.length === 1;
         const toggle = (id: string) => { if (messages.length > 1) setExpanded((s) => { const n = new Set(s); if (n.has(id)) n.delete(id); else n.add(id); return n; }); };
@@ -492,10 +494,12 @@ export function Reader(p: Props) {
                 <span className="muted hdr-date">{fmtDate(m.sentAt ?? m.receivedAt)}</span>
                 {open && !isDraft && (
                   <span className="hdr-actions" onClick={(e) => e.stopPropagation()} onKeyDown={(e) => e.stopPropagation()}>
-                    <button className="tb" onClick={() => p.onReply(m.id, "reply")} title={tr("Reply (r)")} aria-label={tr("Reply (r)")}><CornerUpLeft {...I} /></button>
-                    <button className="tb" onClick={() => p.onReply(m.id, "reply_all")} title={tr("Reply all (a)")} aria-label={tr("Reply all (a)")}><ReplyAll {...I} /></button>
-                    <button className="tb" onClick={() => p.onReply(m.id, "forward")} title={tr("Forward (f)")} aria-label={tr("Forward (f)")}><CornerUpRight {...I} /></button>
-                    <span className="tb-sep" />
+                    {!p.noCompose && <>
+                      <button className="tb" onClick={() => p.onReply(m.id, "reply")} title={tr("Reply (r)")} aria-label={tr("Reply (r)")}><CornerUpLeft {...I} /></button>
+                      <button className="tb" onClick={() => p.onReply(m.id, "reply_all")} title={tr("Reply all (a)")} aria-label={tr("Reply all (a)")}><ReplyAll {...I} /></button>
+                      <button className="tb" onClick={() => p.onReply(m.id, "forward")} title={tr("Forward (f)")} aria-label={tr("Forward (f)")}><CornerUpRight {...I} /></button>
+                      <span className="tb-sep" />
+                    </>}
                     <button className="tb" onClick={(e) => p.openMenu(e.currentTarget, messageMenu(m))} title={tr("More actions")} aria-label={tr("More actions")}><ChevronDown {...I} /></button>
                   </span>
                 )}

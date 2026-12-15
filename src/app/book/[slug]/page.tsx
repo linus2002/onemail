@@ -2,7 +2,7 @@
 import { use, useEffect, useMemo, useState } from "react";
 import { api, ApiError } from "@/client/api";
 import { Logo } from "@/client/Logo";
-import { useT } from "@/client/i18n";
+import { useLanguage, useT } from "@/client/i18n";
 
 type Info = { title: string; description: string; owner: string; durationMinutes: number; timezone: string; location: string; slots: string[] };
 
@@ -10,6 +10,7 @@ type Info = { title: string; description: string; owner: string; durationMinutes
 export default function BookingPage({ params }: { params: Promise<{ slug: string }> }) {
   const { slug } = use(params);
   const t = useT();
+  const lang = useLanguage(); // dates in the page's language, not the browser's
   const [info, setInfo] = useState<Info | null>(null);
   const [error, setError] = useState<string | null>(null);
   /** Why the page couldn't load: it doesn't exist (404), or something else went wrong (retry). */
@@ -37,10 +38,11 @@ export default function BookingPage({ params }: { params: Promise<{ slug: string
     return [...m.entries()];
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [info, zone]);
-  const fmtDay = (k: string) => new Intl.DateTimeFormat(undefined, { weekday: "short", month: "short", day: "numeric", timeZone: "UTC" }).format(new Date(`${k}T12:00:00Z`));
-  const fmtTime = (iso: string) => new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit", timeZone: zone }).format(new Date(iso));
-  const fmtFull = (iso: string) => new Intl.DateTimeFormat(undefined, { dateStyle: "full", timeStyle: "short", timeZone: zone }).format(new Date(iso));
-  const shownDay = day ?? days[0]?.[0] ?? null;
+  const fmtDay = (k: string) => new Intl.DateTimeFormat(lang, { weekday: "short", month: "short", day: "numeric", timeZone: "UTC" }).format(new Date(`${k}T12:00:00Z`));
+  const fmtTime = (iso: string) => new Intl.DateTimeFormat(lang, { hour: "numeric", minute: "2-digit", timeZone: zone }).format(new Date(iso));
+  const fmtFull = (iso: string) => new Intl.DateTimeFormat(lang, { dateStyle: "full", timeStyle: "short", timeZone: zone }).format(new Date(iso));
+  // The picked day, while it still has free times (another visitor may have taken its last one), else the first day.
+  const shownDay = (day && days.some(([k]) => k === day) ? day : null) ?? days[0]?.[0] ?? null;
 
   async function submit(e: React.FormEvent) {
     e.preventDefault();

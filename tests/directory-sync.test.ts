@@ -166,4 +166,17 @@ describe("directory sync", () => {
     const actions = (await getDb().select({ a: schema.auditLogs.action }).from(schema.auditLogs)).map((x) => x.a);
     expect(actions).toEqual(expect.arrayContaining(["admin.directory.update", "admin.directory.sync"]));
   });
+
+  it("never links an administrator's account, so whoever edits the directory can't take it over", async () => {
+    const domainId = (await getDb().query.domains.findFirst({ where: eq(schema.domains.orgId, ctx.orgId) }))!.id;
+    const eve = (await acceptInvitation((await createInvitation(ctx, { displayName: "Eve Admin", localPart: "eve", domainId, role: "admin" })).url.split("/").pop()!, { password: PW })).user.id;
+    dir.entries = [...dir.entries, person("eve", "eve@dt.test", "Eve From Directory")];
+    dir.passwords.set(person("eve", "", "").dn, "attacker-chosen");
+    const r = await syncDirectory(ctx.orgId, ctx.userId, { force: true });
+    expect(r.skipped.find((x) => x.email === "eve@dt.test")!.reason).toMatch(/Administrators keep their Relaymail password/);
+    expect((await status("eve@dt.test")).directoryManaged).toBe(false);
+    await expect(login("eve@dt.test", "attacker-chosen", client)).rejects.toThrow(/Incorrect/);
+    expect((await login("eve@dt.test", PW, client)).status).toBe("ok");
+    expect(eve).toBeTruthy();
+  });
 });

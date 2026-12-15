@@ -62,12 +62,13 @@ export async function GET(req: NextRequest) {
       };
       const unsub = await subscribe((ev: StampedEvent) => {
         if (ev.type === "access.changed" && ev.userId === user.userId) {
-          void listAccessibleMailboxes(user.userId).then((rows) => { accounts = new Set(rows.map((m) => m.id)); });
+          // If the new access can't be read, end the stream (the client reconnects) rather than keep the old list.
+          void listAccessibleMailboxes(user.userId).then((rows) => { accounts = new Set(rows.map((m) => m.id)); }, () => cleanup());
           return;
         }
         if (!("mailboxId" in ev) || !accounts.has(ev.mailboxId)) return;
         pending.add(ev.mailboxId);
-        timer ??= setTimeout(() => void flush(), 300);
+        timer ??= setTimeout(() => void flush().catch(() => undefined), 300);
       });
       // The first states, so a client can tell whether it missed anything while disconnected.
       for (const id of accounts) {

@@ -37,5 +37,11 @@ export function threadCandidateIds(inReplyTo: string | null | undefined, referen
 export function parseReferencesHeader(value: string | string[] | undefined | null): string[] {
   if (!value) return [];
   const raw = Array.isArray(value) ? value.join(" ") : value;
-  return raw.match(/<[^<>\s]+>/g) ?? [];
+  const ids = raw.match(/<[^<>\s]{1,998}>/g) ?? [];
+  // A huge References list (each id is a query parameter when threading, and stored on the message) is cut down
+  // the way RFC 5322 suggests: the thread's first message plus the most recent ones.
+  return ids.length > MAX_REFERENCES ? [ids[0]!, ...ids.slice(-(MAX_REFERENCES - 1))] : ids;
 }
+
+/** References kept per message. */
+export const MAX_REFERENCES = 100;

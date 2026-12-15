@@ -72,8 +72,19 @@ async function tokensSince(kind: "password_reset" | "email_verify", userId: stri
   return r?.n ?? 0;
 }
 
+/** Links (reset, verify, invitation…) are kept this long after they expire, so a late click still says "expired". */
+const TOKEN_KEEP_AFTER_EXPIRY_MS = 30 * 86400_000;
+
+/** Removes links long past their expiry (otherwise auth_tokens only ever grows). Returns how many went. */
+export async function purgeAuthTokens(keepMs = TOKEN_KEEP_AFTER_EXPIRY_MS): Promise<number> {
+  const { rowCount } = await getDb().execute(sql`delete from auth_tokens where id in (select id from auth_tokens where expires_at < ${new Date(Date.now() - keepMs)} limit 5000)`);
+  return rowCount ?? 0;
+}
+
 async function issueToken(kind: "password_reset" | "email_verify", user: { id: string }, email: string, ttl: number, meta: Record<string, unknown>) {
   const db = getDb();
+  // Tidied up now and then as new links are made (there's no job of its own for it).
+  if (Math.random() < 0.05) void purgeAuthTokens().catch(() => undefined);
   const orgId = (await membershipOf(user.id))?.orgId ?? null;
   // Only the newest link of each kind works.
   await db.update(T).set({ usedAt: new Date() }).where(and(eq(T.kind, kind), eq(T.userId, user.id), isNull(T.usedAt)));

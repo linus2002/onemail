@@ -279,3 +279,18 @@ describe("administrator two-factor reset", () => {
     await adminResetMfa(ctx, caraId);
   });
 });
+
+describe("authenticator app setup from a signed-in session", () => {
+  it("needs the password unless the session signed in just now, so a stolen session can't plant its own", async () => {
+    const { sessionId } = await signedIn("ben@vault.test");
+    // Just signed in: the sign-in stands in for the password.
+    expect((await beginTotpSetup(benId, { sessionId })).secret).toBeTruthy();
+    // An older session must type the password.
+    await getPool().query("update sessions set created_at = now() - interval '1 hour' where id = $1", [sessionId]);
+    await expect(beginTotpSetup(benId, { sessionId })).rejects.toThrow(/Password is incorrect/);
+    await expect(beginTotpSetup(benId, { sessionId, password: "wrong" })).rejects.toThrow(/Password is incorrect/);
+    expect((await beginTotpSetup(benId, { sessionId, password: PW })).secret).toBeTruthy();
+    // API tokens never count as a recent sign-in.
+    await expect(beginTotpSetup(benId, { sessionId: "token:00000000-0000-0000-0000-000000000000" })).rejects.toThrow(/Password is incorrect/);
+  });
+});

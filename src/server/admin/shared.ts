@@ -17,6 +17,7 @@ import { getDb, schema } from "../db";
 import { AppError, notFound } from "../platform/errors";
 import { audit } from "../platform/audit";
 import { publish } from "../platform/realtime";
+import { dropDelegatedForwarding, permits } from "../auth/authz";
 import { createMailbox } from "../org/provisioning";
 import { adminContext, assertAddressFree, type AdminCtx } from "./admin";
 import type { RouteRegistrar } from "../api/router";
@@ -133,6 +134,7 @@ export async function setMemberAccess(ctx: AdminCtx, id: string, userId: string,
   const v = z.object({ access }).parse(raw);
   const rows = await getDb().update(MA).set({ permission: v.access }).where(and(eq(MA.mailboxId, mb.id), eq(MA.userId, userId), sql`${MA.permission} <> 'owner'`)).returning();
   if (!rows.length) throw notFound("Member");
+  if (!permits(v.access, "send")) await dropDelegatedForwarding(getDb(), userId, [mb.id]);
   await audit({ orgId: ctx.orgId, actorUserId: ctx.userId, action: "admin.shared.member_access", targetType: "mailbox", targetId: mb.id, meta: { address: mb.address, userId, access: v.access } });
   await notify([userId]);
 }
@@ -141,6 +143,7 @@ export async function removeMember(ctx: AdminCtx, id: string, userId: string) {
   const mb = await orgShared(ctx, id);
   const rows = await getDb().delete(MA).where(and(eq(MA.mailboxId, mb.id), eq(MA.userId, userId), sql`${MA.permission} <> 'owner'`)).returning();
   if (!rows.length) throw notFound("Member");
+  await dropDelegatedForwarding(getDb(), userId, [mb.id]);
   await audit({ orgId: ctx.orgId, actorUserId: ctx.userId, action: "admin.shared.member_remove", targetType: "mailbox", targetId: mb.id, meta: { address: mb.address, userId } });
   await notify([userId]);
 }

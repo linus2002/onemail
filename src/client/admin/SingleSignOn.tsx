@@ -53,7 +53,7 @@ export function SingleSignOnSection() {
       setF(form);
       setSavedF(snapshot(form));
     }, (e) => setLoadErr(errText(e)));
-  }, [toast]);
+  }, []);
   useEffect(load, [load]);
   if (loadErr && (!d || !f)) return <LoadError error={loadErr} onRetry={() => { setLoadErr(null); load(); }} />;
   if (!d || !f) return <LoadingMail />;

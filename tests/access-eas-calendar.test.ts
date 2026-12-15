@@ -111,7 +111,7 @@ describe("ActiveSync calendar items", () => {
     expect(rec(el("Calendar:Type", 3), el("Calendar:WeekOfMonth", 5), el("Calendar:DayOfWeek", 62))).toBe("FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-1");
     expect(rec(el("Calendar:Type", 3), el("Calendar:WeekOfMonth", 5), el("Calendar:DayOfWeek", 127))).toBe("FREQ=MONTHLY;BYMONTHDAY=-1");
     expect(rec(el("Calendar:Type", 0), el("Calendar:DayOfWeek", 62))).toBe("FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR");
-    expect(rec(el("Calendar:Type", 1), el("Calendar:Interval", 2), el("Calendar:DayOfWeek", 2 | 8), el("Calendar:Occurrences", 4))).toBe("FREQ=WEEKLY;INTERVAL=2;COUNT=4;BYDAY=MO,WE");
+    expect(rec(el("Calendar:Type", 1), el("Calendar:Interval", 2), el("Calendar:DayOfWeek", 2 | 8), el("Calendar:Occurrences", 4))).toBe("FREQ=WEEKLY;INTERVAL=2;COUNT=4;BYDAY=MO,WE;WKST=SU"); // ActiveSync weeks start on Sunday
     expect(nthRule("FREQ=YEARLY;BYMONTH=11;BYDAY=-1FR")).toEqual({ week: 5, mask: 32, month: 11 });
     expect(nthRule("FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-1")).toEqual({ week: 5, mask: 62, month: null });
     expect(nthRule("FREQ=MONTHLY;BYMONTHDAY=-1")).toEqual({ week: 5, mask: 127, month: null });

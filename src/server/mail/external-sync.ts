@@ -92,8 +92,39 @@ async function orgAccount(mailboxId: string, id: string) {
 
 type SignIn = { protocol?: string; host: string; port: number; secure: boolean; username: string; password: string };
 
+/**
+ * Sign-in attempts to outside servers per mailbox (testing or adding an account): 10 in 10 minutes, so this server
+ * can't be used to guess passwords on someone else's mail server or to probe hosts and ports.
+ */
+const SIGN_IN_WINDOW_MS = 10 * 60_000, SIGN_IN_MAX = 10;
+const signIns = new Map<string, number[]>();
+function countSignIn(mailboxId: string) {
+  const now = Date.now();
+  const recent = (signIns.get(mailboxId) ?? []).filter((t) => now - t < SIGN_IN_WINDOW_MS);
+  if (recent.length >= SIGN_IN_MAX) throw new AppError("rate_limited", "Too many sign-in attempts. Wait a few minutes and try again.");
+  recent.push(now);
+  signIns.set(mailboxId, recent);
+  if (signIns.size > 10_000) for (const [k, v] of signIns) if (!v.some((t) => now - t < SIGN_IN_WINDOW_MS)) signIns.delete(k);
+}
+
+/**
+ * A short reason for a failed connection, not the raw socket error (which would describe hosts and ports beyond the
+ * mail server the person entered).
+ */
+function connectReason(e: unknown): string {
+  const err = e as { code?: string; message?: string };
+  const msg = `${err.code ?? ""} ${err.message ?? ""}`;
+  return /ENOTFOUND|EAI_AGAIN|could not be found/i.test(msg) ? "Couldn't connect: the server name couldn't be found"
+    : /ECONNREFUSED/.test(msg) ? "Couldn't connect: the connection was refused (check the server name and port)"
+      : /ETIMEDOUT|timeout|timed out/i.test(msg) ? "Couldn't connect: the connection timed out"
+        : /certificate|TLS|SSL|self[- ]signed|STARTTLS/i.test(msg) ? "Couldn't connect: the secure connection failed (check the port and SSL/TLS setting)"
+          : /auth|login|password|credential/i.test(msg) ? "The server rejected the sign-in"
+            : "Couldn't connect to the server";
+}
+
 /** Sign in and close; throws a friendly error on failure. Returns the folder count (IMAP) or message count (POP3). */
-async function trySignIn(cfg: SignIn) {
+async function trySignIn(cfg: SignIn, mailboxId?: string) {
+  if (mailboxId) countSignIn(mailboxId);
   if (cfg.protocol === "pop3") {
     let pop: Pop3Client;
     try {
@@ -102,9 +133,9 @@ async function trySignIn(cfg: SignIn) {
       if (e instanceof AppError) throw e;
       throw new AppError("invalid_input", e instanceof SourceAuthError
         ? "The server rejected the username or password. Gmail, Outlook and Yahoo need POP turned on in their settings, and an app password when two-step verification is on."
-        : (e as Error).message);
+        : connectReason(e));
     }
-    try { await pop.uidl(); return await pop.count(); } catch (e) { throw new AppError("invalid_input", (e as Error).message); } finally { await pop.quit(); }
+    try { await pop.uidl(); return await pop.count(); } catch (e) { throw new AppError("invalid_input", connectReason(e)); } finally { await pop.quit(); }
   }
   let src: MailSource;
   try {
@@ -113,7 +144,7 @@ async function trySignIn(cfg: SignIn) {
     if (e instanceof AppError) throw e;
     throw new AppError("invalid_input", e instanceof SourceAuthError
       ? "The server rejected the username or password. Gmail, Outlook and Yahoo need an app password when two-step verification is on."
-      : (e as Error).message);
+      : connectReason(e));
   }
   try { return (await src.listFolders()).length; } finally { await src.close().catch(() => undefined); }
 }
@@ -127,7 +158,7 @@ export async function listAccounts(mailboxId: string) {
 export async function testAccount(mailboxId: string, raw: unknown) {
   await assertAllowed(mailboxId);
   const v = accountInput.pick({ protocol: true, host: true, port: true, secure: true, username: true, password: true }).parse(raw);
-  const n = await trySignIn(v);
+  const n = await trySignIn(v, mailboxId);
   return v.protocol === "pop3" ? { ok: true, folders: 1, messages: n } : { ok: true, folders: n };
 }
 
@@ -140,7 +171,7 @@ export async function addAccount(ctx: MailboxContext, userId: string, raw: unkno
   if (existing.some((e) => e.host === v.host && e.username.toLowerCase() === v.username.toLowerCase())) throw new AppError("conflict", "This account is already connected");
   if (normalizeEmail(v.email) === ctx.address) throw new AppError("invalid_input", "That's this mailbox's own address");
   await vetHost(v.host);
-  await trySignIn(v); // only save details that work
+  await trySignIn(v, ctx.mailboxId); // only save details that work
   const targetFolderId = v.deliverTo === "folder" ? await ensureFolderPath(ctx.mailboxId, null, [v.email.replace(/[/\\]/g, "-").slice(0, 100)]) : null;
   const [a] = await db.insert(X).values({
     mailboxId: ctx.mailboxId, protocol: v.protocol, email: v.email, host: v.host, port: v.port, secure: v.secure, username: v.username, passwordEnc: encryptSecret(v.password),
@@ -156,7 +187,7 @@ export async function updateAccount(ctx: MailboxContext, userId: string, id: str
   const v = patchInput.parse(raw);
   const set: Partial<typeof X.$inferInsert> = { updatedAt: new Date() };
   if (v.password) {
-    await trySignIn({ protocol: a.protocol, host: a.host, port: a.port, secure: a.secure, username: a.username, password: v.password });
+    await trySignIn({ protocol: a.protocol, host: a.host, port: a.port, secure: a.secure, username: a.username, password: v.password }, ctx.mailboxId);
     Object.assign(set, { passwordEnc: encryptSecret(v.password), status: "active", lastError: null });
   }
   if (v.intervalMinutes) set.intervalMinutes = v.intervalMinutes;
@@ -213,6 +244,8 @@ export const syncJob: JobHandler = async (payload) => {
   const started = Date.now();
   const state = { ...a.syncState };
   let imported = a.messagesImported, newMail = 0;
+  // Messages passed over this run (too large, or the server listed them but returned no content): reported on the account.
+  let passedOver = 0;
   let source: MailSource | null = null;
   const save = (extra: Partial<typeof X.$inferInsert> = {}) => db.update(X).set({ syncState: state, messagesImported: imported, lastSyncAt: new Date(), updatedAt: new Date(), ...extra }).where(eq(X.id, a.id));
 
@@ -281,7 +314,10 @@ export const syncJob: JobHandler = async (payload) => {
         const giveUp = (u: number) => fs.failUid === u && importGivenUp({ count: fs.failCount, tries: fs.failTries });
         for (const u of chunk) if (giveUp(u)) console.error(`[external.sync] ${a.id}: skipped message UID ${u} in ${t.path} after ${fs.failCount ?? 0} failed attempts, and ${fs.failTries ?? 0} more while the scanner or database failed with it`);
         const wanted = chunk.filter((u) => (sizes.get(u) ?? 0) <= MAX_MESSAGE_BYTES && !giveUp(u));
+        passedOver += chunk.filter((u) => (sizes.get(u) ?? 0) > MAX_MESSAGE_BYTES).length;
+        const returned = new Set<number>();
         for await (const m of source.fetch(wanted)) {
+          returned.add(m.uid);
           const r = await ingestRaw(m.source, { mailFrom: "", rcptTo: [] }, {
             importToFolderId: folderId, importMailboxId: a.mailboxId,
             // Received mail gets spam scoring, sender lists and filters like mail delivered here; sent mail doesn't.
@@ -317,13 +353,14 @@ export const syncJob: JobHandler = async (payload) => {
           if (fs.failUid !== undefined && fs.failUid <= m.uid) { delete fs.failUid; delete fs.failCount; delete fs.failTries; }
           await save();
         }
+        passedOver += wanted.filter((u) => !returned.has(u)).length;
         fs.lastUid = Math.max(fs.lastUid, chunk[chunk.length - 1]!);
         if (fs.failUid !== undefined && fs.failUid <= fs.lastUid) { delete fs.failUid; delete fs.failCount; delete fs.failTries; }
         await save();
       }
       firstPassDone();
     }
-    await save({ lastError: null, lastSuccessAt: new Date() });
+    await save({ lastError: passedOver ? `${passedOver} message(s) couldn't be copied: larger than 50 MB, or the server didn't send them.` : null, lastSuccessAt: new Date() });
     if (newMail) await publish({ type: "folders.changed", mailboxId: a.mailboxId });
     return next();
   } catch (e) {

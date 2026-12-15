@@ -13,9 +13,13 @@ export class ApiError extends Error {
  * unsaved work, an expired session doesn't navigate to the sign-in page (that would lose the edits):
  * the session-expired listeners are told instead, and the request fails with a 401 ApiError.
  */
-const unsavedWork = new Set<() => boolean>();
-export function registerUnsavedWork(check: () => boolean): () => void {
-  unsavedWork.add(check);
+/**
+ * scope "mail": the composer and Settings, which stay mounted (hidden) while another app is shown, so switching
+ * app keeps them; the other apps' editors close when their app is left.
+ */
+const unsavedWork = new Map<() => boolean, string>();
+export function registerUnsavedWork(check: () => boolean, scope = ""): () => void {
+  unsavedWork.set(check, scope);
   return () => { unsavedWork.delete(check); };
 }
 /** Set once the person has agreed to lose unsaved work (e.g. "Leave anyway" before signing out). */
@@ -23,9 +27,10 @@ let leaveConfirmed = false;
 export function confirmLeave() { leaveConfirmed = true; }
 /** The leaving didn't happen after all (e.g. signing out failed): unsaved work is protected again. */
 export function cancelLeave() { leaveConfirmed = false; }
-export function hasUnsavedWork(): boolean {
+/** except: leave out the checks registered with that scope (switching app: "mail" work survives it). */
+export function hasUnsavedWork(except?: string): boolean {
   if (leaveConfirmed) return false; // the browser's own "Leave site?" mustn't ask a second time
-  for (const check of unsavedWork) { try { if (check()) return true; } catch { /* ignore a broken check */ } }
+  for (const [check, scope] of unsavedWork) { if (except !== undefined && scope === except) continue; try { if (check()) return true; } catch { /* ignore a broken check */ } }
   return false;
 }
 const expiredListeners = new Set<() => void>();
@@ -79,15 +84,15 @@ export async function api<T = unknown>(path: string, init: { method?: string; bo
   if (res.status === 401 && !path.startsWith("auth/")) {
     if (hasUnsavedWork() && expiredListeners.size > 0) {
       for (const fn of expiredListeners) fn();
-      throw new ApiError(401, "unauthenticated", "Your session expired — sign in again in a new tab, then click Retry");
+      throw new ApiError(401, "unauthenticated", t("Your session expired — sign in again in a new tab, then click Retry"));
     }
     window.location.href = loginUrl();
-    throw new ApiError(401, "unauthenticated", "Please sign in");
+    throw new ApiError(401, "unauthenticated", t("Please sign in"));
   }
   const data = res.headers.get("content-type")?.includes("json") ? await res.json() : null;
   // Security policy requires account steps first; the Mail page shows them.
   if (res.status === 403 && data?.error?.code === "action_required" && window.location.pathname !== "/mail") window.location.href = "/mail";
   if (!res.ok && data?.error?.code === "offline" && res.headers.get("X-Relaymail-Offline") === "1") throw new ApiError(res.status, "offline", notSavedOfflineText());
-  if (!res.ok) throw new ApiError(res.status, data?.error?.code ?? "error", data?.error?.message ?? `Request failed (${res.status})`, data?.error?.details);
+  if (!res.ok) throw new ApiError(res.status, data?.error?.code ?? "error", data?.error?.message ?? t("Request failed ({status})", { status: res.status }), data?.error?.details);
   return data as T;
 }

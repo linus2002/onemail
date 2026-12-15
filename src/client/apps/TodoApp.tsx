@@ -5,7 +5,7 @@ import { api } from "../api";
 import { AppFiles } from "./AppFiles";
 import { useToast, pressable } from "../mail/ui";
 import { fmt as fmtDate, fromInput, fromWallDate, toInput, toWallDate } from "../time";
-import { askConfirm, askPrompt, errText } from "./dialogs";
+import { askConfirm, askPrompt, errText, useUnsavedGuard } from "./dialogs";
 import { useEmptyNames } from "./emptyNames";
 import { t as tr } from "../i18n";
 
@@ -58,8 +58,11 @@ export function TodoApp({ openItemId, onOpenedItem }: { openItemId?: string | nu
   useEffect(() => { if (tasks.length) setExtraLists((x) => x.filter((l) => !tasks.some((t) => t.list === l))); }, [tasks, setExtraLists]);
 
   const lists = useMemo(() => [...new Set(["Personal", ...tasks.map((t) => t.list), ...extraLists])].sort(), [tasks, extraLists]);
-  const today = new Date(); today.setHours(0, 0, 0, 0);
-  const tomorrow = new Date(today.getTime() + 86400_000);
+  // Days in the time zone chosen in Settings (the one due dates are written and shown in), not the browser's.
+  const wallToday = toWallDate(new Date()); wallToday.setHours(0, 0, 0, 0);
+  const today = fromWallDate(wallToday);
+  const wallTomorrow = new Date(wallToday); wallTomorrow.setDate(wallTomorrow.getDate() + 1);
+  const tomorrow = fromWallDate(wallTomorrow);
   const top = tasks.filter((t) => !t.parentId);
   const shown = top.filter((t) => {
     const due = t.dueAt ? new Date(t.dueAt) : null;
@@ -81,12 +84,14 @@ export function TodoApp({ openItemId, onOpenedItem }: { openItemId?: string | nu
     try { await api(`tasks/${id}`, { method: "PATCH", body }); } catch (e) { toast({ text: (e as Error).message, kind: "error" }); }
     void load();
   };
-  const add = async (title: string, parentId: string | null = null) => {
+  /** A subtask goes into its parent's list, with no due date of its own; a task into the list being shown. */
+  const add = async (title: string, parent: Task | null = null) => {
     if (!title.trim() || adding) return;
-    const list = filter.kind === "list" ? filter.list : "Personal";
-    const dueAt = filter.kind === "today" ? new Date(today.getTime() + 17 * 3600_000).toISOString() : null;
+    const list = parent ? parent.list : filter.kind === "list" ? filter.list : "Personal";
+    const due = new Date(wallToday); due.setHours(17, 0, 0, 0);
+    const dueAt = !parent && filter.kind === "today" ? fromWallDate(due).toISOString() : null;
     setAdding(true);
-    try { await api("tasks", { body: { title, parentId, list, dueAt } }); await load(); } catch (e) { toast({ text: (e as Error).message, kind: "error" }); } finally { setAdding(false); }
+    try { await api("tasks", { body: { title, parentId: parent?.id ?? null, list, dueAt } }); await load(); } catch (e) { toast({ text: (e as Error).message, kind: "error" }); } finally { setAdding(false); }
   };
   const toggle = (t: Task) => void patch(t.id, { status: t.status === "completed" ? "open" : "completed" });
   const open = tasks.find((t) => t.id === openId) ?? null;
@@ -119,7 +124,7 @@ export function TodoApp({ openItemId, onOpenedItem }: { openItemId?: string | nu
                   <div key={st} className="todo-col" onDragOver={(e) => e.preventDefault()} onDrop={(e) => { const id = e.dataTransfer.getData("text/task"); if (id) void patch(id, { status: st }); }}>
                     <div className="todo-col-title">{statusLabel(st)} <span className="muted">{col.length}</span></div>
                     {col.map((t) => (
-                      <div key={t.id} className="card" draggable onDragStart={(e) => e.dataTransfer.setData("text/task", t.id)} onClick={() => setOpenId(t.id)}>
+                      <div key={t.id} className="card" draggable onDragStart={(e) => e.dataTransfer.setData("text/task", t.id)} {...pressable(() => setOpenId(t.id))}>
                         <div className={t.status === "completed" ? "done" : undefined}>{t.title}</div>
                         <div className="muted" style={{ fontSize: 11 }}>{listName(t.list)}{t.dueAt ? ` · ${fmtDate(t.dueAt, "dayMonth")}` : ""}{t.assignee ? ` · ${t.assignee.name}` : t.mine === false && t.owner ? ` · ${tr("from {name}", { name: t.owner.name })}` : ""}{t.repeat ? ` · ${tr("repeats")}` : ""}</div>
                       </div>
@@ -160,7 +165,7 @@ export function TodoApp({ openItemId, onOpenedItem }: { openItemId?: string | nu
             {shown.length === 0 && <div className="empty"><ListTodo size={34} strokeWidth={1.4} /><div>{tr("No tasks here.")}</div></div>}
           </div>
           )}
-          {open && <TaskDetail key={open.id} task={open} subs={tasks.filter((s) => s.parentId === open.id)} lists={lists} onPatch={patch} onAddSub={(title) => add(title, open.id)} onToggle={toggle}
+          {open && <TaskDetail key={open.id} task={open} subs={tasks.filter((s) => s.parentId === open.id)} lists={lists} onPatch={patch} onAddSub={(title) => add(title, open)} onToggle={toggle}
             onDelete={async () => { try { await api(`tasks/${open.id}`, { method: "DELETE" }); setOpenId(null); await load(); toast({ text: tr("Task deleted") }); } catch (e) { toast({ text: tr("Couldn't delete the task: {error}", { error: errText(e) }), kind: "error" }); } }} onClose={() => setOpenId(null)} />}
         </div>
       </div>
@@ -177,6 +182,23 @@ function TaskDetail({ task, subs, lists, onPatch, onAddSub, onToggle, onDelete, 
   const dueValue = task.dueAt ? toInput(task.dueAt, false) : "";
   const ro = task.mine === false; // assigned to me by someone else: I can change the status only
   const [assignee, setAssignee] = useState(task.assignee?.email ?? "");
+  // Title and notes are saved when the field loses focus; leaving the app (or opening another task) first saves them too.
+  const pending = useRef({ title, notes });
+  useEffect(() => { pending.current = { title, notes }; });
+  const live = useRef({ task, onPatch });
+  useEffect(() => { live.current = { task, onPatch }; });
+  const unsaved = () => !ro && ((pending.current.title.trim() !== "" && pending.current.title !== live.current.task.title) || pending.current.notes !== live.current.task.notes);
+  useUnsavedGuard(unsaved);
+  const deleted = useRef(false);
+  useEffect(() => () => {
+    if (ro || deleted.current) return;
+    const { title: tt, notes: nn } = pending.current;
+    const { task: cur, onPatch: save } = live.current;
+    const body: Partial<Task> = {};
+    if (tt.trim() && tt !== cur.title) body.title = tt;
+    if (nn !== cur.notes) body.notes = nn;
+    if (Object.keys(body).length) void save(cur.id, body);
+  }, [ro]);
   return (
     <div className="detail">
       <div className="row" style={{ justifyContent: "space-between" }}>
@@ -192,12 +214,12 @@ function TaskDetail({ task, subs, lists, onPatch, onAddSub, onToggle, onDelete, 
       </label>
       <div className="row">
         <label style={{ flex: 1 }}>{tr("Priority")}
-          <select className="input" value={task.priority} onChange={(e) => void onPatch(task.id, { priority: e.target.value as Task["priority"] })}>
+          <select className="input" disabled={ro} value={task.priority} onChange={(e) => void onPatch(task.id, { priority: e.target.value as Task["priority"] })}>
             {(Object.keys(PRIO_LABEL) as Task["priority"][]).map((p) => <option key={p} value={p}>{tr(PRIO_LABEL[p])}</option>)}
           </select>
         </label>
         <label style={{ flex: 1 }}>{tr("Due date")}
-          <input className="input" type="date" value={dueValue} onChange={(e) => void onPatch(task.id, { dueAt: e.target.value ? fromInput(`${e.target.value}T17:00`)?.toISOString() ?? null : null })} />
+          <input className="input" type="date" disabled={ro} value={dueValue} onChange={(e) => void onPatch(task.id, { dueAt: e.target.value ? fromInput(`${e.target.value}T17:00`)?.toISOString() ?? null : null })} />
         </label>
       </div>
       {!ro && <ReminderField task={task} onPatch={onPatch} />}
@@ -216,7 +238,7 @@ function TaskDetail({ task, subs, lists, onPatch, onAddSub, onToggle, onDelete, 
       )}
       <label>{tr("List")}<select className="input" disabled={ro} value={task.list} onChange={(e) => void onPatch(task.id, { list: e.target.value })}>{lists.map((l) => <option key={l} value={l}>{listName(l)}</option>)}</select></label>
       <label>{tr("Notes")}<textarea className="input" rows={6} disabled={ro} value={notes} onChange={(e) => setNotes(e.target.value)} onBlur={() => notes !== task.notes && void onPatch(task.id, { notes })} /></label>
-      <AppFiles kind="tasks" id={task.id} />
+      <AppFiles kind="tasks" id={task.id} readOnly={ro} />
       <div>
         <div className="muted" style={{ fontSize: 11.5, marginBottom: 4 }}>{tr("Subtasks")}</div>
         {subs.map((s) => (
@@ -230,12 +252,10 @@ function TaskDetail({ task, subs, lists, onPatch, onAddSub, onToggle, onDelete, 
         </form> : subs.length === 0 && <div className="muted" style={{ fontSize: 11.5 }}>{tr("None.")}</div>}
       </div>
       <div className="muted" style={{ fontSize: 11 }}>{tr("Created {date}", { date: fmtDate(task.createdAt) })}{task.completedAt && ` · ${tr("completed {date}", { date: fmtDate(task.completedAt) })}`}</div>
-      {!ro && <button className="btn btn-danger" style={{ justifySelf: "start" }} onClick={async () => { if (await askConfirm(tr("Delete this task and its subtasks?"), { ok: "Delete", danger: true })) onDelete(); }}><Trash2 size={17} strokeWidth={1.6} />{tr("Delete task")}</button>}
+      {!ro && <button className="btn btn-danger" style={{ justifySelf: "start" }} onClick={async () => { if (await askConfirm(tr("Delete this task and its subtasks?"), { ok: "Delete", danger: true })) { deleted.current = true; onDelete(); } }}><Trash2 size={17} strokeWidth={1.6} />{tr("Delete task")}</button>}
     </div>
   );
 }
-
-const pad = (n: number) => String(n).padStart(2, "0");
 
 function ReminderField({ task, onPatch }: { task: Task; onPatch: (id: string, b: Partial<Task>) => Promise<void> }) {
   const set = (d: Date | null) => void onPatch(task.id, { reminderAt: d ? d.toISOString() : null });

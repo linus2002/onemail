@@ -10,6 +10,9 @@
  *     address              50 failures from any number of places: a distributed attack locks the account;
  *     client IP            30 failures across all addresses: stops one source spraying many accounts.
  *   The first two count only failures since the address's last successful sign-in (or password reset).
+ *   When the client's address isn't known (TRUST_PROXY=0, see api/http.ts) the pair limit isn't used: every
+ *   unknown-address failure would count as the same "place", so anyone could lock any account with 8 wrong
+ *   passwords. Those attempts get the per-address limit and a growing delay instead (UNKNOWN_IP_DELAY_MS).
  * - Web sign-in and mail apps (IMAP / POP / SMTP) are counted separately (`channel`), so a mail app
  *   with an old password doesn't lock its owner out of the web, and the reverse.
  */
@@ -23,6 +26,8 @@ export const SIGNIN_WINDOW_MS = 15 * 60_000;
 export const MAX_FAILURES_PER_ADDRESS_IP = 8;
 export const MAX_FAILURES_PER_ADDRESS = 50;
 export const MAX_FAILURES_PER_IP = 30;
+/** Per failure already counted for the address, when the client's address is unknown (capped at 5 s). */
+export const UNKNOWN_IP_DELAY_MS = 250;
 export const TOO_MANY_SIGNIN_ATTEMPTS = "Too many failed sign-in attempts. Try again in 15 minutes.";
 
 /** In-flight attempts are recorded with this reason until they finish. */
@@ -55,7 +60,13 @@ async function oneAtATime<T>(key: string, fn: () => Promise<T>): Promise<T> {
   }
 }
 
-export async function beginSignInAttempt(a: { email: string; ip: string | null; channel: SignInChannel; userAgent?: string | null }): Promise<SignInAttempt> {
+type AttemptInput = {
+  email: string; ip: string | null; channel: SignInChannel; userAgent?: string | null;
+  /** A signed-in person confirming their password: no address to go by, but the pair limit still applies to them. */
+  signedIn?: boolean;
+};
+
+export async function beginSignInAttempt(a: AttemptInput): Promise<SignInAttempt> {
   return oneAtATime(a.email.toLowerCase(), async () => {
     try {
       return await recordSignInAttempt(a);
@@ -68,7 +79,7 @@ export async function beginSignInAttempt(a: { email: string; ip: string | null; 
   });
 }
 
-async function recordSignInAttempt(a: { email: string; ip: string | null; channel: SignInChannel; userAgent?: string | null }): Promise<SignInAttempt> {
+async function recordSignInAttempt(a: AttemptInput): Promise<SignInAttempt> {
   const db = getDb();
   const le = schema.loginEvents;
   const window = sql`now() - make_interval(secs => ${SIGNIN_WINDOW_MS / 1000})`;
@@ -94,15 +105,16 @@ async function recordSignInAttempt(a: { email: string; ip: string | null; channe
       (select count(*)::int from login_events l where ${a.ip}::text is not null and l.ip = ${a.ip} and l.channel = ${a.channel} and not l.success
          and l.created_at > ${window}) as per_ip`);
     const c0 = counted.rows[0] ?? { pair: 0, account: 0, per_ip: 0 };
-    const ok = c0.pair <= MAX_FAILURES_PER_ADDRESS_IP && c0.account <= MAX_FAILURES_PER_ADDRESS && c0.per_ip <= MAX_FAILURES_PER_IP;
+    const ok = withinLimits(c0, a);
     // Refused attempts aren't kept (they would extend the address's lockout for everyone else): removed before the
     // lock is released, so the next attempt doesn't count them.
     if (!ok) await tx.delete(le).where(sql`${le.id} = ${row!.id}`);
     return { id: row!.id, rows: counted.rows };
   });
   const c = rows[0] ?? { pair: 0, account: 0, per_ip: 0 };
-  // The counts include this attempt, hence ">".
-  const allowed = c.pair <= MAX_FAILURES_PER_ADDRESS_IP && c.account <= MAX_FAILURES_PER_ADDRESS && c.per_ip <= MAX_FAILURES_PER_IP;
+  const allowed = withinLimits(c, a);
+  // Without a client address the pair limit is off: each earlier failure slows the next try down instead.
+  if (allowed && !a.ip && !a.signedIn && c.account > 1) await new Promise((r) => setTimeout(r, Math.min(5000, (c.account - 1) * UNKNOWN_IP_DELAY_MS)));
   const drop = () => db.delete(le).where(sql`${le.id} = ${id}`).then(() => undefined);
   if (!allowed) return { allowed, finish: async () => undefined }; // already removed inside the transaction
   return {
@@ -114,13 +126,19 @@ async function recordSignInAttempt(a: { email: string; ip: string | null; channe
   };
 }
 
+/** The counts include this attempt, hence "<=". */
+function withinLimits(c: { pair: number; account: number; per_ip: number }, a: AttemptInput) {
+  const pairApplies = Boolean(a.ip) || a.signedIn;
+  return (!pairApplies || c.pair <= MAX_FAILURES_PER_ADDRESS_IP) && c.account <= MAX_FAILURES_PER_ADDRESS && c.per_ip <= MAX_FAILURES_PER_IP;
+}
+
 /**
  * A signed-in person re-entering their current password (to change it, or to confirm a sensitive change). Counted
  * with web sign-in failures, so a stolen session can't be used to guess the password without limit. A correct
  * password isn't logged (it isn't a sign-in); a wrong one shows in the login history as a wrong password.
  */
 export async function checkCurrentPassword(user: { id: string; email: string }, check: () => Promise<boolean>): Promise<boolean> {
-  const attempt = await beginSignInAttempt({ email: user.email, ip: null, channel: "web", userAgent: "Password confirmation (signed in)" });
+  const attempt = await beginSignInAttempt({ email: user.email, ip: null, channel: "web", userAgent: "Password confirmation (signed in)", signedIn: true });
   if (!attempt.allowed) throw new AppError("rate_limited", TOO_MANY_SIGNIN_ATTEMPTS);
   let ok: boolean;
   try { ok = await check(); } catch (e) { await attempt.finish({ success: false, reason: "directory_unavailable", userId: user.id }); throw e; }

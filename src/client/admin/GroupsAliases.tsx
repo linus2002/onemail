@@ -277,12 +277,13 @@ function GroupDetail({ id, onBack, onDeleted }: { id: string; onBack: () => void
   const [loadErr, setLoadErr] = useState<string | null>(null);
   const load = useCallback(() => {
     void api<Group & { members: Member[] }>(`admin/groups/${id}`).then((r) => { setG(r); setEdit({ name: r.name, description: r.description, access: r.access }); }, (e) => setLoadErr(errText(e)));
-  }, [id, toast]);
+  }, [id]);
   useEffect(load, [load]);
-  const run = async (fn: () => Promise<unknown>, ok: string) => { try { await fn(); toast({ text: ok }); load(); } catch (e) { toast({ text: errText(e), kind: "error" }); } };
+  /** Resolves true when the change was made (errors are shown as a toast). */
+  const run = async (fn: () => Promise<unknown>, ok: string): Promise<boolean> => { try { await fn(); toast({ text: ok }); load(); return true; } catch (e) { toast({ text: errText(e), kind: "error" }); return false; } };
   const dirty = g ? edit.name !== g.name || edit.description !== g.description || edit.access !== g.access : false;
   useAdminDirty(dirty);
-  if (loadErr && (!g)) return <LoadError error={loadErr} onRetry={() => { setLoadErr(null); load(); }} />;
+  if (loadErr && (!g)) return <LoadError error={loadErr} onRetry={() => { setLoadErr(null); load(); }} what="the group" onBack={onBack} backLabel={t("All groups")} />;
   if (!g) return <LoadingMail />;
 
   return (
@@ -329,7 +330,7 @@ function GroupDetail({ id, onBack, onDeleted }: { id: string; onBack: () => void
       )}
       <GroupExtras groupId={g.id} />
       {adding && <AddMembersModal people={people} existing={new Set(g.members.map((m) => m.mailboxId))} onClose={() => setAdding(false)}
-        onAdd={(ids, role) => void run(() => api(`admin/groups/${g.id}/members`, { body: { mailboxIds: ids, role } }), t(ids.length === 1 ? "Added {n} member" : "Added {n} members", { n: ids.length })).then(() => setAdding(false))} />}
+        onAdd={(ids, role) => void run(() => api(`admin/groups/${g.id}/members`, { body: { mailboxIds: ids, role } }), t(ids.length === 1 ? "Added {n} member" : "Added {n} members", { n: ids.length })).then((ok) => { if (ok) setAdding(false); })} />}
       {menu.node}
     </div>
   );
@@ -370,7 +371,8 @@ function GroupExtras({ groupId }: { groupId: string }) {
     if (!enabled && !await askConfirm(t("Stop keeping the archive? Members lose access to it; the mail already kept isn't deleted, and turning the archive on again brings it back."), { ok: "Turn off" })) return;
     try { await api(`admin/groups/${groupId}/archive`, { method: "PUT", body: { enabled } }); toast({ text: enabled ? t("The group now keeps an archive") : t("Archive turned off") }); await loadAll(); } catch (e) { toast({ text: errText(e), kind: "error" }); }
   };
-  const patch = async (body: Record<string, unknown>, ok: string) => { try { setX(await api(`admin/groups/${groupId}/extras`, { method: "PATCH", body })); toast({ text: ok }); } catch (e) { toast({ text: errText(e), kind: "error" }); } };
+  /** Resolves true when the change was saved (errors are shown as a toast, and what was typed or picked stays). */
+  const patch = async (body: Record<string, unknown>, ok: string): Promise<boolean> => { try { setX(await api(`admin/groups/${groupId}/extras`, { method: "PATCH", body })); toast({ text: ok }); return true; } catch (e) { toast({ text: errText(e), kind: "error" }); return false; } };
   if (!x) return null;
   return (
     <div className="admin-card" style={{ marginTop: 16 }}>
@@ -388,7 +390,7 @@ function GroupExtras({ groupId }: { groupId: string }) {
       <h4 style={{ margin: "12px 0 4px" }}>{t("Members outside the organization")}</h4>
       {x.external.length === 0 && <div className="muted">{t("None.")}</div>}
       {x.external.map((e) => <div key={e} className="row" style={{ justifyContent: "space-between" }}><span>{e}</span><button className="btn btn-ghost" onClick={async () => { if (await askConfirm(t("Remove {address} from the group? They stop getting the group's mail.", { address: e }), { ok: "Remove", danger: true })) void patch({ removeExternal: [e] }, t("Removed")); }}>{t("Remove")}</button></div>)}
-      <form className="row" style={{ flexWrap: "wrap" }} onSubmit={(ev) => { ev.preventDefault(); if (email.trim()) void patch({ addExternal: [email.trim()] }, t("Added")).then(() => setEmail("")); }}>
+      <form className="row" style={{ flexWrap: "wrap" }} onSubmit={(ev) => { ev.preventDefault(); if (email.trim()) void patch({ addExternal: [email.trim()] }, t("Added")).then((done) => { if (done) setEmail(""); }); }}>
         <input className="input" type="email" placeholder="someone@partner.example" value={email} onChange={(e) => setEmail(e.target.value)} /><button className="btn">{t("Add")}</button>
       </form>
       <h4 style={{ margin: "12px 0 4px" }}>{t("Groups inside this group")}</h4>
@@ -399,7 +401,7 @@ function GroupExtras({ groupId }: { groupId: string }) {
           <option value="">{t("Choose a group…")}</option>
           {all.filter((c) => c.id !== groupId && !x.groups.some((y) => y.id === c.id)).map((c) => <option key={c.id} value={c.id}>{c.name} ({c.address})</option>)}
         </select>
-        <button className="btn" disabled={!pick} onClick={() => void patch({ addGroups: [pick] }, t("Group added")).then(() => setPick(""))}>{t("Add group")}</button>
+        <button className="btn" disabled={!pick} onClick={() => void patch({ addGroups: [pick] }, t("Group added")).then((done) => { if (done) setPick(""); })}>{t("Add group")}</button>
       </div>
     </div>
   );

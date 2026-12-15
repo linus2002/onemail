@@ -166,6 +166,21 @@ export async function checkOutbound(mailboxId: string, recipients: string[], att
   return rules;
 }
 
+/**
+ * Automatic forwarding (filters, account forwarding): the organization's content rules (DLP) apply as when the person
+ * sends the message on themselves. Returns why it can't be forwarded, or null.
+ */
+export async function forwardContentBlock(mailboxId: string, message: { id: string; subject: string; textBody: string | null }, recipients: string[]): Promise<string | null> {
+  const { orgId, rules } = await policyForMailbox(mailboxId);
+  if (!rules.contentRules.length || !recipients.length) return null;
+  const atts = await getDb().select({ filename: schema.attachments.filename, textContent: schema.attachments.textContent })
+    .from(schema.attachments).where(eq(schema.attachments.messageId, message.id));
+  const content = [message.subject, message.textBody ?? "", ...atts.map((a) => `${a.filename}\n${a.textContent ?? ""}`)].join("\n");
+  const internal = await orgDomainNames(orgId);
+  const hit = checkContent(rules.contentRules, content, recipients.some((r) => !internal.has(domainOf(normalizeEmail(r)))));
+  return hit ? `${hit.reason} (content rule "${hit.rule}")` : null;
+}
+
 // ================================================================ spam control
 const authAction = z.enum(["score", "spam", "quarantine", "reject"]);
 export const spamSettingsSchema = z.object({

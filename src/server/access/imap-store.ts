@@ -7,6 +7,7 @@
  * the messages.imap_uid trigger; every change publishes the same realtime
  * events as the web app, so both stay in sync.
  */
+import { settledRow } from "./settled";
 import { and, asc, eq, inArray, isNull, sql, type SQL } from "drizzle-orm";
 import { getDb, schema } from "../db";
 import { AppError } from "../platform/errors";
@@ -105,9 +106,10 @@ export async function snapshot(folderId: string): Promise<Snap[]> {
   return rows.map((r) => ({ uid: r.uid!, id: r.id, seen: r.seen, answered: r.answered, flagged: r.flag !== "none", deleted: r.deleted, forwarded: r.forwarded, keywords: toKeywords(r.tags), modseq: Number(r.modseq) }));
 }
 
-/** CONDSTORE: the folder's HIGHESTMODSEQ (latest change to a message in it, or a message leaving it). */
+/** CONDSTORE: the folder's HIGHESTMODSEQ (latest change to a message in it, or a message leaving it), counting only settled rows (settled.ts). */
 export async function highestModseq(folderId: string): Promise<number> {
-  const { rows } = await getDb().execute(sql`select greatest(coalesce((select max(imap_modseq) from messages where folder_id = ${folderId}), 0), f.modseq_floor, 1)::bigint as h from folders f where f.id = ${folderId}`);
+  const { rows } = await getDb().execute(sql`select greatest(coalesce((select max(m.imap_modseq) from messages m where m.folder_id = ${folderId} and ${settledRow("m")}), 0),
+    case when ${settledRow("f")} then f.modseq_floor else 0 end, 1)::bigint as h from folders f where f.id = ${folderId}`);
   return Number((rows[0] as { h: string | number } | undefined)?.h ?? 1);
 }
 
@@ -300,7 +302,9 @@ export async function moveMessages(src: Box, uids: number[], dst: Box, userId: s
   if (!uids.length) return [];
   if (src.mailboxId !== dst.mailboxId) {
     const pairs = await copyMessages(src, uids, dst);
-    await removeMessages(src, pairs.map(([u]) => u), userId);
+    // The copy is the message now: the original goes, rather than to the source mailbox's Trash as a second copy
+    // (protected mail, which can't be deleted yet, still goes to Trash).
+    await removeMessages(src, pairs.map(([u]) => u), userId, { moved: true });
     return pairs;
   }
   const db = getDb();
@@ -325,7 +329,7 @@ export async function moveMessages(src: Box, uids: number[], dst: Box, userId: s
  * Outlook does), in which case the original is removed. Returns the UIDs that
  * left the folder.
  */
-export async function removeMessages(box: Box, uids: number[], userId: string): Promise<number[]> {
+export async function removeMessages(box: Box, uids: number[], userId: string, opts: { moved?: boolean } = {}): Promise<number[]> {
   assertWritable(box);
   if (!uids.length) return [];
   const db = getDb();
@@ -336,7 +340,9 @@ export async function removeMessages(box: Box, uids: number[], userId: string): 
   const deletable = (r: (typeof rows)[number]) => { try { assertDeletable(protection, [r.receivedAt]); return true; } catch { return false; } };
   const trash = await folderByKind(db, box.mailboxId, "trash");
   const hardDelete: typeof rows = [], toTrash: typeof rows = [];
-  if (box.kind === "trash" || box.kind === "spam") {
+  if (opts.moved) {
+    for (const r of rows) (deletable(r) ? hardDelete : toTrash).push(r);
+  } else if (box.kind === "trash" || box.kind === "spam") {
     for (const r of rows) if (deletable(r)) hardDelete.push(r);
     // Protected mail stays; clear \Deleted so the app doesn't keep trying.
     const kept = rows.filter((r) => !hardDelete.includes(r)).map((r) => r.id);
@@ -347,11 +353,11 @@ export async function removeMessages(box: Box, uids: number[], userId: string): 
     for (const r of rows) (r.messageIdHeader && inTrash.has(r.messageIdHeader) && deletable(r) ? hardDelete : toTrash).push(r);
   }
   await db.transaction(async (tx) => {
-    if (toTrash.length) for (const r of toTrash) await tx.update(M).set({ folderId: trash.id, trashedAt: new Date(), trashedFromFolderId: box.folderId }).where(eq(M.id, r.id));
+    if (toTrash.length) for (const r of toTrash) await tx.update(M).set({ folderId: trash.id, trashedAt: new Date(), trashedFromFolderId: box.folderId, imapDeleted: false }).where(eq(M.id, r.id));
     if (hardDelete.length) {
       await tx.delete(M).where(inArray(M.id, hardDelete.map((r) => r.id)));
       await tx.update(schema.mailboxes).set({ usedBytes: sql`greatest(0, ${schema.mailboxes.usedBytes} - ${hardDelete.reduce((s, r) => s + r.sizeBytes, 0)})` }).where(eq(schema.mailboxes.id, box.mailboxId));
-      await audit({ actorUserId: userId, action: "mail.delete_forever", targetType: "mailbox", targetId: box.mailboxId, meta: { count: hardDelete.length, via: "imap" } }, tx);
+      await audit({ actorUserId: userId, action: "mail.delete_forever", targetType: "mailbox", targetId: box.mailboxId, meta: { count: hardDelete.length, via: opts.moved ? "imap_move" : "imap" } }, tx);
     }
   });
   await publish({ type: "mail.changed", mailboxId: box.mailboxId });

@@ -50,12 +50,12 @@ type Timing = { startsAt: Date; endsAt: Date; rrule: string | null; exdates?: st
 const HORIZON_MS = 366 * 24 * 3600_000;
 
 /** The times an event occupies, from `from` up to a year ahead (one interval for a single event). */
-export function occupiedTimes(e: Timing, from = new Date()): [number, number][] {
+export function occupiedTimes(e: Timing, from = new Date(), to = new Date(from.getTime() + HORIZON_MS)): [number, number][] {
   const dur = e.endsAt.getTime() - e.startsAt.getTime();
   if (!e.rrule) return [[e.startsAt.getTime(), e.endsAt.getTime()]];
   let rule: ReturnType<typeof parseRRule>;
   try { rule = parseRRule(e.rrule); } catch { return [[e.startsAt.getTime(), e.endsAt.getTime()]]; }
-  const starts = expand(e.startsAt, rule, new Date(from.getTime() - dur), new Date(from.getTime() + HORIZON_MS), dur, e.exdates ?? [], 1000, occurrenceZone(e));
+  const starts = expand(e.startsAt, rule, new Date(from.getTime() - dur), to, dur, e.exdates ?? [], 1000, occurrenceZone(e));
   return starts.map((s) => [s.getTime(), s.getTime() + dur]);
 }
 
@@ -86,7 +86,12 @@ export async function bookResources(tx: DBOrTx, orgId: string, event: Timing & {
     .innerJoin(schema.events, eq(schema.events.id, B.eventId))
     .where(and(inArray(B.resourceId, ids), ne(B.eventId, event.id)));
   for (const o of others) {
-    const clash = overlaps(mine, occupiedTimes(o.e, from));
+    // A single booking further out than the year compared: this series' dates around it are checked too, so an
+    // endless weekly meeting can't take a room someone booked for one day two years from now.
+    const far = !o.e.rrule && event.rrule && o.e.startsAt.getTime() > from.getTime() + HORIZON_MS;
+    const clash = far
+      ? overlaps(occupiedTimes(event, new Date(o.e.startsAt.getTime()), new Date(o.e.endsAt.getTime() + 1)), occupiedTimes(o.e, from))
+      : overlaps(mine, occupiedTimes(o.e, from));
     if (clash) {
       // Only that it's taken, at this event's own time: not whose booking it is or what it's called.
       const name = resources.find((r) => r.id === o.resourceId)!.name;

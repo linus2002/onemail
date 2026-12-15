@@ -4,7 +4,7 @@ import { CalendarClock, CalendarPlus, ChevronLeft, ChevronRight, MoreVertical, P
 import { api, ApiError } from "../api";
 import { Modal, useMenu, useToast, pressable } from "../mail/ui";
 import { fmt as fmtDate, fromInput, fromWallDate, hourLabel, overrideZone, toInput, toWallDate, weekStart, zone } from "../time";
-import { askChoice, askConfirm, askPrompt, errText } from "./dialogs";
+import { askChoice, askConfirm, askPrompt, errText, useUnsavedGuard } from "./dialogs";
 import { addAllDays, addWallDays, allDayDiff, allDayInput, allDayInstant, allDayWall, fromAllDayInput, wallDayDiff, wallMinutes, wallToAllDay } from "./allDay";
 import { t as tr } from "../i18n";
 
@@ -113,7 +113,7 @@ export function CalendarApp({ openEventId, openAt, onOpenedEvent }: { openEventI
   const picked = useRef(false);
   const setView = (v: ViewKind) => { picked.current = true; setViewRaw(v); };
   useEffect(() => {
-    if (!picked.current && window.matchMedia("(max-width: 600px)").matches) setViewRaw("day"); // eslint-disable-line react-hooks/set-state-in-effect
+    if (!picked.current && window.matchMedia("(max-width: 600px)").matches) setViewRaw("day");
   }, []);
   // View in another time zone (just here, not a setting); restored when leaving the calendar.
   const [homeZone] = useState(() => zone());
@@ -228,7 +228,7 @@ export function CalendarApp({ openEventId, openAt, onOpenedEvent }: { openEventI
         <div className="cal-list">
           {calendars.filter((c) => c.group).map((c) => (
             <label key={c.id} title={tr(c.access === "edit" ? "Calendar of the group {email} · you can add and change events" : "Calendar of the group {email} · you can view it", { email: c.owner?.email ?? "" })}>
-              <input type="checkbox" className="check" checked={c.visible} style={{ accentColor: c.color }} onChange={async (e) => { try { await api(`calendars/${c.id}/shared-visibility`, { method: "PATCH", body: { visible: e.target.checked } }); await loadCalendars(); load(); } catch (err) { toast({ text: errText(err), kind: "error" }); } }} />
+              <input type="checkbox" className="check" checked={c.visible} style={{ accentColor: c.color }} onChange={async (e) => { try { await api(`calendars/${c.id}/shared-visibility`, { method: "PATCH", body: { visible: e.target.checked } }); await loadCalendars(); } catch (err) { toast({ text: errText(err), kind: "error" }); } }} />
               <span className="grow ellipsis" style={{ flex: 1 }}>{c.name}</span>
             </label>
           ))}
@@ -240,7 +240,7 @@ export function CalendarApp({ openEventId, openAt, onOpenedEvent }: { openEventI
               <input type="checkbox" className="check" checked={c.visible} style={{ accentColor: c.color }} onChange={async (e) => { try { await api(`calendars/${c.id}/shared-visibility`, { method: "PATCH", body: { visible: e.target.checked } }); await loadCalendars(); } catch (err) { toast({ text: errText(err), kind: "error" }); } }} />
               <span className="grow ellipsis" style={{ flex: 1 }}>{c.owner?.name}: {c.name}</span>
               <button className="icon-btn sm" title={tr("Options")} onClick={(e) => { e.preventDefault(); menu.openAt(e.currentTarget, [
-                { label: tr("Remove from my list"), onClick: async () => { if (await askConfirm(tr("Stop seeing \"{name}\"?", { name: c.name }), { ok: "Remove from my list" })) { await api(`calendars/${c.id}/shares/me`, { method: "DELETE" }).catch((err) => toast({ text: errText(err), kind: "error" })); await loadCalendars(); load(); } } },
+                { label: tr("Remove from my list"), onClick: async () => { if (await askConfirm(tr("Stop seeing \"{name}\"?", { name: c.name }), { ok: "Remove from my list" })) { await api(`calendars/${c.id}/shares/me`, { method: "DELETE" }).catch((err) => toast({ text: errText(err), kind: "error" })); await loadCalendars(); } } },
               ]); }}><MoreVertical size={17} strokeWidth={1.6} /></button>
             </label>
           ))}
@@ -285,7 +285,7 @@ export function CalendarApp({ openEventId, openAt, onOpenedEvent }: { openEventI
                       <button type="button" className="num" aria-label={tr("New event on {date}", { date: fmtWall(d, "dateLong") })} onClick={(ev) => { ev.stopPropagation(); newEvent(addDays(d, 0), true); }}>{d.getDate()}</button>
                       {list.slice(0, 4).map((e) => (
                         <button key={e.id + e.occurrence} className={`ev-chip${e.allDay ? "" : " timed"}`} style={{ ["--ev" as string]: e.color, ["--dot" as string]: e.color }} onClick={(ev) => { ev.stopPropagation(); setEdit(e); }}>
-                          {!e.allDay && fmtDate(e.startsAt, "time") + " "}{e.title}
+                          {!e.allDay && (sameDay(e.ws, d) ? fmtDate(e.startsAt, "time") + " " : "→ ")}{e.title}
                         </button>
                       ))}
                       {list.length > 4 && <button className="ev-chip timed" style={{ ["--dot" as string]: "transparent" }} onClick={(ev) => { ev.stopPropagation(); setCursor(d); setView("day"); }}>{tr("+{n} more", { n: list.length - 4 })}</button>}
@@ -329,6 +329,9 @@ export function CalendarApp({ openEventId, openAt, onOpenedEvent }: { openEventI
 function TimeGrid({ days, events, onSlot, onAllDay, onOpen }: { days: Date[]; events: WOcc[]; onSlot: (d: Date) => void; onAllDay: (d: Date) => void; onOpen: (e: Occ) => void }) {
   const scroller = useRef<HTMLDivElement>(null);
   useEffect(() => { if (scroller.current) scroller.current.scrollTop = HOUR_H * 7.5; }, []);
+  // The now-line moves with the clock, not only when something else re-renders the grid.
+  const [, setClock] = useState(0);
+  useEffect(() => { const i = setInterval(() => setClock((n) => n + 1), 60_000); return () => clearInterval(i); }, []);
   const now = toWallDate(new Date());
   // One hour slot is in the Tab order (today's or the first day, 9:00); the arrow keys move between slots
   // (up/down an hour, left/right a day) and Enter or Space creates an event there.
@@ -409,7 +412,7 @@ function EventEditor({ calendars, initial, onClose, onSaved }: { calendars: Cale
     calendarId: initial.calendarId ?? calendars[0]?.id ?? "", title: initial.title ?? "", description: initial.description ?? "", location: initial.location ?? "",
     allDay: Boolean(initial.allDay), start: initial.allDay ? allDayInstant(initial.startsAt) : new Date(initial.startsAt), end: initial.allDay ? allDayInstant(initial.endsAt) : new Date(initial.endsAt), rrule: initial.rrule ?? "",
     reminder: initial.reminderMinutes === null || initial.reminderMinutes === undefined ? "" : String(initial.reminderMinutes),
-    attendees: (initial.attendees ?? []).map((a) => a.email).join(", "),
+    attendees: (initial.attendees ?? []).map(formatGuest).join(", "),
     showAs: initial.showAs ?? "busy",
     resourceIds: initial.resourceIds ?? [],
   }));
@@ -417,6 +420,8 @@ function EventEditor({ calendars, initial, onClose, onSaved }: { calendars: Cale
   const dirty = JSON.stringify(f) !== JSON.stringify(f0);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  // Leaving the calendar, reloading or signing out with the event half filled in asks first.
+  useUnsavedGuard(() => dirty && !busy);
 
   async function save() {
     if (busy) return;
@@ -429,7 +434,7 @@ function EventEditor({ calendars, initial, onClose, onSaved }: { calendars: Cale
       startsAt: start.toISOString(), endsAt: end.toISOString(),
       timezone: zone(), // repeats are expanded on this zone's clock
       rrule: f.rrule || null, reminderMinutes: f.reminder === "" ? null : Number(f.reminder), showAs: f.showAs,
-      attendees: f.attendees.split(/[,;\s]+/).filter(Boolean).map((email) => ({ email, status: "needs_action" })),
+      attendees: parseGuests(f.attendees).map((g) => ({ ...g, status: "needs_action" })),
       ...(ro ? {} : { resourceIds: f.resourceIds }),
     };
     // A repeating event: change only this date, or the whole series?
@@ -532,7 +537,7 @@ function EventEditor({ calendars, initial, onClose, onSaved }: { calendars: Cale
           : calendars.find((c) => c.id === f.calendarId)?.access === "edit"
           ? <div className="muted" style={{ fontSize: 11.5 }}>{tr("Guests can only be invited by the calendar's owner.")}</div>
           : <input className="input" disabled={ro} placeholder={tr("Invite guests (email addresses) — they receive an email invitation")} value={f.attendees} onChange={(e) => setF({ ...f, attendees: e.target.value })} />}
-        {!ro && f.attendees.trim() && <Availability emails={f.attendees.split(/[,;\s]+/).filter(Boolean)} start={span.start} end={span.end} />}
+        {!ro && f.attendees.trim() && <Availability emails={parseGuests(f.attendees).map((g) => g.email)} start={span.start} end={span.end} />}
         <ResourcePicker selected={f.resourceIds} start={span.start} end={span.end} eventId={initial.id} disabled={ro} onChange={(resourceIds) => setF({ ...f, resourceIds })} />
         <textarea className="input" disabled={ro} rows={4} placeholder={tr("Description")} value={f.description} onChange={(e) => setF({ ...f, description: e.target.value })} />
         {!isNew && (initial.attendees ?? []).length > 0 && (
@@ -669,7 +674,9 @@ function BookingPages({ calendars, onClose }: { calendars: Calendar[]; onClose: 
   const [saving, setSaving] = useState(false);
   const [slugError, setSlugError] = useState<string | null>(null);
   const startEdit = (p: BookingPage | null) => { setEditRaw(p); setOpened(p ? JSON.stringify(p) : ""); setSlugError(null); };
-  const setEdit = (p: BookingPage) => setEditRaw(p);
+  const setEdit = (p: BookingPage) => { setFormError(null); setEditRaw(p); };
+  const [formError, setFormError] = useState<string | null>(null);
+  useUnsavedGuard(() => edit !== null && JSON.stringify(edit) !== opened && !saving);
   const load = useCallback(() => { void api<BookingPage[]>("calendar/booking-pages").then(setPages, (e) => toast({ text: errText(e), kind: "error" })); }, [toast]);
   useEffect(load, [load]);
   const fresh = (): BookingPage => ({ id: "", slug: "", title: tr("Meeting"), description: "", durationMinutes: 30, bufferMinutes: 0,
@@ -683,6 +690,8 @@ function BookingPages({ calendars, onClose }: { calendars: Calendar[]; onClose: 
       return;
     }
     setSlugError(null);
+    const problem = bookingProblem(edit);
+    if (problem) { setFormError(problem); return; }
     const { id, ...body } = { ...edit, slug };
     setSaving(true);
     try { await api(id ? `calendar/booking-pages/${id}` : "calendar/booking-pages", { method: id ? "PATCH" : "POST", body }); startEdit(null); load(); }
@@ -691,7 +700,11 @@ function BookingPages({ calendars, onClose }: { calendars: Calendar[]; onClose: 
   };
   if (edit) {
     const setDay = (d: number, on: boolean) => setEdit({ ...edit, hours: { ...edit.hours, [String(d)]: on ? [{ start: "09:00", end: "17:00" }] : [] } });
-    const setWin = (d: number, k: "start" | "end", v: string) => setEdit({ ...edit, hours: { ...edit.hours, [String(d)]: [{ ...(edit.hours[String(d)]?.[0] ?? { start: "09:00", end: "17:00" }), [k]: v }] } });
+    // A day can have several time ranges (e.g. 9–12 and 14–17): each is edited, added or removed on its own.
+    const wins = (d: number) => edit.hours[String(d)] ?? [];
+    const setWin = (d: number, i: number, k: "start" | "end", v: string) => setEdit({ ...edit, hours: { ...edit.hours, [String(d)]: wins(d).map((w, j) => (j === i ? { ...w, [k]: v } : w)) } });
+    const addWin = (d: number) => { const last = wins(d)[wins(d).length - 1]; setEdit({ ...edit, hours: { ...edit.hours, [String(d)]: [...wins(d), { start: last && last.end < "22:00" ? last.end : "13:00", end: last && last.end < "22:00" ? `${String(Math.min(23, Number(last.end.slice(0, 2)) + 1)).padStart(2, "0")}${last.end.slice(2)}` : "17:00" }] } }); };
+    const removeWin = (d: number, i: number) => setEdit({ ...edit, hours: { ...edit.hours, [String(d)]: wins(d).filter((_, j) => j !== i) } });
     return (
       <Modal title={edit.id ? tr("Edit booking page") : tr("New booking page")} onClose={() => { if (!saving) startEdit(null); }} dirty={JSON.stringify(edit) !== opened}>
         <label className="muted">{tr("Title")}<input className="input" maxLength={120} value={edit.title} onChange={(e) => setEdit({ ...edit, title: e.target.value })} /></label>
@@ -710,15 +723,25 @@ function BookingPages({ calendars, onClose }: { calendars: Calendar[]; onClose: 
         <fieldset style={{ border: 0, padding: 0, margin: 0, display: "grid", gap: 4 }}>
           <legend className="muted" style={{ fontSize: 11 }}>{tr("Available hours ({zone})", { zone: edit.timezone })}</legend>
           {WEEKDAYS.map((name, d) => {
-            const w = edit.hours[String(d)]?.[0];
+            const list = wins(d);
             return (
-              <div key={d} className="row" style={{ gap: 6, flexWrap: "wrap" }}>
-                <label className="row" style={{ width: 130, gap: 6 }}><input type="checkbox" checked={Boolean(w)} onChange={(e) => setDay(d, e.target.checked)} />{tr(name)}</label>
-                {w && <><input className="input" type="time" style={{ width: "auto" }} value={w.start} onChange={(e) => setWin(d, "start", e.target.value)} /><span>–</span><input className="input" type="time" style={{ width: "auto" }} value={w.end} onChange={(e) => setWin(d, "end", e.target.value)} /></>}
+              <div key={d} className="row" style={{ gap: 6, flexWrap: "wrap", alignItems: "flex-start" }}>
+                <label className="row" style={{ width: 130, gap: 6 }}><input type="checkbox" checked={list.length > 0} onChange={(e) => setDay(d, e.target.checked)} />{tr(name)}</label>
+                {list.length > 0 && <div style={{ display: "grid", gap: 4 }}>
+                  {list.map((w, i) => (
+                    <div key={i} className="row" style={{ gap: 6 }}>
+                      <input className="input" type="time" style={{ width: "auto" }} aria-label={tr("{day}: from", { day: tr(name) })} value={w.start} onChange={(e) => setWin(d, i, "start", e.target.value)} /><span>–</span>
+                      <input className="input" type="time" style={{ width: "auto" }} aria-label={tr("{day}: until", { day: tr(name) })} value={w.end} onChange={(e) => setWin(d, i, "end", e.target.value)} />
+                      {list.length > 1 && <button type="button" className="icon-btn sm" title={tr("Remove these hours")} aria-label={tr("Remove these hours")} onClick={() => removeWin(d, i)}>×</button>}
+                    </div>
+                  ))}
+                  {list.length < 6 && <button type="button" className="btn btn-ghost" style={{ justifySelf: "start", fontSize: 11.5 }} onClick={() => addWin(d)}>{tr("+ Add hours")}</button>}
+                </div>}
               </div>
             );
           })}
         </fieldset>
+        {formError && <div className="error" role="alert">{formError}</div>}
         {calendars.length > 1 && <label className="muted">{tr("Add bookings to")}<select className="input" value={edit.calendarId ?? ""} onChange={(e) => setEdit({ ...edit, calendarId: e.target.value || null })}><option value="">{tr("Default calendar")}</option>{calendars.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}</select></label>}
         <label className="row"><input type="checkbox" checked={edit.active} onChange={(e) => setEdit({ ...edit, active: e.target.checked })} /> {tr("Page is on")}</label>
         <div className="row" style={{ justifyContent: "flex-end" }}><button className="btn" disabled={saving} onClick={() => startEdit(null)}>{tr("Cancel")}</button><button className="btn btn-primary" disabled={saving} onClick={() => void save()}>{saving ? tr("Saving…") : tr("Save")}</button></div>
@@ -802,6 +825,55 @@ function Availability({ emails, start, end }: { emails: string[]; start: Date; e
   );
 }
 
+/** A guest as typed in the invite field: "Ann Lee <ann@x.com>" (the name kept), or just the address. */
+function formatGuest(a: { email: string; name?: string }): string {
+  return a.name ? `"${a.name.replace(/"/g, "")}" <${a.email}>` : a.email;
+}
+
+/**
+ * The invite field as guests: commas, semicolons or new lines between them; "Name <address>" keeps the name (quoted
+ * names may hold commas). A part without angle brackets may hold several addresses separated by spaces.
+ */
+export function parseGuests(text: string): { email: string; name?: string }[] {
+  const parts: string[] = [];
+  let cur = "", quoted = false, angle = false;
+  for (const ch of text) {
+    if (ch === '"' && !angle) quoted = !quoted;
+    else if (ch === "<" && !quoted) angle = true;
+    else if (ch === ">" && !quoted) angle = false;
+    if (!quoted && !angle && (ch === "," || ch === ";" || ch === "\n")) { parts.push(cur); cur = ""; } else cur += ch;
+  }
+  parts.push(cur);
+  const out: { email: string; name?: string }[] = [];
+  for (const raw of parts) {
+    const part = raw.trim();
+    if (!part) continue;
+    const m = /^(.*)<\s*([^<>\s]+)\s*>\s*$/.exec(part);
+    if (m) {
+      const name = m[1]!.trim().replace(/^"(.*)"$/, "$1").trim();
+      out.push(name ? { email: m[2]!, name: name.slice(0, 200) } : { email: m[2]! });
+    } else for (const email of part.split(/\s+/).filter(Boolean)) out.push({ email });
+  }
+  const seen = new Set<string>();
+  return out.filter((g) => { const k = g.email.toLowerCase(); if (seen.has(k)) return false; seen.add(k); return true; });
+}
+
+/** What's wrong with a booking page's numbers or hours (null when it can be saved). */
+function bookingProblem(p: BookingPage): string | null {
+  const nums: [number, number, number, string][] = [
+    [p.durationMinutes, 5, 480, "Length (minutes)"], [p.bufferMinutes, 0, 240, "Gap between meetings (minutes)"],
+    [p.minNoticeHours, 0, 720, "Notice needed (hours)"], [p.maxDaysAhead, 1, 180, "Bookable up to (days ahead)"],
+  ];
+  for (const [v, min, max, label] of nums) if (!Number.isInteger(v) || v < min || v > max) return tr("{field}: enter a whole number from {min} to {max}.", { field: tr(label), min, max });
+  for (const [d, list] of Object.entries(p.hours)) {
+    const day = tr(WEEKDAYS[Number(d)] ?? "");
+    const sorted = [...list].sort((a, b) => a.start.localeCompare(b.start));
+    for (const w of sorted) if (!w.start || !w.end || w.end <= w.start) return tr("{day}: each time range has to end after it starts.", { day });
+    for (let i = 1; i < sorted.length; i++) if (sorted[i]!.start < sorted[i - 1]!.end) return tr("{day}: the time ranges overlap.", { day });
+  }
+  return null;
+}
+
 /** Time zones the browser knows (falls back to a short list on older browsers). */
 function zoneList(): string[] {
   try { return (Intl as unknown as { supportedValuesOf: (k: string) => string[] }).supportedValuesOf("timeZone"); }
@@ -814,13 +886,15 @@ function FeedLink({ calendar, onClose }: { calendar: Calendar; onClose: () => vo
   const [detail, setDetail] = useState<"full" | "busy">(calendar.feed?.detail ?? "full");
   const [url, setUrl] = useState<string | null>(null);
   const [on, setOn] = useState(Boolean(calendar.feed));
+  /** What the link that is on shows: changing "The link shows" only applies to a new link. */
+  const [linkDetail, setLinkDetail] = useState<"full" | "busy" | null>(calendar.feed?.detail ?? null);
   const make = async () => {
     if (on && !await askConfirm(tr("Make a new link? The current link stops working, and apps subscribed to it need the new one."), { ok: "Make a new link", danger: true })) return;
-    try { const r = await api<{ url: string }>(`calendars/${calendar.id}/feed`, { body: { detail } }); setUrl(r.url); setOn(true); } catch (e) { toast({ text: (e as Error).message, kind: "error" }); }
+    try { const r = await api<{ url: string }>(`calendars/${calendar.id}/feed`, { body: { detail } }); setUrl(r.url); setOn(true); setLinkDetail(detail); } catch (e) { toast({ text: (e as Error).message, kind: "error" }); }
   };
   const off = async () => {
     if (!await askConfirm(tr("Turn the link off? Apps subscribed to it stop getting updates."), { ok: "Turn off", danger: true })) return;
-    try { await api(`calendars/${calendar.id}/feed`, { method: "DELETE" }); setOn(false); setUrl(null); toast({ text: tr("Subscription link turned off") }); } catch (e) { toast({ text: errText(e), kind: "error" }); }
+    try { await api(`calendars/${calendar.id}/feed`, { method: "DELETE" }); setOn(false); setUrl(null); setLinkDetail(null); toast({ text: tr("Subscription link turned off") }); } catch (e) { toast({ text: errText(e), kind: "error" }); }
   };
   return (
     <Modal title={tr("Subscription link: {name}", { name: calendar.name })} onClose={onClose}>
@@ -829,7 +903,8 @@ function FeedLink({ calendar, onClose }: { calendar: Calendar; onClose: () => vo
         <label className="muted">{tr("The link shows")}<select className="input" value={detail} onChange={(e) => setDetail(e.target.value as "full" | "busy")}><option value="full">{tr("All event details")}</option><option value="busy">{tr("Busy times only")}</option></select></label>
         {url && <div className="row"><input className="input" readOnly value={url} onFocus={(e) => e.target.select()} style={{ flex: 1 }} /><button className="btn" onClick={() => void navigator.clipboard.writeText(url).then(() => toast({ text: tr("Link copied") }), () => toast({ text: tr("Couldn't copy; select the link and copy it"), kind: "error" }))}>{tr("Copy")}</button></div>}
         {url && <div className="muted" style={{ fontSize: 11.5 }}>{tr("Copy it now: for safety it isn't shown again. You can always make a new one.")}</div>}
-        {on && !url && <div className="muted" style={{ fontSize: 11.5 }}>{calendar.feed?.detail === "busy" ? tr("A link is on (busy times only). Make a new one to see a link again; the old one then stops working.") : tr("A link is on (all details). Make a new one to see a link again; the old one then stops working.")}</div>}
+        {on && linkDetail && detail !== linkDetail && <div className="banner" style={{ margin: 0, fontSize: 11.5 }}>{tr("The link that's on still shows {what}. Make a new link to change what it shows.", { what: linkDetail === "busy" ? tr("busy times only") : tr("all event details") })}</div>}
+        {on && !url && <div className="muted" style={{ fontSize: 11.5 }}>{linkDetail === "busy" ? tr("A link is on (busy times only). Make a new one to see a link again; the old one then stops working.") : tr("A link is on (all details). Make a new one to see a link again; the old one then stops working.")}</div>}
         <div className="row">
           <button className="btn btn-primary" onClick={() => void make()}>{on ? tr("Make a new link") : tr("Make a link")}</button>
           {on && <button className="btn" onClick={() => void off()}>{tr("Turn off")}</button>}

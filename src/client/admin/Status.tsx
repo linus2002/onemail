@@ -3,7 +3,7 @@ import { useCallback, useEffect, useState } from "react";
 import { AlertTriangle, CheckCircle2, CircleAlert, RefreshCw } from "lucide-react";
 import { api } from "../api";
 import { formatSize } from "../mail/types";
-import { fmt as fmtDate } from "../time";
+import { fmt as fmtDate, num } from "../time";
 import { errText } from "../apps/dialogs";
 import { t as tr } from "../i18n";
 import { LoadError } from "./LoadError";
@@ -27,7 +27,7 @@ export function StatusSection() {
   const load = useCallback(() => { api<Status>("admin/status").then((r) => { setS(r); setError(null); }, (e) => setError(errText(e))); }, []);
   useEffect(() => { load(); const t = setInterval(load, 30_000); return () => clearInterval(t); }, [load]);
   const card = (title: string, children: React.ReactNode) => <div className="admin-card" style={{ display: "grid", gap: 6 }}><h3 style={{ margin: 0 }}>{title}</h3>{children}</div>;
-  const n = (x: number) => x.toLocaleString();
+  const n = num;
   const bold = (text: string, value: number) => {
     // "{n} delivered": the number is shown in bold, the rest of the translated text around it.
     const [before, after] = text.split("{n}");

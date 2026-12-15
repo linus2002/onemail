@@ -9,8 +9,11 @@
  * `.app-layout` it sits in; pass `layout` (a CSS selector) when the button lives outside it.
  */
 import { Menu as MenuIcon } from "lucide-react";
+import { useT } from "./i18n";
 
 let cleanup: (() => void) | null = null;
+/** The control that opened the drawer (focus returns to it when the drawer closes). */
+let opener: HTMLElement | null = null;
 
 function findLayout(from: Element | null, selector?: string): HTMLElement | null {
   if (selector) return document.querySelector<HTMLElement>(selector);
@@ -18,9 +21,13 @@ function findLayout(from: Element | null, selector?: string): HTMLElement | null
 }
 
 export function closeSideDrawer() {
+  const wasOpen = document.querySelector(".app-layout.side-open") !== null;
   document.querySelectorAll(".app-layout.side-open").forEach((el) => el.classList.remove("side-open"));
   cleanup?.();
   cleanup = null;
+  // Focus goes back to the button that opened the drawer, if it was still inside the drawer (now hidden).
+  if (wasOpen && opener && (!document.activeElement || document.activeElement === document.body || document.activeElement.closest(".app-side"))) opener.focus({ preventScroll: true });
+  opener = null;
 }
 
 /** Opens or closes the drawer of `layout` (default: the first `.app-layout` on the page). Returns whether it is now open. */
@@ -29,6 +36,7 @@ export function toggleSideDrawer(layout?: HTMLElement | null): boolean {
   if (!el) return false;
   if (el.classList.contains("side-open")) { closeSideDrawer(); return false; }
   closeSideDrawer();
+  opener = document.activeElement instanceof HTMLElement && document.activeElement !== document.body ? document.activeElement : document.querySelector<HTMLElement>("[data-side-toggle]");
   el.classList.add("side-open");
   const side = el.querySelector<HTMLElement>(".app-side");
   const onDown = (e: PointerEvent) => {
@@ -43,7 +51,17 @@ export function toggleSideDrawer(layout?: HTMLElement | null): boolean {
     const hit = t?.closest("button, a, [role='option'], [role='menuitem'], [role='tab']");
     if (hit && side?.contains(hit) && !hit.closest("[data-keep-drawer]")) setTimeout(closeSideDrawer, 0);
   };
-  const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") { e.stopPropagation(); closeSideDrawer(); } };
+  const onKey = (e: KeyboardEvent) => {
+    if (e.key === "Escape") { e.stopPropagation(); closeSideDrawer(); return; }
+    // Like a dialog while it is open: Tab goes round the drawer's controls instead of into the page behind it.
+    if (e.key !== "Tab" || !side) return;
+    const f = [...side.querySelectorAll<HTMLElement>("button:not([disabled]), a[href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex='-1'])")].filter((x) => x.offsetParent !== null);
+    if (!f.length) return;
+    const first = f[0]!, last = f[f.length - 1]!;
+    if (!side.contains(document.activeElement)) { e.preventDefault(); first.focus(); }
+    else if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+    else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+  };
   document.addEventListener("pointerdown", onDown, true);
   side?.addEventListener("click", onClick);
   window.addEventListener("keydown", onKey, true);
@@ -57,7 +75,9 @@ export function toggleSideDrawer(layout?: HTMLElement | null): boolean {
 }
 
 /** Hamburger button that opens the side navigation on narrow screens (hidden on wide ones). */
-export function SideToggle({ layout, label = "Show navigation", className }: { layout?: string; label?: string; className?: string }) {
+export function SideToggle({ layout, label: given, className }: { layout?: string; label?: string; className?: string }) {
+  const tt = useT(); // rendered on the server too: English until hydrated
+  const label = given ?? tt("Show navigation");
   return (
     <button type="button" className={`icon-btn side-toggle${className ? ` ${className}` : ""}`} data-side-toggle title={label} aria-label={label}
       onClick={(e) => toggleSideDrawer(findLayout(e.currentTarget, layout))}>

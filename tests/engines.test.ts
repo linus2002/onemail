@@ -151,7 +151,10 @@ describe("spam engine", () => {
     const auth = { dmarc: "fail", dmarcPolicy: "reject" };
     expect(c.classify({ ...base, auth, policy: { dmarcFail: "score" } }).action).toBe("deliver");
     expect(c.classify({ ...base, auth, policy: { dmarcFail: "quarantine" } }).action).toBe("quarantine");
-    expect(c.classify({ ...base, auth, orgAllowed: true }).action).toBe("deliver");
+    // An allowed server (by IP) is trusted outright; an allowed address or domain isn't proof of who sent it.
+    expect(c.classify({ ...base, auth, orgAllowedByIp: true }).action).toBe("deliver");
+    expect(c.classify({ ...base, auth, orgAllowed: true }).action).toBe("reject");
+    expect(c.classify({ ...base, auth: { dmarc: "pass" }, orgAllowed: true, subject: "YOU HAVE WON!!!" })).toMatchObject({ action: "deliver", skipped: "allowlisted" });
     // A person's own allowed list does not beat a forged-sender rejection.
     expect(c.classify({ ...base, auth, lists: { ...base.lists, allow: ["x@spam.test"] } }).action).toBe("reject");
   });

@@ -25,7 +25,8 @@ import { storageDir } from "../platform/storage";
 import { audit } from "../platform/audit";
 import { ensureFolderPath } from "../migration/engine";
 import { composeMime } from "./system-send";
-import { ingestRaw } from "./ingest";
+import { importFailureKind, importGivenUp, importOutage, ingestRaw, isTransientIngestError, nextImportFailure } from "./ingest";
+import { OUTAGE_MAX_MS, OUTAGE_RETRY_MS } from "../migration/engine";
 import { importTarget } from "./mail-import";
 
 export const PST_QUEUE = "mail.import_pst";
@@ -186,38 +187,45 @@ function threadingHeaders(raw: string) {
   return out;
 }
 
-function readAttachmentData(att: ReturnType<PSTMessage["getAttachment"]>): Buffer | null {
+/** Bytes still allowed in one rebuilt message (its attachments and attached emails together). */
+type Budget = { left: number; embedded: number };
+/** Attached emails per message (all levels together): a crafted file can't make one item rebuild thousands. */
+const MAX_EMBEDDED = 20;
+
+function readAttachmentData(att: ReturnType<PSTMessage["getAttachment"]>, budget: Budget): Buffer | null {
   const stream = att.fileInputStream;
   if (!stream) return null;
   const size = att.filesize;
-  if (size > MAX_MESSAGE_BYTES) return null;
+  // Checked before the buffer is allocated: the size comes from the file and can't be trusted.
+  if (!Number.isFinite(size) || size < 0 || size > budget.left) return null;
   const buf = Buffer.alloc(size);
   stream.readCompletely(buf);
   return buf;
 }
 
 /** A PST email as an RFC 5322 message (pure apart from reading the file; unit-tested with a sample). */
-export async function pstMessageToMime(m: PSTMessage, depth = 0): Promise<Buffer> {
+export async function pstMessageToMime(m: PSTMessage, depth = 0, budget: Budget = { left: MAX_MESSAGE_BYTES, embedded: 0 }): Promise<Buffer> {
   const senderSmtp = smtpOf(m.senderEmailAddress, m.senderAddrtype) ?? (protectedItem(m).getStringItem(0x5d01) || undefined); // PR_SENDER_SMTP_ADDRESS
   const { to, cc, bcc } = recipients(m);
   const date = m.messageDeliveryTime ?? m.clientSubmitTime ?? undefined;
   const attachments: { filename: string; content: Buffer; contentType?: string; cid?: string }[] = [];
-  let total = 0;
   for (let i = 0; i < m.numberOfAttachments; i++) {
+    if (budget.left <= 0) break;
     try {
       const a = m.getAttachment(i);
       if (a.attachMethod === 5) { // an attached email
-        const inner = depth < 2 ? a.embeddedPSTMessage : null;
+        const inner = depth < 2 && budget.embedded < MAX_EMBEDDED ? a.embeddedPSTMessage : null;
         if (!inner) continue;
-        const content = await pstMessageToMime(inner, depth + 1);
-        total += content.length;
+        budget.embedded++;
+        const content = await pstMessageToMime(inner, depth + 1, budget);
+        if (content.length > budget.left) break;
+        budget.left -= content.length;
         attachments.push({ filename: `${(inner.subject || "message").replace(/[\\/:*?"<>|\r\n]+/g, " ").slice(0, 80)}.eml`, content, contentType: "message/rfc822" });
         continue;
       }
-      const content = readAttachmentData(a);
+      const content = readAttachmentData(a, budget);
       if (!content) continue;
-      total += content.length;
-      if (total > MAX_MESSAGE_BYTES) break;
+      budget.left -= content.length;
       attachments.push({ filename: (a.longFilename || a.filename || `attachment-${i + 1}`).slice(0, 255), content, contentType: a.mimeTag || undefined, cid: a.contentId || undefined });
     } catch { /* an unreadable attachment is left out; the message still imports */ }
   }
@@ -247,6 +255,9 @@ async function save(id: string, progress: Progress, status?: "queued") {
   return rows.length > 0; // false: stopped meanwhile
 }
 
+/** The message that failed on our side in earlier runs (see importFailureKind), kept with the progress. */
+type FailState = { failAt?: { folder: number; child: number }; failCount?: number; failTries?: number; outageSince?: number };
+
 export const pstImportJob: JobHandler = async (payload) => {
   const id = String(payload.importId ?? "");
   const row = await claim(id);
@@ -254,8 +265,9 @@ export const pstImportJob: JobHandler = async (payload) => {
   const mailbox = await getDb().query.mailboxes.findFirst({ where: eq(schema.mailboxes.id, row.mailboxId) });
   if (!mailbox || mailbox.disabledAt) { await endImport(id, "failed", "The mailbox is no longer available"); return; }
   const started = Date.now();
-  const progress: Progress = { ...row.progress, errors: [...row.progress.errors] };
+  const progress: Progress & FailState = { ...row.progress, errors: [...row.progress.errors] };
   const cursor = progress.cursor ?? { folder: 0, child: 0 };
+  const importedBefore = progress.imported + progress.duplicates + progress.skipped;
   const note = (e: string) => { if (progress.errors.length < 20 && !progress.errors.includes(e)) progress.errors.push(e); };
   let pst: PSTFile | null = null;
   try {
@@ -274,8 +286,24 @@ export const pstImportJob: JobHandler = async (payload) => {
         cursor.child++;
         const m = item as PSTMessage;
         if (!/^IPM\.Note/i.test(m.messageClass ?? "")) continue; // meeting requests, contacts, …: not email
+        // pst-extractor reads synchronously: let heartbeats and other jobs run between items.
+        await new Promise((r) => setImmediate(r));
+        const here = { folder: cursor.folder, child: cursor.child };
+        const sameAsFailed = progress.failAt?.folder === here.folder && progress.failAt.child === here.child;
+        if (sameAsFailed && importGivenUp({ count: progress.failCount, tries: progress.failTries })) {
+          progress.skipped++; note("A message kept failing to import and was skipped");
+          delete progress.failAt; delete progress.failCount; delete progress.failTries;
+          continue;
+        }
+        let raw: Buffer;
         try {
-          const raw = await pstMessageToMime(m);
+          raw = await pstMessageToMime(m);
+        } catch (e) {
+          progress.skipped++;
+          note(`A message could not be read: ${(e as Error).message}`.slice(0, 200));
+          continue;
+        }
+        try {
           if (raw.length > MAX_MESSAGE_BYTES) { progress.skipped++; note("A message larger than 50 MB was skipped"); continue; }
           const flagged = protectedItem(m).getIntItem(0x1090, 0) === 2; // PR_FLAG_STATUS: flagged
           const answered = [102, 103].includes(m.lastVerbExecuted); // reply, reply all
@@ -290,9 +318,22 @@ export const pstImportJob: JobHandler = async (payload) => {
             await endImport(id, "failed", "The mailbox is full. Free up space or ask for a larger quota, then import the file again: messages already imported are skipped.");
             return;
           } else { progress.skipped++; note(r?.reason ?? "A message could not be imported"); }
+          if (sameAsFailed) { delete progress.failAt; delete progress.failCount; delete progress.failTries; }
         } catch (e) {
+          // Our side failed (scanner or database unavailable, disk full): the message is tried again later instead of
+          // being skipped, so an outage never loses mail. Failures are counted per message only while the rest of our
+          // side works, so one message that keeps failing is eventually skipped and can't stop the import.
+          if (isTransientIngestError(e)) {
+            const kind = await importFailureKind(e).catch(() => null);
+            if (kind) {
+              const f = nextImportFailure(sameAsFailed ? { count: progress.failCount, tries: progress.failTries } : null, kind);
+              Object.assign(progress, { failAt: here, failCount: f.count, failTries: f.tries });
+            }
+            cursor.child--; // resume with this message
+            throw e;
+          }
           progress.skipped++;
-          note(`A message could not be read: ${(e as Error).message}`.slice(0, 200));
+          note(`A message could not be imported: ${(e as Error).message}`.slice(0, 200));
         }
         if (++sinceSave >= 25) {
           sinceSave = 0;
@@ -317,7 +358,15 @@ export const pstImportJob: JobHandler = async (payload) => {
   } catch (e) {
     // Unexpected: hand the import back to the queue so the job's retry can claim it straight away.
     if (!(e instanceof PermanentJobError)) {
-      await getDb().update(T).set({ status: "queued", progress: { ...progress, cursor }, updatedAt: new Date() }).where(and(eq(T.id, id), eq(T.status, "running")));
+      // Our side is down: queued again later without spending one of the job's attempts (as migrations do), for up
+      // to OUTAGE_MAX_MS from the outage's first failure.
+      const progressed = progress.imported + progress.duplicates + progress.skipped !== importedBefore;
+      const outageSince = typeof progress.outageSince === "number" && !progressed ? progress.outageSince : Date.now();
+      const outage = Date.now() - outageSince < OUTAGE_MAX_MS && await importOutage(e).catch(() => false);
+      const saved = await getDb().update(T).set({ status: "queued", progress: { ...progress, cursor, ...(outage ? { outageSince } : { outageSince: undefined }) }, updatedAt: new Date() })
+        .where(and(eq(T.id, id), eq(T.status, "running"))).returning({ id: T.id }).catch(() => []);
+      // The same job again later (requeueAt keeps its dedupe key; a new enqueue would collide with this running row).
+      if (outage && saved.length) return { requeueAt: new Date(Date.now() + OUTAGE_RETRY_MS) };
     }
     throw e;
   } finally {

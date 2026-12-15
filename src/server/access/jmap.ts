@@ -567,12 +567,18 @@ async function filterSql(acc: Account, f: unknown, depth = 0): Promise<SQL | und
   const terms: SearchTerm[] = [];
   for (const [k, v] of Object.entries(o)) {
     switch (k) {
-      case "inMailbox": c.push(eq(M.folderId, String(v))); break;
-      case "inMailboxOtherThan": if (Array.isArray(v) && v.length) c.push(notInArray(M.folderId, v as string[])); break;
-      case "before": c.push(sql`${M.receivedAt} < ${new Date(String(v))}`); break;
-      case "after": c.push(sql`${M.receivedAt} >= ${new Date(String(v))}`); break;
-      case "minSize": c.push(sql`${M.sizeBytes} >= ${Number(v)}`); break;
-      case "maxSize": c.push(sql`${M.sizeBytes} < ${Number(v)}`); break;
+      // Ids are UUIDs: anything else matches nothing (it would otherwise fail in the database).
+      case "inMailbox": c.push(typeof v === "string" && UUID_RE.test(v) ? eq(M.folderId, v) : sql`false`); break;
+      case "inMailboxOtherThan": {
+        if (!Array.isArray(v) || !v.every((x) => typeof x === "string")) throw new MethodError("invalidArguments", "inMailboxOtherThan must be a list of ids");
+        const ids = (v as string[]).filter((x) => UUID_RE.test(x));
+        if (ids.length) c.push(notInArray(M.folderId, ids));
+        break;
+      }
+      case "before": c.push(sql`${M.receivedAt} < ${filterDate(k, v)}`); break;
+      case "after": c.push(sql`${M.receivedAt} >= ${filterDate(k, v)}`); break;
+      case "minSize": c.push(sql`${M.sizeBytes} >= ${filterSize(k, v)}`); break;
+      case "maxSize": c.push(sql`${M.sizeBytes} < ${filterSize(k, v)}`); break;
       case "hasAttachment": c.push(eq(M.hasAttachments, Boolean(v))); break;
       case "hasKeyword": c.push(keywordSql(acc, String(v))); break;
       case "notKeyword": c.push(sql`not (${keywordSql(acc, String(v))})`); break;
@@ -584,6 +590,18 @@ async function filterSql(acc: Account, f: unknown, depth = 0): Promise<SQL | und
   }
   if (terms.length) c.push(...await searchConditions(acc.id, terms));
   return c.length ? and(...c) : undefined;
+}
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+/** A filter's UTCDate, or invalidArguments (an invalid date would otherwise reach the database and fail there). */
+function filterDate(name: string, v: unknown): Date {
+  const d = typeof v === "string" ? new Date(v) : null;
+  if (!d || Number.isNaN(d.getTime())) throw new MethodError("invalidArguments", `${name} must be a date`);
+  return d;
+}
+function filterSize(name: string, v: unknown): number {
+  if (typeof v !== "number" || !Number.isInteger(v) || v < 0) throw new MethodError("invalidArguments", `${name} must be a non-negative integer`);
+  return v;
 }
 
 function keywordSql(acc: Account, keyword: string): SQL {
@@ -660,8 +678,20 @@ async function changedSince(acc: Account, sinceState: unknown) {
   };
 }
 
+/**
+ * maxChanges (RFC 8620 §5.2): a positive integer, or absent. Changes aren't split into intermediate states here,
+ * so more changes than that is "cannotCalculateChanges" (the client resyncs), never a silently longer list.
+ */
+function checkMaxChanges(args: Record<string, unknown>, total: number) {
+  const m = args.maxChanges;
+  if (m === undefined || m === null) return;
+  if (typeof m !== "number" || !Number.isInteger(m) || m < 1) throw new MethodError("invalidArguments", "maxChanges must be a positive integer");
+  if (total > m) throw new MethodError("cannotCalculateChanges", `More than ${m} changes`);
+}
+
 async function emailChanges(acc: Account, args: Record<string, unknown>) {
   const r = await changedSince(acc, args.sinceState);
+  checkMaxChanges(args, r.created.length + r.updated.length + new Set(r.destroyed.map((x) => x.id)).size);
   return { accountId: acc.id, oldState: args.sinceState, newState: r.now.state, hasMoreChanges: false, created: r.created.map((x) => x.id), updated: r.updated.map((x) => x.id), destroyed: [...new Set(r.destroyed.map((x) => x.id))] };
 }
 
@@ -832,6 +862,7 @@ async function threadChanges(acc: Account, args: Record<string, unknown>) {
     .where(and(eq(M.mailboxId, acc.id), visibleFolders(acc.id), or(inArray(M.conversationId, touched), inArray(M.id, touched))))).map((x) => x.t)) : new Set<string>();
   const oldThreads = new Set([...r.updated, ...r.destroyed].map((x) => x.thread));
   const created = touched.filter((t) => alive.has(t) && !oldThreads.has(t) && r.created.some((c) => c.thread === t));
+  checkMaxChanges(args, touched.length);
   return {
     accountId: acc.id, oldState: args.sinceState, newState: r.now.state, hasMoreChanges: false,
     created, updated: touched.filter((t) => alive.has(t) && !created.includes(t)), destroyed: touched.filter((t) => !alive.has(t)),

@@ -29,7 +29,7 @@ export function AppFiles({ kind, id, readOnly = false }: { kind: "notes" | "task
   }
 
   return (
-    <div onDragOver={(e) => { if (e.dataTransfer.types.includes("Files")) e.preventDefault(); }} onDrop={(e) => { if (!readOnly && e.dataTransfer.files.length) { e.preventDefault(); void upload(e.dataTransfer.files); } }}
+    <div onDragOver={(e) => { if (e.dataTransfer.types.includes("Files")) e.preventDefault(); }} onDrop={(e) => { if (!e.dataTransfer.types.includes("Files")) return; e.preventDefault(); /* read-only: never let the browser open the file instead */ if (!readOnly && e.dataTransfer.files.length) void upload(e.dataTransfer.files); }}
       style={{ display: "flex", flexWrap: "wrap", gap: 6, alignItems: "center" }}>
       {files.map((f) => (
         <span key={f.id} className="tag-pill" style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>

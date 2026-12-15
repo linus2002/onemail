@@ -12,7 +12,7 @@ import { useToast } from "./ui";
 import { t as tr } from "../i18n";
 
 export type Note = { id: string; kind?: string; title: string; body: string | null; link: string | null; readAt: string | null; createdAt?: string };
-export type RecentMail = { from: string; subject: string; folderId: string };
+export type RecentMail = { from: string; subject: string; folderId: string; messageId?: string };
 
 export function NotificationPanel({ notes, recent, onReload, onOpenNote, onOpenMail, onClose }: {
   notes: Note[]; recent: RecentMail[]; onReload: () => void;
@@ -24,7 +24,8 @@ export function NotificationPanel({ notes, recent, onReload, onOpenNote, onOpenM
   const ref = useRef<HTMLDivElement>(null);
   useEffect(() => {
     // The bell toggles the panel itself, so a press on it isn't "outside".
-    const away = (e: MouseEvent) => { if (ref.current && !ref.current.contains(e.target as Node) && !(e.target as Element).closest?.("[data-notif-toggle]")) onClose(); };
+    // Nor is a press in a dialog opened from the panel ("Clear all notifications?").
+    const away = (e: MouseEvent) => { if (ref.current && !ref.current.contains(e.target as Node) && !(e.target as Element).closest?.("[data-notif-toggle], [aria-modal='true']")) onClose(); };
     // Esc closes only the panel (captured first, so the mail shortcuts don't also close the open message) and the bell gets focus back.
     const esc = (e: KeyboardEvent) => {
       if (e.key !== "Escape" || e.defaultPrevented || document.querySelector('[aria-modal="true"]')) return;
@@ -98,7 +99,7 @@ export function NotificationPanel({ notes, recent, onReload, onOpenNote, onOpenM
       </div>
       <div className="notif-foot">
         <button className="btn btn-ghost" disabled={!unread} onClick={async () => { try { await api("notifications/read", { method: "POST" }); setOlder((o) => o.map((x) => ({ ...x, readAt: x.readAt ?? new Date().toISOString() }))); onReload(); } catch (e) { toast({ text: errText(e), kind: "error" }); } }}>{tr("Mark all as read")}</button>
-        <button className="btn btn-ghost" disabled={!all.length} onClick={async () => { if (!await askConfirm(tr("Clear all notifications?"), { ok: tr("Clear all") })) return; try { await api("notifications", { method: "DELETE" }); setOlder([]); onReload(); } catch (e) { toast({ text: errText(e), kind: "error" }); } }}>{tr("Clear all")}</button>
+        <button className="btn btn-ghost" disabled={!all.length} onClick={async () => { if (!await askConfirm(tr("Clear all notifications?"), { ok: tr("Clear all"), danger: true })) return; try { await api("notifications", { method: "DELETE" }); setOlder([]); onReload(); } catch (e) { toast({ text: errText(e), kind: "error" }); } }}>{tr("Clear all")}</button>
       </div>
     </div>
   );

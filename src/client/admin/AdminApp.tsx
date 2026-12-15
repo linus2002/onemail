@@ -18,7 +18,7 @@ import { StatusSection } from "./Status";
 import { api, ApiError } from "../api";
 import { Modal, ToastProvider, useMenu, useToast, LoadingMail } from "../mail/ui";
 import { formatSize } from "../mail/types";
-import { configureRegion, fmt as fmtDate, fromInput } from "../time";
+import { configureRegion, fmt as fmtDate, fromInput, num, regionNow, toInput } from "../time";
 import { applyAppearance, type AppearancePrefs } from "../appearance";
 import { AssignRoleModal, accessNow, can, RolesSection, setAccess } from "./Roles";
 import { ImportUsersModal } from "./UserImport";
@@ -283,7 +283,9 @@ function Dashboard({ onName, onAccess, go }: { onName: (n: string) => void; onAc
     <div className="admin-page">
       <h2>{tr("Dashboard")}</h2>
       <div className="tiles">
-        {tiles.map(([l, v, s]) => <button key={l} className="tile" onClick={() => go(s)}><span className="muted">{tr(l)}</span><span className="tile-num">{v}</span></button>)}
+        {/* A tile leads to its section only for an admin who may open it; otherwise it just shows the number. */}
+        {tiles.map(([l, v, s]) => can(s) ? <button key={l} className="tile" onClick={() => go(s)}><span className="muted">{tr(l)}</span><span className="tile-num">{v}</span></button>
+          : <div key={l} className="tile"><span className="muted">{tr(l)}</span><span className="tile-num">{v}</span></div>)}
         <div className="tile"><span className="muted">{tr("Storage used")}</span><span className="tile-num" style={{ fontSize: 18 }}>{formatSize(d.storage.used)}</span><span className="muted" style={{ fontSize: 11 }}>{tr("of {quota} across {n} mailboxes", { quota: formatSize(d.storage.quota), n: d.storage.n })}</span></div>
       </div>
       {can("reports") && <DashboardTraffic go={go} />}
@@ -312,7 +314,10 @@ function DashboardTraffic({ go }: { go: (s: Section) => void }) {
     <>
       <div className="row" style={{ justifyContent: "space-between" }}><h3>{tr("Mail in the last 7 days")}</h3><button className="btn" onClick={() => go("reports")}>{tr("Full report")}</button></div>
       <div className="tiles">
-        {tiles.map(([l, v, sub]) => <button key={l} className="tile" onClick={() => go(l === "Moved to spam" || l === "Held in quarantine" ? "spam" : "reports")}><span className="muted">{tr(l)}</span><span className="tile-num">{v.toLocaleString()}</span>{sub && <span className="muted" style={{ fontSize: 11 }}>{sub}</span>}</button>)}
+        {tiles.map(([l, v, sub]) => {
+          const to: Section = (l === "Moved to spam" || l === "Held in quarantine") && can("spam") ? "spam" : "reports";
+          return <button key={l} className="tile" onClick={() => go(to)}><span className="muted">{tr(l)}</span><span className="tile-num">{num(v)}</span>{sub && <span className="muted" style={{ fontSize: 11 }}>{sub}</span>}</button>;
+        })}
       </div>
       <TrafficChart daily={r.daily} />
     </>
@@ -513,7 +518,8 @@ function DkimSummary({ d, chk }: { d: Domain; chk: DnsCheck }) {
 }
 
 /** Footer added to mail sent from the domain. */
-function Disclaimer({ d, busy, run }: { d: Domain; busy: boolean; run: (fn: () => Promise<unknown>, ok: string) => void }) {
+/** `run` resolves true once saved: the form closes only then, so a refused save keeps what was typed. */
+function Disclaimer({ d, busy, run }: { d: Domain; busy: boolean; run: (fn: () => Promise<unknown>, ok: string) => Promise<boolean> }) {
   const [open, setOpen] = useState(false);
   const [text, setText] = useState(d.disclaimer?.text ?? "");
   const [externalOnly, setExternalOnly] = useState(d.disclaimer?.externalOnly ?? true);
@@ -531,8 +537,8 @@ function Disclaimer({ d, busy, run }: { d: Domain; busy: boolean; run: (fn: () =
       </label>
       <label className="row muted"><input type="checkbox" checked={externalOnly} onChange={(e) => setExternalOnly(e.target.checked)} /> {tr("Only when someone outside the organization receives the message")}</label>
       <div className="row">
-        <button className="btn btn-primary" disabled={busy} onClick={() => { run(() => api(`admin/domains/${d.id}/disclaimer`, { method: "PUT", body: { disclaimer: { text, externalOnly } } }), text.trim() ? tr("Disclaimer saved") : tr("Disclaimer removed")); setOpen(false); }}>{tr("Save")}</button>
-        {d.disclaimer && <button className="btn" disabled={busy} onClick={() => { run(() => api(`admin/domains/${d.id}/disclaimer`, { method: "PUT", body: { disclaimer: null } }), tr("Disclaimer removed")); setText(""); setOpen(false); }}>{tr("Remove")}</button>}
+        <button className="btn btn-primary" disabled={busy} onClick={() => void run(() => api(`admin/domains/${d.id}/disclaimer`, { method: "PUT", body: { disclaimer: { text, externalOnly } } }), text.trim() ? tr("Disclaimer saved") : tr("Disclaimer removed")).then((ok) => { if (ok) setOpen(false); })}>{tr("Save")}</button>
+        {d.disclaimer && <button className="btn" disabled={busy} onClick={() => void run(() => api(`admin/domains/${d.id}/disclaimer`, { method: "PUT", body: { disclaimer: null } }), tr("Disclaimer removed")).then((ok) => { if (ok) { setText(""); setOpen(false); } })}>{tr("Remove")}</button>}
         <button className="btn btn-ghost" onClick={() => setOpen(false)}>{tr("Cancel")}</button>
       </div>
       <span className="muted" style={{ fontSize: 11.5 }}>{tr("Added below the message, whether it's sent from Relaymail on the web or from a desktop or phone app. Signed or encrypted mail from apps is left unchanged.")}</span>
@@ -541,7 +547,7 @@ function Disclaimer({ d, busy, run }: { d: Domain; busy: boolean; run: (fn: () =
 }
 
 /** BIMI: the brand logo receivers show next to mail from this domain. */
-function BrandLogo({ d, busy, run }: { d: Domain; busy: boolean; run: (fn: () => Promise<unknown>, ok: (r: unknown) => string) => void }) {
+function BrandLogo({ d, busy, run }: { d: Domain; busy: boolean; run: (fn: () => Promise<unknown>, ok: (r: unknown) => string) => Promise<boolean> }) {
   const [open, setOpen] = useState(false);
   const [svg, setSvg] = useState<string | null>(null);
   const [certUrl, setCertUrl] = useState(d.bimi?.certUrl ?? "");
@@ -571,8 +577,8 @@ function BrandLogo({ d, busy, run }: { d: Domain; busy: boolean; run: (fn: () =>
         <input className="input" type="url" placeholder="https://example.com/bimi/vmc.pem" value={certUrl} onChange={(e) => setCertUrl(e.target.value)} />
       </label>
       <div className="row">
-        <button className="btn btn-primary" disabled={busy || (!svg && !d.bimi)} onClick={() => { run(() => api(`admin/domains/${d.id}/bimi`, { method: "PUT", body: { ...(svg ? { svg } : {}), certUrl: certUrl.trim() } }), saved); setOpen(false); }}>{tr("Save")}</button>
-        {d.bimi && <button className="btn" disabled={busy} onClick={async () => { if (await askConfirm(tr("Remove the brand logo? Delete the BIMI record from DNS too, or receivers will keep looking for it."), { ok: "Remove", danger: true })) { run(() => api(`admin/domains/${d.id}/bimi`, { method: "PUT", body: { svg: null } }), () => tr("Brand logo removed")); setOpen(false); } }}>{tr("Remove")}</button>}
+        <button className="btn btn-primary" disabled={busy || (!svg && !d.bimi)} onClick={() => void run(() => api(`admin/domains/${d.id}/bimi`, { method: "PUT", body: { ...(svg ? { svg } : {}), certUrl: certUrl.trim() } }), saved).then((ok) => { if (ok) setOpen(false); })}>{tr("Save")}</button>
+        {d.bimi && <button className="btn" disabled={busy} onClick={async () => { if (await askConfirm(tr("Remove the brand logo? Delete the BIMI record from DNS too, or receivers will keep looking for it."), { ok: "Remove", danger: true })) { if (await run(() => api(`admin/domains/${d.id}/bimi`, { method: "PUT", body: { svg: null } }), () => tr("Brand logo removed"))) setOpen(false); } }}>{tr("Remove")}</button>}
         <button className="btn btn-ghost" onClick={() => setOpen(false)}>{tr("Cancel")}</button>
       </div>
       <span className="muted" style={{ fontSize: 11.5 }}>{tr("Receivers show the logo only when DMARC for the domain is enforced (p=quarantine or p=reject). The logo is published at a public address so receivers can fetch it.")}</span>
@@ -586,7 +592,7 @@ function Warmup({ d, busy, run }: { d: Domain; busy: boolean; run: (fn: () => Pr
   return (
     <div className="row muted" style={{ fontSize: 12.5, margin: "6px 0", flexWrap: "wrap" }}>
       <span style={{ minWidth: 92 }}>{tr("Warm-up")}</span>
-      <span>{on ? tr("On: up to {n} outside recipients today, doubling every day", { n: d.warmup!.capToday!.toLocaleString() }) : d.warmup ? tr("Finished: sending at full volume") : tr("Off")}</span>
+      <span>{on ? tr("On: up to {n} outside recipients today, doubling every day", { n: num(d.warmup!.capToday!) }) : d.warmup ? tr("Finished: sending at full volume") : tr("Off")}</span>
       <button className="btn" disabled={busy} onClick={() => run(() => api(`admin/domains/${d.id}/warmup`, { method: "PUT", body: { on: !on } }), () => (on ? tr("Warm-up turned off") : tr("Warm-up started: 50 outside recipients today, doubling daily")))}>{on ? tr("Stop") : tr("Start warm-up")}</button>
       {!on && <span style={{ fontSize: 11.5 }}>{tr("For a new domain or a new sending server: starts at 50 outside recipients a day and doubles daily, so receivers learn to trust it.")}</span>}
     </div>
@@ -625,7 +631,7 @@ type ReportSummary = {
   addresses: { dmarc: string; tls: string };
 };
 const pct = (n: number, of: number) => (of ? `${Math.round((n / of) * 1000) / 10}%` : "–");
-const day = (s: string) => new Date(s).toLocaleDateString(undefined, { month: "short", day: "numeric" });
+const day = (s: string) => new Date(s).toLocaleDateString(regionNow().locale, { month: "short", day: "numeric", timeZone: regionNow().timeZone });
 
 /** DMARC aggregate reports and TLS reports received for one domain. */
 function DomainReports({ d, onClose }: { d: Domain; onClose: () => void }) {
@@ -634,7 +640,7 @@ function DomainReports({ d, onClose }: { d: Domain; onClose: () => void }) {
   const [error, setError] = useState<string | null>(null);
   const load = useCallback(() => { setError(null); setR(null); api<ReportSummary>(`admin/domains/${d.id}/reports?days=${days}`).then(setR, (e) => setError(errText(e))); }, [d.id, days]);
   useEffect(load, [load]);
-  const n = (x: number) => x.toLocaleString();
+  const n = num;
   return (
     <Modal title={tr("Reports for {domain}", { domain: d.name })} onClose={onClose}>
       <div className="row" style={{ flexWrap: "wrap" }}>
@@ -792,13 +798,13 @@ function DomainsSection() {
                 {!d.aliasOf && <button className="btn" onClick={() => setReportsFor(d)}><BarChart3 {...I} />{tr("Reports")}</button>}
                 <button className="btn" disabled={busy === d.id} onClick={async () => { if (!keyConfirm || await askConfirm(keyConfirm, { ok: "Continue" })) void run(d.id, () => api(`admin/domains/${d.id}/dkim`, { method: "POST" }), (r) => ((r as { rotation: boolean }).rotation ? tr("New key created — publish the new signing key record") : tr("DKIM key generated — publish the signing key record"))); }}><KeyRound {...I} />{keyLabel}</button>
                 {d.dkim.nextSelector && <button className="btn" disabled={busy === d.id} onClick={async () => { if (await askConfirm(tr("Cancel the key rotation? The current key keeps signing."), { ok: "Cancel rotation" })) void run(d.id, () => api(`admin/domains/${d.id}/dkim/next`, { method: "DELETE" }), () => tr("Key rotation cancelled")); }}><X {...I} />{tr("Cancel rotation")}</button>}
-                {!d.isPrimary && !d.aliasOf && d.verifiedAt && <button className="btn" disabled={busy === d.id} onClick={() => void run(d.id, () => api(`admin/domains/${d.id}/primary`, { method: "POST" }), () => tr("Primary domain changed"))}>{tr("Make primary")}</button>}
+                {!d.isPrimary && !d.aliasOf && d.verifiedAt && <button className="btn" disabled={busy === d.id} onClick={async () => { if (await askConfirm(tr("Make {domain} the primary domain? New addresses use it unless another domain is chosen, including imported users given only the part before @.", { domain: d.name }), { title: tr("Make primary"), ok: tr("Make primary") })) void run(d.id, () => api(`admin/domains/${d.id}/primary`, { method: "POST" }), () => tr("Primary domain changed")); }}>{tr("Make primary")}</button>}
                 {!d.isPrimary && d.mailboxes === 0 && <button className="btn btn-danger" title={tr("Remove {domain}", { domain: d.name })} aria-label={tr("Remove {domain}", { domain: d.name })} disabled={busy === d.id} onClick={async () => { if (await askConfirm(tr("Remove {domain}?", { domain: d.name }), { ok: "Remove", danger: true })) void run(d.id, () => api(`admin/domains/${d.id}`, { method: "DELETE" }), () => tr("Domain removed")); }}><Trash2 {...I} /></button>}
               </div>
             </div>
             <DomainRouting d={d} domains={domains ?? []} targets={targets} busy={busy === d.id} run={(fn, ok) => void run(d.id, fn, () => ok)} />
-            {!d.aliasOf && <Disclaimer d={d} busy={busy === d.id} run={(fn, ok) => void run(d.id, fn, () => ok)} />}
-            {!d.aliasOf && <BrandLogo d={d} busy={busy === d.id} run={(fn, ok) => void run(d.id, fn, ok)} />}
+            {!d.aliasOf && <Disclaimer d={d} busy={busy === d.id} run={(fn, ok) => run(d.id, fn, () => ok)} />}
+            {!d.aliasOf && <BrandLogo d={d} busy={busy === d.id} run={(fn, ok) => run(d.id, fn, ok)} />}
             {!d.aliasOf && <MtaSts d={d} busy={busy === d.id} run={(fn, ok) => void run(d.id, fn, ok)} />}
             {!d.aliasOf && <Warmup d={d} busy={busy === d.id} run={(fn, ok) => void run(d.id, fn, ok)} />}
             <DkimSummary d={d} chk={chk} />
@@ -857,12 +863,14 @@ function AuditSection() {
   const [settings, setSettings] = useState<{ retentionDays: number | null; canChange: boolean } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loadingMore, setLoadingMore] = useState(false);
+  /** Older entries may exist: the last page came back full (100). */
+  const [hasMore, setHasMore] = useState(false);
   // Only the latest request may fill the table: a slow answer for an earlier filter is dropped.
   const version = useRef(0);
   const load = useCallback(() => {
     const v = ++version.current;
     setError(null); setRows(null);
-    void api<AuditRow[]>(`admin/audit${filter ? `?action=${encodeURIComponent(filter)}` : ""}`).then((r) => { if (v === version.current) setRows(r); }, (e) => { if (v === version.current) setError(errText(e)); });
+    void api<AuditRow[]>(`admin/audit${filter ? `?action=${encodeURIComponent(filter)}` : ""}`).then((r) => { if (v === version.current) { setRows(r); setHasMore(r.length >= 100); } }, (e) => { if (v === version.current) setError(errText(e)); });
   }, [filter]);
   useEffect(load, [load]);
   useEffect(() => { void api<{ retentionDays: number | null; canChange: boolean }>("admin/audit/settings").then(setSettings).catch(() => undefined); }, []);
@@ -877,7 +885,7 @@ function AuditSection() {
       <div className="row" style={{ justifyContent: "space-between", flexWrap: "wrap" }}><h2>{tr("Audit log")}</h2>
         <div className="row" style={{ flexWrap: "wrap" }}>
           <select className="input" style={{ width: 220 }} value={filter} onChange={(e) => setFilter(e.target.value)}>
-            <option value="">{tr("All activity")}</option><option value="admin.user">{tr("User administration")}</option><option value="admin.domain">{tr("Domains")}</option><option value="user.">{tr("Account security")}</option><option value="mail.">{tr("Mail deletions")}</option><option value="admin.ediscovery">{tr("eDiscovery")}</option><option value="admin.migration">{tr("Migration")}</option><option value="admin.audit">{tr("Audit log")}</option>
+            <option value="">{tr("All activity")}</option><option value="admin.user">{tr("User administration")}</option><option value="admin.domain">{tr("Domains")}</option><option value="user.">{tr("Account security")}</option><option value="mail.">{tr("Mail activity (deleting, sharing, forwarding, sending as)")}</option><option value="admin.ediscovery">{tr("eDiscovery")}</option><option value="admin.migration">{tr("Migration")}</option><option value="admin.audit">{tr("Audit log")}</option>
             <option value="admin.signature">{tr("Signatures")}</option><option value="admin.group">{tr("Groups")}</option><option value="admin.shared">{tr("Shared mailboxes")}</option><option value="admin.alias">{tr("Email aliases")}</option><option value="admin.policy">{tr("Mail policies")}</option><option value="admin.spam">{tr("Spam control")}</option><option value="admin.security">{tr("Security policies")}</option><option value="admin.retention">{tr("Retention")}</option><option value="admin.backup">{tr("Backups")}</option><option value="admin.resource">{tr("Rooms and equipment")}</option><option value="admin.role">{tr("Admin roles")}</option><option value="admin.directory">{tr("Directory sync")}</option><option value="admin.sso">{tr("Single sign-on")}</option><option value="admin.org">{tr("Organization")}</option>
           </select>
           <a className="btn" href={`/api/admin/audit/export${filter ? `?action=${encodeURIComponent(filter)}` : ""}`}>{tr("Export CSV")}</a>
@@ -893,7 +901,7 @@ function AuditSection() {
         </div>
       )}
       {error ? <LoadError error={error} onRetry={load} what="the audit log" /> : rows ? <AuditTable rows={rows} /> : <div className="muted">{tr("Loading…")}</div>}
-      {rows && rows.length >= 100 && rows.length % 100 === 0 && <button className="btn" disabled={loadingMore} onClick={() => { setLoadingMore(true); const v = version.current; void api<AuditRow[]>(`admin/audit?before=${encodeURIComponent(rows[rows.length - 1]!.createdAt)}${filter ? `&action=${encodeURIComponent(filter)}` : ""}`).then((more) => { if (v === version.current) setRows([...rows, ...more]); }, (e) => toast({ text: errText(e), kind: "error" })).finally(() => setLoadingMore(false)); }}>{loadingMore ? tr("Loading…") : tr("Load older")}</button>}
+      {rows && hasMore && <button className="btn" disabled={loadingMore} onClick={() => { setLoadingMore(true); const v = version.current; void api<AuditRow[]>(`admin/audit?before=${encodeURIComponent(rows[rows.length - 1]!.createdAt)}${filter ? `&action=${encodeURIComponent(filter)}` : ""}`).then((more) => { if (v === version.current) { setRows([...rows, ...more]); setHasMore(more.length >= 100); } }, (e) => toast({ text: errText(e), kind: "error" })).finally(() => setLoadingMore(false)); }}>{loadingMore ? tr("Loading…") : tr("Load older")}</button>}
     </div>
   );
 }
@@ -929,8 +937,8 @@ function Branding() {
   useAdminDirty(Boolean(draft.text.trim()));
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const load = () => api<NonNullable<typeof b>>("admin/org/branding").then((r) => { setB(r); setError(null); }, (e) => setError(errText(e)));
-  useEffect(() => { void load(); }, []);
+  const load = useCallback(() => api<NonNullable<typeof b>>("admin/org/branding").then((r) => { setB(r); setError(null); }, (e) => setError(errText(e))), []);
+  useEffect(() => { void load(); }, [load]);
   const run = async (fn: () => Promise<unknown>, ok: string) => { if (busy) return; setBusy(true); try { await fn(); toast({ text: ok }); await load(); } catch (e) { toast({ text: (e as Error).message, kind: "error" }); } finally { setBusy(false); } };
   if (error) return <LoadError error={error} onRetry={() => void load()} what="the logo and announcement" />;
   if (!b) return null;
@@ -955,11 +963,15 @@ function Branding() {
         <textarea className="input" rows={2} maxLength={500} placeholder={tr("e.g. Mail maintenance on Saturday 22:00–23:00")} value={draft.text} onChange={(e) => setDraft({ ...draft, text: e.target.value })} />
         <div className="row" style={{ flexWrap: "wrap" }}>
           <select className="input" style={{ width: "auto" }} value={draft.level} onChange={(e) => setDraft({ ...draft, level: e.target.value as "info" | "warning" })}><option value="info">{tr("Info")}</option><option value="warning">{tr("Warning")}</option></select>
-          <label className="muted row">{tr("Until")}<input className="input" type="datetime-local" value={draft.until} onChange={(e) => setDraft({ ...draft, until: e.target.value })} /></label>
-          <button className="btn btn-primary" disabled={busy || !draft.text.trim()} onClick={() => void run(async () => {
+          <label className="muted row">{tr("Until")}<input className="input" type="datetime-local" min={toInput(new Date())} value={draft.until} onChange={(e) => setDraft({ ...draft, until: e.target.value })} /></label>
+          <button className="btn btn-primary" disabled={busy || !draft.text.trim()} onClick={() => {
+            const until = draft.until ? fromInput(draft.until) : null;
+            if (until && until.getTime() <= Date.now()) { toast({ text: tr("Choose an end time in the future, or leave it empty to show the announcement until you end it."), kind: "error" }); return; }
+            void run(async () => {
             await api("admin/org/announcement", { method: "PUT", body: { announcement: { text: draft.text, level: draft.level, until: draft.until ? fromInput(draft.until)?.toISOString() ?? null : null } } });
             setDraft({ text: "", level: "info", until: "" });
-          }, tr("Announcement posted"))}>{b.announcement ? tr("Replace announcement") : tr("Post announcement")}</button>
+          }, tr("Announcement posted"));
+          }}>{b.announcement ? tr("Replace announcement") : tr("Post announcement")}</button>
         </div>
       </div>
     </>

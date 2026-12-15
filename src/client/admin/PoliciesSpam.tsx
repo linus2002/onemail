@@ -186,7 +186,7 @@ function PolicyDetail({ id, defaultId, onBack, onDeleted }: { id: string; defaul
   const [loadErr, setLoadErr] = useState<string | null>(null);
   const load = useCallback(() => {
     void api<PolicyFull>(`admin/mail-policies/${id}`).then((r) => { setP(r); setEdit({ name: r.name, description: r.description, rules: r.rules }); setExtText(r.rules.blockedExtensions.join(", ")); }, (e) => setLoadErr(errText(e)));
-  }, [id, toast]);
+  }, [id]);
   useEffect(load, [load]);
   const dirty = p && edit ? JSON.stringify({ name: p.name, description: p.description, rules: p.rules }) !== JSON.stringify(edit) || extText !== p.rules.blockedExtensions.join(", ") : false;
   useAdminDirty(dirty);
@@ -308,7 +308,7 @@ export function SpamControlSection() {
   const [tab, setTab] = useState<"settings" | "lists" | "quarantine">("settings");
   const [data, setData] = useState<{ settings: SpamSettings; lists: ListEntry[]; quarantined: number; learning: { spam: number; ham: number; active: boolean; needed: number } } | null>(null);
   const [loadErr, setLoadErr] = useState<string | null>(null);
-  const load = useCallback(() => { void api<NonNullable<typeof data>>("admin/spam").then(setData, (e) => setLoadErr(errText(e))); }, [toast]);
+  const load = useCallback(() => { void api<NonNullable<typeof data>>("admin/spam").then(setData, (e) => setLoadErr(errText(e))); }, []);
   useEffect(load, [load]);
   if (loadErr && (!data)) return <LoadError error={loadErr} onRetry={() => { setLoadErr(null); load(); }} />;
   if (!data) return <LoadingMail />;

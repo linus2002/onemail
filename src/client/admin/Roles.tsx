@@ -27,7 +27,7 @@ export function RolesSection() {
   const [d, setD] = useState<{ catalog: Perm[]; roles: Role[] } | null>(null);
   const [editing, setEditing] = useState<Role | "new" | null>(null);
   const [loadErr, setLoadErr] = useState<string | null>(null);
-  const load = useCallback(() => { void api<NonNullable<typeof d>>("admin/roles").then(setD, (e) => setLoadErr(errText(e))); }, [toast]);
+  const load = useCallback(() => { void api<NonNullable<typeof d>>("admin/roles").then(setD, (e) => setLoadErr(errText(e))); }, []);
   useEffect(load, [load]);
   if (loadErr && (!d)) return <LoadError error={loadErr} onRetry={() => { setLoadErr(null); load(); }} />;
   if (!d) return <LoadingMail />;

@@ -1,30 +1,32 @@
 # Architecture
 
 ```
-            ┌──────────────── browser ────────────────┐
-            │ React workspace (src/client) ── SSE ◄─┐ │
-            └───────┬─────────── JSON /api ─────────┼─┘
-                    ▼                                │
-   ┌──────────── Next.js web (src/app) ──────────────┴───┐
-   │ /api/[...path] → typed router (src/server/api)      │
-   │ /api/events    → SSE fan-out of Postgres NOTIFY     │
-   └───────┬─────────────────────────────────────────────┘
-           │ services (src/server/*): auth, authz, mail, settings, platform
-           ▼
+            ┌──────────────── browser ────────────────┐   mail, calendar and contacts apps, phones
+            │ React workspace (src/client) ── SSE ◄─┐ │          │ IMAP/POP3/SMTP   │ CalDAV/CardDAV
+            └───────┬─────────── JSON /api ─────────┼─┘          │ ManageSieve      │
+                    ▼                                │           ▼                  ▼
+   ┌──────────── Next.js web (src/app) ──────────────┴───┐  ┌──────────────┐  ┌───────────────┐
+   │ /api/[...path] → typed router (src/server/api)      │  │ services/    │  │ services/dav  │
+   │ /api/events    → SSE fan-out of Postgres NOTIFY     │  │ mail-access  │  │ (:5232)       │
+   │ JMAP, Exchange ActiveSync                           │  │ (src/server/ │  │ (src/server/  │
+   └───────┬─────────────────────────────────────────────┘  │  access)     │  │  dav)         │
+           │ services (src/server/*): auth, authz, mail,     └──────┬───────┘  └──────┬────────┘
+           │ apps, admin, settings, platform                        │                 │
+           ▼                                                        ▼                 ▼
    ┌──────────────── PostgreSQL ────────────────┐      ┌─────────── blob store ─────────┐
-   │ tenants, mail, rules, jobs, audit, FTS     │      │ sha256 content-addressed files │
-   │ LISTEN/NOTIFY: rm_events, rm_jobs          │      │ (raw .eml + attachments)       │
+   │ tenants, mail, apps, rules, jobs, audit,   │      │ sha256 content-addressed files │
+   │ FTS; LISTEN/NOTIFY: rm_events, rm_jobs     │      │ (raw .eml + attachments)       │
    └──────▲──────────────────────▲──────────────┘      └───────────────▲────────────────┘
           │                      │                                     │
  ┌────────┴────────┐   ┌─────────┴──────────┐                          │
  │ services/worker │   │ services/smtp-     │── ingest pipeline ───────┘
  │ job engine      │   │ inbound (MX :25)   │
  │ send/deliver/   │   └────────────────────┘
- │ snooze/vacation │── SMTP out (relay or direct-to-MX, DKIM) ──► Internet
+ │ imports/backups │── SMTP out (relay or direct-to-MX, DKIM) ──► Internet
  └─────────────────┘
 ```
 
-**Why three processes.** Next.js request handlers cannot host a mail server. They are short-lived, may be serverless, and can't hold port 25. The SMTP listener and the job worker run as separate long-lived Node processes. They share the domain code in `src/server`, so business logic exists once.
+**Why five processes.** Next.js request handlers cannot host a mail server. They are short-lived, may be serverless, and can't hold port 25 or the long-lived IMAP, POP3 and submission connections. The SMTP listener, the mail-app access service, the CalDAV/CardDAV server and the job worker therefore run as separate long-lived Node processes. They share the domain code in `src/server`, so business logic exists once.
 
 ## Technology decisions
 
@@ -50,20 +52,20 @@
 |---|---|---|---|
 | 1 | Email processing | `src/server/mail/ingest.ts` | One pipeline for SMTP, local delivery and (future) IMAP import |
 | 2 | Delivery | `src/server/mail/delivery.ts` | `Transport` interface; relay or direct-MX; bounce DSN |
-| 3 | Mailbox sync | — | Planned: `src/server/mail/imap-sync.ts` using `imapflow` → `ingestRaw(importToFolderId)` |
+| 3 | Mailbox sync | `src/server/mail/external-sync.ts`, `src/server/mail/pop3-client.ts` | External IMAP/POP3 accounts via `imapflow` → `ingestRaw(importToFolderId)` |
 | 4 | Threading | `src/server/mail/threading.ts` + `findConversation` in ingest | References/In-Reply-To first; optional subject grouping |
 | 5 | Search | `src/server/mail/search-query.ts` (parser) + `searchConditions` | One query language for the search box and advanced search |
 | 6 | Rules | `src/server/mail/rules.ts` | Pure evaluator → plan; the caller applies it transactionally |
 | 7 | Spam | `src/server/mail/spam.ts` | `Classifier` interface; heuristic default; rspamd adapter planned |
-| 8 | Notifications | SSE + browser Notification API; `notifications` table | In-app centre pending |
+| 8 | Notifications | SSE + browser Notification API + web push (`platform/web-push.ts`); `notifications` table | In-app centre in `client/mail/Notifications.tsx` |
 | 9 | Attachments | `src/server/platform/storage.ts` + attachment routes | Content-addressed dedup; `BlobStore` interface for S3 |
 | 10 | Scheduling | job engine `run_at` (undo send, schedule send, snooze, delete-after) | |
-| 11–13 | Contacts / calendar / collaboration | Contacts tables only | Not started |
+| 11–13 | Contacts / calendar / collaboration | `src/server/apps/` (calendar, recurrence, sharing, booking pages, tasks, notes, Streams), `src/server/dav/` | |
 | 14 | Authorization | `src/server/auth/authz.ts` | `requireMailbox(user, mailbox, capability)`; `requireOrgRole` |
 | 15 | Multi-tenant org | `src/server/org/provisioning.ts` | |
 | 16 | Audit | `src/server/platform/audit.ts` | |
-| 17 | Retention | `purgeOldTrash` + `maintenance` job | Org policies pending |
-| 18 | Migration | — | Planned on the IMAP sync engine |
+| 17 | Retention | `purgeOldTrash`, `src/server/mail/retention.ts` + `maintenance` job | Org retention policies |
+| 18 | Migration | `src/server/migration/`, `src/server/mail/pst-import.ts`, `src/server/mail/mail-import.ts` | IMAP, POP3, PST and file imports |
 | 19 | Real-time | `src/server/platform/realtime.ts`, `src/app/api/events` | |
 | 20 | Jobs | `src/server/platform/jobs.ts`, `src/server/jobs/handlers.ts`, `services/worker` | At-least-once; handlers are idempotent |
 

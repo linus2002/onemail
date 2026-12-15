@@ -19,6 +19,21 @@ const RATE_WINDOW_MS = 60_000;
 const RATE_MAX = Number(process.env.SMTP_RATE_PER_MINUTE ?? 120);
 const MAX_CLIENTS = Number(process.env.SMTP_MAX_CLIENTS ?? 300);
 const hits = new Map<string, number[]>();
+/**
+ * Memory for messages being received, all sessions together (SMTP_MAX_BUFFER_BYTES, 512 MB by default): each DATA
+ * is held in memory until it is processed, so hundreds of large messages at once could use up the server's memory.
+ * Past it a message is read and dropped and answered "try again later" (452). Processing runs a few at a time.
+ */
+const MAX_BUFFERED = Number(process.env.SMTP_MAX_BUFFER_BYTES ?? 512 * 1024 * 1024);
+const MAX_PROCESSING = Math.max(1, Number(process.env.SMTP_MAX_PROCESSING ?? 16));
+let buffered = 0;
+let processing = 0;
+const waiting: (() => void)[] = [];
+async function processingSlot(): Promise<() => void> {
+  if (processing >= MAX_PROCESSING) await new Promise<void>((r) => waiting.push(r));
+  processing++;
+  return () => { processing--; waiting.shift()?.(); };
+}
 // Forget addresses that haven't connected within the window, so the table doesn't grow forever.
 setInterval(() => {
   const now = Date.now();
@@ -79,19 +94,26 @@ const server = new SMTPServer({
   onData(stream: SMTPServerDataStream, session: SMTPServerSession, cb) {
     // Once the message is over the limit the rest is read and dropped, so a huge DATA can't fill memory.
     const chunks: Buffer[] = [];
-    let bytes = 0, tooBig = false;
+    let bytes = 0, held = 0, tooBig = false, overloaded = false;
+    const drop = () => { buffered -= held; held = 0; chunks.length = 0; };
     stream.on("data", (c: Buffer) => {
       bytes += c.length;
-      if (tooBig || stream.sizeExceeded || bytes > e.SMTP_MAX_MESSAGE_BYTES) { tooBig = true; chunks.length = 0; return; }
+      if (tooBig || overloaded) return;
+      if (stream.sizeExceeded || bytes > e.SMTP_MAX_MESSAGE_BYTES) { tooBig = true; drop(); return; }
+      if (buffered + c.length > MAX_BUFFERED) { overloaded = true; drop(); return; }
+      buffered += c.length; held += c.length;
       chunks.push(c);
     });
+    stream.on("error", drop);
     stream.on("end", () => {
-      if (tooBig || stream.sizeExceeded) return cb(Object.assign(new Error("5.3.4 Message too large"), { responseCode: 552 }));
+      if (tooBig || stream.sizeExceeded) { drop(); return cb(Object.assign(new Error("5.3.4 Message too large"), { responseCode: 552 })); }
+      if (overloaded) return cb(Object.assign(new Error("4.3.1 Insufficient system resources, try again later"), { responseCode: 452 }));
       const raw = Buffer.concat(chunks);
+      chunks.length = 0;
       const mailFrom = session.envelope.mailFrom ? session.envelope.mailFrom.address : "";
-      ingestRaw(raw, {
+      void processingSlot().then((release) => ingestRaw(raw, {
         mailFrom, rcptTo: session.envelope.rcptTo.map((r) => r.address), remoteIp: session.remoteAddress, heloHost: session.hostNameAppearsAs,
-      }).then(
+      }).finally(() => { release(); drop(); })).then(
         (results) => {
           const rejected = results.filter((r) => r.status === "rejected");
           if (rejected.length === results.length && results.length > 0) {
@@ -99,14 +121,30 @@ const server = new SMTPServer({
             return cb(Object.assign(new Error(reason), { responseCode: rejected[0]!.reason?.startsWith("552") ? 552 : 550 }));
           }
           if (results.every((r) => r.status === "over_quota")) return cb(Object.assign(new Error("4.2.2 Mailbox full"), { responseCode: 452 }));
+          // Recipients who got nothing, by the address the sender used (a group's members share it).
+          const byRcpt = new Map<string, typeof results>();
+          for (const r of results) byRcpt.set(r.address.toLowerCase(), [...(byRcpt.get(r.address.toLowerCase()) ?? []), r]);
+          const got = (rs: typeof results) => rs.some((r) => ["delivered", "duplicate", "spam", "quarantined"].includes(r.status));
+          const lost = [...byRcpt.values()].filter((rs) => !got(rs));
+          // Nobody got it because the addresses no longer exist (removed between RCPT TO and DATA): refused, so the
+          // sender's server bounces instead of the message being accepted and lost.
+          if (results.length && results.every((r) => r.status === "unknown")) {
+            return cb(Object.assign(new Error("5.1.1 Recipient address rejected: user unknown"), { responseCode: 550 }));
+          }
           // Nobody got it (some refused by policy, the rest full or unknown): refuse it, so the sender's server bounces.
-          if (rejected.length && !results.some((r) => ["delivered", "duplicate", "spam", "quarantined"].includes(r.status))) {
+          if (rejected.length && !results.some((r) => got([r]))) {
             return cb(Object.assign(new Error((rejected[0]!.reason ?? "550 5.7.1 Message rejected by recipient policy").replace(/^\d{3}\s+/, "")), { responseCode: 550 }));
+          }
+          // A recipient addressed directly whose mailbox filled up since RCPT TO: answered "try again later" for the
+          // whole message. The sender's server resends it; everyone who already has it is recognised (ingest dedupes),
+          // so only that recipient gets it, once there is room (or the sender is told, after its own retries).
+          if (lost.some((rs) => rs.every((r) => r.status === "over_quota"))) {
+            return cb(Object.assign(new Error("4.2.2 Mailbox full, try again later"), { responseCode: 452 }));
           }
           // Some refused after DATA: SMTP can't answer per recipient here, so it is logged (as with full mailboxes).
           if (rejected.length) console.warn(`[smtp] refused by policy after DATA for: ${rejected.map((r) => `${r.address} (${r.reason ?? "policy"})`).join(", ")}`);
-          // Full mailboxes are normally refused at RCPT TO; one that filled up in between (or a group member's) can't be
-          // reported per recipient after DATA, so it is logged rather than bounced (bouncing to an unverified sender is backscatter).
+          // A group member's full mailbox can't be reported per recipient after DATA (the group itself was delivered), so it
+          // is logged rather than bounced (bouncing to an unverified sender is backscatter).
           const full = results.filter((r) => r.status === "over_quota");
           if (full.length) console.warn(`[smtp] mailbox full, message not delivered to: ${full.map((r) => r.address).join(", ")}`);
           cb();

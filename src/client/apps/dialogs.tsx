@@ -8,6 +8,7 @@
  */
 import { t } from "../i18n";
 import { useEffect, useRef, useState } from "react";
+import { hasUnsavedWork, registerUnsavedWork } from "../api";
 import { createRoot } from "react-dom/client";
 import { Modal } from "../mail/ui";
 
@@ -29,7 +30,12 @@ function ensureHost() {
   createRoot(el).render(<DialogHost />);
 }
 
+/** A stable key per request, so a dialog queued behind the visible one doesn't remount it (and lose half-typed input). */
+const ids = new WeakMap<Req, number>();
+let nextId = 0;
+
 function open(r: Req) {
+  ids.set(r, ++nextId);
   if (push) push(r);
   else { queue.push(r); ensureHost(); }
 }
@@ -77,7 +83,7 @@ function DialogHost() {
   const cur = items[0];
   if (!cur) return null;
   const done = () => setItems((c) => c.slice(1));
-  return <Dialog key={items.length + cur.kind + cur.title} req={cur} done={done} />;
+  return <Dialog key={ids.get(cur) ?? 0} req={cur} done={done} />;
 }
 
 function Dialog({ req, done }: { req: Req; done: () => void }) {
@@ -92,7 +98,7 @@ function Dialog({ req, done }: { req: Req; done: () => void }) {
   const cancel = () => finish(req.kind === "confirm" ? false : req.kind === "alert" ? undefined : null);
   // Esc closes only this dialog, not a modal underneath it.
   const cancelRef = useRef(cancel);
-  cancelRef.current = cancel;
+  useEffect(() => { cancelRef.current = cancel; });
   useEffect(() => {
     const k = (e: KeyboardEvent) => { if (e.key === "Escape") { e.stopPropagation(); cancelRef.current(); } };
     window.addEventListener("keydown", k, true);
@@ -143,5 +149,20 @@ function Dialog({ req, done }: { req: Req; done: () => void }) {
   );
 }
 
+/**
+ * While `dirty` reports true, the edits count as unsaved work: signing out or switching account asks first, and
+ * reloading or closing the tab makes the browser ask. `dirty` is read when asked, so it can be a ref-backed check.
+ */
+export function useUnsavedGuard(dirty: () => boolean) {
+  const live = useRef(dirty);
+  useEffect(() => { live.current = dirty; });
+  useEffect(() => {
+    const off = registerUnsavedWork(() => live.current());
+    const warn = (e: BeforeUnloadEvent) => { if (live.current() && hasUnsavedWork()) { e.preventDefault(); e.returnValue = ""; } };
+    window.addEventListener("beforeunload", warn);
+    return () => { off(); window.removeEventListener("beforeunload", warn); };
+  }, []);
+}
+
 /** Message from an unknown thrown value. */
-export const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
+export const errText = (e: unknown) => t(e instanceof Error ? e.message : String(e)); // server messages are translated when the catalog has them

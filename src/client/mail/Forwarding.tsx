@@ -13,16 +13,18 @@ interface Overview { enabled: boolean; mode: Mode; externalAllowed: boolean; max
 
 const MODES: [Mode, string][] = [["keep", "Keep a copy here"], ["read", "Keep a copy here, marked as read"], ["trash", "Move the copy here to Trash"]];
 
-export function Forwarding({ mailboxId, canChange }: { mailboxId: string; canChange: boolean }) {
+/** `visible`: the Settings tab is in front: only then it checks back for confirmations. */
+export function Forwarding({ mailboxId, canChange, visible = true }: { mailboxId: string; canChange: boolean; visible?: boolean }) {
   const toast = useToast();
   const [d, setD] = useState<Overview | null>(null);
   const [address, setAddress] = useState("");
   const [busy, setBusy] = useState(false);
   const base = `mailboxes/${mailboxId}/forwarding`;
-  const load = useCallback(() => { void api<Overview>(base).then(setD, (e) => toast({ text: errText(e), kind: "error" })); }, [base, toast]);
-  useEffect(load, [load]);
-  // Confirmation happens in another inbox; check back while something is waiting.
-  useEffect(() => { if (!d?.addresses.some((a) => !a.verified)) return; const tm = setInterval(load, 10_000); return () => clearInterval(tm); }, [d, load]);
+  const load = useCallback((quiet = false) => { void api<Overview>(base).then(setD, (e) => { if (!quiet) toast({ text: errText(e), kind: "error" }); }); }, [base, toast]);
+  useEffect(() => load(), [load]);
+  // Confirmation happens in another inbox; check back (quietly) while something is waiting and this is shown.
+  const waiting = Boolean(d?.addresses.some((a) => !a.verified));
+  useEffect(() => { if (!waiting || !visible) return; const tm = setInterval(() => load(true), 10_000); return () => clearInterval(tm); }, [waiting, visible, load]);
   const run = async (fn: () => Promise<unknown>, ok: string) => { setBusy(true); try { await fn(); toast({ text: ok }); load(); } catch (e) { toast({ text: errText(e), kind: "error" }); } finally { setBusy(false); } };
   if (!d) return <LoadingMail compact />;
   const confirmed = d.addresses.filter((a) => a.verified && !a.blocked);

@@ -9,13 +9,14 @@ import { NextResponse } from "next/server";
 import { and, asc, desc, eq, gte, ilike, inArray, isNull, lt, or, sql, type SQL } from "drizzle-orm";
 import { z } from "zod";
 import { getDb, schema } from "../db";
+import type { Attendee } from "../db/schema";
 import { AppError, notFound } from "../platform/errors";
 import { blobStore } from "../platform/storage";
 import { sniffImage } from "../admin/branding";
 import { requireMailbox } from "../auth/authz";
 import { sanitizeEmailHtml, htmlToText } from "../mail/sanitize";
-import { expand, occurrenceZone, overrideUid, parseRRule } from "./recurrence";
-import { regionFor } from "../settings/preferences";
+import { expand, occurrenceZone, overrideUid, parseRRule, safeRRule } from "./recurrence";
+import { getPreferences, regionFor } from "../settings/preferences";
 import { parseCsv, parseIcs, parseVcf, toCsv, toIcs, toVcf, type CardContact, type IcsEvent, parseLdif } from "./formats";
 import type { RouteRegistrar } from "../api/router";
 import { readFormLimited } from "../api/http";
@@ -86,27 +87,56 @@ const eventSchema = z.object({
   resourceIds: z.array(uuid).max(20).optional(),
 }).refine((e) => e.endsAt >= e.startsAt, { message: "End must be after start", path: ["endsAt"] });
 
-export async function listOccurrences(userId: string, from: Date, to: Date) {
+/**
+ * What a calendar shared "free/busy only" shows of an event: when, and nothing else. Built field by field, so
+ * nothing new on the event row (the device's text, guests' proposals, the UID…) can leak through.
+ */
+export function freeBusyView(e: typeof schema.events.$inferSelect) {
+  return {
+    id: e.id, calendarId: e.calendarId, uid: e.id, title: "Busy", description: "", location: "", allDay: e.allDay, timezone: e.timezone,
+    rrule: null, exdates: [] as string[], reminderMinutes: null, showAs: e.showAs, attendees: [] as Attendee[], organizer: null, sequence: 0,
+    proposals: [] as never[], resourceIds: [] as string[],
+  };
+}
+
+/**
+ * "Every n weeks on several days" depends on the day weeks start (WKST, Monday by default in RFC 5545). A rule from
+ * the web calendar names none, so it keeps the week the person sees: their Settings choice, else Sunday (how the
+ * web calendar has always repeated them).
+ */
+async function withWeekStart<T extends { rrule: string | null }>(userId: string, input: T): Promise<T> {
+  const r = input.rrule && !/(^|;)WKST=/i.test(input.rrule) ? safeRRule(input.rrule) : null;
+  if (!r || r.freq !== "WEEKLY" || r.interval < 2 || (r.byDay?.length ?? 0) < 2) return input;
+  const ws = (await getPreferences(userId)).region.weekStart;
+  return { ...input, rrule: `${input.rrule};WKST=${ws === "1" ? "MO" : ws === "6" ? "SA" : "SU"}` };
+}
+
+/** q: only events whose title, description or location contains it (never matched on free/busy-only calendars, whose text is hidden). */
+export async function listOccurrences(userId: string, from: Date, to: Date, q?: string) {
   const db = getDb();
   const own = await ensureDefaultCalendar(userId);
   const shared = await sharedWithMe(userId);
   // Shared calendars: free/busy ones show "Busy" blocks only.
   const level = new Map<string, string>([...own.map((c) => [c.id, "owner"] as [string, string]), ...shared.map((s) => [s.calendar.id, s.permission] as [string, string])]);
   const cals = [...own.filter((c) => c.visible), ...shared.filter((s) => s.visible).map((s) => s.calendar)];
-  const ids = cals.map((c) => c.id);
+  const ids = q ? cals.filter((c) => level.get(c.id) !== "free_busy").map((c) => c.id) : cals.map((c) => c.id);
   if (!ids.length) return [];
   const rows = await db.select().from(schema.events).where(and(inArray(schema.events.calendarId, ids),
-    or(sql`${schema.events.rrule} is not null`, and(lt(schema.events.startsAt, to), gte(schema.events.endsAt, from)))));
-  const out: Array<Omit<typeof rows[number], "startsAt" | "endsAt" | "organizer"> & { organizer: string | null; startsAt: string; endsAt: string; occurrence: string; color: string; seriesStartsAt: string; seriesEndsAt: string; access: string; resourceIds: string[] }> = [];
+    or(sql`${schema.events.rrule} is not null`, and(lt(schema.events.startsAt, to), gte(schema.events.endsAt, from))),
+    q ? or(ilike(schema.events.title, like(q)), ilike(schema.events.description, like(q)), ilike(schema.events.location, like(q))) : undefined));
+  type Occurrence = { startsAt: string; endsAt: string; occurrence: string; color: string; seriesStartsAt: string; seriesEndsAt: string; access: string; resourceIds: string[] };
+  const out: Array<(Omit<typeof rows[number], "startsAt" | "endsAt"> | ReturnType<typeof freeBusyView>) & Occurrence> = [];
   const color = new Map(cals.map((c) => [c.id, c.color]));
   const booked = await bookingsFor(rows.map((r) => r.id));
   for (const e of rows) {
     const dur = e.endsAt.getTime() - e.startsAt.getTime();
-    const starts = e.rrule ? expand(e.startsAt, parseRRule(e.rrule), from, to, dur, e.exdates, 500, occurrenceZone(e)) : [e.startsAt];
+    // A stored rule we can't read (say from an invitation): the event once, rather than failing the whole calendar.
+    const rule = safeRRule(e.rrule);
+    const starts = rule ? expand(e.startsAt, rule, from, to, dur, e.exdates, 500, occurrenceZone(e)) : [e.startsAt];
+    const lvl = level.get(e.calendarId) ?? "owner";
     for (const s of starts) {
-      const lvl = level.get(e.calendarId) ?? "owner";
-      const masked = lvl === "free_busy" ? { title: "Busy", description: "", location: "", attendees: [], organizer: null } : {};
-      out.push({ ...e, ...masked, resourceIds: lvl === "free_busy" ? [] : booked.get(e.id) ?? [], startsAt: s.toISOString(), endsAt: new Date(s.getTime() + dur).toISOString(), occurrence: s.toISOString(), color: color.get(e.calendarId) ?? COLORS[0]!, seriesStartsAt: e.startsAt.toISOString(), seriesEndsAt: e.endsAt.toISOString(), access: lvl });
+      const when = { startsAt: s.toISOString(), endsAt: new Date(s.getTime() + dur).toISOString(), occurrence: s.toISOString(), color: color.get(e.calendarId) ?? COLORS[0]!, seriesStartsAt: e.startsAt.toISOString(), seriesEndsAt: e.endsAt.toISOString(), access: lvl };
+      out.push(lvl === "free_busy" ? { ...freeBusyView(e), ...when } : { ...e, resourceIds: booked.get(e.id) ?? [], ...when });
     }
   }
   return out.sort((a, b) => a.startsAt.localeCompare(b.startsAt));
@@ -199,9 +229,10 @@ export function registerAppRoutes(route: RouteRegistrar) {
   route("GET", "calendar/events", async ({ user, query }) => {
     const from = z.coerce.date().parse(query.get("from")), to = z.coerce.date().parse(query.get("to"));
     if (to.getTime() - from.getTime() > 400 * 86400_000 || to <= from) throw new AppError("invalid_input", "Range must be between 1 and 400 days");
-    return listOccurrences(user.userId, from, to);
+    const q = query.get("q")?.trim().slice(0, 200) || undefined;
+    return listOccurrences(user.userId, from, to, q);
   });
-  route("POST", "calendar/events", async ({ user, body }) => createEvent(user.userId, eventSchema.parse(body)));
+  route("POST", "calendar/events", async ({ user, body }) => createEvent(user.userId, await withWeekStart(user.userId, eventSchema.parse(body))));
   // Booking pages (apps/booking-pages.ts): the person's public scheduling links.
   route("GET", "calendar/booking-pages", async ({ user }) => bookingPages.listPages(user.userId));
   route("POST", "calendar/booking-pages", async ({ user, body }) => bookingPages.savePage(user.userId, body));
@@ -220,7 +251,7 @@ export function registerAppRoutes(route: RouteRegistrar) {
     // ?occurrence=<start>: change only that date of a repeating event.
     const occurrence = query.get("occurrence");
     if (occurrence && !Number.isNaN(Date.parse(occurrence))) { await detachOccurrence(user.userId, uuid.parse(params.id), occurrence, eventSchema.parse(body)); return { ok: true }; }
-    await updateEvent(user.userId, uuid.parse(params.id), eventSchema.parse(body)); return { ok: true };
+    await updateEvent(user.userId, uuid.parse(params.id), await withWeekStart(user.userId, eventSchema.parse(body))); return { ok: true };
   });
   route("DELETE", "calendar/events/:id", async ({ user, params, query }) => { await deleteEvent(user.userId, uuid.parse(params.id), query.get("occurrence")); return { ok: true }; });
 
@@ -313,8 +344,9 @@ export function registerAppRoutes(route: RouteRegistrar) {
     status: taskFields.shape.status.default("open"), dueAt: taskFields.shape.dueAt.default(null), reminderAt: taskFields.shape.reminderAt.default(null), reminderVia: taskFields.shape.reminderVia.default("both"), parentId: taskFields.shape.parentId.default(null),
     repeat: taskFields.shape.repeat.default(null), assignee: taskFields.shape.assignee.default(null),
   });
-  route("GET", "tasks", async ({ user }) => {
-    const rows = await db().select().from(schema.tasks).where(visibleTasks(user.userId))
+  route("GET", "tasks", async ({ user, query }) => {
+    const q = query.get("q")?.trim().slice(0, 200);
+    const rows = await db().select().from(schema.tasks).where(and(visibleTasks(user.userId), q ? or(ilike(schema.tasks.title, like(q)), ilike(schema.tasks.notes, like(q)), ilike(schema.tasks.list, like(q))) : undefined))
       .orderBy(asc(schema.tasks.status), sql`${schema.tasks.dueAt} asc nulls last`, desc(schema.tasks.createdAt));
     const ids = [...new Set(rows.flatMap((r) => [r.userId, r.assigneeUserId]).filter((x): x is string => Boolean(x)))];
     const people = ids.length ? await db().select({ id: schema.users.id, name: schema.users.displayName, email: schema.users.email }).from(schema.users).where(inArray(schema.users.id, ids)) : [];
@@ -555,7 +587,8 @@ export function registerAppRoutes(route: RouteRegistrar) {
         notes: [keep.notes, ...others.map((o) => o.notes)].filter(Boolean).join("\n\n") || null,
         favorite: keep.favorite || others.some((o) => o.favorite), updatedAt: new Date(),
       }).where(eq(schema.contacts.id, keepId));
-      await tx.delete(schema.contacts).where(inArray(schema.contacts.id, mergeIds));
+      // The merged ones go to Trash (as a deleted contact does), so a wrong merge can be undone by restoring them.
+      await tx.update(schema.contacts).set({ deletedAt: new Date() }).where(and(eq(schema.contacts.ownerUserId, user.userId), inArray(schema.contacts.id, mergeIds)));
     });
     return { ok: true };
   });

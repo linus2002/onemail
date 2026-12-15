@@ -1,5 +1,6 @@
 import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, scrypt as scryptCb, timingSafeEqual } from "node:crypto";
 import { promisify } from "node:util";
+import { isLocalOrigin } from "../env";
 
 const scrypt = promisify(scryptCb) as (pw: string, salt: Buffer, keylen: number, opts: { N: number; r: number; p: number; maxmem: number }) => Promise<Buffer>;
 
@@ -45,6 +46,11 @@ function masterKey(): Buffer {
     const mode = process.env.NODE_ENV;
     // The built-in key is public (it's in the source): only development and tests may use it.
     if (mode && mode !== "development" && mode !== "test") throw new Error(`APP_ENCRYPTION_KEY missing (NODE_ENV=${mode})`);
+    // NODE_ENV=development copied from .env.example onto a real server: a public APP_ORIGIN means real secrets,
+    // which must never be encrypted with the public key.
+    if (mode !== "test" && !process.env.VITEST && process.env.APP_ORIGIN && !isLocalOrigin(process.env.APP_ORIGIN)) {
+      throw new Error(`APP_ENCRYPTION_KEY missing: APP_ORIGIN=${process.env.APP_ORIGIN} is a public address, so the public development key can't be used. Set APP_ENCRYPTION_KEY (and NODE_ENV=production).`);
+    }
     if (!mode && !process.env.VITEST && !devKeyWarned) {
       devKeyWarned = true;
       console.warn("[security] WARNING: APP_ENCRYPTION_KEY is not set and NODE_ENV is unset. Secrets are being encrypted with the PUBLIC development key. "

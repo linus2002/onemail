@@ -18,7 +18,7 @@ interface Data {
 
 function CopyText({ value }: { value: string }) {
   const [done, setDone] = useState(false);
-  return <button className="icon-btn sm" title="Copy" onClick={() => void navigator.clipboard.writeText(value).then(() => { setDone(true); setTimeout(() => setDone(false), 1500); })}>{done ? <Check size={14} /> : <Copy size={14} />}</button>;
+  return <button className="icon-btn sm" title={t("Copy")} aria-label={t("Copy")} onClick={() => void navigator.clipboard.writeText(value).then(() => { setDone(true); setTimeout(() => setDone(false), 1500); })}>{done ? <Check size={14} /> : <Copy size={14} />}</button>;
 }
 
 /** A labelled copy button that says "Copied" for a moment (or that copying didn't work). */

@@ -20,7 +20,7 @@ export function Menu({ x, y, items, onClose }: { x: number; y: number; items: Me
   const [stack, setStack] = useState<MenuItem[]>([]);
   const shown = stack.length ? stack[stack.length - 1]!.items ?? [] : items;
   const onCloseRef = useRef(onClose);
-  onCloseRef.current = onClose;
+  useLayoutEffect(() => { onCloseRef.current = onClose; }, [onClose]);
   // Where focus was when the menu opened (taken at first render, so a re-run effect doesn't see the menu itself).
   const [opener] = useState(() => (typeof document === "undefined" ? null : document.activeElement as HTMLElement | null));
   // Kept on screen: measured again whenever a submenu replaces the items (it can be wider or taller), before painting.
@@ -125,7 +125,7 @@ const focusables = (root: HTMLElement) => [...root.querySelectorAll<HTMLElement>
  */
 export function useDialogFocus(ref: React.RefObject<HTMLElement | null>, onEscape: () => void) {
   const live = useRef(onEscape);
-  live.current = onEscape;
+  useLayoutEffect(() => { live.current = onEscape; }, [onEscape]);
   const [opener] = useState(() => (typeof document === "undefined" ? null : document.activeElement as HTMLElement | null));
   useEffect(() => {
     const me = {};

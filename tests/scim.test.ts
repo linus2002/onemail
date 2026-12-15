@@ -91,6 +91,20 @@ describe("SCIM provisioning", () => {
     expect(await getDb().query.mailboxes.findFirst({ where: eq(schema.mailboxes.address, "ben@sc.test") })).toBeTruthy(); // nothing deleted
   });
 
+  it("can't deactivate an administrator", async () => {
+    await getDb().update(schema.orgMembers).set({ role: "admin" }).where(eq(schema.orgMembers.userId, benId));
+    await call("PATCH", `Users/${benId}`, { Operations: [{ op: "replace", path: "active", value: true }] });
+    expect((await call("PATCH", `Users/${benId}`, { Operations: [{ op: "replace", path: "active", value: false }] })).body).toMatchObject({ status: "400", scimType: "mutability" });
+    expect((await call("DELETE", `Users/${benId}`)).body).toMatchObject({ status: "400", scimType: "mutability" });
+    expect((await call("GET", `Users/${benId}`)).body.active).toBe(true);
+    await getDb().update(schema.orgMembers).set({ role: "user" }).where(eq(schema.orgMembers.userId, benId));
+  });
+
+  it("stops working when the person who made the token no longer manages the directory", async () => {
+    const t = await createScimToken(orgId, benId, "Made by a user who isn't an admin");
+    expect((await call("GET", "Users", undefined, `Bearer ${t.token}`)).status).toBe(401);
+  });
+
   it("protects the super admin, other organizations' people, and stops working once the token is revoked", async () => {
     expect((await call("PATCH", `Users/${adminId}`, { Operations: [{ op: "replace", path: "active", value: false }] })).body).toMatchObject({ status: "400", scimType: "mutability" });
     const other = await register({ orgName: "Other", domain: "other-sc.test", localPart: "olga", displayName: "Olga", password: PW }, { ip: "127.0.0.1", userAgent: "vitest" });

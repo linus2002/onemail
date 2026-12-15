@@ -22,7 +22,7 @@ import { blobStore } from "../platform/storage";
 import { env } from "../env";
 import { composeMime, sendSystemMessage } from "../mail/system-send";
 import { ingestRaw } from "../mail/ingest";
-import { allDayUtc, expand, occurrenceZone, overrideUid, parseRRule, sameClock, sameRecurrence } from "./recurrence";
+import { acceptedRRule, allDayUtc, expand, occurrenceZone, overrideUid, parseRRule, safeRRule, sameClock, sameRecurrence } from "./recurrence";
 import { buildItip, parseItip, type ItipEvent, type ItipMethod, type PartStat } from "./formats";
 import { formatForUser, regionFor } from "../settings/preferences";
 import { writableCalendar } from "./calendar-sharing";
@@ -225,7 +225,9 @@ export function nextReminderOccurrence(e: Pick<EventRow, "startsAt" | "endsAt" |
   const realStart = (occ: Date) => reminderStart(e, occ).getTime();
   if (!e.rrule) return realStart(e.startsAt) > earliestStart.getTime() - 30_000 ? e.startsAt : null;
   const from = e.allDay ? new Date(earliestStart.getTime() - 86400_000) : earliestStart;
-  const occ = expand(e.startsAt, parseRRule(e.rrule), from, new Date(from.getTime() + 800 * 86400_000), 0, e.exdates, e.allDay ? 4 : 1, occurrenceZone(e));
+  const rule = safeRRule(e.rrule);
+  if (!rule) return realStart(e.startsAt) > earliestStart.getTime() - 30_000 ? e.startsAt : null; // unreadable rule: the first date only
+  const occ = expand(e.startsAt, rule, from, new Date(from.getTime() + 800 * 86400_000), 0, e.exdates, e.allDay ? 4 : 1, occurrenceZone(e));
   return occ.find((o) => !e.allDay || realStart(o) > earliestStart.getTime()) ?? null;
 }
 
@@ -449,7 +451,7 @@ export async function rsvp(userId: string, mailboxId: string, messageId: string,
     for (const o of (await userOverrides(userId, ev.uid)).filter((e) => e.organizer)) await db.delete(schema.events).where(eq(schema.events.id, o.id));
   } else {
     const fields = {
-      title: ev.title, description: ev.description, location: ev.location, ...allDayDates(ev), allDay: ev.allDay, rrule: ev.rrule,
+      title: ev.title, description: ev.description, location: ev.location, ...allDayDates(ev), allDay: ev.allDay, rrule: acceptedRRule(ev.rrule),
       // All-day dates carry no zone: they're this person's days (busy times and reminders follow their local midnight).
       timezone: ev.timeZone ?? (ev.allDay ? await userZone(userId) : existing?.timezone) ?? "UTC", attendees, organizer: ev.organizer.email, sequence: ev.sequence, updatedAt: new Date(),
     };
@@ -647,7 +649,7 @@ export const itipJob: JobHandler = async (p) => {
       for (const e of copies.filter((x) => master.sequence > x.sequence)) {
         const [row] = await db.update(schema.events).set({
           title: master.title, description: master.description, location: master.location, ...allDayDates(master),
-          allDay: master.allDay, rrule: master.rrule, timezone: master.timeZone ?? e.timezone, sequence: master.sequence, updatedAt: new Date(),
+          allDay: master.allDay, rrule: acceptedRRule(master.rrule), timezone: master.timeZone ?? e.timezone, sequence: master.sequence, updatedAt: new Date(),
           attendees: withMyStatus(master, e.attendees),
         }).where(eq(schema.events.id, e.id)).returning();
         await scheduleReminder(row!);

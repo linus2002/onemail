@@ -38,7 +38,7 @@ const schema = z.object({
 export type Env = Omit<z.infer<typeof schema>, "APP_ORIGIN"> & { APP_ORIGIN: string };
 let cached: Env | undefined;
 
-function isLocalOrigin(origin: string): boolean {
+export function isLocalOrigin(origin: string): boolean {
   try {
     const host = new URL(origin).hostname.replace(/^\[|\]$/g, "").toLowerCase();
     return host === "localhost" || host.endsWith(".localhost") || host === "::1" || /^127\./.test(host) || host === "0.0.0.0";
@@ -74,7 +74,9 @@ const isProduction = () => process.env.NODE_ENV === "production";
  * production, off in production (an open sign-up lets anyone claim a domain and send mail).
  */
 export function allowPublicSignup(): boolean {
-  return flag(process.env.ALLOW_PUBLIC_SIGNUP) ?? !isProduction();
+  // A server with a public address counts as production here even if NODE_ENV was left at "development".
+  const publicOrigin = Boolean(process.env.APP_ORIGIN) && !isLocalOrigin(process.env.APP_ORIGIN!);
+  return flag(process.env.ALLOW_PUBLIC_SIGNUP) ?? !(isProduction() || publicOrigin);
 }
 
 /**

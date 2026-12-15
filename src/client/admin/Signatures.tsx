@@ -29,13 +29,15 @@ const MODE_TEXT: Record<Mode, [string, string]> = {
   locked: ["Locked", "Shown read-only below the message while writing and added to every message when it's sent, from the web and from mail apps."],
 };
 
-const STARTER = `<p style="margin:0">Best regards,</p>
+/** The starter template, in the admin's language (the {{placeholders}} stay as they are). */
+const esc = (x: string) => x.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+const starter = () => `<p style="margin:0">${esc(t("Best regards,"))}</p>
 <p style="margin:10px 0 0;font-weight:bold;color:#4b5563">{{name}}</p>
 <p style="margin:0;font-weight:bold;color:#4b5563">{{job_title}}</p>
 <p style="margin:0;color:#6b7280">{{department}}</p>
 <p style="margin:6px 0 0;font-weight:bold;color:#2f6fdf">{{company}}</p>
-<p style="margin:6px 0 0;font-weight:bold;color:#4b5563">Mobile: {{mobile}}</p>
-<p style="margin:0;color:#4b5563">Office: {{phone}}</p>
+<p style="margin:6px 0 0;font-weight:bold;color:#4b5563">${esc(t("Mobile:"))} {{mobile}}</p>
+<p style="margin:0;color:#4b5563">${esc(t("Office:"))} {{phone}}</p>
 <p style="margin:0"><a href="mailto:{{email}}">{{email}}</a></p>`;
 
 /** Images show from the signed-in URL while editing and are stored as cid: references. */
@@ -62,7 +64,7 @@ export function SignaturesSection() {
     void api<{ id: string; name: string; address: string }[]>("admin/groups").then(setGroups, () => undefined); // needs the Groups permission; without it, group targets aren't offered
   }, [load]);
 
-  const open: Draft | null = openId === "new" ? { id: null, name: "", html: STARTER, scopeKind: "org", scopeIds: [], mode: "default", inReplies: true, enabled: true, position: 0 }
+  const open: Draft | null = openId === "new" ? { id: null, name: "", html: starter(), scopeKind: "org", scopeIds: [], mode: "default", inReplies: true, enabled: true, position: 0 }
     : openId ? data?.templates.find((x) => x.id === openId) ?? null : null;
   const saved = (tpl: Template) => {
     setData((x) => x && { ...x, templates: x.templates.some((y) => y.id === tpl.id) ? x.templates.map((y) => (y.id === tpl.id ? tpl : y)) : [...x.templates, tpl] });

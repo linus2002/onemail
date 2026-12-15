@@ -184,7 +184,7 @@ export function Settings(p: Props) {
   const mailboxNow = useRef(p.mailboxId);
   mailboxNow.current = p.mailboxId;
   useEffect(() => {
-    const off = registerUnsavedWork(() => dirtyKeys.current.size > 0);
+    const off = registerUnsavedWork(() => dirtyKeys.current.size > 0, "mail");
     settingsDirty = () => dirtyKeys.current.size > 0;
     // Through hasUnsavedWork(), so after "Leave anyway" (signing out, switching account) the browser doesn't ask again.
     const warn = (e: BeforeUnloadEvent) => { if (hasUnsavedWork() && dirtyKeys.current.size) { e.preventDefault(); e.returnValue = ""; } };
@@ -288,15 +288,15 @@ export function Settings(p: Props) {
         {section === "vacation" && <Vacation mailboxId={p.mailboxId} />}
         {section === "antispam" && <AntiSpam mailboxId={p.mailboxId} />}
         {section === "sendas" && <SendAs mailboxId={p.mailboxId} defaultName={p.mailboxName ?? ""} canChange={!p.sharedMailbox || p.sharedMailbox.canChange} />}
-        {section === "forwarding" && <Forwarding mailboxId={p.mailboxId} canChange={!p.sharedMailbox || p.sharedMailbox.canChange} />}
+        {section === "forwarding" && <Forwarding mailboxId={p.mailboxId} canChange={!p.sharedMailbox || p.sharedMailbox.canChange} visible={p.visible ?? true} />}
         {section === "external" && !p.sharedMailbox && <ExternalAccounts mailboxId={p.mailboxId} visible={p.visible ?? true} />}
         {section === "mailapps" && <MailApps />}
         {section === "api" && <ApiSettings />}
         {section === "smime" && <SmimeSettings />}
         {section === "pgp" && <PgpSettings address={p.mailboxAddress} />}
-        {section === "merges" && <MailMerges mailboxId={p.mailboxId} />}
+        {section === "merges" && <MailMerges mailboxId={p.mailboxId} visible={p.visible ?? true} />}
         {section === "largefiles" && <><h2>{t("Large files")}</h2><LargeFiles mailboxId={p.mailboxId} /></>}
-        {section === "import" && <ImportMail mailboxId={p.mailboxId} folders={p.folders} canChange={!p.sharedMailbox || p.sharedMailbox.canChange} />}
+        {section === "import" && <ImportMail mailboxId={p.mailboxId} folders={p.folders} canChange={!p.sharedMailbox || p.sharedMailbox.canChange} visible={p.visible ?? true} />}
         {section === "storage" && <StorageView mailboxId={p.mailboxId} canChange={!p.sharedMailbox || p.sharedMailbox.canChange} onShowFolder={p.onShowFolder} />}
         {section === "security" && <Security />}
       </section>
@@ -486,13 +486,15 @@ function Filters({ mailboxId, folders, tags }: { mailboxId: string; folders: Fol
   // For the outgoing actions "Add signature" / "Add template text".
   const [sigOptions, setSigOptions] = useState<{ id: string; name: string }[]>([]);
   const [tplOptions, setTplOptions] = useState<{ id: string; subject: string }[]>([]);
+  // Keyed by which folders hold templates, not the folder list itself: that is new after every live update (unread counts).
+  const tplFolders = [...templateFolderIds(folders)].sort().join(",");
   useEffect(() => {
     if (dir !== "outgoing") return;
     void api<{ id: string; name: string }[]>("signatures").then(setSigOptions).catch(() => undefined);
-    const ids = [...templateFolderIds(folders)];
+    const ids = tplFolders ? tplFolders.split(",") : [];
     void Promise.all(ids.map((fid) => api<{ items: { id: string; subject: string }[] }>(`mailboxes/${mailboxId}/messages?folderId=${fid}&conversation=false&limit=100`).then((r) => r.items)))
       .then((lists) => setTplOptions(lists.flat())).catch(() => undefined);
-  }, [dir, mailboxId, folders]);
+  }, [dir, mailboxId, tplFolders]);
   const toast = useToast();
   const attempt = useAttempt();
   const [saving, setSaving] = useState(false);

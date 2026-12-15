@@ -15,6 +15,10 @@ import { env } from "../../src/server/env";
 import { getPool } from "../../src/server/db";
 import { clientIp } from "../../src/server/api/http";
 import { handleDav } from "../../src/server/dav/server";
+import { guardProcess } from "../../src/server/access/process-guard";
+import { isIP } from "node:net";
+
+guardProcess("dav");
 
 const e = env();
 const port = Number(process.env.DAV_PORT ?? 5232);
@@ -27,6 +31,14 @@ if (!tls && e.NODE_ENV === "production" && !process.env.DAV_PUBLIC_URL?.startsWi
 }
 const MAX_BODY = 4 * 1024 * 1024 + 1;
 
+/** Loopback, private (RFC 1918 / unique local) and link-local addresses: where a reverse proxy connects from. */
+function fromPrivateNetwork(addr: string | null): boolean {
+  if (!addr) return false;
+  const a = addr.replace(/^::ffff:/i, "");
+  if (isIP(a) === 4) return /^(127\.|10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.)/.test(a);
+  return a === "::1" || /^f[cd]/i.test(a) || /^fe[89ab]/i.test(a);
+}
+
 const handler: http.RequestListener = (req, res) => {
   const chunks: Buffer[] = [];
   let size = 0, tooBig = false;
@@ -37,7 +49,10 @@ const handler: http.RequestListener = (req, res) => {
     if (typeof headers["x-forwarded-for"] === "string") forwarded.set("x-forwarded-for", headers["x-forwarded-for"]);
     // Terminating TLS itself means nothing sits in front: a forwarded-for header then comes from the client
     // and is ignored (it could otherwise dodge the allowed-IP list and sign-in throttling).
-    const ip = (tls ? null : clientIp(forwarded)) ?? req.socket.remoteAddress ?? null;
+    // Behind a proxy only when the connection comes from one (a private or loopback address): exposed directly
+    // over plain HTTP, a client's own X-Forwarded-For would otherwise be believed.
+    const peer = req.socket.remoteAddress ?? null;
+    const ip = (tls || !fromPrivateNetwork(peer) ? null : clientIp(forwarded)) ?? peer;
     const body = tooBig ? Buffer.alloc(MAX_BODY) : Buffer.concat(chunks);
     handleDav({ method: req.method ?? "GET", path: req.url ?? "/", headers, body, ip }).then((r) => {
       res.writeHead(r.status, r.headers);

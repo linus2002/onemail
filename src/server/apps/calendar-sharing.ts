@@ -9,7 +9,7 @@ import { and, eq, gte, inArray, lt, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { getDb, schema } from "../db";
 import { AppError, notFound } from "../platform/errors";
-import { busySpan, expand, occurrenceZone, parseRRule } from "./recurrence";
+import { busySpan, expand, occurrenceZone, safeRRule } from "./recurrence";
 import { groupCalendarLevel, groupCalendarsFor, setGroupCalendarHidden } from "./group-calendar";
 
 export type CalendarLevel = "owner" | "edit" | "view" | "free_busy";
@@ -50,7 +50,8 @@ export async function shareCalendar(ownerId: string, calendarId: string, raw: un
   if (level !== "owner") throw new AppError("forbidden", "Only the owner can share this calendar");
   const db = getDb();
   const target = await db.query.users.findFirst({ where: eq(schema.users.email, v.email) });
-  const sameOrg = target && (await orgOf(target.id)) === (await orgOf(ownerId));
+  const ownerOrg = await orgOf(ownerId);
+  const sameOrg = Boolean(target && ownerOrg && (await orgOf(target.id)) === ownerOrg); // no organization is never "the same"
   if (!target || !sameOrg) throw new AppError("invalid_input", "Calendars can be shared with people in your organization");
   if (target.id === ownerId) throw new AppError("invalid_input", "That's your own calendar");
   await db.insert(S).values({ calendarId, userId: target.id, permission: v.permission }).onConflictDoUpdate({ target: [S.calendarId, S.userId], set: { permission: v.permission } });
@@ -99,7 +100,7 @@ export async function freeBusy(viewerId: string, emails: string[], from: Date, t
   const out: Record<string, { start: string; end: string }[] | null> = {};
   for (const e of emails.slice(0, 20)) out[e] = null; // null = not someone we can look up (outside the organization)
   for (const p of people) {
-    if ((await orgOf(p.id)) !== org) continue;
+    if (!org || (await orgOf(p.id)) !== org) continue;
     const cals = await db.select({ id: schema.calendars.id }).from(schema.calendars).where(eq(schema.calendars.userId, p.id));
     if (!cals.length) { out[p.email] = []; continue; }
     // A day wider than asked: an all-day event's UTC dates can lie up to a day from the local day it covers (busySpan trims).
@@ -109,10 +110,14 @@ export async function freeBusy(viewerId: string, emails: string[], from: Date, t
     for (const ev of rows) {
       // Invitations they declined don't make them busy.
       if (ev.organizer && ev.attendees.find((a) => a.email.toLowerCase() === p.email.toLowerCase())?.status === "declined") continue;
+      // Shown as free (transparent) doesn't make them busy, as on booking pages.
+      if (ev.showAs === "free") continue;
       const dur = ev.endsAt.getTime() - ev.startsAt.getTime();
       // All-day dates cover the person's local day (busySpan), up to a day either side of their UTC dates.
       const pad = ev.allDay ? 86_400_000 : 0;
-      const starts = ev.rrule ? expand(ev.startsAt, parseRRule(ev.rrule), new Date(from.getTime() - pad), new Date(to.getTime() + pad), dur, ev.exdates, 500, occurrenceZone(ev)) : [ev.startsAt];
+      // A rule we can't read: the event once (one bad invitation mustn't fail everyone's lookup).
+      const rule = safeRRule(ev.rrule);
+      const starts = rule ? expand(ev.startsAt, rule, new Date(from.getTime() - pad), new Date(to.getTime() + pad), dur, ev.exdates, 500, occurrenceZone(ev)) : [ev.startsAt];
       for (const s of starts) {
         const [a, b] = busySpan(ev, s, dur);
         if (a < to.getTime() && b > from.getTime()) busy.push({ start: new Date(a).toISOString(), end: new Date(b).toISOString() });

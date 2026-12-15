@@ -3,7 +3,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Download, Mail, Merge, Search, Star, Trash2, Upload, UserPlus, Users, X } from "lucide-react";
 import { api, ApiError } from "../api";
 import { Modal, useMenu, useToast, LoadingMail, pressable } from "../mail/ui";
-import { askConfirm, errText } from "./dialogs";
+import { askConfirm, errText, useUnsavedGuard } from "./dialogs";
 import { t } from "../i18n";
 
 interface Contact {
@@ -40,13 +40,20 @@ export function ContactsApp({ onCompose, openItemId, onOpenedItem }: { onCompose
   // The editor's values when it opened (or was last saved): closing it or opening another contact asks before dropping edits.
   const [editStart, setEditStart] = useState("");
   const editDirty = edit !== null && JSON.stringify(edit) !== editStart;
+  // Leaving the app, reloading or signing out with edits in the open contact asks first.
+  useUnsavedGuard(() => editDirty);
+  /** Birthday entered without a year (--MM-DD): a text field, since the date picker needs a year. */
+  const [noYear, setNoYear] = useState(false);
   const openEdit = async (next: typeof edit, force = false) => {
     if (!force && next && edit?.id && next.id === edit.id) return; // the contact already open keeps its edits
     if (!force && editDirty && !await askConfirm(t("Discard your changes to this contact?"), { title: t("Discard changes?"), ok: "Discard changes", danger: true })) return;
     setEdit(next);
     setEditStart(next ? JSON.stringify(next) : "");
+    setNoYear(Boolean(next?.birthday?.startsWith("--")));
   };
   const [dupes, setDupes] = useState<Contact[][] | null>(null);
+  /** For each duplicate group (keyed by its first contact), the contact the others are merged into. */
+  const [keepIn, setKeepIn] = useState<Record<string, string>>({});
   const fileRef = useRef<HTMLInputElement>(null);
   const [trash, setTrash] = useState<Contact[]>([]);
   /** The search the list was last loaded for (null until the first load succeeds). */
@@ -210,7 +217,13 @@ export function ContactsApp({ onCompose, openItemId, onOpenedItem }: { onCompose
                 <label style={{ flex: 1 }}>{t("Job title")}<input className="input" value={edit.jobTitle ?? ""} onChange={(e) => setEdit({ ...edit, jobTitle: e.target.value })} /></label>
               </div>
               <label>{t("Address")}<input className="input" value={edit.address ?? ""} onChange={(e) => setEdit({ ...edit, address: e.target.value })} /></label>
-              <label>{t("Birthday")}<input className="input" type={!edit.birthday || /^\d{4}-\d{2}-\d{2}$/.test(edit.birthday) ? "date" : "text"} placeholder={t("--MM-DD (no year)")} value={edit.birthday ?? ""} onChange={(e) => setEdit({ ...edit, birthday: e.target.value })} /></label>
+              <div style={{ display: "grid", gap: 4, fontSize: 11.5, color: "var(--fg-muted)" }}>
+                <label htmlFor="contact-birthday" style={{ display: "inline" }}>{t("Birthday")}</label>
+                <div className="row">
+                  <input id="contact-birthday" className="input" type={noYear || (edit.birthday && !/^\d{4}-\d{2}-\d{2}$/.test(edit.birthday)) ? "text" : "date"} placeholder={t("--MM-DD (no year)")} value={edit.birthday ?? ""} onChange={(e) => setEdit({ ...edit, birthday: e.target.value })} />
+                  <label className="row" style={{ display: "flex", gap: 4, whiteSpace: "nowrap", fontSize: 11.5 }}><input type="checkbox" checked={noYear} onChange={(e) => { setNoYear(e.target.checked); const b = edit.birthday ?? ""; setEdit({ ...edit, birthday: e.target.checked ? (/^\d{4}-\d{2}-\d{2}$/.test(b) ? `--${b.slice(5)}` : b) : (b.startsWith("--") ? "" : b) }); }} />{t("Year not known")}</label>
+                </div>
+              </div>
               <label>{t("Groups (comma separated)")}<input className="input" value={edit.groups.join(", ")} onChange={(e) => setEdit({ ...edit, groups: e.target.value.split(",").map((g) => g.trim()).filter(Boolean) })} /></label>
               <label>{t("Notes")}<textarea className="input" rows={3} value={edit.notes ?? ""} onChange={(e) => setEdit({ ...edit, notes: e.target.value })} /></label>
               <div className="row">
@@ -224,20 +237,28 @@ export function ContactsApp({ onCompose, openItemId, onOpenedItem }: { onCompose
       </div>
       {dupes && (
         <Modal title={t("Duplicate contacts")} onClose={() => setDupes(null)}>
-          {dupes.length === 0 ? <div className="muted">{t("No duplicates found.")}</div> : dupes.map((g) => (
-            <div key={g[0]!.id} className="banner" style={{ display: "grid", gap: 6 }}>
-              {g.map((c) => <div key={c.id}>{c.displayName} <span className="muted">{c.emails.join(", ")}</span></div>)}
-              <button className="btn" style={{ justifySelf: "start" }} disabled={saving} onClick={() => attempt(async () => {
-                setSaving(true);
-                try {
-                  await api("contacts/merge", { body: { keepId: g[0]!.id, mergeIds: g.slice(1).map((c) => c.id) } });
-                  setDupes(await api<Contact[][]>("contacts/duplicates"));
-                  await load();
-                  toast({ text: t("Contacts merged") });
-                } finally { setSaving(false); }
-              })}><Merge {...I} />{t("Merge into “{name}”", { name: g[0]!.displayName })}</button>
+          {dupes.length === 0 ? <div className="muted">{t("No duplicates found.")}</div> : dupes.map((g) => {
+            const gk = g[0]!.id;
+            const keep = g.find((c) => c.id === keepIn[gk]) ?? g[0]!;
+            return (
+            <div key={gk} className="banner" style={{ display: "grid", gap: 6 }} role="radiogroup" aria-label={t("Contact to keep")}>
+              <div className="muted" style={{ fontSize: 11.5 }}>{t("Choose the contact to keep:")}</div>
+              {g.map((c) => <label key={c.id} className="row" style={{ gap: 6 }}><input type="radio" name={`keep-${gk}`} checked={keep.id === c.id} onChange={() => setKeepIn((k) => ({ ...k, [gk]: c.id }))} />{c.displayName} <span className="muted">{c.emails.join(", ")}</span></label>)}
+              <button className="btn" style={{ justifySelf: "start" }} disabled={saving} onClick={async () => {
+                if (!await askConfirm(t("Merge {n} contacts into “{name}”? Their emails, phones and groups are added to it, and the others are deleted. This can't be undone.", { n: g.length, name: keep.displayName }), { title: t("Merge contacts"), ok: t("Merge"), danger: true })) return;
+                await attempt(async () => {
+                  setSaving(true);
+                  try {
+                    await api("contacts/merge", { body: { keepId: keep.id, mergeIds: g.filter((c) => c.id !== keep.id).map((c) => c.id) } });
+                    setDupes(await api<Contact[][]>("contacts/duplicates"));
+                    await load();
+                    toast({ text: t("Contacts merged") });
+                  } finally { setSaving(false); }
+                });
+              }}><Merge {...I} />{t("Merge into “{name}”", { name: keep.displayName })}</button>
             </div>
-          ))}
+            );
+          })}
         </Modal>
       )}
       {menu.node}

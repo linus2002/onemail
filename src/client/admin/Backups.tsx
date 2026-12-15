@@ -4,12 +4,13 @@ import { ArchiveRestore, DatabaseBackup, RefreshCw, UserRoundCheck } from "lucid
 import { api } from "../api";
 import { Modal, useToast } from "../mail/ui";
 import { formatSize } from "../mail/types";
-import { fmt as fmtDate } from "../time";
+import { fmt as fmtDate, num } from "../time";
 import { askConfirm, errText } from "../apps/dialogs";
 import { LoadError } from "./LoadError";
 import { can } from "./Roles";
 import { t as tr } from "../i18n";
 import { EmptyState } from "./EmptyState";
+import { TableScroll } from "./listTools";
 
 type Overview = {
   enabled: boolean; keepDays: number; lastRun: string | null;
@@ -63,34 +64,34 @@ export function BackupsSection() {
         {d.deletedUsers.length > 0 && can("users") && <>
           <h3 style={{ marginTop: 18 }}>{tr("Deleted people")}</h3>
           <div className="muted" style={{ fontSize: 12 }}>{tr("Bring someone back with their mailbox, contacts and calendars as they were when they were deleted.")}</div>
-          <table className="table" style={{ maxWidth: 720 }}><tbody>
+          <TableScroll><table className="table" style={{ maxWidth: 720 }}><tbody>
             {d.deletedUsers.map((u) => (
               <tr key={u.id}><td>{u.displayName} <span className="muted">{u.email}</span></td><td className="muted" style={{ fontSize: 11.5 }}>{tr("deleted {date}", { date: fmtDate(u.updatedAt, "dateLong") })}</td>
                 <td style={{ width: 1 }}><button className="btn" disabled={busy} onClick={async () => { if (await askConfirm(tr("Restore {email}? Their account and mailbox are turned back on; they sign in with their old password.", { email: u.email }), { ok: "Restore" })) void run(() => api(`admin/backups/deleted-users/${u.id}/restore`, { method: "POST" }), tr("{email} restored", { email: u.email })); }}><UserRoundCheck {...I} />{tr("Restore")}</button></td></tr>
             ))}
-          </tbody></table>
+          </tbody></table></TableScroll>
         </>}
 
         <h3 style={{ marginTop: 18 }}>{tr("Mailboxes")}</h3>
         {d.mailboxes.length === 0 ? <EmptyState text={tr("No backups yet.")} /> : (
-          <table className="table">
+          <TableScroll><table className="table">
             <thead><tr><th>{tr("Mailbox")}</th><th>{tr("Latest backup")}</th><th>{tr("Messages")}</th><th>{tr("Backups")}</th><th /></tr></thead>
             <tbody>{d.mailboxes.map((m) => (
               <tr key={m.mailboxId}>
                 <td>{m.displayName} <span className="muted">{m.address}</span>{m.state !== "active" && <span className="tag-pill" style={{ marginLeft: 6 }}>{m.state === "gone" ? tr("Removed") : tr("Turned off")}</span>}</td>
-                <td className="muted">{fmtDate(m.lastAt)}</td><td>{m.messageCount.toLocaleString()}</td><td className="muted">{m.snapshots} · {formatSize(m.sizeBytes)}</td>
+                <td className="muted">{fmtDate(m.lastAt)}</td><td>{num(m.messageCount)}</td><td className="muted">{m.snapshots} · {formatSize(m.sizeBytes)}</td>
                 <td style={{ whiteSpace: "nowrap" }}>
                   {m.state !== "gone" && <button className="btn" disabled={busy} title={tr("Back up this mailbox now")} onClick={() => void run(() => api(`admin/backups/${m.mailboxId}/now`, { method: "POST" }), tr("{address} backed up", { address: m.address }))}><RefreshCw {...I} /></button>}
                   {m.state !== "gone" && <button className="btn" onClick={() => void open(m)}><ArchiveRestore {...I} />{tr("Restore…")}</button>}
                 </td>
               </tr>
             ))}</tbody>
-          </table>
+          </table></TableScroll>
         )}
 
         {d.restores.length > 0 && <>
           <h3 style={{ marginTop: 18 }}>{tr("Recent restores")}</h3>
-          <table className="table" style={{ fontSize: 12 }}><tbody>
+          <TableScroll><table className="table" style={{ fontSize: 12 }}><tbody>
             {d.restores.map((r) => (
               <tr key={r.id}>
                 <td className="muted" style={{ whiteSpace: "nowrap" }}>{fmtDate(r.createdAt)}</td><td>{address(r.mailboxId)}</td>
@@ -98,7 +99,7 @@ export function BackupsSection() {
                 <td className="muted">{r.folderName ? tr("{n} messages into “{folder}”", { n: r.restored.messages, folder: r.folderName }) : tr("{n} messages", { n: r.restored.messages })} · {tr("{n} contacts", { n: r.restored.contacts })} · {tr("{n} events", { n: r.restored.events })}{r.restored.skipped ? ` · ${tr("{n} skipped", { n: r.restored.skipped })}` : ""}{r.error ? ` · ${r.error}` : ""}</td>
               </tr>
             ))}
-          </tbody></table>
+          </tbody></table></TableScroll>
         </>}
       </>}
 
@@ -107,7 +108,7 @@ export function BackupsSection() {
           <div className="muted" style={{ fontSize: 12.5 }}>{tr("Puts back what the mailbox had at that time and doesn't have now. Messages go into a new “Restored <date>” folder; nothing current is changed or overwritten.")}</div>
           <label className="muted">{tr("Backup from")}
             <select className="input" value={choice.snapshotId} onChange={(e) => setChoice({ ...choice, snapshotId: e.target.value })}>
-              {pick.snaps.map((s) => <option key={s.id} value={s.id}>{fmtDate(s.createdAt)} · {tr("{messages} messages, {contacts} contacts, {events} events", { messages: s.messageCount.toLocaleString(), contacts: s.contactCount, events: s.eventCount })}</option>)}
+              {pick.snaps.map((s) => <option key={s.id} value={s.id}>{fmtDate(s.createdAt)} · {tr("{messages} messages, {contacts} contacts, {events} events", { messages: num(s.messageCount), contacts: num(s.contactCount), events: num(s.eventCount) })}</option>)}
             </select>
           </label>
           <div className="row" style={{ flexWrap: "wrap" }}>

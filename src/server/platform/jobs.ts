@@ -28,6 +28,10 @@ export type JobContext = {
  * default). Imports, exports, migrations, syncs and backups legitimately run for hours: LONG_JOB_TIMEOUT_HOURS (6).
  */
 const LONG_QUEUES = new Set(["migration.account", "mail.import_pst", "ediscovery.export", "external.sync", "directory.sync", "backup.run", "backup.restore", "blob.gc"]);
+/** Queues whose jobs run for minutes at a time (imports, syncs, exports): the worker keeps slots free of them for sending. */
+export function isLongQueue(queue: string): boolean {
+  return LONG_QUEUES.has(queue) || queue === "maintenance";
+}
 export function jobTimeoutMs(queue: string): number {
   return LONG_QUEUES.has(queue)
     ? Number(process.env.LONG_JOB_TIMEOUT_HOURS ?? 6) * 3600_000
@@ -62,6 +66,7 @@ export function backoffMs(attempt: number, random = Math.random): number {
 export type ClaimedJob = { id: string; queue: string; payload: Record<string, unknown>; attempts: number; max_attempts: number; dedupe_key?: string | null; locked_by?: string | null };
 
 export async function claimJobs(queues: string[], workerId: string, limit = 10): Promise<ClaimedJob[]> {
+  if (!queues.length || limit <= 0) return [];
   const res = await getDb().execute<ClaimedJob>(sql`
     update jobs set status = 'running', locked_at = now(), locked_by = ${workerId}, attempts = attempts + 1
     where id in (
@@ -91,8 +96,12 @@ export async function runJob(job: ClaimedJob, handler: JobHandler): Promise<"don
       timer = setTimeout(() => { ctl.abort(); reject(new JobTimeoutError(`Ran longer than ${Math.round(jobTimeoutMs(job.queue) / 60_000)} minutes`)); }, jobTimeoutMs(job.queue));
     });
     let result: JobResult;
+    const running = handler(job.payload, { attempt: job.attempts, jobId: job.id, maxAttempts: job.max_attempts, final: job.attempts >= job.max_attempts, signal: ctl.signal });
     try {
-      result = await Promise.race([handler(job.payload, { attempt: job.attempts, jobId: job.id, maxAttempts: job.max_attempts, final: job.attempts >= job.max_attempts, signal: ctl.signal }), limit]);
+      result = await Promise.race([running, limit]);
+    } catch (err) {
+      if (err instanceof JobTimeoutError) await afterTimeout(job, running, err.message);
+      throw err;
     } finally { clearTimeout(timer); }
     // Done and the next run of a periodic job commit together, so a crash in between can't end the chain.
     await db.transaction(async (tx) => {
@@ -104,6 +113,7 @@ export async function runJob(job: ClaimedJob, handler: JobHandler): Promise<"don
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     const permanent = err instanceof PermanentJobError || job.attempts >= job.max_attempts;
+    if (err instanceof HeldTimeoutError) return permanent ? "failed" : "retry";
     try {
       await db.update(schema.jobs).set(
         permanent
@@ -117,6 +127,34 @@ export async function runJob(job: ClaimedJob, handler: JobHandler): Promise<"don
     return permanent ? "failed" : "retry";
   }
 }
+
+/**
+ * A run past its time limit frees its worker slot, but the handler can't be stopped (it is told through the signal).
+ * Its retry must not run alongside it, doing the same work twice: the job stays "running" (lock kept fresh) until the
+ * abandoned run settles, for up to another time limit, and only then goes back to the queue.
+ */
+async function afterTimeout(job: ClaimedJob, running: Promise<unknown>, message: string): Promise<never> {
+  const mine = and(eq(schema.jobs.id, job.id), eq(schema.jobs.status, "running"), ...(job.locked_by ? [eq(schema.jobs.lockedBy, job.locked_by)] : []));
+  const keepAlive = setInterval(() => {
+    void getDb().update(schema.jobs).set({ lockedAt: new Date() }).where(mine).catch(() => undefined);
+  }, 60_000);
+  keepAlive.unref?.();
+  const settled = running.then(() => undefined, () => undefined);
+  const grace = new Promise<void>((r) => setTimeout(r, jobTimeoutMs(job.queue)).unref?.());
+  void Promise.race([settled, grace]).then(async () => {
+    clearInterval(keepAlive);
+    const permanent = job.attempts >= job.max_attempts;
+    await getDb().update(schema.jobs).set(
+      permanent
+        ? { status: "failed", lastError: message, finishedAt: new Date(), lockedAt: null }
+        : { status: "pending", lastError: message, runAt: new Date(Date.now() + backoffMs(job.attempts)), lockedAt: null },
+    ).where(mine).catch((e: unknown) => console.error(`[jobs] could not record the outcome of ${job.queue} ${job.id}:`, e));
+  });
+  throw new HeldTimeoutError(message);
+}
+
+/** A timed-out run whose outcome afterTimeout records (once the abandoned run settles): runJob doesn't. */
+class HeldTimeoutError extends JobTimeoutError {}
 
 /** Heartbeat: a worker refreshes the lock of jobs it is still running, so long jobs aren't taken as stale. */
 export async function touchJobs(ids: string[], workerId: string): Promise<void> {

@@ -16,6 +16,7 @@ import { assertIntegration, parseSecurity, requiredActions, ipAllowed, ipBlocked
 import { secondFactorSql } from "../auth/mfa";
 import { groupRequiresMfaSql } from "../mail/group-policy";
 import type { SessionUser } from "../auth/service";
+import { SlidingWindow } from "../platform/rate-limit";
 
 const MAX_TOKENS = 25;
 const PREFIX = "rm_";
@@ -71,12 +72,14 @@ const TOKEN_DENIED_WRITES = [
   /^calendars\/:id\/feed$/, /^calendars\/:id\/shares$/, /^notes\/:id\/shares$/, /^bookmarks\/collection-shares$/,
   // Booking pages are public scheduling links: outsiders see free/busy and add events.
   /^calendar\/booking-pages(\/|$)/,
+  // Large attachments are downloaded through public links that outlive the token.
+  /^mailboxes\/:mb\/large-files(\/|$)/,
 ];
 export const tokenAllowedRoute = (pattern: string, method = "GET") =>
   !TOKEN_DENIED.some((re) => re.test(pattern))
   && (method === "GET" || method === "DELETE" || !TOKEN_DENIED_WRITES.some((re) => re.test(pattern)));
 
-const hits = new Map<string, number[]>();
+const hits = new SlidingWindow(60_000);
 const RATE_PER_MINUTE = Number(process.env.API_TOKEN_RATE_PER_MINUTE ?? 600);
 
 /** The person behind a bearer token, or an error explaining why it can't be used for this request. */
@@ -105,11 +108,7 @@ export async function tokenUser(authorization: string, ip: string | null, route:
   if (actions.length) throw new AppError("action_required", "Your organization requires you to secure your account on the web before API tokens work again", { requiredActions: actions });
   // A sliding one-minute window per token.
   const now = Date.now();
-  const list = (hits.get(r.id) ?? []).filter((x) => now - x < 60_000);
-  list.push(now);
-  hits.set(r.id, list);
-  if (hits.size > 10_000) hits.clear();
-  if (list.length > RATE_PER_MINUTE) throw new AppError("rate_limited", "Too many requests with this API token; slow down");
+  if (!hits.take(r.id, RATE_PER_MINUTE, now)) throw new AppError("rate_limited", "Too many requests with this API token; slow down");
   if (!r.lastUsedAt || now - r.lastUsedAt.getTime() > 5 * 60_000) await db.update(t).set({ lastUsedAt: new Date(), lastUsedIp: ip }).where(eq(t.id, r.id));
   return { sessionId: `token:${r.id}`, userId: r.userId, email: r.email, displayName: r.displayName, orgId: r.orgId, security, requiredActions: [], apiToken: { id: r.id, access: r.access } };
 }

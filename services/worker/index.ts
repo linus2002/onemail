@@ -13,7 +13,7 @@ import "../load-env";
 import { startHeartbeat } from "../../src/server/platform/heartbeat";
 import { hostname } from "node:os";
 import pg from "pg";
-import { claimJobs, recoverStaleJobs, releaseJobs, runJob, touchJobs, type ClaimedJob } from "../../src/server/platform/jobs";
+import { claimJobs, isLongQueue, recoverStaleJobs, releaseJobs, runJob, touchJobs, type ClaimedJob } from "../../src/server/platform/jobs";
 import { ensurePeriodicJobs, handlers } from "../../src/server/jobs/handlers";
 import { getPool } from "../../src/server/db";
 import { env } from "../../src/server/env";
@@ -22,6 +22,12 @@ import { relayConfigProblem } from "../../src/server/mail/delivery";
 const workerId = `${hostname()}:${process.pid}`;
 const queues = Object.keys(handlers);
 const CONCURRENCY = Math.max(1, Number(process.env.WORKER_CONCURRENCY ?? 8));
+// Long jobs (imports, syncs, exports, migrations) get at most half the slots (WORKER_LONG_SLOTS), so sending and
+// delivery always find a free one, however many accounts are syncing.
+const quickQueues = queues.filter((q) => !isLongQueue(q));
+const longQueues = queues.filter((q) => isLongQueue(q));
+const LONG_SLOTS = Math.min(CONCURRENCY, Math.max(1, Number(process.env.WORKER_LONG_SLOTS ?? Math.floor(CONCURRENCY / 2))));
+const longRunning = new Set<string>();
 const SHUTDOWN_MS = Number(process.env.WORKER_SHUTDOWN_SECONDS ?? 30) * 1000;
 const HEARTBEAT_MS = 60_000;
 let stopping = false;
@@ -48,9 +54,11 @@ function start(job: ClaimedJob) {
     .catch((e: unknown) => console.error(`[worker] ${job.queue} ${job.id} crashed`, e))
     .finally(() => {
       inFlight.delete(job.id);
+      longRunning.delete(job.id);
       wake?.(); // a slot is free
     });
   inFlight.set(job.id, run);
+  if (isLongQueue(job.queue)) longRunning.add(job.id);
 }
 
 async function loop() {
@@ -74,9 +82,12 @@ async function loop() {
     let claimed = 0;
     if (free > 0) {
       try {
-        const jobs = await claimJobs(queues, workerId, free);
-        claimed = jobs.length;
-        for (const job of jobs) start(job);
+        // Quick jobs first; long ones only into the slots set aside for them.
+        const quick = await claimJobs(quickQueues, workerId, free);
+        for (const job of quick) start(job);
+        const long = await claimJobs(longQueues, workerId, Math.min(free - quick.length, LONG_SLOTS - longRunning.size));
+        for (const job of long) start(job);
+        claimed = quick.length + long.length;
       } catch (e) {
         console.error("[worker] claim failed", e);
       }
@@ -97,17 +108,30 @@ async function main() {
   let listener: pg.Client | null = null;
   const listen = async () => {
     const c = new pg.Client({ connectionString: process.env.DATABASE_URL });
+    let lost = false;
+    const reconnect = () => {
+      if (lost) return; // several errors from one connection: one reconnect
+      lost = true;
+      if (listener === c) listener = null;
+      void c.end().catch(() => undefined); // the old connection (and its LISTEN) is closed, not leaked
+      if (!stopping) setTimeout(() => void listen().catch((e: unknown) => { console.error("[worker] job listener reconnect failed:", (e as Error).message); }), 2000);
+    };
     c.on("error", (err) => {
       console.error("[worker] job listener connection lost (reconnecting):", err.message);
-      listener = null;
-      if (!stopping) setTimeout(() => void listen().catch(() => undefined), 2000);
+      reconnect();
     });
-    await c.connect();
-    await c.query("LISTEN rm_jobs");
+    c.on("end", reconnect);
+    try {
+      await c.connect();
+      await c.query("LISTEN rm_jobs");
+    } catch (e) {
+      reconnect(); // tries again in 2 s (the loop polls meanwhile)
+      throw e;
+    }
     c.on("notification", () => wake?.());
     listener = c;
   };
-  await listen();
+  await listen().catch((e: unknown) => console.error("[worker] job listener unavailable (polling meanwhile):", (e as Error).message));
   console.log(`[worker] ${workerId} processing queues: ${queues.join(", ")} (up to ${CONCURRENCY} at a time)`);
   let looping: Promise<void> = Promise.resolve();
   const shutdown = async () => {

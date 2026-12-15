@@ -308,6 +308,8 @@ export async function restoreDeletedUser(ctx: AdminCtx, userId: string) {
   const u = await db.query.users.findFirst({ where: eq(schema.users.id, userId) });
   const member = await db.query.orgMembers.findFirst({ where: and(eq(schema.orgMembers.orgId, ctx.orgId), eq(schema.orgMembers.userId, userId)) });
   if (!u || !member || u.status !== "deleted") throw notFound("Deleted user");
+  // Bringing back an administrator brings back their admin access: only a full administrator may.
+  if (!ctx.full && (member.role !== "user" || member.customRoleId)) throw new AppError("forbidden", "Only a full administrator can restore an administrator");
   await db.transaction(async (tx) => {
     await tx.update(schema.users).set({ status: "active", updatedAt: new Date() }).where(eq(schema.users.id, userId));
     await tx.update(schema.orgMembers).set({ status: "active" }).where(and(eq(schema.orgMembers.orgId, ctx.orgId), eq(schema.orgMembers.userId, userId)));

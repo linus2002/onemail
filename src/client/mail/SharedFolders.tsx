@@ -166,6 +166,11 @@ export function SharedFolderView({ share, prefs, onLeave, onChanged, liveTick = 
       if (openId && action.op !== "trash") setDetail((d) => d && ids.includes(d.id) ? { ...d, isRead: action.op === "mark_read" ? true : action.op === "mark_unread" ? false : d.isRead, flag: action.op === "flag" ? action.flag : d.flag } : d);
     } catch (e) { toast({ text: errText(e), kind: "error" }); }
   };
+  /** Deleting moves the owner's mail to their Trash, with no Undo here: ask first. */
+  const trash = async (ids: string[]) => {
+    const q = ids.length === 1 ? tr("Move this message to {name}'s Trash?", { name: share.ownerName }) : tr("Move {n} messages to {name}'s Trash?", { n: ids.length, name: share.ownerName });
+    if (await askConfirm(q, { title: "Delete", ok: "Delete", danger: true })) await act(ids, { op: "trash" }, tr("Moved to {name}'s Trash", { name: share.ownerName }));
+  };
   const flagItems = (ids: string[]): MenuItem[] => [
     { label: tr("Flag: Important"), onClick: () => void act(ids, { op: "flag", flag: "important" }, tr("Flagged")) },
     { label: tr("Flag: Info"), onClick: () => void act(ids, { op: "flag", flag: "info" }, tr("Flagged")) },
@@ -181,7 +186,7 @@ export function SharedFolderView({ share, prefs, onLeave, onChanged, liveTick = 
         { label: tr("Mark as unread"), onClick: () => void act(ids, { op: "mark_unread" }, tr("Marked as unread")) },
         ...flagItems(ids),
       ] : []),
-      ...(canDelete ? [{ label: tr("Delete"), danger: true, onClick: () => void act(ids, { op: "trash" }, tr("Moved to {name}'s Trash", { name: share.ownerName })) }] : []),
+      ...(canDelete ? [{ label: tr("Delete"), danger: true, onClick: () => void trash(ids) }] : []),
     ]);
   };
   const sel = [...selected];
@@ -207,7 +212,7 @@ export function SharedFolderView({ share, prefs, onLeave, onChanged, liveTick = 
               {canWrite && <button className="tool" onClick={() => void act(sel, { op: "mark_read" }, tr("Marked as read"))}><MailOpen size={16} strokeWidth={1.6} />{tr("Read")}</button>}
               {canWrite && <button className="tool" onClick={() => void act(sel, { op: "mark_unread" }, tr("Marked as unread"))}><Mail size={16} strokeWidth={1.6} />{tr("Unread")}</button>}
               {canWrite && <button className="tool" onClick={(e) => menu.openAt(e.currentTarget, flagItems(sel))}><Flag size={16} strokeWidth={1.6} />{tr("Flag")}</button>}
-              {canDelete && <button className="tool" onClick={() => void act(sel, { op: "trash" }, tr("Moved to {name}'s Trash", { name: share.ownerName }))}><Trash2 size={16} strokeWidth={1.6} />{tr("Delete")}</button>}
+              {canDelete && <button className="tool" onClick={() => void trash(sel)}><Trash2 size={16} strokeWidth={1.6} />{tr("Delete")}</button>}
             </>
           )}
         </div>
@@ -216,7 +221,8 @@ export function SharedFolderView({ share, prefs, onLeave, onChanged, liveTick = 
           emptyText={activeQ ? tr("Nothing in {folder} matches “{query}”.", { folder: share.folderName, query: activeQ }) : tr("No messages in {name}.", { name: share.folderName })}
           onSelect={(s) => setSelected(s)} onOpen={(item) => setOpenId(item.id)} onContextMenu={rowMenu}
           onToggleFlag={(item, e) => { if (!canWrite) { toast({ text: tr("You can read this folder but not flag messages in it") }); return; } if (item.flag === "none") menu.open(e, flagItems([item.id])); else void act([item.id], { op: "flag", flag: "none" }, ""); }}
-          onQuickAction={(item, op) => { if (op === "trash" && canDelete) void act([item.id], { op: "trash" }, tr("Moved to {name}'s Trash", { name: share.ownerName })); else toast({ text: op === "trash" ? tr("You can't delete messages in this folder") : tr("Archiving isn't available in a shared folder") }); }} />
+          readOnly={!canWrite} noArchive noDelete={!canDelete}
+          onQuickAction={(item, op) => { if (op === "trash" && canDelete) void trash([item.id]); else toast({ text: op === "trash" ? tr("You can't delete messages in this folder") : tr("Archiving isn't available in a shared folder") }); }} />
       </div>
       {openId && detail ? (
         <div className="reader">
@@ -224,7 +230,7 @@ export function SharedFolderView({ share, prefs, onLeave, onChanged, liveTick = 
             <button className="icon-btn" onClick={() => setOpenId(null)} title={tr("Close")} aria-label={tr("Close")}><X size={16} strokeWidth={1.6} /></button>
             {canWrite && <button className="btn" onClick={() => void act([detail.id], detail.isRead ? { op: "mark_unread" } : { op: "mark_read" }, detail.isRead ? tr("Marked as unread") : tr("Marked as read"))}>{detail.isRead ? <><Mail {...I} />{tr("Mark unread")}</> : <><MailOpen {...I} />{tr("Mark read")}</>}</button>}
             {canWrite && <button className="btn" onClick={(e) => menu.openAt(e.currentTarget, flagItems([detail.id]))}><Flag {...I} />{tr("Flag")}</button>}
-            {canDelete && <button className="btn" onClick={() => void act([detail.id], { op: "trash" }, tr("Moved to {name}'s Trash", { name: share.ownerName }))}><Trash2 {...I} />{tr("Delete")}</button>}
+            {canDelete && <button className="btn" onClick={() => void trash([detail.id])}><Trash2 {...I} />{tr("Delete")}</button>}
             <span className="muted" style={{ marginLeft: "auto", fontSize: 11.5, display: "flex", alignItems: "center", gap: 4 }}><CornerUpRight size={14} />{tr("Shared by {name}", { name: share.ownerName })}</span>
           </div>
           <div className="msg" style={{ borderBottom: 0, paddingBottom: 0 }}><h2>{detail.subject || tr("(no subject)")}</h2></div>

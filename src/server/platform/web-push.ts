@@ -106,9 +106,15 @@ export async function addSubscription(userId: string, input: { endpoint: string;
   await assertIntegration(userId, "push");
   if (Buffer.from(input.keys.p256dh, "base64url").length !== 65 || Buffer.from(input.keys.auth, "base64url").length !== 16) throw new AppError("invalid_input", "Invalid push subscription");
   const db = getDb();
-  // The same browser subscribing again (or after someone else signed out of it) takes the subscription over.
-  await db.insert(schema.pushSubscriptions).values({ userId, endpoint: input.endpoint, p256dh: input.keys.p256dh, auth: input.keys.auth, device: deviceName(userAgent) })
-    .onConflictDoUpdate({ target: schema.pushSubscriptions.endpoint, set: { userId, p256dh: input.keys.p256dh, auth: input.keys.auth, device: deviceName(userAgent), failures: 0 } });
+  // The same browser subscribing again (or after someone else signed out of it) takes the subscription over. Only
+  // the browser itself knows the subscription's keys, so a known endpoint moves to another account only with them:
+  // someone who merely learned the URL can't redirect that device's notifications.
+  const P = schema.pushSubscriptions;
+  await db.insert(P).values({ userId, endpoint: input.endpoint, p256dh: input.keys.p256dh, auth: input.keys.auth, device: deviceName(userAgent) })
+    .onConflictDoUpdate({
+      target: P.endpoint, set: { userId, p256dh: input.keys.p256dh, auth: input.keys.auth, device: deviceName(userAgent), failures: 0 },
+      setWhere: sql`${P.userId} = ${userId} or (${P.p256dh} = ${input.keys.p256dh} and ${P.auth} = ${input.keys.auth})`,
+    });
   const mine = await db.select({ id: schema.pushSubscriptions.id }).from(schema.pushSubscriptions).where(eq(schema.pushSubscriptions.userId, userId)).orderBy(sql`${schema.pushSubscriptions.createdAt} desc`);
   if (mine.length > MAX_PER_USER) await db.delete(schema.pushSubscriptions).where(inArray(schema.pushSubscriptions.id, mine.slice(MAX_PER_USER).map((m) => m.id)));
   anySubscriptions = null;

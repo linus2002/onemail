@@ -149,14 +149,14 @@ async function searchIn(key: Exclude<ScopeKey, "all">, q: string, a: ResultActio
       return r.slice(0, MAX).map((b) => ({ id: b.id, title: b.title || b.url, detail: b.url, open: () => window.open(b.url, "_blank", "noopener") }));
     }
     case "todo": {
-      const r = await api<{ id: string; title: string; notes: string; list: string; status: string; dueAt: string | null }[]>("tasks");
-      return r.filter((x) => has(lq, x.title, x.notes, x.list)).slice(0, MAX).map((x) => ({ id: x.id, title: x.title, detail: [x.list, x.status === "completed" ? tr("Completed") : ""].filter(Boolean).join(" · "), when: x.dueAt ?? undefined, open: () => a.openApp("todo", x.id) }));
+      const r = await api<{ id: string; title: string; notes: string; list: string; status: string; dueAt: string | null }[]>(`tasks?q=${enc}`);
+      return r.slice(0, MAX).map((x) => ({ id: x.id, title: x.title, detail: [x.list, x.status === "completed" ? tr("Completed") : ""].filter(Boolean).join(" · "), when: x.dueAt ?? undefined, open: () => a.openApp("todo", x.id) }));
     }
     case "calendar": {
       const from = new Date(Date.now() - 180 * 86_400_000), to = new Date(Date.now() + 365 * 86_400_000);
-      const r = await api<{ id: string; title: string; description: string; location: string; startsAt: string }[]>(`calendar/events?from=${from.toISOString()}&to=${to.toISOString()}`);
+      const r = await api<{ id: string; title: string; description: string; location: string; startsAt: string }[]>(`calendar/events?from=${from.toISOString()}&to=${to.toISOString()}&q=${enc}`);
       const seen = new Set<string>();
-      return r.filter((e) => has(lq, e.title, e.description, e.location) && !seen.has(e.id) && seen.add(e.id)).slice(0, MAX)
+      return r.filter((e) => !seen.has(e.id) && seen.add(e.id)).slice(0, MAX)
         .map((e) => ({ id: e.id, title: e.title || tr("(no title)"), detail: e.location, when: e.startsAt, open: () => a.openEvent(e.id) }));
     }
     case "streams": {

@@ -490,8 +490,13 @@ export async function applyAction(mailboxId: string, ids: string[], action: Mess
         await tx.delete(schema.messageTags).where(and(eq(schema.messageTags.tagId, action.tagId), inArray(schema.messageTags.messageId, ownedIds)));
         return { affected: n, undo: { op: "tag_add", tagId: action.tagId, ids: ownedIds } };
       case "restore_folders": {
-        const valid = new Set((await tx.select({ id: schema.folders.id }).from(schema.folders).where(eq(schema.folders.mailboxId, mailboxId))).map((f) => f.id));
-        for (const p of action.folders) if (valid.has(p.folderId) && ownedIds.includes(p.id)) await tx.update(m).set({ folderId: p.folderId, trashedAt: null }).where(eq(m.id, p.id));
+        const folders = await tx.select({ id: schema.folders.id, kind: schema.folders.kind }).from(schema.folders).where(eq(schema.folders.mailboxId, mailboxId));
+        const valid = new Set(folders.map((f) => f.id));
+        const trashId = folders.find((f) => f.kind === "trash")?.id;
+        // Back into Trash (undoing a move out of it): its Trash clock runs again, so it is still emptied after 30 days.
+        for (const p of action.folders) {
+          if (valid.has(p.folderId) && ownedIds.includes(p.id)) await tx.update(m).set({ folderId: p.folderId, trashedAt: p.folderId === trashId ? new Date() : null }).where(eq(m.id, p.id));
+        }
         if (action.unblock?.length) await tx.delete(schema.senderLists).where(and(eq(schema.senderLists.mailboxId, mailboxId), eq(schema.senderLists.listType, "block"), inArray(schema.senderLists.value, action.unblock)));
         return { affected: n };
       }
@@ -520,9 +525,10 @@ export async function emptyFolder(mailboxId: string, folderId: string, actor: { 
   if (protection.hold) throw new AppError("forbidden", "This mailbox is on legal hold, so messages cannot be permanently deleted");
   const old = protection.minimumDays ? sql`${m.receivedAt} < now() - make_interval(days => ${protection.minimumDays})` : undefined;
   await db.transaction(async (tx) => {
-    const [sum] = await tx.select({ s: sql<number>`coalesce(sum(${m.sizeBytes}),0)::bigint` }).from(m).where(and(eq(m.mailboxId, mailboxId), eq(m.folderId, folderId), old));
-    await tx.delete(m).where(and(eq(m.mailboxId, mailboxId), eq(m.folderId, folderId), old));
-    await tx.update(schema.mailboxes).set({ usedBytes: sql`greatest(0, ${schema.mailboxes.usedBytes} - ${Number(sum?.s ?? 0)})` }).where(eq(schema.mailboxes.id, mailboxId));
+    // What is deleted is what is subtracted (mail arriving in Spam meanwhile isn't deleted uncounted).
+    const gone = await tx.delete(m).where(and(eq(m.mailboxId, mailboxId), eq(m.folderId, folderId), old)).returning({ size: m.sizeBytes });
+    const freed = gone.reduce((t, r) => t + Number(r.size ?? 0), 0);
+    await tx.update(schema.mailboxes).set({ usedBytes: sql`greatest(0, ${schema.mailboxes.usedBytes} - ${freed})` }).where(eq(schema.mailboxes.id, mailboxId));
     await audit({ actorUserId: actor.userId, action: "mail.empty_folder", targetType: "folder", targetId: folderId }, tx);
   });
   await publish({ type: "mail.changed", mailboxId });
@@ -574,7 +580,8 @@ export async function purgeOldTrash(olderThanDays = 30) {
   const db = getDb();
   await db.execute(sql`
     with doomed as (
-      delete from messages where trashed_at is not null and trashed_at < now() - make_interval(days => ${olderThanDays})
+      -- Mail put in Trash without a time (imported Trash folders): counted from when it was stored here.
+      delete from messages where coalesce(trashed_at, created_at) < now() - make_interval(days => ${olderThanDays})
         and folder_id in (select id from folders where kind = 'trash')
         and ${notProtectedSql("messages")}
       returning mailbox_id, size_bytes)

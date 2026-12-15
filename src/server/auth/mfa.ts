@@ -409,11 +409,14 @@ export async function adminResetMfa(ctx: AdminCtx, targetId: string) {
     await tx.update(U).set({ totpEnabledAt: null, totpSecretEnc: null, recoveryCodesHash: null, updatedAt: new Date() }).where(eq(U.id, targetId));
     await tx.delete(C).where(eq(C.userId, targetId));
     await tx.update(schema.sessions).set({ revokedAt: new Date() }).where(and(eq(schema.sessions.userId, targetId), isNull(schema.sessions.revokedAt)));
+    // A reset usually means the factor was lost or taken: nothing that skipped it (app passwords, API tokens) survives.
+    await tx.delete(schema.appPasswords).where(eq(schema.appPasswords.userId, targetId));
+    await tx.delete(schema.apiTokens).where(eq(schema.apiTokens.userId, targetId));
     await audit({ orgId: ctx.orgId, actorUserId: ctx.userId, action: "admin.user.mfa_reset", targetType: "user", targetId }, tx);
   });
   const { queueAccountEmail } = await import("./recovery");
   await queueAccountEmail(ctx.orgId, user.email, "Your two-factor authentication was reset", [
-    `Hello ${user.displayName},`, "", `An administrator removed the two-factor authentication on ${user.email} and signed you out everywhere.`,
+    `Hello ${user.displayName},`, "", `An administrator removed the two-factor authentication on ${user.email} and signed you out everywhere. Mail-app passwords and API tokens were revoked.`,
     "Sign in with your password and set it up again in Settings → Security & sessions.", "", "If you didn't ask for this, contact your administrator right away.",
   ]);
 }

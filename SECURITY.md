@@ -26,11 +26,10 @@ Security headers on all responses: `X-Content-Type-Options: nosniff`, `X-Frame-O
 | Domain squatting between tenants | Anyone can add a domain to their organization before proving they own it. Mail sent from this server to an unverified domain of a *different* organization (web, mail apps, automatic replies, forwarding, account email) goes out through normal internet delivery instead of being delivered locally, so a tenant that adds gmail.com can't catch other tenants' mail to Gmail. Its own organization still reaches it. Catch-all addresses and domain aliases only work once the domain is verified, and an existing address that is turned off is never redirected to a catch-all | `mail/ingest.ts` (`resolveRecipient`) |
 
 **Open items.**
-- API-wide rate limiting (shared store).
-- A Content-Security-Policy for the app shell.
-- WebAuthn and recovery codes.
-- Password reset with email verification.
-- SAML: signed AuthnRequests, encrypted assertions, single logout.
+- API-wide rate limiting in a shared store. Today the limits live in each process's memory, so they reset on restart and aren't shared between instances.
+- A Content-Security-Policy and `Strict-Transport-Security` for the app shell (being added in `next.config.ts`). Until then, set HSTS at the TLS-terminating proxy.
 - A third-party penetration test before any production use.
+
+Done since earlier versions of this list: passkeys / security keys and recovery codes (`auth/mfa.ts`, `auth/passkey-login.ts`), password reset by email with a verified recovery address (`auth/recovery.ts`), and SAML signed requests, encrypted assertions and single logout (`sso/saml.ts`).
 
 **Reporting.** Report suspected vulnerabilities privately to the maintainers; don't open a public issue.

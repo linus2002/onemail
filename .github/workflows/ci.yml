@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: relaymail
+          POSTGRES_PASSWORD: relaymail
+          POSTGRES_DB: relaymail_test
+        # The tests connect to 127.0.0.1:54329 (the port `npm run db:dev` uses), see tests/helpers.ts.
+        ports:
+          - 54329:5432
+        options: >-
+          --health-cmd "pg_isready -U relaymail -d relaymail_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      TEST_DATABASE_URL: postgres://relaymail:relaymail@127.0.0.1:54329/relaymail_test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run typecheck
+      - name: Migrate the test database
+        run: npm run db:migrate
+        env:
+          DATABASE_URL: postgres://relaymail:relaymail@127.0.0.1:54329/relaymail_test
+      - run: npm test

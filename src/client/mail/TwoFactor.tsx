@@ -190,7 +190,12 @@ export function TwoFactorSettings() {
           <strong className="row" style={{ gap: 6 }}><Smartphone {...I} />{tr("Authenticator app")}</strong>
           {st.totp ? <button className="btn btn-danger" onClick={() => guarded({ title: tr("Remove the authenticator app"), text: `${tr("Codes from the app will no longer be accepted.")}${lastWarning}`, confirm: tr("Remove"), danger: true, ok: tr("Authenticator app removed"),
               run: (password) => api("me/mfa/disable", { body: { password } }) })}>{tr("Remove")}</button>
-            : !totpSetup && <button className="btn" onClick={() => void api<{ secret: string; uri: string }>("me/mfa/setup", { method: "POST" }).then(setTotpSetup, (e) => toast({ text: errText(e), kind: "error" }))}>{tr("Set up")}</button>}
+            : !totpSetup && <button className="btn" onClick={async () => {
+              // Like adding a passkey: a stolen session alone can't plant an authenticator of its own.
+              const password = await askPassword(tr("Your password"), { title: "Confirm it's you", ok: "Continue" });
+              if (password === null) return;
+              void api<{ secret: string; uri: string }>("me/mfa/setup", { body: { password } }).then(setTotpSetup, (e) => toast({ text: errText(e), kind: "error" }));
+            }}>{tr("Set up")}</button>}
         </div>
         <div className="muted" style={{ fontSize: 12 }}>{st.totp ? tr("On. Enter the 6-digit code from the app when you sign in.") : tr("A 6-digit code from Google Authenticator, Microsoft Authenticator, 1Password or similar.")}</div>
         {totpSetup && (

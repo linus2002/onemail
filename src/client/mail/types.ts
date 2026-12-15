@@ -81,6 +81,9 @@ export function formatDate(iso: string, _time24h?: boolean): string {
   return fmtDate(d, "dateLong");
 }
 
+/** Addresses as typed in a To / Cc field: "Name" <address>, comma-separated. */
+export const formatAddressList = (l: { name?: string; address: string }[]) => l.map((a) => (a.name ? `"${a.name}" <${a.address}>` : a.address)).join(", ");
+
 export function formatSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 ** 2) return `${(bytes / 1024).toFixed(1)} KB`;
