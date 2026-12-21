@@ -1,7 +1,7 @@
 import "./helpers";
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { createDecipheriv, createECDH, createHmac, createPublicKey, randomBytes, verify } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import MailComposer from "nodemailer/lib/mail-composer";
 import { drainJobs, resetDb } from "./helpers";
 import { register } from "@/server/auth/service";
@@ -9,6 +9,7 @@ import { listAccessibleMailboxes } from "@/server/auth/authz";
 import { addSubscription, allowedEndpoint, deviceName, encryptPayload, forgetVapidKeys, listSubscriptions, setPushTransport, vapidKeys } from "@/server/platform/web-push";
 import { publish } from "@/server/platform/realtime";
 import { ingestRaw } from "@/server/mail/ingest";
+import { createFolder } from "@/server/mail/mailbox-service";
 import { updatePreferences } from "@/server/settings/preferences";
 import { getDb, schema } from "@/server/db";
 
@@ -121,6 +122,27 @@ describe("what gets pushed", () => {
     await mailFromOutside("Silent");
     expect(sent).toHaveLength(0);
     await updatePreferences(userId, { notifications: { newMail: true } });
+  });
+
+  it("follows the per-folder choices: a silenced Inbox stays quiet, a chosen folder notifies", async () => {
+    const inbox = (await getDb().query.folders.findFirst({ where: and(eq(schema.folders.mailboxId, mailboxId), eq(schema.folders.kind, "inbox")) }))!;
+    await updatePreferences(userId, { folders: { quiet: [inbox.id] } });
+    await mailFromOutside("Muted inbox");
+    expect(sent).toHaveLength(0);
+    await updatePreferences(userId, { folders: { quiet: [] } });
+
+    const projects = await createFolder(mailboxId, "Projects", null);
+    const row = (await getDb().query.messages.findFirst({ where: eq(schema.messages.subject, "Muted inbox") }))!;
+    const filed = { type: "mail.new" as const, mailboxId, folderId: projects.id, messageId: row.id, from: "Sam Sender", subject: "Filed" };
+    await publish(filed);
+    await drainJobs();
+    expect(sent).toHaveLength(0); // a custom folder doesn't notify unless chosen
+    await updatePreferences(userId, { folders: { notify: [projects.id] } });
+    await publish(filed);
+    await drainJobs();
+    expect(sent).toHaveLength(1);
+    expect(b.decrypt(sent[0]!.body)).toMatchObject({ title: "Sam Sender", body: "Filed" });
+    await updatePreferences(userId, { folders: { notify: [] } });
   });
 
   it("nothing for mail that doesn't land in the Inbox", async () => {

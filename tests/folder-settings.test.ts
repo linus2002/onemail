@@ -1,0 +1,79 @@
+import "./helpers";
+import { beforeAll, describe, expect, it } from "vitest";
+import { and, eq } from "drizzle-orm";
+import { resetDb } from "./helpers";
+import { register } from "@/server/auth/service";
+import { ingestRaw } from "@/server/mail/ingest";
+import { createFolder, folderSizes, listFolders } from "@/server/mail/mailbox-service";
+import { folderNotifies, getPreferences, preferencesSchema, updatePreferences } from "@/server/settings/preferences";
+import { getDb, schema } from "@/server/db";
+import { conversationIn, folderNotifies as clientFolderNotifies } from "@/client/mail/types";
+
+const PASSWORD = "a-very-strong-password";
+let userId: string, mailboxId: string;
+const deliver = (subject: string, body: string) => ingestRaw(Buffer.from(`From: Bob <bob@far.example>\r\nTo: ann@fold.test\r\nSubject: ${subject}\r\nMessage-ID: <${subject.replace(/\W/g, "")}@far.example>\r\nDate: Tue, 2 Jan 2024 10:00:00 +0000\r\n\r\n${body}\r\n`),
+  { mailFrom: "bob@far.example", rcptTo: ["ann@fold.test"] }, { authenticator: async () => ({ spf: "pass", dkim: "pass", dmarc: "pass" }) });
+
+beforeAll(async () => {
+  await resetDb();
+  const r = await register({ orgName: "Fold", domain: "fold.test", localPart: "ann", displayName: "Ann", password: PASSWORD }, { ip: "127.0.0.1", userAgent: "vitest" });
+  userId = r.user.id;
+  mailboxId = (await getDb().query.mailboxes.findFirst({ where: eq(schema.mailboxes.address, "ann@fold.test") }))!.id;
+});
+
+describe("folder notification rule", () => {
+  const prefs = (folders: { notify?: string[]; quiet?: string[]; flat?: string[] }) => ({ folders: { notify: [], quiet: [], flat: [], ...folders } });
+  const inbox = { id: "00000000-0000-4000-8000-000000000001", kind: "inbox" };
+  const custom = { id: "00000000-0000-4000-8000-000000000002", kind: "custom" };
+  const spam = { id: "00000000-0000-4000-8000-000000000003", kind: "spam" };
+
+  it("notifies for the Inbox unless silenced, for other folders only when turned on, and never for Spam", () => {
+    for (const fn of [folderNotifies, clientFolderNotifies]) {
+      expect(fn(prefs({}), inbox)).toBe(true);
+      expect(fn(prefs({ quiet: [inbox.id] }), inbox)).toBe(false);
+      expect(fn(prefs({}), custom)).toBe(false);
+      expect(fn(prefs({ notify: [custom.id] }), custom)).toBe(true);
+      expect(fn(prefs({ notify: [spam.id] }), spam)).toBe(false);
+    }
+  });
+
+  it("groups a folder into conversations unless it is set to single messages or conversation view is off", () => {
+    const on = { conversation: { enabled: true, latestOnTop: true, subjectGrouping: false }, ...prefs({ flat: [custom.id] }) };
+    expect(conversationIn(on, inbox.id)).toBe(true);
+    expect(conversationIn(on, custom.id)).toBe(false);
+    expect(conversationIn(on, null)).toBe(true);
+    expect(conversationIn({ ...on, conversation: { ...on.conversation, enabled: false } }, inbox.id)).toBe(false);
+  });
+});
+
+describe("per-folder preferences", () => {
+  it("default to no overrides, so documents saved before them still validate", () => {
+    expect(preferencesSchema.parse({}).folders).toEqual({ notify: [], quiet: [], flat: [] });
+  });
+
+  it("are saved per list, a change to one list keeping the others", async () => {
+    const folder = await createFolder(mailboxId, "Projects", null);
+    await updatePreferences(userId, { folders: { notify: [folder.id], flat: [folder.id] } });
+    await updatePreferences(userId, { folders: { flat: [] } });
+    expect((await getPreferences(userId)).folders).toEqual({ notify: [folder.id], quiet: [], flat: [] });
+    await expect(updatePreferences(userId, { folders: { notify: ["not-a-folder-id"] } })).rejects.toThrow();
+  });
+});
+
+describe("folder sizes", () => {
+  it("adds up the size and count of every message in each folder", async () => {
+    await deliver("Size one", "a".repeat(2000));
+    await deliver("Size two", "b".repeat(5000));
+    const inbox = (await listFolders(mailboxId)).find((f) => f.kind === "inbox")!;
+    const sizes = await folderSizes(mailboxId);
+    const row = sizes.find((s) => s.folderId === inbox.id)!;
+    expect(row.total).toBe(2);
+    const stored = await getDb().select({ size: schema.messages.sizeBytes }).from(schema.messages)
+      .where(and(eq(schema.messages.mailboxId, mailboxId), eq(schema.messages.folderId, inbox.id)));
+    expect(row.bytes).toBe(stored.reduce((n, m) => n + Number(m.size), 0));
+    expect(row.bytes).toBeGreaterThan(7000);
+    // A folder with nothing in it has no row (the client shows 0).
+    const empty = (await listFolders(mailboxId)).find((f) => f.name === "Projects")!;
+    expect(sizes.some((s) => s.folderId === empty.id)).toBe(false);
+  });
+});

@@ -196,28 +196,32 @@ export async function queuePush(event: RealtimeEvent, tx?: DBOrTx) {
   await enqueue(PUSH_QUEUE, { event }, { tx, maxAttempts: 2 });
 }
 
-/** Job: turns one event into pushes. New mail: the mailbox owner, for the Inbox only, as their preferences say. */
+/**
+ * Job: turns one event into pushes. New mail: the mailbox owner (for a shared mailbox, the members who asked), for
+ * the folders their preferences say notify (the Inbox unless silenced, other folders when turned on).
+ */
 export async function pushJob(p: Record<string, unknown>) {
   const event = p.event as (RealtimeEvent & { eventId?: string }) | undefined;
   if (!event) return;
   const db = getDb();
-  const { getPreferences } = await import("../settings/preferences");
+  const { getPreferences, folderNotifies, NOTIFIABLE_FOLDER_KINDS } = await import("../settings/preferences");
   if (event.type === "notification") {
     // Same tag as the open tab's notification for this event (its SSE id), so a device shows it once.
     await sendPush([event.userId], { title: "Relaymail", body: event.title, url: "/mail", tag: event.eventId ?? `n-${Date.now()}` });
     return;
   }
   if (event.type !== "mail.new") return;
-  const folder = await db.query.folders.findFirst({ where: eq(schema.folders.id, event.folderId), columns: { kind: true, mailboxId: true } });
-  if (folder?.kind !== "inbox" || folder.mailboxId !== event.mailboxId) return;
+  const folder = await db.query.folders.findFirst({ where: eq(schema.folders.id, event.folderId), columns: { id: true, kind: true, mailboxId: true } });
+  if (!folder || !NOTIFIABLE_FOLDER_KINDS.has(folder.kind) || folder.mailboxId !== event.mailboxId) return;
   // The mailbox owner; for a shared mailbox, the members who asked for its notifications.
   const mailbox = await db.query.mailboxes.findFirst({ where: eq(schema.mailboxes.id, event.mailboxId), columns: { kind: true, displayName: true } });
   const shared = mailbox?.kind === "shared";
   const people = await db.select({ userId: schema.mailboxAccess.userId }).from(schema.mailboxAccess)
     .where(and(eq(schema.mailboxAccess.mailboxId, event.mailboxId), shared ? undefined : eq(schema.mailboxAccess.permission, "owner")));
   for (const { userId } of people) {
-    const prefs = (await getPreferences(userId)).notifications;
-    if (!prefs.newMail || (shared && !prefs.sharedMailboxes.includes(event.mailboxId))) continue;
+    const all = await getPreferences(userId);
+    const prefs = all.notifications;
+    if (!prefs.newMail || (shared && !prefs.sharedMailboxes.includes(event.mailboxId)) || !folderNotifies(all, folder)) continue;
     const url = `/mail/message?mb=${encodeURIComponent(event.mailboxId)}&id=${encodeURIComponent(event.messageId)}`;
     await sendPush([userId], prefs.preview
       ? { title: shared ? `${event.from || "New message"} → ${mailbox!.displayName}` : event.from || "New message", body: event.subject || "(no subject)", url, tag: event.messageId }

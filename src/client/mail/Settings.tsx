@@ -19,6 +19,7 @@ import { ApiSettings } from "./ApiSettings";
 import { SmimeSettings } from "./SmimeSettings";
 import { PgpSettings } from "./PgpSettings";
 import { MailMerges } from "./MailMerge";
+import { FolderSettings } from "./FolderSettings";
 import { fmt as fmtDate, fromInput, toInput } from "../time";
 import { mailMoveTargets, templateFolderIds } from "./folders";
 import { PasswordStrength } from "../PasswordStrength";
@@ -48,15 +49,16 @@ const KEYWORDS: Partial<Record<string, string>> = {
   smime: "s/mime smime certificate sign signature encrypt encryption p12 pfx",
   pgp: "openpgp pgp gpg gnupg key sign signature encrypt encryption autocrypt wkd",
   storage: "quota space trash",
+  folders: "folder folders unread size notifications bell alerts conversation thread create new manage",
   import: "mbox eml upload",
   largefiles: "attachments links",
   security: "password two-factor 2fa passkey sessions recovery email sign out devices login history",
 };
 
-type Section = "appearance" | "notifications" | "region" | "reading" | "compose" | "signatures" | "filters" | "autoarchive" | "moderation" | "vacation" | "antispam" | "sendas" | "forwarding" | "external" | "mailapps" | "api" | "smime" | "pgp" | "merges" | "storage" | "import" | "largefiles" | "security";
+type Section = "appearance" | "notifications" | "region" | "reading" | "compose" | "signatures" | "folders" | "filters" | "autoarchive" | "moderation" | "vacation" | "antispam" | "sendas" | "forwarding" | "external" | "mailapps" | "api" | "smime" | "pgp" | "merges" | "storage" | "import" | "largefiles" | "security";
 const SECTIONS: [Section, string][] = [
   ["appearance", "Appearance & layout"], ["notifications", "Notifications"], ["region", "Language & region"], ["reading", "Mail view options"], ["compose", "Compose"], ["signatures", "Signatures"],
-  ["filters", "Filters"], ["autoarchive", "Auto-archive"], ["moderation", "Group moderation"], ["vacation", "Vacation reply"], ["antispam", "Anti-spam lists"], ["sendas", "Send mail as"], ["forwarding", "Forwarding"], ["external", "External accounts"], ["mailapps", "Mail apps and sync"], ["api", "API & webhooks"], ["smime", "S/MIME"], ["pgp", "OpenPGP"], ["merges", "Mail merges"], ["storage", "Storage"], ["import", "Import mail"], ["largefiles", "Large files"], ["security", "Security & sessions"],
+  ["folders", "Folders"], ["filters", "Filters"], ["autoarchive", "Auto-archive"], ["moderation", "Group moderation"], ["vacation", "Vacation reply"], ["antispam", "Anti-spam lists"], ["sendas", "Send mail as"], ["forwarding", "Forwarding"], ["external", "External accounts"], ["mailapps", "Mail apps and sync"], ["api", "API & webhooks"], ["smime", "S/MIME"], ["pgp", "OpenPGP"], ["merges", "Mail merges"], ["storage", "Storage"], ["import", "Import mail"], ["largefiles", "Large files"], ["security", "Security & sessions"],
 ];
 
 interface Props {
@@ -71,6 +73,10 @@ interface Props {
   onPrefs: (p: Preferences) => void;
   /** Open a folder in the mail view, largest messages first. */
   onShowFolder?: (folderId: string) => void;
+  /** Open a folder in the mail view (Settings → Folders). */
+  onOpenFolder?: (folderId: string) => void;
+  /** Whether the person can change this mailbox's folders (create one). */
+  canWrite?: boolean;
   /** The open section, when the parent keeps it (otherwise Settings keeps it itself). */
   section?: string | null;
   onSection?: (section: string) => void;
@@ -282,6 +288,7 @@ export function Settings(p: Props) {
           </>
         )}
         {section === "signatures" && <Signatures address={p.mailboxAddress} mailboxId={p.mailboxId} />}
+        {section === "folders" && <FolderSettings mailboxId={p.mailboxId} folders={p.folders} prefs={pr} update={update} canWrite={p.canWrite ?? true} onOpenFolder={p.onOpenFolder} onNotificationSettings={() => void go("notifications")} />}
         {section === "filters" && <Filters mailboxId={p.mailboxId} folders={p.folders} tags={p.tags} />}
         {section === "autoarchive" && <AutoArchive mailboxId={p.mailboxId} folders={p.folders} />}
         {section === "moderation" && <GroupModeration />}

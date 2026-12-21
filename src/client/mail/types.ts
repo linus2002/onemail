@@ -64,7 +64,23 @@ export interface Preferences {
   region: { timeZone: string; locale: string; dateOrder: "auto" | "dmy" | "mdy" | "ymd"; weekStart: "auto" | "0" | "1" | "6"; language: string; deviceTimeZone: string };
   snoozePresets: { label: string; minutes: number }[];
   notifications: { newMail: boolean; preview: boolean; sharedMailboxes: string[] };
+  /** Per-folder settings (Settings → Folders); server: settings/preferences.ts. */
+  folders: { notify: string[]; quiet: string[]; flat: string[] };
 }
+
+/** Folder kinds whose new mail can notify (server: NOTIFIABLE_FOLDER_KINDS). */
+export const notifiableFolder = (f: { kind: string }) => f.kind === "inbox" || f.kind === "custom";
+
+/** Whether new mail in this folder notifies (server: folderNotifies). An Inbox does unless silenced; another folder only when turned on. */
+export function folderNotifies(prefs: Pick<Preferences, "folders">, f: { id: string; kind: string }): boolean {
+  if (!notifiableFolder(f)) return false;
+  const fs = prefs.folders ?? { notify: [], quiet: [], flat: [] };
+  return f.kind === "inbox" ? !fs.quiet.includes(f.id) : fs.notify.includes(f.id);
+}
+
+/** Whether a folder's list is grouped into conversations: conversation view is on and the folder isn't set to single messages. */
+export const conversationIn = (prefs: Pick<Preferences, "conversation" | "folders">, folderId?: string | null) =>
+  prefs.conversation.enabled && !(folderId && prefs.folders?.flat.includes(folderId));
 
 export type View =
   | { kind: "folder"; folderId: string }

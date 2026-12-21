@@ -40,6 +40,13 @@ export async function listFolders(mailboxId: string) {
   }));
 }
 
+/** Size on disk and message count of each folder (Settings → Folders), archived messages included. */
+export async function folderSizes(mailboxId: string) {
+  const rows = await getDb().select({ folderId: m.folderId, total: sql<number>`count(*)::int`, bytes: sql<number>`coalesce(sum(${m.sizeBytes}), 0)::float8` })
+    .from(m).where(eq(m.mailboxId, mailboxId)).groupBy(m.folderId);
+  return rows.map((r) => ({ folderId: r.folderId, total: r.total, bytes: Math.round(r.bytes) }));
+}
+
 const folderNameSchema = z.string().trim().min(1, "Folder name is required").max(100).refine((s) => !/[/\\]/.test(s), "Folder names cannot contain slashes");
 
 async function assertFolder(tx: Tx | ReturnType<typeof getDb>, mailboxId: string, folderId: string) {

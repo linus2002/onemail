@@ -71,6 +71,16 @@ export const preferencesSchema = z.object({
     /** Shared mailboxes whose new mail also notifies this person (off unless chosen: team inboxes are busy). */
     sharedMailboxes: z.array(z.string().uuid()).max(100).default([]),
   }).default({ newMail: true, preview: true, sharedMailboxes: [] }),
+  /**
+   * Per-folder settings (Settings → Folders), by folder id, for any mailbox the person uses. An Inbox notifies
+   * unless it is in `quiet`; another folder only when it is in `notify` (folderNotifies below).
+   */
+  folders: z.object({
+    notify: z.array(z.string().uuid()).max(1000).default([]),
+    quiet: z.array(z.string().uuid()).max(1000).default([]),
+    /** Folders listed message by message even when conversation view is on. */
+    flat: z.array(z.string().uuid()).max(1000).default([]),
+  }).default({ notify: [], quiet: [], flat: [] }),
   snoozePresets: z.array(z.object({ label: z.string().trim().min(1, "Give each snooze option a name").max(40), minutes: z.number().int().min(1).max(525600) })).max(7)
     .default([
       { label: "Later today (3 hours)", minutes: 180 },
@@ -81,6 +91,15 @@ export const preferencesSchema = z.object({
 });
 
 export type Preferences = z.infer<typeof preferencesSchema>;
+
+/** Folder kinds whose new mail can notify (Sent, Drafts, Spam, Trash … never do). */
+export const NOTIFIABLE_FOLDER_KINDS = new Set(["inbox", "custom"]);
+
+/** Whether new mail in this folder notifies the person (push, and the open tab's desktop notification). */
+export function folderNotifies(prefs: Pick<Preferences, "folders">, folder: { id: string; kind: string }): boolean {
+  if (!NOTIFIABLE_FOLDER_KINDS.has(folder.kind)) return false;
+  return folder.kind === "inbox" ? !prefs.folders.quiet.includes(folder.id) : prefs.folders.notify.includes(folder.id);
+}
 
 export async function getPreferences(userId: string): Promise<Preferences> {
   const row = await getDb().query.userPreferences.findFirst({ where: eq(schema.userPreferences.userId, userId) });

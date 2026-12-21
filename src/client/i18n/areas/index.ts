@@ -22,7 +22,8 @@ import r4Server from "./r4-server";
 import r5Mail from "./r5-mail";
 import r5Apps from "./r5-apps";
 import r5Server from "./r5-server";
+import folderSettings from "./folder-settings";
 
 export type AreaCatalog = { es: Record<string, string>; fr: Record<string, string>; de: Record<string, string>; pt: Record<string, string>; fil: Record<string, string> };
 
-export const AREAS: AreaCatalog[] = [calendarStreams, appsSmall, adminShell, adminMigrationReports, adminPoliciesSecurity, adminDirectory, features, fixesCalendar, fixesSync, fixesMail, fixesUi, toolbar, signatures, auditDec2026, uxMail, uxAdmin, uxCompose, r4Mail, r4Apps, r4Server, r5Mail, r5Apps, r5Server];
+export const AREAS: AreaCatalog[] = [calendarStreams, appsSmall, adminShell, adminMigrationReports, adminPoliciesSecurity, adminDirectory, features, fixesCalendar, fixesSync, fixesMail, fixesUi, toolbar, signatures, auditDec2026, uxMail, uxAdmin, uxCompose, r4Mail, r4Apps, r4Server, r5Mail, r5Apps, r5Server, folderSettings];

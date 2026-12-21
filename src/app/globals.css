@@ -829,6 +829,22 @@ button.notif-item, .notif-open { display: grid; grid-template-columns: 12px 1fr 
 .ai-reply:hover, .ai-reply:focus-visible { border-color: var(--accent); background: var(--bg-soft); }
 
 /* Sticky notes panel, opened from the right rail */
+/* Settings > Folders */
+.folder-settings-tools { gap: 8px; margin: 8px 0 10px; align-items: center; }
+.folder-settings-search { position: relative; display: flex; align-items: center; width: min(260px, 100%); }
+.folder-settings-search svg { position: absolute; left: 9px; color: var(--fg-muted); pointer-events: none; }
+.folder-settings-search .input { padding-left: 30px; width: 100%; }
+.folder-settings-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: 8px; }
+.folder-settings { width: 100%; border-collapse: collapse; font-size: 13px; }
+.folder-settings th, .folder-settings td { padding: 9px 10px; border-bottom: 1px solid var(--border); text-align: left; white-space: nowrap; }
+.folder-settings thead th { font-weight: 500; color: var(--fg-muted); background: var(--bg-soft); position: sticky; top: 0; }
+.folder-settings tbody th { font-weight: 400; }
+.folder-settings tbody tr:last-child > * { border-bottom: 0; }
+.folder-settings tbody tr:hover { background: var(--hover); }
+.folder-settings .num { text-align: right; font-variant-numeric: tabular-nums; }
+.folder-settings .center { text-align: center; }
+.folder-settings-name { color: var(--fg); }
+.folder-settings .icon-btn.on { color: var(--accent); }
 .sticky-panel { position: fixed; top: 64px; right: 56px; bottom: 16px; width: 300px; z-index: 40; display: flex; flex-direction: column; background: var(--bg); border: 1px solid var(--border); border-radius: 10px; box-shadow: 0 10px 30px rgba(0,0,0,.14); }
 .sticky-head { display: flex; align-items: center; gap: 4px; padding: 10px 10px 8px 14px; border-bottom: 1px solid var(--border); }
 .sticky-list { flex: 1; overflow-y: auto; padding: 12px; display: flex; flex-direction: column; gap: 10px; }
@@ -836,6 +852,18 @@ button.notif-item, .notif-open { display: grid; grid-template-columns: 12px 1fr 
 .sticky { border-radius: 8px; padding: 8px 10px 4px; color: #1f2329; box-shadow: 0 1px 3px rgba(0,0,0,.10); }
 .sticky textarea { width: 100%; border: 0; background: transparent; resize: vertical; font: inherit; color: inherit; outline: none; min-height: 64px; }
 .sticky-foot { display: flex; align-items: center; gap: 6px; }
+.sticky-grip-row { display: flex; align-items: center; margin: -4px -4px 0; min-height: 20px; }
+.sticky-grip { border: 0; background: none; padding: 2px; border-radius: 4px; color: #6b7280; cursor: grab; touch-action: none; display: inline-flex; }
+.sticky-grip:hover, .sticky-grip:focus-visible { background: rgba(0,0,0,.07); color: #1f2329; }
+.sticky-grip-row .tb { color: #4b5563; padding: 2px; }
+.sticky-hint { font-size: 11.5px; text-align: center; margin: 2px 0 0; }
+.sticky-panel.drop-target { outline: 2px dashed var(--accent); outline-offset: -4px; }
+.sticky-float { position: fixed; z-index: 45; }
+.sticky-float .sticky { box-shadow: 0 8px 24px rgba(0,0,0,.18); }
+.sticky-float.dragging { z-index: 46; }
+.sticky.dragging { box-shadow: 0 14px 34px rgba(0,0,0,.26); opacity: .95; }
+.sticky.dragging .sticky-grip { cursor: grabbing; }
+@media (max-width: 640px) { .sticky-float { max-width: calc(100vw - 16px); } }
 .sticky-foot .tb { color: #4b5563; }
 .sticky-dot { width: 14px; height: 14px; border-radius: 50%; border: 1px solid rgba(0,0,0,.18); padding: 0; cursor: pointer; position: relative; margin: 0 2px; }
 /* A 24px target around the 14px dot. */

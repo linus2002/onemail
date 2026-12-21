@@ -10,7 +10,7 @@ import { Reader } from "./Reader";
 import { isSettingsSection, Settings, settingsHaveUnsavedChanges } from "./Settings";
 import {
   Bell, ChevronDown, Clock, Filter, FolderInput, Inbox, Keyboard, LayoutList, Mail, MessagesSquare, Moon, MoreVertical, ArrowDownUp,
-  BookmarkPlus, PanelBottom, PanelRight, Paperclip, PenLine, RefreshCw, Rows3, Search, SearchCheck, Settings as SettingsIcon, SquarePlus, StickyNote, Sun, Tag as TagIcon, Trash2, X,
+  BookmarkPlus, PanelBottom, PanelRight, Paperclip, PenLine, RefreshCw, Rows3, Search, SearchCheck, Settings as SettingsIcon, SquarePlus, FolderCog, StickyNote, Sun, Tag as TagIcon, Trash2, X,
 } from "lucide-react";
 import { MoreHorizontal } from "lucide-react";
 import { Archive as ArchiveIcon, Bookmark, CalendarDays, ChevronsLeft, ChevronsRight, FileText, Folder as FolderIcon, LayoutTemplate, ListTodo, Loader2, Menu as MenuIcon, MessageSquareText, NotebookPen, Send, SendHorizontal, ShieldAlert, ShieldCheck, Sparkles, SquarePen, Users } from "lucide-react";
@@ -21,7 +21,7 @@ import { CalendarApp } from "../apps/CalendarApp";
 import { ContactsApp } from "../apps/ContactsApp";
 import { NotesApp } from "../apps/NotesApp";
 import { TodoApp } from "../apps/TodoApp";
-import { formatAddressList, formatSize, mailboxCan, type Action, type Folder, type ListItem, type Mailbox, type MessageDetail, type Preferences, type SavedSearch, type Tag, type View } from "./types";
+import { conversationIn, folderNotifies, formatAddressList, formatSize, mailboxCan, type Action, type Folder, type ListItem, type Mailbox, type MessageDetail, type Preferences, type SavedSearch, type Tag, type View } from "./types";
 import SecureAccount from "./SecureAccount";
 import { mailSuggestions, SCOPES, ScopeMenu, scopeFromSlash, scopeLabel, SearchResults, useContactAddress, type ResultActions, type ScopeKey } from "./SearchScope";
 import { EmptyState, isModalOpen, LoadingBar, LoadingMail, Modal, PromptModal, ToastProvider, useDialogFocus, useMenu, useToast, type MenuItem } from "./ui";
@@ -163,6 +163,9 @@ function Workspace({ firstMe }: { firstMe: unknown }) {
   const [prefs, setPrefs] = useState<Preferences | null>(null);
   const [mailboxId, setMailboxId] = useState<string | null>(null);
   const [folders, setFolders] = useState<Folder[]>([]);
+  // The live-event handler (set up once per mailbox) reads the current folders through this.
+  const foldersRef = useRef<Folder[]>([]);
+  useEffect(() => { foldersRef.current = folders; }, [folders]);
   const [tags, setTags] = useState<Tag[]>([]);
   const [savedSearches, setSavedSearches] = useState<SavedSearch[]>([]);
   const [view, setView] = useState<View | null>(null);
@@ -502,7 +505,7 @@ function Workspace({ firstMe }: { firstMe: unknown }) {
   const listCache = useRef(new Map<string, ListPage>());
   const listParams = useCallback((v: View, q: string) => (prefs ? new URLSearchParams({
     ...(q ? { view: "all", q } : viewParams(v)),
-    conversation: String(prefs.conversation.enabled && sort.startsWith("date")),
+    conversation: String(conversationIn(prefs, !q && v.kind === "folder" ? v.folderId : null) && sort.startsWith("date")),
     sort,
     limit: "50",
   }) : null), [prefs, sort]);
@@ -579,7 +582,7 @@ function Workspace({ firstMe }: { firstMe: unknown }) {
   useEffect(() => {
     void loadList(false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [mailboxId, view, activeQuery, prefs?.conversation.enabled, sort]);
+  }, [mailboxId, view, activeQuery, prefs?.conversation.enabled, prefs?.folders?.flat.join(), sort]);
 
   // Recent searches for this person and mailbox (kept in this browser).
   const userId = me?.user.id;
@@ -626,7 +629,8 @@ function Workspace({ firstMe }: { firstMe: unknown }) {
         return;
       }
       if (ev.type === "mail.new") setRecent((r) => [{ from: ev.from, subject: ev.subject, folderId: ev.folderId, messageId: ev.messageId }, ...r].slice(0, 10));
-      if (ev.type === "mail.new" && prefs?.general.desktopNotifications && document.hidden && "Notification" in window && Notification.permission === "granted") {
+      const evFolder = ev.type === "mail.new" ? foldersRef.current.find((f) => f.id === ev.folderId) : undefined;
+      if (ev.type === "mail.new" && evFolder && prefs && folderNotifies(prefs, evFolder) && prefs.general.desktopNotifications && document.hidden && "Notification" in window && Notification.permission === "granted") {
         new Notification(ev.from || tr("New message"), { body: ev.subject, tag: ev.messageId });
       }
       schedule();
@@ -821,7 +825,7 @@ function Workspace({ firstMe }: { firstMe: unknown }) {
     clearTimeout(openTimer.current);
     // Read-only access can't mark it read (the server would refuse, with an error on every message opened).
     if (canWrite && !item.isRead && prefs.reading.markRead !== "never") {
-      const ids = prefs.conversation.enabled ? items.filter((i) => i.conversationId && i.conversationId === item.conversationId).map((i) => i.id) : [];
+      const ids = conversationIn(prefs, item.folderId) ? items.filter((i) => i.conversationId && i.conversationId === item.conversationId).map((i) => i.id) : [];
       const mark = () => void act(ids.length ? ids : [item.id], { op: "mark_read" }, "");
       if (prefs.reading.markRead === "on_open") mark();
       else if (prefs.reading.markRead === "on_change") readOnLeave.current = { mailboxId, ids: ids.length ? ids : [item.id] };
@@ -1351,7 +1355,7 @@ function Workspace({ firstMe }: { firstMe: unknown }) {
   const readerFor = (messageId: string, conversationId: string | null, onClose: () => void, highlight: ReturnType<typeof matchers> = null) => (
     // Keyed by message: a new message starts empty, so the toolbar can never act on the previous one while this one loads.
     <Reader key={messageId}
-      mailboxId={mailbox.id} shared={mailbox.kind === "shared"} userId={userId ?? null} messageId={messageId} conversationId={conversationId} conversationMode={prefs.conversation.enabled}
+      mailboxId={mailbox.id} shared={mailbox.kind === "shared"} userId={userId ?? null} messageId={messageId} conversationId={conversationId} conversationMode={conversationIn(prefs, view?.kind === "folder" ? view.folderId : null)}
       folders={folders} tags={tags} prefs={prefs} reloadKey={reloadKey} onAction={(ids, a, l) => void act(ids, a, l)}
       highlight={highlight} onReply={(id, mode, text) => void reply(id, mode, text)} ai={Boolean(me?.ai)} onForwardAsAttachment={(ids) => void forwardAsAttachment(ids)} onEditDraft={openDraft} openMenu={menu.openAt} onClose={onClose} snoozeItems={snoozeItems} readOnly={!canOrganize} noCompose={!canSend}
     />
@@ -1374,6 +1378,8 @@ function Workspace({ firstMe }: { firstMe: unknown }) {
     closeTab(t.id);
   };
   const openSettings = () => { if (!tabs.some((t) => t.kind === "settings")) setTabs((t) => [...t, { id: "settings", kind: "settings" }]); setActiveTab("settings"); };
+  /** Settings at one section (the address follows: ?settings=folders). */
+  const openSettingsAt = (section: string) => { setSettingsSection(section); openSettings(); };
   const initials = me.user.displayName.split(/\s+/).map((w) => w[0]).join("").slice(0, 2).toUpperCase() || "?";
   const paneCycle: Preferences["appearance"]["readingPane"][] = ["vertical", "horizontal", "off"];
   const densityCycle: Preferences["appearance"]["density"][] = ["classic", "compact", "super_compact"];
@@ -1647,7 +1653,7 @@ function Workspace({ firstMe }: { firstMe: unknown }) {
               ))}
             </>
           )}
-          <div className="section-title">{tr("Folders")}{canOrganize && <button className="icon-btn sm" title={tr("New folder")} onClick={() => setPrompt({ title: tr("New folder"), label: tr("Folder name"), onSubmit: async (name) => { await api(`mailboxes/${mailbox.id}/folders`, { body: { name, parentId: null } }); await loadFolders(); } })}><SquarePlus size={16} strokeWidth={1.6} /></button>}</div>
+          <div className="section-title">{tr("Folders")}<span className="tb-spacer" /><button className="icon-btn sm" title={tr("Manage folders")} aria-label={tr("Manage folders")} onClick={() => openSettingsAt("folders")}><FolderCog size={16} strokeWidth={1.6} /></button>{canOrganize && <button className="icon-btn sm" title={tr("New folder")} onClick={() => setPrompt({ title: tr("New folder"), label: tr("Folder name"), onSubmit: async (name) => { await api(`mailboxes/${mailbox.id}/folders`, { body: { name, parentId: null } }); await loadFolders(); } })}><SquarePlus size={16} strokeWidth={1.6} /></button>}</div>
           {tree.map(({ f, depth }) => {
             const n = f.kind === "drafts" || f.kind === "outbox" ? f.total : f.unread;
             return (
@@ -1751,7 +1757,7 @@ function Workspace({ firstMe }: { firstMe: unknown }) {
           </div>
         ); })}
         {/* Mounted while its tab is open (hidden on other tabs), so switching tab, folder or app keeps unsaved edits. */}
-        {tabs.some((t) => t.kind === "settings") && <div style={{ flex: 1, minHeight: 0, display: activeTab === "settings" ? undefined : "none" }}><Settings key={mailbox.id} visible={activeTab === "settings" && app === "mail"} section={settingsSection} onSection={setSettingsSection} onShowFolder={(folderId) => goView({ kind: "folder", folderId }, "size_desc")} mailboxId={mailbox.id} mailboxAddress={mailbox.address} mailboxName={mailbox.displayName} sharedMailbox={mailbox.permission === "owner" ? undefined : { displayName: mailbox.displayName, canChange: canSend }} prefs={prefs} folders={folders} tags={tags} onPrefs={setPrefs} /></div>}
+        {tabs.some((t) => t.kind === "settings") && <div style={{ flex: 1, minHeight: 0, display: activeTab === "settings" ? undefined : "none" }}><Settings key={mailbox.id} visible={activeTab === "settings" && app === "mail"} section={settingsSection} onSection={setSettingsSection} onShowFolder={(folderId) => goView({ kind: "folder", folderId }, "size_desc")} onOpenFolder={(folderId) => goView({ kind: "folder", folderId })} canWrite={canWrite} mailboxId={mailbox.id} mailboxAddress={mailbox.address} mailboxName={mailbox.displayName} sharedMailbox={mailbox.permission === "owner" ? undefined : { displayName: mailbox.displayName, canChange: canSend }} prefs={prefs} folders={folders} tags={tags} onPrefs={setPrefs} /></div>}
         {app === "mail" && messageTab && readerFor(messageTab.messageId, messageTab.conversationId, () => closeMessageTab(messageTab), matchers(messageTab.highlight))}
 
         {app === "mail" && activeTab === "mail" && activeShare && (() => {
@@ -1790,8 +1796,20 @@ function Workspace({ firstMe }: { firstMe: unknown }) {
                   <button className="icon-btn" title={tr("Sort")} style={sort !== "date_desc" ? { color: "var(--accent)" } : undefined} onClick={(e) => menu.openAt(e.currentTarget, ([
                     ["date_desc", "Newest first"], ["date_asc", "Oldest first"], ["size_desc", "Largest first"], ["size_asc", "Smallest first"],
                   ] as [Sort, string][]).map(([v, l]) => ({ label: tr(l), checked: sort === v, radio: true, onClick: () => setSort(v) })))}><ArrowDownUp {...ic} /></button>
-                  <button className="icon-btn" title={tr(prefs.conversation.enabled ? "Conversation view on" : "Conversation view off")} aria-label={tr("Conversation view")} aria-pressed={prefs.conversation.enabled} onClick={() => void updatePrefs({ conversation: { enabled: !prefs.conversation.enabled } })}
-                    style={prefs.conversation.enabled ? { color: "var(--accent)" } : undefined}><MessagesSquare {...ic} /></button>
+                  {(() => {
+                    // In a folder the button turns conversation view on or off for that folder only (Settings → Folders);
+                    // elsewhere (Unread, All mail, a search) it is the general setting.
+                    const here = view?.kind === "folder" && !activeQuery ? view.folderId : null;
+                    const on = conversationIn(prefs, here);
+                    const flat = prefs.folders?.flat ?? [];
+                    const toggle = () => {
+                      if (!prefs.conversation.enabled) return void updatePrefs({ conversation: { enabled: true }, ...(here ? { folders: { flat: flat.filter((x) => x !== here) } } : {}) });
+                      if (here) return void updatePrefs({ folders: { flat: on ? [...flat, here] : flat.filter((x) => x !== here) } });
+                      void updatePrefs({ conversation: { enabled: false } });
+                    };
+                    return <button className="icon-btn" title={tr(on ? "Conversation view on" : "Conversation view off")} aria-label={tr("Conversation view")} aria-pressed={on} onClick={toggle}
+                      style={on ? { color: "var(--accent)" } : undefined}><MessagesSquare {...ic} /></button>;
+                  })()}
                   <button className="icon-btn" title={tr("Density: {value}", { value: tr({ classic: "Classic", compact: "Compact", super_compact: "Super compact" }[prefs.appearance.density]) })} onClick={() => void updatePrefs({ appearance: { density: densityCycle[(densityCycle.indexOf(prefs.appearance.density) + 1) % 3] } })}><LayoutList {...ic} /></button>
                   <button className="icon-btn" title={tr("Reading pane: {value}", { value: tr({ vertical: "Right", horizontal: "Bottom", off: "Off" }[prefs.appearance.readingPane]) })} onClick={() => void updatePrefs({ appearance: { readingPane: paneCycle[(paneCycle.indexOf(prefs.appearance.readingPane) + 1) % 3] } })}><PaneIcon {...ic} /></button>
                 </div>
@@ -1858,7 +1876,7 @@ function Workspace({ firstMe }: { firstMe: unknown }) {
         <button className="icon-btn" title={tr("Advanced search")} onClick={() => setAdvanced(true)}><SearchCheck {...ic} /></button>
         <button className={`icon-btn${stickyOpen ? " active" : ""}`} title={tr("Sticky notes")} aria-pressed={stickyOpen} onClick={() => setStickyOpen((v) => !v)}><StickyNote {...ic} /></button>
       </aside>
-      {stickyOpen && <StickyNotes onClose={() => setStickyOpen(false)} />}
+      <StickyNotes open={stickyOpen} onClose={() => setStickyOpen(false)} />
 
       {menu.node}
       {folderColor && (

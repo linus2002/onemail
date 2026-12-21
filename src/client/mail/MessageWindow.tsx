@@ -10,7 +10,7 @@ import { api, ApiError } from "../api";
 import { configureRegion, fmt as fmtDate, fromInput, toInput, zone } from "../time";
 import { Reader } from "./Reader";
 import { isModalOpen, Modal, ToastProvider, useMenu, useToast, type MenuItem } from "./ui";
-import { mailboxCan, type Action, type Folder, type Mailbox, type MessageDetail, type Preferences, type Tag } from "./types";
+import { conversationIn, mailboxCan, type Action, type Folder, type Mailbox, type MessageDetail, type Preferences, type Tag } from "./types";
 import { t, useT } from "../i18n";
 import { errText } from "../apps/dialogs";
 
@@ -160,7 +160,7 @@ function Window() {
   return (
     <div style={{ display: "flex", flexDirection: "column", height: "100vh" }}>
       <Reader
-        mailboxId={box.id} shared={box.kind === "shared"} messageId={msg.id} conversationId={msg.conversationId} conversationMode={st.prefs.conversation.enabled}
+        mailboxId={box.id} shared={box.kind === "shared"} messageId={msg.id} conversationId={msg.conversationId} conversationMode={conversationIn(st.prefs, msg.folderId)}
         folders={folders} tags={tags} prefs={st.prefs} reloadKey={reloadKey} onAction={(ids, a, l) => void onAction(ids, a, l)}
         onReply={(id, mode) => void onReply(id, mode)} onForwardAsAttachment={(ids) => void onForwardAsAttachment(ids)} readOnly={!canOrganize} noCompose={!canSend}
         onEditDraft={(m) => openDraft(box.id, m.id)} openMenu={menu.openAt} onClose={leave} snoozeItems={snoozeItems}

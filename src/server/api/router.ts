@@ -381,6 +381,7 @@ route("GET", "mailboxes/:mb/folders", async (c) => {
   const x = await mb(c, "read");
   return { folders: await mail.listFolders(x.mailboxId), tags: await mail.listTags(x.mailboxId), savedSearches: await savedSearches.listSavedSearches(x.mailboxId) };
 });
+route("GET", "mailboxes/:mb/folders/sizes", async (c) => ({ sizes: await mail.folderSizes((await mb(c, "read")).mailboxId) }));
 route("POST", "mailboxes/:mb/folders", async (c) => {
   const x = await mb(c, "write");
   const { name, parentId } = z.object({ name: z.string(), parentId: uuid.nullable().default(null) }).parse(c.body);
