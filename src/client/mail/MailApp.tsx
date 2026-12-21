@@ -125,6 +125,9 @@ function folderIcon(kind: string) {
   }
 }
 
+/** The product name shown before the app's name in the header (a name, so not translated). */
+const BRAND_NAME = "Bishnoi";
+
 export default function MailApp() {
   const tt = useT(); // rendered on the server too: English until hydrated
   // The organization's security policy may require steps (new password, two-factor) before the app can be used.
@@ -1415,7 +1418,8 @@ function Workspace({ firstMe }: { firstMe: unknown }) {
     <div className="ws">
       <div className={`ws-brand${paneOpen ? "" : " narrow"}`}>
         <button className="icon-btn" onClick={toggleDesktopPane} title={tr(paneOpen ? "Hide folder pane" : "Show folder pane")} aria-label={tr("Toggle folder pane")} aria-expanded={paneOpen}><Logo size={22} /></button>
-        {(paneOpen || app !== "mail") && <span>{tr(APPS.find((a) => a.key === app)!.label)}</span>}
+        {/* "Bishnoi Mail", "Bishnoi Calendar"…; the collapsed header (as wide as the app rail) has room for the app's name only. */}
+        {(paneOpen || app !== "mail") && <span className="ws-brand-title">{paneOpen && <span className="ws-brand-name">{BRAND_NAME}</span>}{tr(APPS.find((a) => a.key === app)!.label)}</span>}
         {paneOpen && !mini && me?.branding?.logoVersion && <img src={`/api/org/logo?v=${me.branding.logoVersion}`} alt={tr("Organization logo")} style={{ height: 24, maxWidth: 110, objectFit: "contain", marginLeft: "auto" }} />}
       </div>
       {/* Notices at the bottom: stacked in one place, above the phone's app bar; toasts sit above them (see globals.css). */}

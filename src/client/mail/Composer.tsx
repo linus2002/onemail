@@ -359,7 +359,7 @@ export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTit
    * "@name" typed in the message: colleagues offered at the caret; the one chosen goes in as a link and is added
    * to To. `range` covers the "@" and what follows it, so the choice replaces exactly that.
    */
-  const [mention, setMention] = useState<{ query: string; x: number; y: number; range: Range; sugs: Suggestion[]; hi: number } | null>(null);
+  const [mention, setMention] = useState<{ query: string; x: number; y: number; caretTop: number; range: Range; sugs: Suggestion[]; hi: number } | null>(null);
   const mentionTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
   const mentionQuery = useRef<string | null>(null);
   const checkMention = useCallback(() => {
@@ -375,7 +375,7 @@ export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTit
     range.setEnd(node, sel!.anchorOffset);
     const box = range.getBoundingClientRect();
     const query = m[1]!;
-    setMention((cur) => ({ query, x: box.left, y: box.bottom + 4, range, sugs: cur?.query === query ? cur.sugs : cur?.sugs ?? [], hi: cur?.query === query ? cur.hi : 0 }));
+    setMention((cur) => ({ query, x: box.left, y: box.bottom + 4, caretTop: box.top, range, sugs: cur?.query === query ? cur.sugs : cur?.sugs ?? [], hi: cur?.query === query ? cur.hi : 0 }));
     if (mentionQuery.current === query) return;
     mentionQuery.current = query;
     clearTimeout(mentionTimer.current);
@@ -1244,9 +1244,14 @@ ${tr("Send it as a download link instead? Anyone with the link can download it f
               const img = [...e.clipboardData.files].find((f) => f.type.startsWith("image/"));
               if (img) { e.preventDefault(); void insertImage(img); }
             }} />}
-      {!plain && mention && mention.sugs.length > 0 && (
-        <div className="suggest mention-suggest" role="listbox" id={mentionListId} aria-label={tr("Mention someone")}
-          style={{ position: "fixed", left: Math.max(8, Math.min(mention.x, window.innerWidth - 336)), top: Math.min(mention.y, window.innerHeight - 280) }}>
+      {/* Floats on the page beside the caret, so the composer never crops it. */}
+      {!plain && mention && mention.sugs.length > 0 && typeof document !== "undefined" && createPortal(
+        <div className="suggest floating mention-suggest" role="listbox" id={mentionListId} aria-label={tr("Mention someone")}
+          style={{
+            left: Math.max(8, Math.min(mention.x, window.innerWidth - 336)),
+            // Under the caret, or above it when the caret is near the bottom of the window.
+            ...(window.innerHeight - mention.y >= 288 || mention.caretTop < 288 ? { top: mention.y } : { bottom: window.innerHeight - mention.caretTop + 4 }),
+          }}>
           <div className="sug-head" role="presentation">{tr("Mention someone: they're added to To")}</div>
           {mention.sugs.map((s, i) => (
             <div key={s.address} role="option" id={`${mentionListId}-${i}`} aria-selected={i === mention.hi} className={i === mention.hi ? "on" : undefined}
@@ -1254,7 +1259,9 @@ ${tr("Send it as a download link instead? Anyone with the link can download it f
               <SuggestionRow s={s} />
             </div>
           ))}
-        </div>
+          {mention.sugs[mention.hi] && <SuggestionCard s={mention.sugs[mention.hi]!} rowId={`${mentionListId}-${mention.hi}`} />}
+        </div>,
+        document.body,
       )}
       {orgSig?.mode === "locked" && (
         <div className="org-sig-locked" aria-label={tr("Organization signature")}>
