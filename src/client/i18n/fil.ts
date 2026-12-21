@@ -81,7 +81,7 @@ const fil: Record<string, string> = {
   "Creating…": "Ginagawa…", "Create account": "Gumawa ng account", "Already have an account?": "May account ka na?", "The passwords don't match.": "Hindi magkatugma ang mga password.",
   "Sign-up failed. Check your connection and try again.": "Hindi nakapag-sign up. Suriin ang iyong koneksyon at subukang muli.",
   // Compose
-  "From": "Mula kay", "To": "Para kay", "Cc": "Cc", "Bcc": "Bcc", "Cc / Bcc": "Cc / Bcc", "Subject": "Paksa", "Send (Ctrl+Enter)": "Ipadala (Ctrl+Enter)", "Send": "Ipadala", "Send later": "Ipadala mamaya",
+  "From": "Mula kay", "To": "Para kay", "Cc": "Cc", "Bcc": "Bcc", "Subject": "Paksa", "Send (Ctrl+Enter)": "Ipadala (Ctrl+Enter)", "Send": "Ipadala", "Send later": "Ipadala mamaya",
   "Schedule": "I-iskedyul", "Doesn't repeat": "Hindi umuulit", "Every day": "Araw-araw", "Every weekday": "Tuwing weekday", "Every week": "Linggu-linggo", "Every month": "Buwan-buwan",
   "Attach files (or drag & drop)": "Mag-attach ng file (o i-drag at i-drop)", "Attach": "Mag-attach", "Insert a template at the cursor": "Maglagay ng template sa cursor", "Template": "Template",
   "High priority": "Mataas na priyoridad", "Normal priority": "Karaniwang priyoridad", "Low priority": "Mababang priyoridad", "No reply reminder": "Walang paalala sa sagot",

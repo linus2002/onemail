@@ -81,7 +81,7 @@ const fr: Record<string, string> = {
   "Creating…": "Création…", "Create account": "Créer le compte", "Already have an account?": "Vous avez déjà un compte ?", "The passwords don't match.": "Les mots de passe ne correspondent pas.",
   "Sign-up failed. Check your connection and try again.": "L'inscription a échoué. Vérifiez votre connexion et réessayez.",
   // Compose
-  "From": "De", "To": "À", "Cc": "Cc", "Bcc": "Cci", "Cc / Bcc": "Cc / Cci", "Subject": "Objet", "Send (Ctrl+Enter)": "Envoyer (Ctrl+Entrée)", "Send": "Envoyer", "Send later": "Envoyer plus tard",
+  "From": "De", "To": "À", "Cc": "Cc", "Bcc": "Cci", "Subject": "Objet", "Send (Ctrl+Enter)": "Envoyer (Ctrl+Entrée)", "Send": "Envoyer", "Send later": "Envoyer plus tard",
   "Schedule": "Programmer", "Doesn't repeat": "Ne se répète pas", "Every day": "Tous les jours", "Every weekday": "Tous les jours ouvrés", "Every week": "Toutes les semaines", "Every month": "Tous les mois",
   "Attach files (or drag & drop)": "Joindre des fichiers (ou glisser-déposer)", "Attach": "Joindre", "Insert a template at the cursor": "Insérer un modèle au curseur", "Template": "Modèle",
   "High priority": "Priorité haute", "Normal priority": "Priorité normale", "Low priority": "Priorité basse", "No reply reminder": "Pas de rappel de réponse",

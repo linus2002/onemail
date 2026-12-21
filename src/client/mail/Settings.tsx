@@ -26,6 +26,7 @@ import { PasswordStrength } from "../PasswordStrength";
 import { askConfirm, askPassword, errText } from "../apps/dialogs";
 import { t } from "../i18n";
 import { WorkDetailsFields, type WorkDetails } from "../admin/Signatures";
+import { SignatureDesigner, type DesignField } from "../admin/SignatureDesigner";
 
 /** Extra words the settings search matches, so "password" finds Security. */
 const KEYWORDS: Partial<Record<string, string>> = {
@@ -284,7 +285,7 @@ export function Settings(p: Props) {
             <Row label="Undo send"><Radio value={pr.compose.undoSendSeconds} options={[[0, "Off"], [5, "5 s"], [10, "10 s"], [20, "20 s"], [30, "30 s"]]} onChange={(undoSendSeconds) => update({ compose: { undoSendSeconds } })} /></Row>
             <Row label="Default font" htmlFor="set-font"><select id="set-font" className="input" style={{ width: 200 }} value={pr.compose.fontFamily} onChange={(e) => update({ compose: { fontFamily: e.target.value } })}>{["Arial", "Verdana", "Georgia", "Times New Roman", "Courier New", "Tahoma"].map((f) => <option key={f}>{f}</option>)}</select></Row>
             <Row label="Default font size" htmlFor="set-font-size"><select id="set-font-size" className="input" style={{ width: 120 }} value={pr.compose.fontSize} onChange={(e) => update({ compose: { fontSize: e.target.value } })}>{["9pt", "10pt", "11pt", "12pt", "14pt"].map((f) => <option key={f}>{f}</option>)}</select></Row>
-            <Row label="Cc / Bcc fields"><label className="row"><input type="checkbox" checked={pr.compose.showCcBcc} onChange={(e) => update({ compose: { showCcBcc: e.target.checked } })} /> {t("Always show")}</label></Row>
+            <Row label="Bcc field"><label className="row"><input type="checkbox" checked={pr.compose.showCcBcc} onChange={(e) => update({ compose: { showCcBcc: e.target.checked } })} /> {t("Always show")}</label></Row>
           </>
         )}
         {section === "signatures" && <Signatures address={p.mailboxAddress} mailboxId={p.mailboxId} />}
@@ -352,6 +353,27 @@ function Signatures({ address, mailboxId }: { address: string; mailboxId: string
     }).catch(() => undefined);
   }, [mailboxId]);
   const toggle = (list: string[] | undefined, a: string, on: boolean) => (on ? [...new Set([...(list ?? []), a])] : (list ?? []).filter((x) => x !== a));
+  /** The designer, with the person's own details to put in. */
+  const [designing, setDesigning] = useState<Partial<Record<DesignField, string>> | null>(null);
+  const openDesigner = async () => {
+    try {
+      const [me, profile] = await Promise.all([
+        api<{ user: { displayName: string } }>("me"),
+        api<WorkDetails & { company?: string | null }>("me/profile").catch(() => null),
+      ]);
+      setDesigning({
+        name: me.user.displayName, email: address, company: profile?.company ?? "",
+        job_title: profile?.jobTitle ?? "", department: profile?.department ?? "", mobile: profile?.mobilePhone ?? "", phone: profile?.officePhone ?? "",
+      });
+    } catch (e) { toast({ text: errText(e), kind: "error" }); }
+  };
+  const applyDesign = async (html: string) => {
+    if (!edit) return;
+    if ((edit.html ?? "").replace(/<[^>]*>|&nbsp;/g, "").trim() && !await askConfirm(t("Replace the current signature with this design?"), { title: t("Use this design"), ok: t("Replace") })) return;
+    setEdit({ ...edit, html, name: edit.name || t("My signature") });
+    setOpened((n) => n + 1); // a fresh editor with the design in it
+    setDesigning(null);
+  };
   async function save() {
     if (!edit || saving) return;
     const body = { name: edit.name ?? "", html: edit.html ?? "", defaultForNew: edit.defaultForNew ?? [], defaultForReply: edit.defaultForReply ?? [] };
@@ -391,6 +413,7 @@ function Signatures({ address, mailboxId }: { address: string; mailboxId: string
         <div ref={formRef} style={{ display: "grid", gap: 8, marginTop: 12 }}>
           <h3 style={{ margin: "4px 0 0" }}>{edit.id ? t("Edit signature") : t("New signature")}</h3>
           <input className="input" placeholder={t("Signature name")} aria-label={t("Signature name")} value={edit.name ?? ""} onChange={(e) => setEdit({ ...edit, name: e.target.value })} />
+          <div className="row"><button type="button" className="btn" onClick={() => void openDesigner()}>{t("Design with a logo and colours…")}</button></div>
           {/* Keyed by the signature: opening another one starts a fresh editor with that signature's HTML. */}
           <div key={editKey ?? undefined} className="input editor sig-edit" contentEditable suppressContentEditableWarning role="textbox" aria-multiline="true" aria-label={t("Signature")} style={{ minHeight: 100 }}
             ref={(el) => { if (el && !el.dataset.init) { el.innerHTML = edit.html ?? ""; el.dataset.init = "1"; } }}
@@ -414,6 +437,7 @@ function Signatures({ address, mailboxId }: { address: string; mailboxId: string
         </div>
       ) : <button className="btn" style={{ marginTop: 12 }} onClick={() => void open({})}>{t("+ New signature")}</button>}
       <OrgSignature address={address} mailboxId={mailboxId} />
+      {designing && <SignatureDesigner personal={designing} onApply={(html) => void applyDesign(html)} onClose={() => setDesigning(null)} />}
     </>
   );
 }

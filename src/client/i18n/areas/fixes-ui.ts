@@ -129,7 +129,6 @@ const ROWS: [string, string, string, string, string, string][] = [
   ["Undo send", "Deshacer envío", "Annuler l'envoi", "Senden rückgängig machen", "Desfazer envio", "I-undo ang pagpapadala"],
   ["Default font", "Fuente predeterminada", "Police par défaut", "Standardschrift", "Fonte padrão", "Default na font"],
   ["Default font size", "Tamaño de fuente predeterminado", "Taille de police par défaut", "Standardschriftgröße", "Tamanho de fonte padrão", "Default na laki ng font"],
-  ["Cc / Bcc fields", "Campos Cc / Cco", "Champs Cc / Cci", "Felder Cc / Bcc", "Campos Cc / Cco", "Mga field ng Cc / Bcc"],
   ["Always show", "Mostrar siempre", "Toujours afficher", "Immer anzeigen", "Mostrar sempre", "Palaging ipakita"],
   // Mail apps: calendars and contacts, app passwords
   ["Calendars and contacts (CalDAV, CardDAV)", "Calendarios y contactos (CalDAV, CardDAV)", "Agendas et contacts (CalDAV, CardDAV)", "Kalender und Kontakte (CalDAV, CardDAV)", "Agendas e contatos (CalDAV, CardDAV)", "Mga kalendaryo at contact (CalDAV, CardDAV)"],

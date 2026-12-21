@@ -42,6 +42,7 @@ import * as recovery from "../auth/recovery";
 import * as external from "../mail/external-sync";
 import * as forwarding from "../mail/forwarding";
 import * as sendAs from "../mail/send-as";
+import { orgDirectory } from "../mail/directory";
 import { withDomainAliases } from "../mail/domain-alias";
 import { runFilterOnExisting, runFilterSchema } from "../mail/filter-run";
 import * as autoArchive from "../mail/auto-archive";
@@ -823,7 +824,8 @@ route("GET", "public/signature-assets/:id", async ({ params }) => {
 route("GET", "me/profile", async ({ user }) => {
   const u = await getDb().query.users.findFirst({ where: eq(schema.users.id, user.userId), columns: { jobTitle: true, department: true, mobilePhone: true, officePhone: true } });
   const m = await getDb().query.orgMembers.findFirst({ where: eq(schema.orgMembers.userId, user.userId) });
-  return { ...u, canEdit: m ? await orgSignatures.selfEditAllowed(m.orgId) : true };
+  const org = m ? await getDb().query.organizations.findFirst({ where: eq(schema.organizations.id, m.orgId), columns: { name: true } }) : null;
+  return { ...u, company: org?.name ?? null, canEdit: m ? await orgSignatures.selfEditAllowed(m.orgId) : true };
 });
 route("PATCH", "me/profile", async ({ user, body }) => {
   const m = await getDb().query.orgMembers.findFirst({ where: eq(schema.orgMembers.userId, user.userId) });
@@ -1125,11 +1127,15 @@ route("DELETE", "signatures/:id", async ({ user, params }) => {
 
 // ---------------------------------------------------------------- recipient autocomplete
 route("GET", "contacts/suggest", async ({ user, query }) => {
-  const q = (query.get("q") ?? "").trim().toLowerCase();
-  if (q.length < 1) return [];
+  const raw = (query.get("q") ?? "").trim().toLowerCase();
+  // "@" first asks for colleagues: "@" alone lists the organization, "@ana" finds Ana there first.
+  const mention = raw.startsWith("@");
+  const q = raw.replace(/^@+/, "").slice(0, 200);
+  type Suggestion = { address: string; name: string | null; kind: "recent" | "contact" | "person" | "group" };
+  if (!q) return mention ? (await orgDirectory(user.userId, "", 10)) satisfies Suggestion[] : [];
   const like = `%${q.replace(/[\\%_]/g, (ch) => "\\" + ch)}%`;
   const db = getDb();
-  const [frequent, contacts] = await Promise.all([
+  const [frequent, contacts, directory] = await Promise.all([
     db.select({ address: schema.recipientStats.address, name: schema.recipientStats.name, score: schema.recipientStats.useCount }).from(schema.recipientStats)
       .where(and(eq(schema.recipientStats.userId, user.userId), or(ilike(schema.recipientStats.address, like), ilike(sql`coalesce(${schema.recipientStats.name}, '')`, like))))
       .orderBy(desc(schema.recipientStats.useCount)).limit(8),
@@ -1137,9 +1143,19 @@ route("GET", "contacts/suggest", async ({ user, query }) => {
       select e.value #>> '{}' as address, c.display_name as name from contacts c, jsonb_array_elements(c.emails) e
       where c.deleted_at is null and (c.owner_user_id = ${user.userId} or (c.owner_user_id is null and c.org_id in (select org_id from org_members where user_id = ${user.userId})))
         and ((e.value #>> '{}') ilike ${like} or c.display_name ilike ${like}) limit 8`),
+    orgDirectory(user.userId, q, 8),
   ]);
+  const colleagues = new Map(directory.map((d) => [d.address.toLowerCase(), d]));
+  const list: Suggestion[] = [
+    ...(mention ? directory : []),
+    // Someone written to before who is also a colleague is shown as the colleague (with their directory name).
+    ...frequent.map((r) => colleagues.get(r.address.toLowerCase()) ?? { address: r.address, name: r.name, kind: "recent" as const }),
+    ...(mention ? [] : directory),
+    ...contacts.rows.map((r) => colleagues.get(r.address.toLowerCase()) ?? { address: r.address, name: r.name, kind: "contact" as const }),
+  ];
   const seen = new Set<string>();
-  return [...frequent, ...contacts.rows].filter((r) => (seen.has(r.address) ? false : (seen.add(r.address), true))).slice(0, 10);
+  return list.filter((r) => { const k = r.address.toLowerCase(); return seen.has(k) ? false : (seen.add(k), true); }).slice(0, 10)
+    .map(({ address, name, kind }) => ({ address, name, kind }));
 });
 
 // ---------------------------------------------------------------- productivity apps (calendar, todo, notes, contacts, bookmarks)

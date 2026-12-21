@@ -4,7 +4,7 @@ import { t as tr } from "../i18n";
 import { queueOfflineSend } from "../pwa";
 import {
   AlignCenter, AlignLeft, AlignRight, Baseline, Bold, CalendarClock, FileText, Highlighter, Paintbrush, PilcrowLeft, PilcrowRight, Subscript, Superscript, Image as ImageIcon, IndentDecrease, IndentIncrease, Italic, Link2,
-  List, ListOrdered, Minus, MoreHorizontal, Paperclip, Quote, Redo2, RemoveFormatting, Strikethrough, Table, Underline, Undo2, X,
+  List, ListOrdered, Minus, MoreHorizontal, Paperclip, Quote, Redo2, RemoveFormatting, Strikethrough, Table, Underline, Undo2, Users, X, Building2, Copy,
 } from "lucide-react";
 
 const I = { size: 18, strokeWidth: 1.6 } as const;
@@ -81,8 +81,59 @@ const splitAddresses = (v: string) => (v.match(/(?:"[^"]*"|[^,;])+/g) ?? []).map
  */
 export const invalidAddresses = (v: string) => splitAddresses(v).filter((s) => !/^[^\s@<>"]+@[^\s@<>".]+(?:\.[^\s@<>".]+)*$/.test((/<([^>]*)>\s*$/.exec(s)?.[1] ?? s).trim()));
 
-function RecipientField({ label, value, onChange, autoFocus, showErrors }: { label: string; value: string; onChange: (v: string) => void; autoFocus?: boolean; showErrors?: boolean }) {
-  const [sugs, setSugs] = useState<{ address: string; name: string | null }[]>([]);
+/** An address offered while typing: written to before, a contact, or a colleague or group in the organization. */
+export type Suggestion = { address: string; name: string | null; kind?: "recent" | "contact" | "person" | "group" };
+/** How a suggestion goes into an address field. */
+export const formatRecipient = (s: Suggestion) => (s.name ? `"${s.name.replace(/"/g, "")}" <${s.address}>` : s.address);
+
+/** Initials of a name ("Erica Mari Lopez" → "EL"), or the address's first letter. */
+const initialsOf = (s: Suggestion) => {
+  const words = (s.name ?? "").replace(/\(.*?\)/g, "").trim().split(/\s+/).filter((w) => /\p{L}|\d/u.test(w));
+  return (words.length > 1 ? words[0]!.charAt(0) + words[words.length - 1]!.charAt(0) : (words[0] ?? s.address).charAt(0)).toUpperCase();
+};
+/** A soft colour per person, the same every time. */
+const AVATAR_COLOURS = ["#fbd99f", "#f3e6a2", "#f6b8c9", "#a9c6ef", "#b8e0c2", "#d6c3f2", "#f7c4a5", "#a8dcdc"];
+const avatarColour = (key: string) => AVATAR_COLOURS[[...key.toLowerCase()].reduce((h, c) => (h * 31 + c.charCodeAt(0)) >>> 0, 7) % AVATAR_COLOURS.length]!;
+const Avatar = ({ s, big }: { s: Suggestion; big?: boolean }) => (
+  <span className={`sug-avatar${big ? " big" : ""}`} aria-hidden style={{ background: avatarColour(s.address) }}>{s.kind === "group" ? <Users size={big ? 40 : 18} /> : initialsOf(s)}</span>
+);
+
+/** One row of suggestions: initials, name over address, and a mark for colleagues and groups in the organization. */
+function SuggestionRow({ s }: { s: Suggestion }) {
+  return (
+    <>
+      <Avatar s={s} />
+      <span className="sug-text">
+        {s.name ? <><strong>{s.name}</strong><span className="muted">{s.address}</span></> : <strong>{s.address}</strong>}
+      </span>
+      {(s.kind === "person" || s.kind === "group") && (
+        <span className="sug-org" title={tr(s.kind === "group" ? "Group" : "Colleague")}><Building2 size={16} aria-hidden /><span className="sr-only">{tr(s.kind === "group" ? "Group" : "Colleague")}</span></span>
+      )}
+    </>
+  );
+}
+
+/** Beside the list on wide screens: who the highlighted suggestion is. */
+function SuggestionCard({ s }: { s: Suggestion }) {
+  const toast = useToast();
+  return (
+    <div className="sug-card" aria-hidden onMouseDown={(e) => e.preventDefault()}>
+      <Avatar s={s} big />
+      <div className="sug-card-text">
+        {(s.kind === "person" || s.kind === "group") && <span className="sug-card-tag"><Building2 size={13} />{tr(s.kind === "group" ? "Group" : "Organization")}</span>}
+        <strong>{s.name || s.address}</strong>
+        <span className="row" style={{ gap: 6 }}>
+          <span>{s.address}</span>
+          <button type="button" className="btn btn-ghost" style={{ padding: 2 }} tabIndex={-1} title={tr("Copy address")}
+            onClick={() => { void navigator.clipboard?.writeText(s.address).then(() => toast({ text: tr("Address copied") }), () => undefined); }}><Copy size={14} /></button>
+        </span>
+      </div>
+    </div>
+  );
+}
+
+function RecipientField({ label, value, onChange, autoFocus, showErrors, extra }: { label: string; value: string; onChange: (v: string) => void; autoFocus?: boolean; showErrors?: boolean; extra?: React.ReactNode }) {
+  const [sugs, setSugs] = useState<Suggestion[]>([]);
   const [hi, setHi] = useState(0);
   const [focused, setFocused] = useState(false);
   /** Arrow keys were used on the current suggestions: Tab then takes the highlighted one. */
@@ -98,13 +149,13 @@ function RecipientField({ label, value, onChange, autoFocus, showErrors }: { lab
     clearTimeout(timer.current);
     if (lastToken.length < 1) { setSugs([]); return; }
     timer.current = setTimeout(() => {
-      api<{ address: string; name: string | null }[]>(`contacts/suggest?q=${encodeURIComponent(lastToken)}`).then((r) => { setSugs(r); setHi(0); setNavigated(false); }, () => setSugs([]));
+      api<Suggestion[]>(`contacts/suggest?q=${encodeURIComponent(lastToken)}`).then((r) => { setSugs(r); setHi(0); setNavigated(false); }, () => setSugs([]));
     }, 150);
   }, [lastToken]);
 
-  const pick = (s: { address: string; name: string | null }) => {
+  const pick = (s: Suggestion) => {
     const parts = value.split(/([,;])/);
-    parts[parts.length - 1] = ` ${s.name ? `"${s.name.replace(/"/g, "")}" <${s.address}>` : s.address}, `;
+    parts[parts.length - 1] = ` ${formatRecipient(s)}, `;
     onChange(parts.join("").replace(/^\s+/, ""));
     setSugs([]);
   };
@@ -129,7 +180,7 @@ function RecipientField({ label, value, onChange, autoFocus, showErrors }: { lab
           if (e.key === "Tab") {
             // Tab only completes when the person chose a suggestion with the arrows, or is mid-way through typing one;
             // after a complete address it just moves on to the next field.
-            const s = sugs[hi]!, tok = lastToken.toLowerCase();
+            const s = sugs[hi]!, tok = lastToken.toLowerCase().replace(/^@+/, "");
             const typingIt = !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(lastToken) && (s.address.toLowerCase().startsWith(tok) || Boolean(s.name?.toLowerCase().startsWith(tok)));
             if (navigated || typingIt) { e.preventDefault(); pick(s); } else setSugs([]);
           }
@@ -137,14 +188,17 @@ function RecipientField({ label, value, onChange, autoFocus, showErrors }: { lab
         }}
         onBlur={() => { setFocused(false); setTimeout(() => setSugs([]), 150); }}
       />
-      <span />
+      {extra || <span />}
       {bad.length > 0 && <div className="field-error error" id={errId}>{tr("Check these addresses: {list}", { list: bad.join(", ") })}</div>}
       <div className="suggest" role="listbox" id={listId} aria-label={label} hidden={!open}>
+        {lastToken.startsWith("@") && <div className="sug-head" role="presentation">{tr("People and groups in your organization")}</div>}
         {sugs.map((s, i) => (
-          <div key={s.address} role="option" id={`${listId}-${i}`} aria-selected={i === hi} className={i === hi ? "on" : undefined} onMouseDown={(e) => { e.preventDefault(); pick(s); }}>
-            {s.name ? <><strong>{s.name}</strong> <span className="muted">{s.address}</span></> : s.address}
+          <div key={s.address} role="option" id={`${listId}-${i}`} aria-selected={i === hi} className={i === hi ? "on" : undefined}
+            onMouseEnter={() => setHi(i)} onMouseDown={(e) => { e.preventDefault(); pick(s); }}>
+            <SuggestionRow s={s} />
           </div>
         ))}
+        {open && sugs[hi] && <SuggestionCard s={sugs[hi]} />}
       </div>
     </div>
   );
@@ -160,7 +214,8 @@ export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTit
   const [to, setTo] = useState(init.to ?? "");
   const [cc, setCc] = useState(init.cc ?? "");
   const [bcc, setBcc] = useState(init.bcc ?? "");
-  const [showCc, setShowCc] = useState(prefs.compose.showCcBcc || Boolean(init.cc || init.bcc));
+  // To, Cc and Subject are always there; Bcc opens from the To line (or always shows, by preference).
+  const [showBcc, setShowBcc] = useState(prefs.compose.showCcBcc || Boolean(init.bcc));
   const [subject, setSubject] = useState(init.subject ?? "");
   const [plain, setPlain] = useState(init.plainText ?? prefs.compose.editor === "plain");
   // Set here rather than after mounting, so opening a plain-text message doesn't count as an edit.
@@ -245,6 +300,80 @@ export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTit
   const [signatures, setSignatures] = useState<{ id: string; name: string; html: string; defaultForNew: string[]; defaultForReply: string[] }[]>([]);
   const editor = useRef<HTMLDivElement>(null);
   const dirty = useRef(false);
+  const mentionListId = useId();
+  /**
+   * "@name" typed in the message: colleagues offered at the caret; the one chosen goes in as a link and is added
+   * to To. `range` covers the "@" and what follows it, so the choice replaces exactly that.
+   */
+  const [mention, setMention] = useState<{ query: string; x: number; y: number; range: Range; sugs: Suggestion[]; hi: number } | null>(null);
+  const mentionTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
+  const mentionQuery = useRef<string | null>(null);
+  const checkMention = useCallback(() => {
+    const sel = window.getSelection();
+    const node = sel?.rangeCount && sel.isCollapsed ? sel.anchorNode : null;
+    // Only in plain text of the message, not inside a link (a mention already made, or any other).
+    if (!node || node.nodeType !== Node.TEXT_NODE || !editor.current?.contains(node) || node.parentElement?.closest("a")) { mentionQuery.current = null; setMention(null); return; }
+    const before = (node.textContent ?? "").slice(0, sel!.anchorOffset);
+    const m = /(?:^|[\s(\u00a0])@([^\s@,;<>()]{0,40})$/.exec(before);
+    if (!m) { mentionQuery.current = null; setMention(null); return; }
+    const range = document.createRange();
+    range.setStart(node, sel!.anchorOffset - m[1]!.length - 1);
+    range.setEnd(node, sel!.anchorOffset);
+    const box = range.getBoundingClientRect();
+    const query = m[1]!;
+    setMention((cur) => ({ query, x: box.left, y: box.bottom + 4, range, sugs: cur?.query === query ? cur.sugs : cur?.sugs ?? [], hi: cur?.query === query ? cur.hi : 0 }));
+    if (mentionQuery.current === query) return;
+    mentionQuery.current = query;
+    clearTimeout(mentionTimer.current);
+    mentionTimer.current = setTimeout(() => {
+      api<Suggestion[]>(`contacts/suggest?q=${encodeURIComponent("@" + query)}`).then(
+        (r) => { if (mentionQuery.current === query) setMention((cur) => (cur ? { ...cur, sugs: r, hi: 0 } : cur)); },
+        () => undefined,
+      );
+    }, 150);
+  }, []);
+  useEffect(() => () => clearTimeout(mentionTimer.current), []);
+  // The list sits at the caret on screen: scrolling the message would leave it behind, so it closes.
+  const mentionOpen = mention !== null;
+  useEffect(() => {
+    if (!mentionOpen) return;
+    const close = (e: Event) => { if (!(e.target instanceof Element && e.target.closest(".mention-suggest"))) { mentionQuery.current = null; setMention(null); } };
+    window.addEventListener("scroll", close, true);
+    window.addEventListener("resize", close);
+    return () => { window.removeEventListener("scroll", close, true); window.removeEventListener("resize", close); };
+  }, [mentionOpen]);
+  const pickMention = (s: Suggestion) => {
+    const m = mention;
+    if (!m || !editor.current) return;
+    const link = document.createElement("a");
+    link.href = `mailto:${s.address}`;
+    link.textContent = `@${s.name || s.address}`;
+    const space = document.createTextNode("\u00a0");
+    m.range.deleteContents();
+    m.range.insertNode(space);
+    m.range.insertNode(link);
+    const sel = window.getSelection();
+    const after = document.createRange();
+    after.setStartAfter(space);
+    after.collapse(true);
+    sel?.removeAllRanges();
+    sel?.addRange(after);
+    // Mentioned people get the message: added to To unless they're already in To, Cc or Bcc.
+    const has = (v: string) => splitAddresses(v).some((a) => (/<([^>]*)>\s*$/.exec(a)?.[1] ?? a).trim().toLowerCase() === s.address.toLowerCase());
+    if (!has(to) && !has(cc) && !has(bcc)) setTo((v) => (v.trim() ? `${v.replace(/[\s,;]+$/, "")}, ${formatRecipient(s)}, ` : `${formatRecipient(s)}, `));
+    dirty.current = true;
+    mentionQuery.current = null;
+    setMention(null);
+    editor.current.focus();
+  };
+  const mentionKeys = (e: React.KeyboardEvent) => {
+    if (!mention?.sugs.length) return;
+    if (e.key === "ArrowDown") { e.preventDefault(); setMention({ ...mention, hi: Math.min(mention.hi + 1, mention.sugs.length - 1) }); }
+    else if (e.key === "ArrowUp") { e.preventDefault(); setMention({ ...mention, hi: Math.max(mention.hi - 1, 0) }); }
+    else if (e.key === "Enter" || e.key === "Tab") { e.preventDefault(); e.stopPropagation(); pickMention(mention.sugs[mention.hi]!); }
+    else if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); mentionQuery.current = null; setMention(null); }
+  };
+
   const saving = useRef<Promise<unknown> | null>(null);
   const fileInput = useRef<HTMLInputElement>(null);
   const imageInput = useRef<HTMLInputElement>(null);
@@ -543,7 +672,7 @@ export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTit
     const bad = [...invalidAddresses(to), ...invalidAddresses(cc), ...invalidAddresses(bcc)];
     if (bad.length) {
       setShowAddrErrors(true);
-      if (bad.some((b) => invalidAddresses(cc).includes(b) || invalidAddresses(bcc).includes(b))) setShowCc(true);
+      if (bad.some((b) => invalidAddresses(bcc).includes(b))) setShowBcc(true);
       toast({ text: tr("Check these addresses: {list}", { list: bad.join(", ") }), kind: "error" });
       return;
     }
@@ -730,8 +859,8 @@ ${tr("Send it as a download link instead? Anyone with the link can download it f
     const fmtList = (l: { name?: string; address: string }[]) => l.map((a) => (a.name ? `"${a.name.replace(/"/g, "")}" <${a.address}>` : a.address)).join(", ");
     if (!subject.trim() && t.subject) setSubject(t.subject);
     if (!to.trim() && t.to.length) setTo(fmtList(t.to));
-    if (!cc.trim() && t.cc.length) { setCc(fmtList(t.cc)); setShowCc(true); }
-    if (!bcc.trim() && t.bcc.length) { setBcc(fmtList(t.bcc)); setShowCc(true); }
+    if (!cc.trim() && t.cc.length) setCc(fmtList(t.cc));
+    if (!bcc.trim() && t.bcc.length) { setBcc(fmtList(t.bcc)); setShowBcc(true); }
     const html = t.html ?? (t.text ?? "").split("\n").map((l) => `<div>${escapeHtml(l) || "<br>"}</div>`).join("");
     if (plain) {
       const text = t.html ? htmlToPlain(t.html) : (t.text ?? "");
@@ -965,9 +1094,10 @@ ${tr("Send it as a download link instead? Anyone with the link can download it f
           </select>
           <span />
         </div>
-        <RecipientField label={tr("To")} value={to} onChange={setTo} autoFocus={!init.to} showErrors={showAddrErrors} />
-        {showCc ? (<><RecipientField label={tr("Cc")} value={cc} onChange={setCc} showErrors={showAddrErrors} /><RecipientField label={tr("Bcc")} value={bcc} onChange={setBcc} showErrors={showAddrErrors} /></>)
-          : <div style={{ padding: "2px 12px" }}><button className="btn btn-ghost" onClick={() => setShowCc(true)}>{tr("Cc / Bcc")}</button></div>}
+        <RecipientField label={tr("To")} value={to} onChange={setTo} autoFocus={!init.to} showErrors={showAddrErrors}
+          extra={!showBcc && <button type="button" className="btn btn-ghost field-extra" onClick={() => setShowBcc(true)} title={tr("Add Bcc recipients: they get the message, and the others don't see them")}>{tr("Bcc")}</button>} />
+        <RecipientField label={tr("Cc")} value={cc} onChange={setCc} showErrors={showAddrErrors} />
+        {showBcc && <RecipientField label={tr("Bcc")} value={bcc} onChange={setBcc} showErrors={showAddrErrors} autoFocus={!prefs.compose.showCcBcc && !bcc} />}
         <div className="field"><label>{tr("Subject")}</label><input value={subject} onChange={(e) => setSubject(e.target.value)} aria-label={tr("Subject")} maxLength={998} /><span /></div>
       </div>
       {plain && (signatures.length > 0 || orgSig?.mode === "default") && (
@@ -1048,12 +1178,30 @@ ${tr("Send it as a download link instead? Anyone with the link can download it f
       {plain
         ? <textarea className="editor" value={plainBody} onChange={(e) => setPlainBody(e.target.value)} aria-label={tr("Message body")} />
         : <div className="editor" ref={editor} contentEditable suppressContentEditableWarning role="textbox" aria-multiline="true" aria-label={tr("Message body")}
-            style={{ fontFamily: prefs.compose.fontFamily, fontSize: prefs.compose.fontSize }} onInput={() => { dirty.current = true; }}
+            style={{ fontFamily: prefs.compose.fontFamily, fontSize: prefs.compose.fontSize }} onInput={() => { dirty.current = true; checkMention(); }}
+            aria-autocomplete="list" aria-controls={mention?.sugs.length ? mentionListId : undefined}
+            aria-activedescendant={mention?.sugs.length ? `${mentionListId}-${mention.hi}` : undefined}
+            onKeyDown={mentionKeys}
+            onKeyUp={(e) => { if (mention && ["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key)) checkMention(); }}
+            onMouseUp={() => { if (mention) checkMention(); }}
+            onBlur={() => setTimeout(() => { mentionQuery.current = null; setMention(null); }, 150)}
             onPaste={(e) => {
               // Paste images as inline attachments; other content goes through the browser (sanitized server-side on save).
               const img = [...e.clipboardData.files].find((f) => f.type.startsWith("image/"));
               if (img) { e.preventDefault(); void insertImage(img); }
             }} />}
+      {!plain && mention && mention.sugs.length > 0 && (
+        <div className="suggest mention-suggest" role="listbox" id={mentionListId} aria-label={tr("Mention someone")}
+          style={{ position: "fixed", left: Math.max(8, Math.min(mention.x, window.innerWidth - 336)), top: Math.min(mention.y, window.innerHeight - 280) }}>
+          <div className="sug-head" role="presentation">{tr("Mention someone: they're added to To")}</div>
+          {mention.sugs.map((s, i) => (
+            <div key={s.address} role="option" id={`${mentionListId}-${i}`} aria-selected={i === mention.hi} className={i === mention.hi ? "on" : undefined}
+              onMouseEnter={() => setMention({ ...mention, hi: i })} onMouseDown={(e) => { e.preventDefault(); pickMention(s); }}>
+              <SuggestionRow s={s} />
+            </div>
+          ))}
+        </div>
+      )}
       {orgSig?.mode === "locked" && (
         <div className="org-sig-locked" aria-label={tr("Organization signature")}>
           <div className="org-sig-note">{tr("Your organization adds this signature when you send.")}</div>
