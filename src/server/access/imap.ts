@@ -203,7 +203,7 @@ class Session {
     socket.on("error", () => this.close());
     socket.on("close", () => this.close());
     this.touch();
-    this.write(`* OK [CAPABILITY ${this.caps()}] ${opts.hostname ?? "Relaymail"} IMAP ready\r\n`);
+    this.write(`* OK [CAPABILITY ${this.caps()}] ${opts.hostname ?? "Bishnoi"} IMAP ready\r\n`);
   }
 
   private caps() {
@@ -367,7 +367,7 @@ class Session {
       case "CAPABILITY": this.write(`* CAPABILITY ${this.caps()}\r\n${tag} OK Done\r\n`); return;
       case "NOOP": case "CHECK": if (this.sel) await this.sync(); this.write(`${tag} OK Done\r\n`); return;
       case "LOGOUT": this.write(`* BYE Logging out\r\n${tag} OK Done\r\n`); this.socket.end(); return;
-      case "ID": this.write(`* ID ("name" "Relaymail")\r\n${tag} OK Done\r\n`); return;
+      case "ID": this.write(`* ID ("name" "Bishnoi")\r\n${tag} OK Done\r\n`); return;
       case "ENABLE": {
         const asked = a.map((x) => tv(x).toUpperCase());
         const on: string[] = [];

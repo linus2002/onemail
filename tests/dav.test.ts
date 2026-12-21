@@ -226,7 +226,7 @@ describe("contacts from devices", () => {
     expect((await syncReport(book(), token)).body).toMatch(/jane\.vcf<\/d:href><d:status>HTTP\/1\.1 404/);
   });
 
-  it("a contact edited on the web is served in Relaymail's version", async () => {
+  it("a contact edited on the web is served in Bishnoi's version", async () => {
     const [c] = await getDb().insert(schema.contacts).values({ orgId: (await getDb().query.orgMembers.findFirst({ where: eq(schema.orgMembers.userId, ann) }))!.orgId, ownerUserId: ann,
       firstName: "Web", lastName: "Person", displayName: "Web Person", emails: ["web@example.com"] }).returning();
     const get = await dav("GET", `${book()}${c!.id}.vcf`);

@@ -59,9 +59,9 @@ const pt: Record<string, string> = {
   "Send mail as": "Enviar e-mail como", "Forwarding": "Encaminhamento", "External accounts": "Contas externas", "API & webhooks": "API e webhooks",
   "S/MIME": "S/MIME", "Mail merges": "Mala direta", "Storage": "Armazenamento", "Import mail": "Importar e-mails", "Large files": "Arquivos grandes", "Security & sessions": "Segurança e sessões",
   "Display language": "Idioma da interface", "Same as my browser": "Igual ao meu navegador",
-  "Menus, buttons and messages in Relaymail. Parts not translated yet are shown in English.": "Menus, botões e mensagens do Relaymail. O que ainda não foi traduzido aparece em inglês.",
+  "Menus, buttons and messages in Bishnoi. Parts not translated yet are shown in English.": "Menus, botões e mensagens do Bishnoi. O que ainda não foi traduzido aparece em inglês.",
   // Sign in
-  "Sign in with single sign-on": "Entrar com login único", "Confirm it's you": "Confirme que é você", "Sign in to Relaymail": "Entrar no Relaymail",
+  "Sign in with single sign-on": "Entrar com login único", "Confirm it's you": "Confirme que é você", "Sign in to Bishnoi": "Entrar no Bishnoi",
   "Email address": "Endereço de e-mail", "Password": "Senha", "Forgot password?": "Esqueceu a senha?", "Work email address": "E-mail corporativo",
   "You'll continue to your organization's sign-in page.": "Você seguirá para a página de login da sua organização.",
   "Use your passkey or security key": "Usar sua chave de acesso ou chave de segurança",

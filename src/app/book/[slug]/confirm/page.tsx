@@ -47,7 +47,7 @@ export default function ConfirmBookingPage({ params, searchParams }: { params: P
   return (
     <main className="auth-wrap">
       <div className="auth-card" style={{ maxWidth: 560 }}>
-        <div className="brand"><Logo size={24} />Relaymail</div>
+        <div className="brand"><Logo size={24} />Bishnoi</div>
         {!info && !loadError && <div className="muted">{t("Loading…")}</div>}
         {!info && loadError && (
           <>

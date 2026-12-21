@@ -281,7 +281,7 @@ export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTit
   const [mergeOpen, setMergeOpen] = useState(false);
   /** S/MIME (Settings → S/MIME): offered when the From address has a certificate. */
   const [smime, setSmime] = useState({ sign: false, encrypt: false });
-  // Confidential mail: recipients read it on Relaymail through a link, until it expires (mail/confidential.ts).
+  // Confidential mail: recipients read it on Bishnoi through a link, until it expires (mail/confidential.ts).
   const [secret, setSecret] = useState<{ on: boolean; expiresDays: number; passcode: boolean }>({ on: false, expiresDays: 7, passcode: false });
   const [smimeAddresses, setSmimeAddresses] = useState<string[]>([]);
   const [smimeMissing, setSmimeMissing] = useState<string[]>([]);
@@ -1361,7 +1361,7 @@ ${tr("Send it as a download link instead? Anyone with the link can download it f
           <option value={0}>{tr("No reply reminder")}</option><option value={1}>{tr("Remind if no reply in 1 day")}</option><option value={3}>{tr("Remind if no reply in 3 days")}</option><option value={7}>{tr("Remind if no reply in a week")}</option><option value={14}>{tr("Remind if no reply in 2 weeks")}</option>
         </select>
         <label className="row muted"><input type="checkbox" checked={receipt} onChange={(e) => setReceipt(e.target.checked)} /> {tr("Ask receipt")}</label>
-        <label className="row muted" title={tr("Recipients get a link and read it on Relaymail; it expires and can't be forwarded, downloaded or printed")}>
+        <label className="row muted" title={tr("Recipients get a link and read it on Bishnoi; it expires and can't be forwarded, downloaded or printed")}>
           <input type="checkbox" checked={secret.on} onChange={(e) => { setSecret({ ...secret, on: e.target.checked }); if (e.target.checked) setSmime({ sign: false, encrypt: false }); }} /> {tr("Confidential")}
         </label>
         {secret.on && <>

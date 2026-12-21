@@ -71,7 +71,7 @@ describe("send mail as", () => {
     expect(await verifySendAs(me, userId, row.id, codeFor("ben@work-old.example"))).toMatchObject({ verified: true });
   });
 
-  it("sends through Relaymail with an honest Sender and the mailbox as envelope sender", async () => {
+  it("sends through Bishnoi with an honest Sender and the mailbox as envelope sender", async () => {
     await send("ben.ito@gmail.com", "From my personal address");
     const out = relay.find((m) => m.subject === "From my personal address")!;
     expect(out).toMatchObject({ from: "ben@sa.test", to: ["friend@far.example"] });

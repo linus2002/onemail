@@ -60,7 +60,7 @@ export function MigrationSection() {
   return (
     <div className="admin-page">
       <div className="row" style={{ justifyContent: "space-between" }}><h2>{tr("Migration")}</h2><button className="btn btn-primary" onClick={() => setCreating(true)}><Plus {...I} />{tr("New migration")}</button></div>
-      <div className="muted">{tr("Copy existing mail into people's mailboxes from another provider over IMAP (Gmail, Microsoft 365, Yahoo, another Relaymail or any IMAP server). Folders, read and flagged state, and original dates are kept. You can run it again before switching over; it only copies mail that arrived since.")}</div>
+      <div className="muted">{tr("Copy existing mail into people's mailboxes from another provider over IMAP (Gmail, Microsoft 365, Yahoo, another Bishnoi or any IMAP server). Folders, read and flagged state, and original dates are kept. You can run it again before switching over; it only copies mail that arrived since.")}</div>
       {error && <LoadError error={error} onRetry={load} what="the migrations" />}
       {!rows ? (error ? null : <LoadingMail />) : rows.length === 0 ? (
         <div className="admin-card"><EmptyState text={tr("No migrations yet")} hint={tr("Create a migration for the server you're moving from, add each person's sign-in for that server, then start it. Mail is copied in the background; people can keep working.")} /></div>

@@ -1,5 +1,5 @@
 /**
- * ARC sealing (RFC 8617) for mail Relaymail passes on: account forwarding and group mail to outside members.
+ * ARC sealing (RFC 8617) for mail Bishnoi passes on: account forwarding and group mail to outside members.
  * The receiving server sees our IP, not the original sender's, so SPF (and possibly DKIM) fails for the
  * original From. An ARC set, signed with the forwarding domain's DKIM key, records what we saw when the mail
  * arrived (SPF, DKIM, DMARC and the earlier ARC chain), so receivers that trust us (Gmail, Outlook…) accept it.

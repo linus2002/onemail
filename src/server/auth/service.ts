@@ -175,7 +175,7 @@ export async function resolveSession(token: string | undefined, opts: { touch?: 
   return {
     sessionId: r.sessionId, userId: r.userId, email: r.email, displayName: r.displayName, orgId: r.orgId, security, validUntil,
     requiredActions: requiredActions(security, {
-      // The directory owns the password of directory-managed accounts: no Relaymail expiry or forced change.
+      // The directory owns the password of directory-managed accounts: no Bishnoi expiry or forced change.
       role: r.role, mfaEnabled: Boolean(r.mfaEnabled), groupMfa: Boolean(r.groupMfa), mustChangePassword: r.directoryManaged ? false : r.mustChangePassword, passwordChangedAt: r.directoryManaged ? new Date() : r.passwordChangedAt ?? r.userCreatedAt,
     }),
   };

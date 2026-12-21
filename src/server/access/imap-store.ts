@@ -1,5 +1,5 @@
 /**
- * Data layer for the IMAP server. Folder paths map onto Relaymail folders:
+ * Data layer for the IMAP server. Folder paths map onto Bishnoi folders:
  *   INBOX, Sent, Drafts, Trash, Spam, Archive, custom folders ("Work/Clients")
  *   Shared/<shared mailbox>/…   for shared mailboxes the person can open
  * Outbox and Snoozed are internal and hidden. Permissions come from
@@ -34,7 +34,7 @@ export type Snap = { uid: number; id: string; seen: boolean; answered: boolean; 
 
 // ---------------------------------------------------------------- tags as IMAP keywords
 /**
- * Relaymail tags are IMAP keywords (RFC 3501 flag-keyword): spaces become "_", other characters that
+ * Bishnoi tags are IMAP keywords (RFC 3501 flag-keyword): spaces become "_", other characters that
  * can't be in an atom are dropped, and non-ASCII names use modified UTF-7 (as Thunderbird does).
  * "$Forwarded" is the forwarded state. Other "$" keywords mail apps use for their own bookkeeping
  * ($MDNSent, $Junk, $NotJunk, $label1…) are accepted but not stored, so they don't become tags.
@@ -215,7 +215,7 @@ export async function storeFlags(box: Box, uids: number[], mode: "add" | "remove
   if (mode === "set" || has("\\Flagged")) set.flag = (mode === "remove" ? false : has("\\Flagged")) ? "important" : "none";
   const where = and(eq(M.folderId, box.folderId!), inArray(M.imapUid, uids));
   if (set.flag === "important") {
-    // Adding \Flagged keeps an existing Relaymail flag colour.
+    // Adding \Flagged keeps an existing Bishnoi flag colour.
     const { flag: _f, ...rest } = set;
     if (Object.keys(rest).length) await getDb().update(M).set(rest).where(where);
     await getDb().update(M).set({ flag: "important" }).where(and(where, eq(M.flag, "none")));

@@ -9,9 +9,9 @@ import "./css/compose-settings.css";
 const poppins = Poppins({ subsets: ["latin"], weight: ["300", "400", "500", "600"], display: "swap", variable: "--font-poppins" });
 
 export const metadata: Metadata = {
-  title: "Relaymail", description: "Business email, calendar and collaboration",
+  title: "Bishnoi", description: "Business email, calendar and collaboration",
   // Added to the iPhone / iPad Home Screen it runs as an app (and can receive push notifications).
-  appleWebApp: { capable: true, title: "Relaymail", statusBarStyle: "default" },
+  appleWebApp: { capable: true, title: "Bishnoi", statusBarStyle: "default" },
 };
 export const viewport: Viewport = { width: "device-width", initialScale: 1, themeColor: "#0566f2" };
 

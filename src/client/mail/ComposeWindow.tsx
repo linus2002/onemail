@@ -53,7 +53,7 @@ function Window() {
   useEffect(() => {
     applyAppearance(prefs?.appearance); // the same theme, accent and font size as the main window
   }, [prefs]);
-  useEffect(() => { document.title = `${title} · Relaymail`; }, [title]);
+  useEffect(() => { document.title = `${title} · Bishnoi`; }, [title]);
   if (prefs) configureRegion(prefs as unknown as Parameters<typeof configureRegion>[0]);
 
   const done = () => { window.close(); window.location.href = "/mail"; }; // close() is ignored for windows the browser didn't let us open

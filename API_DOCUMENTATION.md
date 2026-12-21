@@ -18,7 +18,7 @@ Base path `/api`, JSON in and out. Routes are defined in `src/server/api/router.
 | POST `auth/mfa/passkey/options` · POST `auth/mfa/passkey` `{response}` *(public, pending cookie)* | | WebAuthn request options (challenge valid 5 minutes, single use), then the assertion from `startAuthentication()` |
 | POST `auth/logout` | — | Revokes session, clears cookie |
 | GET `auth/sso/start?email=&returnTo=` *(public, navigation)* | — | Sets the `rm_sso` browser-binding cookie and redirects (302) to the organization's identity provider; on error redirects to `/login?sso_error=` |
-| POST `auth/saml/:orgId/acs` *(public, cross-site form post from the IdP)* | `SAMLResponse` (form-urlencoded) | Sets the session cookie and redirects (303) to `returnTo`, or to `/login?mfa=1` when Relaymail two-factor is on; on error to `/login?sso_error=` |
+| POST `auth/saml/:orgId/acs` *(public, cross-site form post from the IdP)* | `SAMLResponse` (form-urlencoded) | Sets the session cookie and redirects (303) to `returnTo`, or to `/login?mfa=1` when Bishnoi two-factor is on; on error to `/login?sso_error=` |
 | GET `auth/saml/:orgId/metadata` *(public)* | — | Service provider metadata XML |
 | GET `admin/sso` *(full admin)* | — | `{config, sp: {entityId, acsUrl, metadataUrl}, canEdit}` |
 | PUT `admin/sso` *(super admin)* | `{enabled, idpEntityId, idpSsoUrl, idpCerts (PEM), emailAttribute?, nameAttribute?, enforce, createUsers}` | Saves the identity provider settings |

@@ -95,7 +95,7 @@ _Last updated: 2026-11-26 (session 1)._ Read this first when resuming. Details l
   - Poppins (next/font, self-hosted), base 15px, weights 300–600 only (no bold), no uppercase text
   - outlined Lucide icons only, no emojis
 - The app rail lists only working modules; add Calendar and the others when they are implemented.
-- Dev note: this machine runs another project on 127.0.0.1:3000, so Relaymail runs on **port 3100** (`npx next start -p 3100`, `APP_ORIGIN=http://localhost:3100` in `.env`).
+- Dev note: this machine runs another project on 127.0.0.1:3000, so Bishnoi runs on **port 3100** (`npx next start -p 3100`, `APP_ORIGIN=http://localhost:3100` in `.env`).
 
 ## Compact sizing + coloured app rail (session 1, part 8)
 - Base text is 13px (small 12, large 14). Every explicit font size is about 10% smaller, and buttons, inputs, the header (54px), the search box, the New Mail button (36px), icons and list rows (74/58/40, group headers 34) are all smaller.
@@ -193,8 +193,8 @@ _Last updated: 2026-11-26 (session 1)._ Read this first when resuming. Details l
   - CRUD, code send/verify (attempts counted atomically before comparing; timing-safe compare)
   - the injectable `UserSmtp` client (nodemailer, vetted IP with TLS servername)
   - helpers `verifiedSendAs`, `sendAsFor`, `smtpConfigOf`
-  - domains registered in Relaymail are refused
-- compose-service: verified send-as addresses are allowed From addresses (so `prepareReply` picks them too). Drafts take the send-as name and Reply-To. `buildMime` adds Reply-To, and when sending through Relaymail adds a Sender: header naming the mailbox and uses it as envelope sender.
+  - domains registered in Bishnoi are refused
+- compose-service: verified send-as addresses are allowed From addresses (so `prepareReply` picks them too). Drafts take the send-as name and Reply-To. `buildMime` adds Reply-To, and when sending through Bishnoi adds a Sender: header naming the mailbox and uses it as envelope sender.
 - delivery `deliverRemote`: the person's SMTP when configured (errors noted on the address; 5xx bounces as before), otherwise our transport with the mailbox's DKIM key.
 - `/me` mailboxes carry `sendAs` for the composer's From list. UI: Settings → Send mail as (`src/client/mail/SendAs.tsx`, presets for Gmail/Outlook/Yahoo/iCloud/Zoho); Mail policies checkbox.
 - Verified: 139/139 tests (new `tests/send-as.test.ts`, 7 tests), `tsc` and `next build` clean. Not tested against a real provider's SMTP or in a browser yet.
@@ -342,7 +342,7 @@ _Last updated: 2026-11-26 (session 1)._ Read this first when resuming. Details l
 - TypeScript pinned to 6.0.3 (Next 16 needs the JS compiler API; TS 7 is native).
 - The composer uses `document.execCommand`. It works in all current browsers but is deprecated; plan to replace it with a structured editor.
 - The API has its rate limiting only on login. SMTP has a per-IP limit that lives in memory, so it is per process.
-- The keyboard shortcut set is Relaymail's own. The reference product's full key list isn't published publicly.
+- The keyboard shortcut set is Bishnoi's own. The reference product's full key list isn't published publicly.
 - Outbound delivery needs `SMTP_RELAY_HOST` (relay mode) or port-25 egress with a PTR record (direct mode). Without either, remote deliveries stay deferred and retry, which is visible in the reader banner.
 
 ## How to run (dev)
@@ -400,4 +400,4 @@ npm test
 - Safety: confirms for permanent deletes, Discard, calendar deletes; Ctrl+Enter can't send twice; closing a composer whose draft didn't save keeps it open; an expired session while composing shows a dialog instead of leaving; beforeunload warning with unsaved mail.
 - Dialogs: `Modal` traps and restores focus and supports `dirty`; `PromptModal` is busy-safe; `src/client/apps/dialogs.tsx` (askConfirm / askPrompt / askPassword / askChoice / showAlert) replaced every native prompt/alert/confirm (passwords are masked). The repeating-event edit asks "Only this event / All events in the series / Cancel"; recall asks "notify / without a notice / cancel".
 - Errors are reported instead of swallowed across mail, apps, settings and admin; admin screens show an error with Retry instead of spinning; error toasts are `role="alert"`, stay 12 s and can be closed. New `not-found.tsx` and `error.tsx`.
-- Other: shortcuts are off while a dialog or menu is open; read-only mailboxes hide changing actions; Delete in Trash deletes permanently (with confirm); delivery banner shows the deferral reason; keyboard-navigable message list and menus; theme toggle follows the effective theme; Tab in recipient fields; template picker; calendar notifications open their event (`CalendarApp openEventId`); admin Sign out; Settings search and real labels; visible notebook rename; signup confirm-password and domain check; "Relaymail" everywhere. Empty notebooks / lists / collections are kept in localStorage until they have items (no server endpoint yet).
+- Other: shortcuts are off while a dialog or menu is open; read-only mailboxes hide changing actions; Delete in Trash deletes permanently (with confirm); delivery banner shows the deferral reason; keyboard-navigable message list and menus; theme toggle follows the effective theme; Tab in recipient fields; template picker; calendar notifications open their event (`CalendarApp openEventId`); admin Sign out; Settings search and real labels; visible notebook rename; signup confirm-password and domain check; "Bishnoi" everywhere. Empty notebooks / lists / collections are kept in localStorage until they have items (no server endpoint yet).

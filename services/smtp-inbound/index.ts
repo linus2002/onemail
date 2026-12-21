@@ -93,7 +93,7 @@ async function mailboxFull(mailboxIds: string[], declaredSize: number): Promise<
 
 const server = new SMTPServer({
   name: e.SMTP_HOSTNAME,
-  banner: "Relaymail ESMTP",
+  banner: "Bishnoi ESMTP",
   authOptional: true,
   disabledCommands: tls ? ["AUTH"] : ["AUTH", "STARTTLS"], // MX port: no submission auth here
   ...(tls ?? {}),

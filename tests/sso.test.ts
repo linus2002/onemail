@@ -192,7 +192,7 @@ describe("sign-in", () => {
     await expect(completeSso(orgId, idpResponse({ org: orgId, email: "cy@sso.test", inResponseTo: s.requestId }), s.binding, client)).rejects.toThrow(/suspended/);
   });
 
-  it("still asks for the Relaymail two-factor code when the person turned it on", async () => {
+  it("still asks for the Bishnoi two-factor code when the person turned it on", async () => {
     await getDb().update(schema.users).set({ totpEnabledAt: new Date(), totpSecretEnc: "x" }).where(eq(schema.users.id, benId));
     const s = await begin("ben@sso.test");
     const r = await completeSso(orgId, idpResponse({ org: orgId, email: "ben@sso.test", inResponseTo: s.requestId }), s.binding, client);

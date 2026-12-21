@@ -111,7 +111,7 @@ const TYPE_MX = 15, TYPE_TLSA = 52;
 
 /**
  * The usable TLSA records for an MX host, or null when DANE doesn't apply (MX or TLSA not DNSSEC-signed,
- * or no TLSA records). `unusable: true` when there are secure TLSA records but none Relaymail can use
+ * or no TLSA records). `unusable: true` when there are secure TLSA records but none Bishnoi can use
  * (then TLS is still required, RFC 7672 §2.2, but not authenticated).
  */
 export async function daneFor(domain: string, mxHost: string): Promise<{ records: Tlsa[]; unusable: boolean } | null> {

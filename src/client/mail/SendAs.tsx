@@ -33,7 +33,7 @@ export function SendAs({ mailboxId, defaultName, canChange }: { mailboxId: strin
   return (
     <>
       <h2>{t("Send mail as")}</h2>
-      <div className="muted">{t("Send from other addresses you own, such as a personal Gmail, while working in Relaymail. You'll confirm each one with a code we email to it. Sent mail is kept in this mailbox's Sent folder. You choose the address in the From field when writing.")}</div>
+      <div className="muted">{t("Send from other addresses you own, such as a personal Gmail, while working in Bishnoi. You'll confirm each one with a code we email to it. Sent mail is kept in this mailbox's Sent folder. You choose the address in the From field when writing.")}</div>
       {!d.allowed && <div className="banner">{t("Your organization doesn't allow sending as outside addresses.")}</div>}
       {d.addresses.length === 0 ? <div className="muted">{t("No other addresses yet.")}</div> : (
         <div style={{ display: "grid", gap: 10 }}>
@@ -41,7 +41,7 @@ export function SendAs({ mailboxId, defaultName, canChange }: { mailboxId: strin
             <div key={a.id} className="admin-card">
               <div className="row" style={{ justifyContent: "space-between", flexWrap: "wrap" }}>
                 <div style={{ minWidth: 0, overflowWrap: "anywhere" }}><strong>{a.displayName}</strong> &lt;{a.address}&gt; <span className={`att-status ${a.verified ? "accepted" : "tentative"}`}>{a.verified ? t("Ready to use") : t("Needs the code")}</span>
-                  <div className="muted" style={{ fontSize: 11.5 }}>{a.via === "smtp" ? t("Sent through {host} as {user}", { host: a.smtp!.host, user: a.smtp!.username }) : t("Sent by Relaymail on your behalf")}{a.replyTo ? ` · ${t("replies go to {address}", { address: a.replyTo })}` : ""}</div></div>
+                  <div className="muted" style={{ fontSize: 11.5 }}>{a.via === "smtp" ? t("Sent through {host} as {user}", { host: a.smtp!.host, user: a.smtp!.username }) : t("Sent by Bishnoi on your behalf")}{a.replyTo ? ` · ${t("replies go to {address}", { address: a.replyTo })}` : ""}</div></div>
                 {canChange && <div className="row" style={{ flexWrap: "wrap" }}>
                   <button className="btn" onClick={async () => { const name = await askPrompt(t("Name shown to recipients"), a.displayName); if (name?.trim()) void run(() => api(`${base}/${a.id}`, { method: "PATCH", body: { displayName: name.trim() } }), t("Saved")); }}>{t("Rename")}</button>
                   <button className="btn" onClick={() => setSmtpFor(a)}>{a.via === "smtp" ? t("SMTP settings") : t("Use its SMTP server")}</button>
@@ -109,7 +109,7 @@ function AddModal({ base, defaultName, onClose, onAdded }: { base: string; defau
         <label className="muted">{t("Replies go to (optional)")}<input className="input" type="email" value={f.replyTo} onChange={(e) => setF({ ...f, replyTo: e.target.value.trim() })} placeholder={t("Leave empty to use the address itself")} /></label>
         <label className="row" style={{ display: "flex" }}><input type="checkbox" className="check" checked={useSmtp} onChange={(e) => setUseSmtp(e.target.checked)} />{t("Send through this address's own SMTP server (recommended)")}</label>
         {useSmtp ? <><SmtpFields f={smtp} setF={setSmtp} />{preset?.note && <div className="muted" style={{ fontSize: 11.5 }}>{t(preset.note)}</div>}</>
-          : <div className="muted" style={{ fontSize: 11.5 }}>{t("Without it, Relaymail sends the mail and names your Relaymail address as the sender. Some recipients will see \"sent on behalf of\", and strict providers may mark it as spam.")}</div>}
+          : <div className="muted" style={{ fontSize: 11.5 }}>{t("Without it, Bishnoi sends the mail and names your Bishnoi address as the sender. Some recipients will see \"sent on behalf of\", and strict providers may mark it as spam.")}</div>}
         {error && <div className="error" role="alert">{error}</div>}
         <div className="row" style={{ justifyContent: "flex-end" }}><button type="button" className="btn" onClick={onClose}>{t("Cancel")}</button><button className="btn btn-primary" disabled={busy}>{busy ? t("Checking…") : t("Send verification code")}</button></div>
       </form>
@@ -129,7 +129,7 @@ function SmtpModal({ base, row, onClose, onSaved }: { base: string; row: Row; on
         <div className="muted" style={{ fontSize: 11.5 }}>{t("We sign in to check these details before saving. The password is stored encrypted.")}</div>
         {error && <div className="error" role="alert">{error}</div>}
         <div className="row" style={{ justifyContent: "space-between", flexWrap: "wrap" }}>
-          {row.via === "smtp" ? <button type="button" className="btn" disabled={busy} onClick={() => void save({ smtp: null })}>{t("Send through Relaymail instead")}</button> : <span />}
+          {row.via === "smtp" ? <button type="button" className="btn" disabled={busy} onClick={() => void save({ smtp: null })}>{t("Send through Bishnoi instead")}</button> : <span />}
           <div className="row"><button type="button" className="btn" onClick={onClose}>{t("Cancel")}</button><button className="btn btn-primary" disabled={busy}>{busy ? t("Checking…") : t("Save")}</button></div>
         </div>
       </form>

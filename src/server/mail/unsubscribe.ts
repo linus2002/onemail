@@ -101,7 +101,7 @@ export const oneClickPost: OneClickPost = async (url) => {
   return new Promise<number>((resolve, reject) => {
     const req = https.request({
       method: "POST", host: address, servername: isIP(u.hostname) ? undefined : u.hostname, port: 443, path: `${u.pathname}${u.search}`,
-      headers: { Host: u.host, "Content-Type": "application/x-www-form-urlencoded", "Content-Length": Buffer.byteLength(body), "User-Agent": "Relaymail-Unsubscribe/1" },
+      headers: { Host: u.host, "Content-Type": "application/x-www-form-urlencoded", "Content-Length": Buffer.byteLength(body), "User-Agent": "Bishnoi-Unsubscribe/1" },
       timeout: 10_000,
     }, (res) => { res.resume(); resolve(res.statusCode ?? 0); });
     req.on("timeout", () => req.destroy(new Error("timed out")));

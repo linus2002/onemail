@@ -71,7 +71,7 @@ export function TotpKey({ secret, uri }: { secret: string; uri: string }) {
 /** Shown once: the codes are not stored readably anywhere. */
 export function RecoveryCodes({ codes, onDone }: { codes: string[]; onDone: () => void }) {
   const toast = useToast();
-  const text = `Relaymail recovery codes (${new Date().toLocaleDateString()})\nEach code works once. Keep them somewhere safe.\n\n${codes.join("\n")}\n`;
+  const text = `Bishnoi recovery codes (${new Date().toLocaleDateString()})\nEach code works once. Keep them somewhere safe.\n\n${codes.join("\n")}\n`;
   const [saved, setSaved] = useState(false);
   return (
     <div style={{ display: "grid", gap: 10, maxWidth: 420 }}>
@@ -84,7 +84,7 @@ export function RecoveryCodes({ codes, onDone }: { codes: string[]; onDone: () =
         <button type="button" className="btn" onClick={() => {
           const a = document.createElement("a");
           a.href = URL.createObjectURL(new Blob([text], { type: "text/plain" }));
-          a.download = "relaymail-recovery-codes.txt";
+          a.download = "bishnoi-recovery-codes.txt";
           a.click();
           setTimeout(() => URL.revokeObjectURL(a.href), 1000);
           setSaved(true);

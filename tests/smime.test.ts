@@ -73,7 +73,7 @@ describe("sending and receiving", () => {
     const raw = (await blobStore().get(got.rawBlobKey!)).toString("latin1");
     expect(raw).toMatch(/application\/pkcs7-mime; smime-type=enveloped-data/);
     expect(raw).not.toContain("launch date");
-    // Alice's Sent copy is encrypted for her too, and readable in Relaymail.
+    // Alice's Sent copy is encrypted for her too, and readable in Bishnoi.
     const sent = (await inbox(aliceMb.mailboxId, "Secret plan"))!;
     expect((await blobStore().get(sent.rawBlobKey!)).toString("latin1")).toMatch(/pkcs7-mime/);
   });

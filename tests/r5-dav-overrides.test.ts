@@ -48,7 +48,7 @@ describe("CalDAV changed dates (round 5)", () => {
     expect(left).toEqual(["Kept", "Unrelated", "Weekly (moved)"]);
   });
 
-  it("a web edit of a device's changed date makes the series served from Relaymail's text again", async () => {
+  it("a web edit of a device's changed date makes the series served from Bishnoi's text again", async () => {
     const seriesRow = (await getDb().query.events.findFirst({ where: and(eq(schema.events.calendarId, cal), eq(schema.events.uid, "ser-1@device")) }))!;
     expect(seriesRow.davRawVersion).toBe(seriesRow.davVersion); // the device's text is what is served
     const ov = (await overrides()).find((e) => e.title === "Weekly (moved)")!;

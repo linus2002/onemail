@@ -57,10 +57,10 @@ export function ApiSettings() {
   return (
     <>
       <h2>{t("API & webhooks")}</h2>
-      <div className="muted">{t("Connect Relaymail to your own scripts and to tools such as Zapier, Make or n8n.")}</div>
+      <div className="muted">{t("Connect Bishnoi to your own scripts and to tools such as Zapier, Make or n8n.")}</div>
 
       <h3>{t("API tokens")}</h3>
-      <div className="muted" style={{ fontSize: 12 }}>{t("Call the Relaymail API at {url} with {header}.", { url: `${origin}/api/`, header: "Authorization: Bearer <token>" })} {t("A token acts as you, with your mailbox access. It can't change your password, two-factor or sessions, or reach the admin console.")}</div>
+      <div className="muted" style={{ fontSize: 12 }}>{t("Call the Bishnoi API at {url} with {header}.", { url: `${origin}/api/`, header: "Authorization: Bearer <token>" })} {t("A token acts as you, with your mailbox access. It can't change your password, two-factor or sessions, or reach the admin console.")}</div>
       {tokens.length > 0 && (
         <table className="table" style={{ maxWidth: 720 }}><tbody>
           {tokens.map((tk) => {
@@ -81,7 +81,7 @@ export function ApiSettings() {
         const body = { name: form.name, access: form.access, expiresInDays: form.expires ? Number(form.expires) : null };
         void run(() => withPassword((password) => api<{ token: string; name: string }>("me/api-tokens", { body: password === undefined ? body : { ...body, password } })), (r) => {
           if (!r) return; // cancelled at the password question
-          setSecret({ title: t("API token “{name}”", { name: r.name }), value: r.token, note: t("Keep it like a password. Anyone with it can use Relaymail as you, within what the token allows.") });
+          setSecret({ title: t("API token “{name}”", { name: r.name }), value: r.token, note: t("Keep it like a password. Anyone with it can use Bishnoi as you, within what the token allows.") });
           setForm({ ...form, name: "" });
         });
       }}>
@@ -96,7 +96,7 @@ export function ApiSettings() {
       </form>
 
       <h3>{t("Webhooks")}</h3>
-      <div className="muted" style={{ fontSize: 12 }}>{t("Relaymail sends a signed HTTPS POST to your address when mail arrives, is sent, or can't be delivered. Check the X-Relaymail-Signature header with the webhook's secret:")} <code>t=&lt;time&gt;,v1=&lt;HMAC-SHA256 of &quot;time.body&quot;&gt;</code>.</div>
+      <div className="muted" style={{ fontSize: 12 }}>{t("Bishnoi sends a signed HTTPS POST to your address when mail arrives, is sent, or can't be delivered. Check the X-Relaymail-Signature header with the webhook's secret:")} <code>t=&lt;time&gt;,v1=&lt;HMAC-SHA256 of &quot;time.body&quot;&gt;</code>.</div>
       {hooks.map((h) => (
         <div key={h.id} className="admin-card" style={{ maxWidth: 720 }}>
           <div className="row" style={{ justifyContent: "space-between", flexWrap: "wrap" }}>
@@ -123,7 +123,7 @@ export function ApiSettings() {
               setHookForm({ open: false, url: "", mailboxId: "", events: ["message.received"], description: "" });
             });
           }}>
-            <input className="input" type="url" required placeholder="https://example.com/relaymail-webhook" value={hookForm.url} onChange={(e) => setHookForm({ ...hookForm, url: e.target.value })} aria-label={t("Endpoint address")} />
+            <input className="input" type="url" required placeholder="https://example.com/bishnoi-webhook" value={hookForm.url} onChange={(e) => setHookForm({ ...hookForm, url: e.target.value })} aria-label={t("Endpoint address")} />
             <select className="input" value={hookForm.mailboxId} onChange={(e) => setHookForm({ ...hookForm, mailboxId: e.target.value })} aria-label={t("Mailbox")}>
               {mailboxes.map((m) => <option key={m.id} value={m.id}>{m.displayName} ({m.address})</option>)}
             </select>

@@ -1,6 +1,6 @@
 /**
- * Web Push: notifications on phones and computers even when Relaymail isn't open
- * (Chrome, Edge, Firefox, Safari on macOS, and Relaymail installed to the Home Screen on iPhone / iPad).
+ * Web Push: notifications on phones and computers even when Bishnoi isn't open
+ * (Chrome, Edge, Firefox, Safari on macOS, and Bishnoi installed to the Home Screen on iPhone / iPad).
  *
  *  - VAPID (RFC 8292): the server's signing key pair is generated on first use and kept encrypted in
  *    platform_secrets; browsers subscribe with its public key.
@@ -207,7 +207,7 @@ export async function pushJob(p: Record<string, unknown>) {
   const { getPreferences, folderNotifies, NOTIFIABLE_FOLDER_KINDS } = await import("../settings/preferences");
   if (event.type === "notification") {
     // Same tag as the open tab's notification for this event (its SSE id), so a device shows it once.
-    await sendPush([event.userId], { title: "Relaymail", body: event.title, url: "/mail", tag: event.eventId ?? `n-${Date.now()}` });
+    await sendPush([event.userId], { title: "Bishnoi", body: event.title, url: "/mail", tag: event.eventId ?? `n-${Date.now()}` });
     return;
   }
   if (event.type !== "mail.new") return;
@@ -225,6 +225,6 @@ export async function pushJob(p: Record<string, unknown>) {
     const url = `/mail/message?mb=${encodeURIComponent(event.mailboxId)}&id=${encodeURIComponent(event.messageId)}`;
     await sendPush([userId], prefs.preview
       ? { title: shared ? `${event.from || "New message"} → ${mailbox!.displayName}` : event.from || "New message", body: event.subject || "(no subject)", url, tag: event.messageId }
-      : { title: "Relaymail", body: "New message", url, tag: event.messageId }, { urgency: "high" });
+      : { title: "Bishnoi", body: "New message", url, tag: event.messageId }, { urgency: "high" });
   }
 }

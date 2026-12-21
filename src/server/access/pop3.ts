@@ -39,7 +39,7 @@ class PopSession {
     this.secure = Boolean(opts.implicitTls);
     this.listen(socket);
     this.touch();
-    this.send(`+OK ${opts.hostname ?? "Relaymail"} POP3 ready`);
+    this.send(`+OK ${opts.hostname ?? "Bishnoi"} POP3 ready`);
   }
   /** Data, errors and close for the connection (again on the TLS socket after STLS: an unhandled "error" would end the process). */
   private listen(socket: net.Socket | tls.TLSSocket) {
@@ -98,7 +98,7 @@ class PopSession {
     const [cmdRaw, ...args] = line.split(" ");
     const cmd = (cmdRaw ?? "").toUpperCase();
     if (cmd === "QUIT") return this.quit();
-    if (cmd === "CAPA") return this.send(["+OK", "USER", "UIDL", "TOP", "RESP-CODES", "AUTH-RESP-CODE", ...(this.canAuth() ? ["SASL PLAIN"] : []), ...(!this.secure && this.opts.tls ? ["STLS"] : []), "IMPLEMENTATION Relaymail", "."].join("\r\n"));
+    if (cmd === "CAPA") return this.send(["+OK", "USER", "UIDL", "TOP", "RESP-CODES", "AUTH-RESP-CODE", ...(this.canAuth() ? ["SASL PLAIN"] : []), ...(!this.secure && this.opts.tls ? ["STLS"] : []), "IMPLEMENTATION Bishnoi", "."].join("\r\n"));
     if (!this.user) {
       if (cmd === "STLS") {
         if (this.secure || !this.opts.tls) return this.send("-ERR STLS isn't available");

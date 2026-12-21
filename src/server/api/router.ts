@@ -282,7 +282,7 @@ route("POST", "me/push/remove", async ({ user, body }) => {
   await push.removeSubscription(user.userId, v);
   return { ok: true };
 });
-route("POST", "me/push/test", async ({ user }) => ({ sent: await push.sendPush([user.userId], { title: "Relaymail", body: "Notifications are working on this device.", url: "/mail", tag: "test" }) }));
+route("POST", "me/push/test", async ({ user }) => ({ sent: await push.sendPush([user.userId], { title: "Bishnoi", body: "Notifications are working on this device.", url: "/mail", tag: "test" }) }));
 // ---------------------------------------------------------------- S/MIME (mail/smime.ts)
 route("GET", "me/smime", async ({ user }) => ({ certificates: await smime.listCertificates(user.userId), people: user.orgId ? await smime.listPublicCertificates(user.orgId) : [] }));
 route("POST", "me/smime", async ({ user, req }) => {
@@ -496,8 +496,8 @@ const optionalViewer = async (req: NextRequest) => {
 /** Small styles shared by the public link pages (light and dark, phone-sized). */
 const PUBLIC_PAGE_CSS = `body{margin:0;min-height:100vh;display:grid;place-items:center;background:#f4f5f7;font:15px/1.5 system-ui,"Segoe UI",sans-serif;color:#1f2329}main{background:#fff;border:1px solid #e6e8eb;border-radius:12px;padding:28px;max-width:440px;width:calc(100% - 32px);box-sizing:border-box;display:grid;gap:10px}.brand{font-weight:600;font-size:14px;color:#2563eb}h1{font-size:17px;margin:0;word-break:break-word}.m{color:#5b616b;font-size:13px}@media (prefers-color-scheme:dark){body{background:#111318;color:#e6e8eb}main{background:#1a1d23;border-color:#2b2f36}.brand{color:#8ab0ff}.m{color:#a3a9b3}}`;
 /** A public link that can't be shown: a short page that says why and what to do next. */
-const sharePage = (status: number, title: string, text: string) => new NextResponse(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>${esc(title)} · Relaymail</title><style>${PUBLIC_PAGE_CSS}</style></head>
-<body><main><div class="brand">Relaymail</div><h1>${esc(title)}</h1><div class="m">${esc(text)}</div></main></body></html>`,
+const sharePage = (status: number, title: string, text: string) => new NextResponse(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>${esc(title)} · Bishnoi</title><style>${PUBLIC_PAGE_CSS}</style></head>
+<body><main><div class="brand">Bishnoi</div><h1>${esc(title)}</h1><div class="m">${esc(text)}</div></main></body></html>`,
   { status, headers: { "Content-Type": "text/html; charset=utf-8", "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'", "Cache-Control": "no-store", "Referrer-Policy": "no-referrer", "X-Robots-Tag": "noindex" } });
 // ---------------------------------------------------------------- SCIM 2.0 provisioning (directory/scim.ts)
 // Called by identity providers with a bearer token: no session cookie, no same-origin check.
@@ -554,9 +554,9 @@ route("GET", "large/:token", async ({ params }) => {
   const warn = r.scanStatus === "clean" ? "Checked for viruses." : "This file is too large to be checked for viruses. Open it only if you trust the sender.";
   // The expiry is written in UTC; a tiny script (allowed by its nonce only) rewrites it in the visitor's own time zone.
   const nonce = crypto.randomUUID().replace(/-/g, "");
-  const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>${esc(r.filename)} · Relaymail</title>
+  const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>${esc(r.filename)} · Bishnoi</title>
 <style>${PUBLIC_PAGE_CSS}a.b{display:inline-block;background:#2563eb;color:#fff;text-decoration:none;padding:9px 16px;border-radius:7px;font-weight:500;justify-self:start}.w{font-size:12.5px;color:${r.scanStatus === "clean" ? "#15803d" : "#b45309"}}@media (prefers-color-scheme:dark){.w{color:${r.scanStatus === "clean" ? "#4ade80" : "#fbbf24"}}}</style></head>
-<body><main><div class="brand">Relaymail</div><div class="m">${esc(info.sender.name)} &lt;${esc(info.sender.address)}&gt; sent you a file</div><h1>${esc(r.filename)}</h1>
+<body><main><div class="brand">Bishnoi</div><div class="m">${esc(info.sender.name)} &lt;${esc(info.sender.address)}&gt; sent you a file</div><h1>${esc(r.filename)}</h1>
 <div class="m">${fmtBytes(r.sizeBytes)} · available until <time datetime="${esc(r.expiresAt.toISOString())}">${esc(r.expiresAt.toUTCString().replace(/:\d\d GMT$/, " UTC"))}</time>${left}</div>
 <a class="b" href="/api/large/${esc(params.token!)}/download" rel="nofollow">Download</a><div class="w">${warn}</div><div class="m" style="font-size:12px">After that date the link stops working; ask the sender if you need the file again.</div></main>
 <script nonce="${nonce}">for(const t of document.querySelectorAll("time[datetime]")){try{t.textContent=new Date(t.getAttribute("datetime")).toLocaleString(undefined,{year:"numeric",month:"short",day:"numeric",hour:"numeric",minute:"2-digit",timeZoneName:"short"})}catch(e){}}</script></body></html>`;
@@ -711,7 +711,7 @@ const jmapUnauthorized = (e: unknown, req: NextRequest) => {
   if (e instanceof AppError && e.code === "unauthenticated") {
     // A browser opening the URL (a link someone sent) gets no Basic challenge: the browser's own password box on
     // this site's address would be a ready-made phishing prompt. Mail apps don't ask for HTML, so they still get it.
-    const headers: Record<string, string> = browserNavigation(req) ? {} : { "WWW-Authenticate": 'Basic realm="Relaymail", charset="UTF-8"' };
+    const headers: Record<string, string> = browserNavigation(req) ? {} : { "WWW-Authenticate": 'Basic realm="Bishnoi", charset="UTF-8"' };
     return NextResponse.json({ type: "about:blank", status: 401, detail: e.message }, { status: 401, headers });
   }
   throw e;

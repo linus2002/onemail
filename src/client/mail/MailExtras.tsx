@@ -23,7 +23,7 @@ export function UnsubscribeDialog({ mailboxId, m, onDone, onClose }: { mailboxId
   const [busy, setBusy] = useState(false);
   const u = m.unsubscribe!;
   const sender = m.fromName ? `${m.fromName} <${m.fromAddress}>` : m.fromAddress;
-  const how = u.method === "one_click" ? t("Relaymail asks the sender's server to remove you. Nothing else is needed.")
+  const how = u.method === "one_click" ? t("Bishnoi asks the sender's server to remove you. Nothing else is needed.")
     : u.method === "mailto" ? t("An unsubscribe email is sent from your address to {address}. You'll find it in Sent.", { address: u.target ?? "" })
     : t("The sender's unsubscribe page opens in a new tab. Follow the steps there to finish.");
   const go = async () => {

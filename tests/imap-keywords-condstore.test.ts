@@ -60,7 +60,7 @@ describe("tags as IMAP keywords", () => {
     expect(tagNameOf(keywordOf("Café"))).toBe("Café"); // modified UTF-7 round trip
   });
 
-  it("shows Relaymail tags as keywords, and keywords set in a mail app become tags", async () => {
+  it("shows Bishnoi tags as keywords, and keywords set in a mail app become tags", async () => {
     const t = await createTag(mailboxId, { name: "Client Work", color: "#2563eb" });
     await applyAction(mailboxId, [await msgId("Message 1")], { op: "tag_add", tagId: t.id }, { userId });
     await withImap(async (c) => {

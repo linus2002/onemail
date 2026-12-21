@@ -159,7 +159,7 @@ export const httpsFetch: BimiFetch = async (url) => {
   return new Promise<Buffer>((resolve, reject) => {
     const req = https.get({
       host: address, servername: isIP(u.hostname) ? undefined : u.hostname, port: u.port || 443, path: `${u.pathname}${u.search}`,
-      headers: { Host: u.host, Accept: "image/svg+xml", "User-Agent": "Relaymail-BIMI/1" }, timeout: 10_000,
+      headers: { Host: u.host, Accept: "image/svg+xml", "User-Agent": "Bishnoi-BIMI/1" }, timeout: 10_000,
     }, (res) => {
       if (res.statusCode !== 200) { res.resume(); reject(new BimiProblem("invalid", `The logo address answered ${res.statusCode}`)); return; }
       const chunks: Buffer[] = [];

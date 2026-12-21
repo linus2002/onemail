@@ -1,11 +1,11 @@
 import type { MetadataRoute } from "next";
 
-/** Installable app (Add to Home Screen / Install Relaymail). Push notifications need it on iPhone and iPad. */
+/** Installable app (Add to Home Screen / Install Bishnoi). Push notifications need it on iPhone and iPad. */
 export default function manifest(): MetadataRoute.Manifest {
   return {
     id: "/mail",
-    name: "Relaymail",
-    short_name: "Relaymail",
+    name: "Bishnoi",
+    short_name: "Bishnoi",
     description: "Business email, calendar and collaboration",
     start_url: "/mail",
     scope: "/",

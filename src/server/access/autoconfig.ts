@@ -50,8 +50,8 @@ export function thunderbirdConfig(domain: string): string {
 <clientConfig version="1.1">
   <emailProvider id="${xml(domain)}">
     <domain>${xml(domain)}</domain>
-    <displayName>Relaymail (${xml(domain)})</displayName>
-    <displayShortName>Relaymail</displayShortName>
+    <displayName>Bishnoi (${xml(domain)})</displayName>
+    <displayShortName>Bishnoi</displayShortName>
     <incomingServer type="imap">
       <hostname>${xml(s.imap.host)}</hostname><port>${s.imap.port}</port><socketType>${sec(s.imap)}</socketType>
       <authentication>password-cleartext</authentication><username>%EMAILADDRESS%</username>
@@ -132,8 +132,8 @@ export function appleProfile(p: { email: string; displayName: string; davUrl: st
       <key>PayloadVersion</key><integer>1</integer>
       <key>PayloadIdentifier</key><string>${xml(id(type.toLowerCase()))}</string>
       <key>PayloadUUID</key><string>${uuid()}</string>
-      <key>PayloadDisplayName</key><string>${type === "CalDAV" ? "Relaymail calendars" : "Relaymail contacts"}</string>
-      <key>${k}AccountDescription</key><string>Relaymail</string>
+      <key>PayloadDisplayName</key><string>${type === "CalDAV" ? "Bishnoi calendars" : "Bishnoi contacts"}</string>
+      <key>${k}AccountDescription</key><string>Bishnoi</string>
       <key>${k}HostName</key><string>${xml(dav.hostname)}</string>
       <key>${k}Port</key><integer>${davPort}</integer>
       <key>${k}PrincipalURL</key><string>${xml(p.davUrl!)}</string>
@@ -150,7 +150,7 @@ export function appleProfile(p: { email: string; displayName: string; davUrl: st
   <key>PayloadVersion</key><integer>1</integer>
   <key>PayloadIdentifier</key><string>${xml(id("profile"))}</string>
   <key>PayloadUUID</key><string>${uuid()}</string>
-  <key>PayloadDisplayName</key><string>Relaymail (${xml(p.email)})</string>
+  <key>PayloadDisplayName</key><string>Bishnoi (${xml(p.email)})</string>
   <key>PayloadDescription</key><string>Mail, calendars and contacts for ${xml(p.email)}. Enter your password (or an app password) when asked.</string>
   <key>PayloadRemovalDisallowed</key><false/>
   <key>PayloadContent</key>
@@ -160,8 +160,8 @@ export function appleProfile(p: { email: string; displayName: string; davUrl: st
       <key>PayloadVersion</key><integer>1</integer>
       <key>PayloadIdentifier</key><string>${xml(id("mail"))}</string>
       <key>PayloadUUID</key><string>${uuid()}</string>
-      <key>PayloadDisplayName</key><string>Relaymail mail</string>
-      <key>EmailAccountDescription</key><string>Relaymail</string>
+      <key>PayloadDisplayName</key><string>Bishnoi mail</string>
+      <key>EmailAccountDescription</key><string>Bishnoi</string>
       <key>EmailAccountName</key><string>${xml(p.displayName)}</string>
       <key>EmailAccountType</key><string>EmailTypeIMAP</string>
       <key>EmailAddress</key><string>${xml(p.email)}</string>

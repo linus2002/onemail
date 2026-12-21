@@ -1,5 +1,5 @@
 /**
- * Relaymail database schema (PostgreSQL, Drizzle ORM).
+ * Bishnoi database schema (PostgreSQL, Drizzle ORM).
  *
  * Tenancy model: organization -> mailboxes -> folders/messages. Every mail row
  * carries mailbox_id; every mailbox carries org_id. Authorization is resolved
@@ -266,7 +266,7 @@ export const directoryConfigs = pgTable("directory_configs", {
   attributes: jsonb("attributes").$type<Record<string, string>>().notNull().default({}),
   /** Only sync members of this group (DN), optional. */
   groupDn: text("group_dn"),
-  /** Also sync the directory's groups (and their members) into Relaymail groups. */
+  /** Also sync the directory's groups (and their members) into Bishnoi groups. */
   syncGroups: boolean("sync_groups").notNull().default(false),
   /** LDAP filter for the groups to sync; null = the preset's (groups in AD, groupOfNames / groupOfUniqueNames elsewhere). */
   groupFilter: text("group_filter"),
@@ -473,7 +473,7 @@ export const mailboxes = pgTable("mailboxes", {
  * Send Mail As: outside addresses a person proved they own (6-digit code
  * emailed to the address) and may use as From. Optionally sent through that
  * provider's own SMTP server (smtp_* set), which keeps SPF/DKIM/DMARC intact;
- * otherwise Relaymail sends it with a Sender: header naming the mailbox.
+ * otherwise Bishnoi sends it with a Sender: header naming the mailbox.
  */
 export const sendAsAddresses = pgTable("send_as_addresses", {
   id: id(),
@@ -1648,7 +1648,7 @@ export const davSyncState = pgTable("dav_sync_state", {
   floor: bigint("floor", { mode: "number" }).notNull().default(0),
 });
 
-/** Resources devices store that Relaymail doesn't model (Apple contact groups), kept as sent. */
+/** Resources devices store that Bishnoi doesn't model (Apple contact groups), kept as sent. */
 export const davResources = pgTable("dav_resources", {
   id: id(),
   collection: text("collection").notNull(),

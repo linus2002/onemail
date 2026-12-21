@@ -2,9 +2,9 @@
  * iCalendar (RFC 5545) for CalDAV: reading events devices send, and writing events for devices.
  *
  * Reading is lenient (devices differ): quoted parameters, TZID / UTC / floating times, DURATION,
- * EXDATE lists, alarms, attendees. The master VEVENT is mapped onto Relaymail's event model, and
+ * EXDATE lists, alarms, attendees. The master VEVENT is mapped onto Bishnoi's event model, and
  * each changed single occurrence (RECURRENCE-ID) onto an event of its own (see putEvent); the
- * device's full text is kept beside it (dav_raw), so properties Relaymail doesn't model survive a
+ * device's full text is kept beside it (dav_raw), so properties Bishnoi doesn't model survive a
  * round trip.
  *
  * Writing uses the event's time zone with a VTIMEZONE derived from the IANA zone, so repeating
@@ -95,7 +95,7 @@ const props = (c: Component, name: string) => c.props.filter((p) => p.name === n
 
 // ---------------------------------------------------------------- dates
 
-/** A date-time property as an instant. DATE values are UTC midnight (Relaymail's all-day convention). */
+/** A date-time property as an instant. DATE values are UTC midnight (Bishnoi's all-day convention). */
 export function propDate(p: Prop, fallbackZone: string): { date: Date; allDay: boolean; zone: string | null } | null {
   const v = p.value.trim();
   const m = /^(\d{4})(\d{2})(\d{2})(?:T(\d{2})(\d{2})(\d{2})(Z)?)?$/.exec(v);
@@ -135,7 +135,7 @@ const mailto = (v: string) => v.trim().replace(/^mailto:/i, "").toLowerCase();
 
 /**
  * The event in a calendar object resource. Throws (with a message for the device) when it isn't one
- * Relaymail can store: no VEVENT, or no start.
+ * Bishnoi can store: no VEVENT, or no start.
  */
 export function readCalendarObject(text: string, fallbackZone: string): DeviceEvent {
   const cal = parseComponents(text);
@@ -287,7 +287,7 @@ const STATUS_PARTSTAT: Record<Attendee["status"], string> = { accepted: "ACCEPTE
 export function writeCalendarObject(e: EventForDevice, owner: { email: string; name: string } | null): string {
   const zone = !e.allDay && e.timezone !== "UTC" && isValidTimeZone(e.timezone) ? e.timezone : null;
   const when = (name: string, d: Date) => e.allDay ? `${name};VALUE=DATE:${formatIcsDate(d, true)}` : zone ? `${name};TZID=${zone}:${localStamp(d, zone)}` : `${name}:${formatIcsDate(d)}`;
-  const lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Relaymail//CalDAV//EN", "CALSCALE:GREGORIAN"];
+  const lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Bishnoi//CalDAV//EN", "CALSCALE:GREGORIAN"];
   if (zone) lines.push(...vtimezone(zone, e.startsAt.getUTCFullYear()));
   lines.push("BEGIN:VEVENT", `UID:${e.uid}`, `DTSTAMP:${formatIcsDate(e.updatedAt)}`, `CREATED:${formatIcsDate(e.createdAt)}`, `LAST-MODIFIED:${formatIcsDate(e.updatedAt)}`,
     `SEQUENCE:${e.sequence}`, when("DTSTART", e.startsAt), when("DTEND", e.endsAt), `SUMMARY:${escapeText(e.title)}`);

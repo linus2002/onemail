@@ -50,7 +50,7 @@ describe("SCIM provisioning", () => {
     expect(mb?.displayName).toBe("Ben Ng");
     expect((await call("POST", "Users", { userName: "ben@sc.test" })).body).toMatchObject({ status: "409", scimType: "uniqueness" });
     expect((await call("POST", "Users", { userName: "eve@elsewhere.test" })).status).toBe(400);
-    // No Relaymail password: they sign in with single sign-on.
+    // No Bishnoi password: they sign in with single sign-on.
     await expect(login("ben@sc.test", "anything", { ip: null, userAgent: null })).rejects.toThrow(/Incorrect/);
   });
 

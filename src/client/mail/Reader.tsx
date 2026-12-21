@@ -643,7 +643,7 @@ function SmimeBanner({ m }: { m: MessageDetail }) {
           ? <div className="banner error"><AlertTriangle {...I} />{tr("Signed by {who}, not by the sender shown. Be careful.", { who })}</div>
           : sig.trusted
             ? <div className="banner"><ShieldCheck {...I} />{tr("Digitally signed by {who}, certified by {issuer}. The message wasn't changed.", { who, issuer })}</div>
-            : <div className="banner"><AlertTriangle {...I} />{tr("Signed by {who}, but the certificate is from an authority Relaymail doesn't know ({issuer}). The message wasn't changed since it was signed.", { who, issuer })}</div>)}
+            : <div className="banner"><AlertTriangle {...I} />{tr("Signed by {who}, but the certificate is from an authority Bishnoi doesn't know ({issuer}). The message wasn't changed since it was signed.", { who, issuer })}</div>)}
     </>
   );
 }

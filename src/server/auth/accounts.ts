@@ -1,5 +1,5 @@
 /**
- * Account switching: several Relaymail accounts signed in at once in one browser.
+ * Account switching: several Bishnoi accounts signed in at once in one browser.
  *
  * The active account's session stays in rm_session, exactly as before, so nothing else changes.
  * Other signed-in accounts are kept in rm_accounts: an httpOnly, SameSite=Lax cookie holding

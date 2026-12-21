@@ -83,7 +83,7 @@ export function sealBuffer(purpose: string, data: Buffer): Buffer {
   return Buffer.concat([Buffer.from("RMB1"), iv, cipher.getAuthTag(), enc]);
 }
 export function openBuffer(purpose: string, sealed: Buffer): Buffer {
-  if (sealed.subarray(0, 4).toString() !== "RMB1") throw new Error("Not a Relaymail sealed file");
+  if (sealed.subarray(0, 4).toString() !== "RMB1") throw new Error("Not a Bishnoi sealed file");
   const open = (master: Buffer) => {
     const key = createHmac("sha256", master).update(`seal\0${purpose}`).digest();
     const decipher = createDecipheriv("aes-256-gcm", key, sealed.subarray(4, 16));
@@ -202,6 +202,6 @@ export function matchTotpStep(secretB32: string, code: string, at = Date.now()):
   return null;
 }
 
-export function totpUri(secretB32: string, account: string, issuer = "Relaymail"): string {
+export function totpUri(secretB32: string, account: string, issuer = "Bishnoi"): string {
   return `otpauth://totp/${encodeURIComponent(issuer)}:${encodeURIComponent(account)}?secret=${secretB32}&issuer=${encodeURIComponent(issuer)}&algorithm=SHA1&digits=6&period=30`;
 }

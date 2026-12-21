@@ -43,7 +43,7 @@ function Window() {
   useEffect(() => {
     applyAppearance(prefs?.appearance); // the same theme, accent and font size as the main window
   }, [prefs]);
-  useEffect(() => { if (st && "msg" in st) document.title = `${st.msg.subject || t("(no subject)")} · Relaymail`; }, [st]);
+  useEffect(() => { if (st && "msg" in st) document.title = `${st.msg.subject || t("(no subject)")} · Bishnoi`; }, [st]);
   if (prefs) configureRegion(prefs as unknown as Parameters<typeof configureRegion>[0]);
 
   // Read here counts as read, by the person's setting (as in the main window): at once, after the delay, or — with

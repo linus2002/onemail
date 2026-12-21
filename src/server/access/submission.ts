@@ -172,7 +172,7 @@ const smtpError = (e: unknown, fallback = 451) => {
 export function createSubmissionServer(opts: SubmissionOptions) {
   const users = new WeakMap<object, ClientUser>();
   const config: SMTPServerOptions = {
-    name: opts.hostname, banner: "Relaymail submission", secure: Boolean(opts.implicitTls), ...(opts.tls ?? {}),
+    name: opts.hostname, banner: "Bishnoi submission", secure: Boolean(opts.implicitTls), ...(opts.tls ?? {}),
     authMethods: ["PLAIN", "LOGIN"], authOptional: false, allowInsecureAuth: Boolean(opts.allowPlaintext), disabledCommands: opts.tls ? [] : ["STARTTLS"],
     size: opts.maxMessageBytes, logger: false,
     maxClients: opts.maxClients ?? Number(process.env.SUBMISSION_MAX_CLIENTS ?? 200),

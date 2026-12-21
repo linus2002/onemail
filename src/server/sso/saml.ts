@@ -383,7 +383,7 @@ export async function completeSso(orgId: string, samlResponse: string, binding: 
   const security = await securityForOrg(orgId);
   if (!ipAllowed(security.ipRestriction, client.ip)) { const err = ipBlockedError(client.ip); return fail("ip_blocked", err.message, `${email} signed in from a blocked IP address`, err); }
 
-  // Relaymail two-factor still applies on top of the IdP when the person turned it on.
+  // Bishnoi two-factor still applies on top of the IdP when the person turned it on.
   const mfaPending = await hasSecondFactor(user);
   const { token, session } = await createSession(user.id, client, mfaPending);
   // Remembered for single logout (the IdP names the session by NameID and SessionIndex).
@@ -397,7 +397,7 @@ export async function completeSso(orgId: string, samlResponse: string, binding: 
 /**
  * Signing out of a single sign-on session: the identity provider's logout URL (a LogoutRequest naming
  * the person and their IdP session), when the organization has single logout set up; otherwise null.
- * The caller ends the Relaymail session itself either way.
+ * The caller ends the Bishnoi session itself either way.
  */
 export async function samlLogoutUrl(sessionToken: string | undefined): Promise<string | null> {
   if (!sessionToken) return null;

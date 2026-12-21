@@ -41,7 +41,7 @@ export default function SignupForm() {
   return (
     <main className="auth-wrap">
       <form className="auth-card" onSubmit={submit}>
-        <div className="brand"><Logo size={24} />Relaymail</div>
+        <div className="brand"><Logo size={24} />Bishnoi</div>
         <h1>{t("Create your organization")}</h1>
         <label>{t("Organization name")}<input className="input" required value={f.orgName} onChange={set("orgName")} autoFocus /></label>
         <label htmlFor="signup-domain">{t("Your domain")}</label>

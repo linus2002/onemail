@@ -1,15 +1,15 @@
 /**
  * vCard for CardDAV: reading contacts devices send and writing contacts for devices.
- * Devices may send vCard 3.0 or 4.0; Relaymail writes 3.0 (understood by every client).
+ * Devices may send vCard 3.0 or 4.0; Bishnoi writes 3.0 (understood by every client).
  * The device's own text is kept beside the contact (dav_raw), so photos, extra addresses and
- * other fields Relaymail doesn't model survive a round trip.
+ * other fields Bishnoi doesn't model survive a round trip.
  */
 import { normalizeBirthday, parseVcf, toVcf, type CardContact } from "../apps/formats";
 import { escapeText, foldLine, parseComponents } from "./ical";
 
 export type DeviceCard =
   | { kind: "contact"; uid: string | null; contact: CardContact }
-  /** Apple's contact groups (and other cards Relaymail doesn't model): stored as sent. */
+  /** Apple's contact groups (and other cards Bishnoi doesn't model): stored as sent. */
   | { kind: "other"; uid: string | null };
 
 export function readCard(text: string): DeviceCard {

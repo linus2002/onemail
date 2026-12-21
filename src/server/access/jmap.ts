@@ -349,7 +349,7 @@ const ids = (v: unknown): string[] => {
 };
 const forbidAll = (v: unknown) => {
   const keys = Array.isArray(v) ? v as string[] : v && typeof v === "object" ? Object.keys(v) : [];
-  return keys.length ? Object.fromEntries(keys.map((k) => [k, { type: "forbidden", description: "Identities are managed in Relaymail's settings" }])) : null;
+  return keys.length ? Object.fromEntries(keys.map((k) => [k, { type: "forbidden", description: "Identities are managed in Bishnoi's settings" }])) : null;
 };
 function resolveId(ctx: Ctx, id: string) {
   if (!id.startsWith("#")) return id;

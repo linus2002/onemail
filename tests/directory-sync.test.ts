@@ -80,7 +80,7 @@ describe("directory sync", () => {
     const r = await syncDirectory(ctx.orgId, ctx.userId, { dryRun: true });
     expect(r.counts).toMatchObject({ created: 2, linked: 1 });
     expect(r.created.map((x) => x.email).sort()).toEqual(["cy@dt.test", "dee@dt.test"]);
-    expect(r.skipped.find((x) => x.email === "ann@dt.test")!.reason).toMatch(/super admin keeps a Relaymail password/);
+    expect(r.skipped.find((x) => x.email === "ann@dt.test")!.reason).toMatch(/super admin keeps a Bishnoi password/);
     expect(r.skipped.find((x) => x.email === "x@partner.example")!.reason).toMatch(/domains/);
     expect(r.skipped.some((x) => /No email/.test(x.reason ?? ""))).toBe(true);
     expect(await getDb().query.users.findFirst({ where: eq(schema.users.email, "cy@dt.test") })).toBeUndefined();
@@ -95,7 +95,7 @@ describe("directory sync", () => {
     // Web sign-in.
     expect((await login("cy@dt.test", "cy-directory-pw", client)).status).toBe("ok");
     await expect(login("cy@dt.test", "wrong", client)).rejects.toThrow(/Incorrect/);
-    await expect(login("ben@dt.test", PW, client)).rejects.toThrow(/Incorrect/); // the old Relaymail password no longer applies
+    await expect(login("ben@dt.test", PW, client)).rejects.toThrow(/Incorrect/); // the old Bishnoi password no longer applies
     expect((await login("ben@dt.test", "ben-directory-pw", client)).status).toBe("ok");
     // Mail apps.
     expect((await authenticateClient("cy@dt.test", "cy-directory-pw", "imap", "127.0.0.1")).email).toBe("cy@dt.test");
@@ -174,7 +174,7 @@ describe("directory sync", () => {
     dir.entries = [...dir.entries, person("eve", "eve@dt.test", "Eve From Directory")];
     dir.passwords.set(person("eve", "", "").dn, "attacker-chosen");
     const r = await syncDirectory(ctx.orgId, ctx.userId, { force: true });
-    expect(r.skipped.find((x) => x.email === "eve@dt.test")!.reason).toMatch(/Administrators keep their Relaymail password/);
+    expect(r.skipped.find((x) => x.email === "eve@dt.test")!.reason).toMatch(/Administrators keep their Bishnoi password/);
     expect((await status("eve@dt.test")).directoryManaged).toBe(false);
     await expect(login("eve@dt.test", "attacker-chosen", client)).rejects.toThrow(/Incorrect/);
     expect((await login("eve@dt.test", PW, client)).status).toBe("ok");

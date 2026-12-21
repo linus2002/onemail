@@ -38,7 +38,7 @@ export default function ResetPasswordPage({ params }: { params: Promise<{ token:
   return (
     <main className="auth-wrap">
       <form className="auth-card" onSubmit={submit}>
-        <div className="brand"><Logo size={24} />Relaymail</div>
+        <div className="brand"><Logo size={24} />Bishnoi</div>
         {!info && !loadFailed && <div className="muted">{t("Checking your link…")}</div>}
         {!info && loadFailed && <><h1>{t("Couldn't check your link")}</h1><div className="muted" role="alert">{t("Check your connection and try again.")}</div>
           <button type="button" className="btn btn-primary" onClick={() => { setLoadFailed(false); setAttempt((n) => n + 1); }}>{t("Try again")}</button>

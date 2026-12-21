@@ -101,7 +101,7 @@ async function checkMtaSts(found: Lookup<string>, d: Domain, fetchPolicy: (domai
     const policy = parsePolicy(await fetchPolicy(d.name));
     const mx = env().SMTP_HOSTNAME.toLowerCase();
     host = !policy ? { status: "wrong", note: `https://mta-sts.${d.name}/.well-known/mta-sts.txt doesn't hold a valid policy.` }
-      : policy.mode !== sts.mode || !policy.mx.includes(mx) ? { status: "warning", note: "The policy served there isn't Relaymail's current one. Point the name at this server only." }
+      : policy.mode !== sts.mode || !policy.mx.includes(mx) ? { status: "warning", note: "The policy served there isn't Bishnoi's current one. Point the name at this server only." }
         : { status: "ok" };
   } catch (e) {
     host = { status: "missing", note: `Couldn't fetch https://mta-sts.${d.name}/.well-known/mta-sts.txt (${(e as Error).message}). Point the name at ${policyHost()} and give the web server a TLS certificate for it.` };
@@ -209,7 +209,7 @@ export async function checkDomainDns(d: Domain, resolvers: Resolvers = systemRes
     const best = Math.min(...mx.records.map((r) => r.priority));
     const others = [...new Set(mx.records.filter((r) => exchange(r.exchange) !== host).map((r) => exchange(r.exchange)))];
     details.mx = !ours.length ? { status: "wrong", note: `Mail for this domain goes to ${others.join(", ")}, not to ${host}.` }
-      : ours.some((r) => r.priority === best) ? (others.length ? { status: "warning", note: `${others.join(", ")} also receive mail for this domain, so some mail may not reach Relaymail.` } : { status: "ok" })
+      : ours.some((r) => r.priority === best) ? (others.length ? { status: "warning", note: `${others.join(", ")} also receive mail for this domain, so some mail may not reach Bishnoi.` } : { status: "ok" })
         : { status: "warning", note: `${others.join(", ")} has a lower preference number, so mail goes there first and reaches ${host} only as a fallback.` };
   }
 
@@ -228,7 +228,7 @@ export async function checkDomainDns(d: Domain, resolvers: Resolvers = systemRes
       const others = terms.map(mechanism).some((t) => /^(ip4|ip6|include|a|mx|exists|redirect)[:=]/.test(t) || t === "a" || t === "mx");
       details.spf = authorizes ? { status: "ok" }
         : others ? { status: "warning", note: `Couldn't confirm that it covers ${host}. If it doesn't, add a:${host}.` }
-          : { status: "wrong", note: `It doesn't list ${host}, so receivers may reject mail sent from Relaymail. Add a:${host}.` };
+          : { status: "wrong", note: `It doesn't list ${host}, so receivers may reject mail sent from Bishnoi. Add a:${host}.` };
     }
   }
 
@@ -250,7 +250,7 @@ export async function checkDomainDns(d: Domain, resolvers: Resolvers = systemRes
     // Aggregate reports show up under Reports only when they come to us.
     const ours = reportAddress("dmarc", d.name);
     if (p && (details.dmarc.status === "ok" || details.dmarc.status === "warning") && !ruaAddresses(dmarcs[0]!).includes(ours)) {
-      const extra = `Add mailto:${ours} to rua= to see DMARC reports for this domain in Relaymail.`;
+      const extra = `Add mailto:${ours} to rua= to see DMARC reports for this domain in Bishnoi.`;
       details.dmarc = { ...details.dmarc, note: details.dmarc.note ? `${details.dmarc.note} ${extra}` : extra };
     }
   }

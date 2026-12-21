@@ -22,7 +22,7 @@ export async function GET(req: NextRequest) {
   } catch (e) {
     const res = errorResponse(e);
     // No Basic challenge for a browser opening the link: its password box on this site would be a phishing prompt.
-    if (!browserNavigation(req)) res.headers.set("WWW-Authenticate", 'Basic realm="Relaymail", charset="UTF-8"');
+    if (!browserNavigation(req)) res.headers.set("WWW-Authenticate", 'Basic realm="Bishnoi", charset="UTF-8"');
     return res;
   }
   const q = req.nextUrl.searchParams;

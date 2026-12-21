@@ -103,7 +103,7 @@ export async function buildReport(original: Buffer, m: { sender: string; recipie
   ].join("\r\n");
   const messageId = `<${crypto.randomUUID()}@${env().SMTP_HOSTNAME}>`;
   const head = [
-    `From: Relaymail journal <${m.from}>`, `To: <${m.to}>`, `Subject: Journal: ${safe(m.subject || "(no subject)")}`, `Date: ${new Date().toUTCString()}`,
+    `From: Bishnoi journal <${m.from}>`, `To: <${m.to}>`, `Subject: Journal: ${safe(m.subject || "(no subject)")}`, `Date: ${new Date().toUTCString()}`,
     `Message-ID: ${messageId}`, `${JOURNAL_HEADER}: report; t=${reportTag(messageId)}`, "X-MS-Journal-Report:", "Auto-Submitted: auto-generated",
     "MIME-Version: 1.0", `Content-Type: multipart/mixed; boundary="${boundary}"`,
   ].join("\r\n");

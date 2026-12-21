@@ -37,12 +37,12 @@ export function PushNotifications({ prefs, update, Row }: { prefs: Preferences; 
   return (
     <>
       <h2>{t("Notifications")}</h2>
-      <div className="muted">{t("Get notified about new mail and reminders on your phone or computer, even when Relaymail isn't open.")}</div>
+      <div className="muted">{t("Get notified about new mail and reminders on your phone or computer, even when Bishnoi isn't open.")}</div>
       <div className="admin-card">
         <div className="row" style={{ flexWrap: "wrap" }}>
           <BellRing size={18} strokeWidth={1.6} />
           <strong>{t("This device")}</strong>
-          <span className="muted">{!data.allowed ? t("Push notifications are turned off for your organization.") : !supported ? t("This browser can't receive notifications.") : here ? t("Notifications are on.") : needsHomeScreen() ? t("Add Relaymail to the Home Screen first (Share → Add to Home Screen), then open it from there.") : t("Notifications are off.")}</span>
+          <span className="muted">{!data.allowed ? t("Push notifications are turned off for your organization.") : !supported ? t("This browser can't receive notifications.") : here ? t("Notifications are on.") : needsHomeScreen() ? t("Add Bishnoi to the Home Screen first (Share → Add to Home Screen), then open it from there.") : t("Notifications are off.")}</span>
           {supported && (here
             ? <><button className="btn" disabled={busy} onClick={() => void run(() => api("me/push/test", { method: "POST" }), t("Test notification sent"))}>{t("Send a test")}</button>
                 <button className="btn" disabled={busy} onClick={() => void run(disablePush, t("Notifications turned off on this device"))}>{t("Turn off")}</button></>
@@ -68,7 +68,7 @@ export function PushNotifications({ prefs, update, Row }: { prefs: Preferences; 
             </tr>
           ))}
         </tbody></table>}
-      <div className="muted" style={{ fontSize: 11.5, marginTop: 8 }}>{t("Tip: install Relaymail as an app (in Chrome or Edge: Install in the address bar; on iPhone: Share → Add to Home Screen) to open it in its own window.")}</div>
+      <div className="muted" style={{ fontSize: 11.5, marginTop: 8 }}>{t("Tip: install Bishnoi as an app (in Chrome or Edge: Install in the address bar; on iPhone: Share → Add to Home Screen) to open it in its own window.")}</div>
     </>
   );
 }

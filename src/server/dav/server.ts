@@ -12,7 +12,7 @@
  * Sign-in is HTTP Basic with the same rules as mail apps (access/auth.ts): app passwords (required with
  * two-factor), allowed IPs, suspended accounts, throttling. Permissions are the web app's: calendar
  * sharing levels, only the owner invites guests. Events with guests created on a device are sent as
- * invitations by Relaymail (calendar-auto-schedule).
+ * invitations by Bishnoi (calendar-auto-schedule).
  *
  * Sync: ETags come from a version the database bumps on every change; sync tokens (RFC 6578) and
  * CTags come from dav_changes, filled by triggers, so changes made anywhere reach devices.
@@ -330,7 +330,7 @@ async function bookProps(user: ClientUser, book: "personal" | "directory"): Prom
   const token = book === "personal" ? syncToken(await collectionSeq(bookCollection(user.userId))) : directoryToken(await directoryCards(user));
   return { ...commonProps(user), [P.resourcetype]: "<d:collection/><card:addressbook/>",
     [P.displayname]: book === "personal" ? "Contacts" : "Organization directory",
-    [P.bookDescription]: book === "personal" ? "Your Relaymail contacts" : "People, groups and shared mailboxes in your organization",
+    [P.bookDescription]: book === "personal" ? "Your Bishnoi contacts" : "People, groups and shared mailboxes in your organization",
     [P.supportedAddressData]: `<card:address-data-type content-type="text/vcard" version="3.0"/>`,
     [P.ctag]: xmlEscape(token), [P.syncToken]: xmlEscape(token), [P.privileges]: privs(book === "personal"),
     [P.reports]: reportSet([["card", "addressbook-multiget"], ["card", "addressbook-query"], ["d", "sync-collection"]]) };
@@ -551,7 +551,7 @@ async function get(user: ClientUser, t: Target, head: boolean): Promise<DavRespo
   let r: Resource | undefined;
   if (t.kind === "event") r = (await calendarResources(user, await calendarOf(user.userId, t.calendarId), [t.name]))[0];
   else if (t.kind === "card") r = (await bookResources(user, t.book, [t.name]))[0];
-  else return { status: 200, headers: { "Content-Type": "text/plain; charset=utf-8" }, body: head ? undefined : "Relaymail CalDAV / CardDAV. Add this address as a CalDAV or CardDAV account in your calendar or contacts app.\n" };
+  else return { status: 200, headers: { "Content-Type": "text/plain; charset=utf-8" }, body: head ? undefined : "Bishnoi CalDAV / CardDAV. Add this address as a CalDAV or CardDAV account in your calendar or contacts app.\n" };
   if (!r) throw new DavError(404, "Not found");
   const text = await r.text();
   return { status: 200, headers: { "Content-Type": r.type, ETag: r.etag, "Content-Length": String(Buffer.byteLength(text)) }, body: head ? undefined : text };
@@ -580,7 +580,7 @@ async function putEvent(user: ClientUser, t: Extract<Target, { kind: "event" }>,
   if (sameUid && sameUid.id !== existing?.id) throw new DavError(409, "Another item in this calendar has the same UID", davError(NS.c, "no-uid-conflict"));
 
   // Guests: only the calendar's owner invites, and only as the organizer. Otherwise they're dropped (and the
-  // device gets Relaymail's version back, without them).
+  // device gets Bishnoi's version back, without them).
   const mine = new Set((await mailboxAddressSet((await db.query.mailboxes.findFirst({ where: eq(schema.mailboxes.id, user.mailboxId) }))!)).map((a) => a.toLowerCase()));
   mine.add(user.email.toLowerCase());
   const canInvite = cal.level === "owner" && cal.calendar.userId === user.userId && (!ev.organizer || mine.has(ev.organizer));
@@ -786,7 +786,7 @@ async function mkcalendar(user: ClientUser, t: Target, req: DavRequest): Promise
   const color = find(P.color);
   const comps = props.find((p) => nameOf(p) === P.components);
   if (comps && !descendants(comps, NS.c, "comp").some((c) => c.getAttribute("name")?.toUpperCase() === "VEVENT")) {
-    throw new DavError(403, "Relaymail calendars hold events only", davError(NS.c, "supported-calendar-component"));
+    throw new DavError(403, "Bishnoi calendars hold events only", davError(NS.c, "supported-calendar-component"));
   }
   await getDb().insert(schema.calendars).values({ userId: user.userId, name: (find(P.displayname) || "New calendar").slice(0, 100),
     color: /^#[0-9a-f]{6}/i.test(color) ? color.slice(0, 7).toLowerCase() : "#2563eb", davSlug: t.calendarId });
@@ -820,14 +820,14 @@ export async function handleDav(req: DavRequest): Promise<DavResponse> {
       case "DELETE": res = await remove(user, t, req); break;
       case "PROPPATCH": res = await proppatch(user, t, req); break;
       case "MKCALENDAR": res = await mkcalendar(user, t, req); break;
-      case "MKCOL": throw new DavError(403, "Create address books in Relaymail on the web", davError(NS.d, "need-privileges"));
+      case "MKCOL": throw new DavError(403, "Create address books in Bishnoi on the web", davError(NS.d, "need-privileges"));
       default: throw new DavError(405, "Method not allowed");
     }
     return { ...res, headers: { ...base, ...res.headers } };
   } catch (e) {
     if (e instanceof DavError) {
       const headers: Record<string, string> = { ...base, ...(e.xml ? XML : { "Content-Type": "text/plain; charset=utf-8" }) };
-      if (e.status === 401) headers["WWW-Authenticate"] = `Basic realm="Relaymail", charset="UTF-8"`;
+      if (e.status === 401) headers["WWW-Authenticate"] = `Basic realm="Bishnoi", charset="UTF-8"`;
       return { status: e.status, headers, body: e.xml ?? `${e.message}\n` };
     }
     console.error("[dav] unhandled", e);

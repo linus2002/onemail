@@ -1,5 +1,5 @@
 /**
- * Confidential mail. The message itself never leaves Relaymail: every recipient (colleague or outsider)
+ * Confidential mail. The message itself never leaves Bishnoi: every recipient (colleague or outsider)
  * gets a short notice with a personal link, and reads the message on this server. It expires after the
  * time the sender chose, the sender can take access away at any time, and with a passcode the recipient
  * first gets a one-time code by email (proving they control that inbox). The viewer has no forward,
@@ -128,7 +128,7 @@ export async function sendCode(token: string) {
     .where(and(eq(S.id, link.id), link.codeHash === null ? isNull(S.codeHash) : eq(S.codeHash, link.codeHash), eq(S.codeTries, link.codeTries))).returning({ id: S.id });
   if (!issued) throw new AppError("rate_limited", "A code was just sent. Check your email, or wait a minute.");
   const from = (await getDb().query.mailboxes.findFirst({ where: eq(schema.mailboxes.id, msg.mailboxId), columns: { address: true, orgId: true } }))!;
-  const raw = await composeMime({ from: { name: "Relaymail", address: from.address }, to: link.recipient, subject: `Your code: ${code}`,
+  const raw = await composeMime({ from: { name: "Bishnoi", address: from.address }, to: link.recipient, subject: `Your code: ${code}`,
     text: `Your one-time code to read "${msg.subject || "(no subject)"}" is ${code}. It works for 10 minutes.\n\nIf you didn't ask for it, ignore this email.`, headers: { "Auto-Submitted": "auto-generated" } });
   await enqueue(ACCOUNT_EMAIL_QUEUE, { from: from.address, to: link.recipient, orgId: from.orgId, rawEnc: encryptSecret(raw.toString("base64")) }, { maxAttempts: 6 });
   return { sentTo: link.recipient.replace(/^(.).*(@.*)$/, "$1…$2") };

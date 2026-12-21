@@ -5,11 +5,11 @@
  * Two ways to send:
  * - Through that provider's SMTP server (recommended): the message really
  *   comes from the provider, so it passes the sender domain's SPF/DKIM/DMARC.
- * - Through Relaymail: the envelope sender and a Sender: header name the
+ * - Through Bishnoi: the envelope sender and a Sender: header name the
  *   mailbox (honest about who sent it). Domains with a strict DMARC policy
  *   (Yahoo, AOL…) may reject this, so the UI recommends SMTP.
  *
- * Addresses on any domain registered in Relaymail can't be added: colleagues'
+ * Addresses on any domain registered in Bishnoi can't be added: colleagues'
  * addresses are admin-managed aliases, so no one can send as a co-worker.
  */
 import { randomInt, timingSafeEqual } from "node:crypto";
@@ -139,9 +139,9 @@ async function sendCode(ctx: MailboxContext, userId: string, row: { id: string; 
   const code = String(randomInt(0, 1_000_000)).padStart(6, "0");
   await db.update(S).set({ codeHash: codeHash(row.id, code), codeExpiresAt: new Date(Date.now() + CODE_TTL_MS), codeAttempts: 0 }).where(eq(S.id, row.id));
   await queueAccountEmail(ctx.orgId, row.address, `Your verification code: ${code}`, [
-    `${ctx.displayName} (${ctx.address}) wants to send email as ${row.address} from Relaymail.`, "",
+    `${ctx.displayName} (${ctx.address}) wants to send email as ${row.address} from Bishnoi.`, "",
     `Verification code: ${code}`, "",
-    "Enter it in Relaymail Settings → Send mail as. It expires in 30 minutes.", "",
+    "Enter it in Bishnoi Settings → Send mail as. It expires in 30 minutes.", "",
     "If you didn't ask for this, ignore this email. Nobody can send as this address without the code.",
   ]);
   await audit({ orgId: ctx.orgId, actorUserId: userId, action: "mail.send_as_code", targetType: "mailbox", targetId: ctx.mailboxId, meta: { address: row.address } });

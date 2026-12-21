@@ -58,7 +58,7 @@ export default function SecureMessagePage({ params }: { params: Promise<{ token:
   return (
     <main className="auth-wrap" style={{ alignItems: "start" }}>
       <div className="auth-card" style={{ maxWidth: 760, width: "100%", userSelect: "none" }} onCopy={(e) => e.preventDefault()} onContextMenu={(e) => e.preventDefault()}>
-        <div className="brand"><Logo size={24} />Relaymail</div>
+        <div className="brand"><Logo size={24} />Bishnoi</div>
         {!view && !loadError && <div className="muted">{t("Loading…")}</div>}
         {!view && loadError?.notFound && <><h1>{t("Message not available")}</h1><div className="muted">{t(loadError.message)}</div></>}
         {!view && loadError && !loadError.notFound && (

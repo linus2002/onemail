@@ -259,13 +259,13 @@ export async function assignRole(ctx: AdminCtx, userId: string, roleId: string |
   const role = roleId ? await orgRole(ctx, roleId) : null;
   if (role) superOnly(ctx, role.permissions);
   await db.update(schema.orgMembers).set({ customRoleId: role?.id ?? null }).where(and(eq(schema.orgMembers.orgId, ctx.orgId), eq(schema.orgMembers.userId, userId)));
-  // Admin access means a Relaymail password, never the directory's (see checkDirectoryPassword): unlinked here.
+  // Admin access means a Bishnoi password, never the directory's (see checkDirectoryPassword): unlinked here.
   if (role) await unlinkFromDirectory(userId);
   await audit({ orgId: ctx.orgId, actorUserId: ctx.userId, action: "admin.role.assign", targetType: "user", targetId: userId, meta: { role: role?.name ?? null, previous: current?.name ?? null } });
 }
 
 /**
- * Someone given admin access stops being managed by the directory: they sign in with a Relaymail password from now
+ * Someone given admin access stops being managed by the directory: they sign in with a Bishnoi password from now
  * on (an account the directory created has none yet, so the super admin sets one with "Reset password").
  */
 export async function unlinkFromDirectory(userId: string, tx: Pick<ReturnType<typeof getDb>, "update"> = getDb()) {

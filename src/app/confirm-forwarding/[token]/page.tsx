@@ -7,7 +7,7 @@ import { useT } from "@/client/i18n";
 type Info = { state: "valid" | "used" | "expired" | "invalid"; to?: string; from?: { address: string; displayName: string } | null };
 
 // The recipient decides with a click; opening the link alone (for example by a mail scanner) confirms nothing.
-// The recipient is usually outside Relaymail, so the page ends here instead of sending them to a sign-in.
+// The recipient is usually outside Bishnoi, so the page ends here instead of sending them to a sign-in.
 export default function ConfirmForwardingPage({ params }: { params: Promise<{ token: string }> }) {
   const { token } = use(params);
   const t = useT();
@@ -34,7 +34,7 @@ export default function ConfirmForwardingPage({ params }: { params: Promise<{ to
   return (
     <main className="auth-wrap">
       <div className="auth-card">
-        <div className="brand"><Logo size={24} />Relaymail</div>
+        <div className="brand"><Logo size={24} />Bishnoi</div>
         {!info && !failed && <div className="muted">{t("Checking the link…")}</div>}
         {!info && failed && (
           <><h1>{t("Something went wrong")}</h1>

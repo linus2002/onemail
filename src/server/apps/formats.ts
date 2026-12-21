@@ -89,8 +89,8 @@ function vtimezone(zone: string, year?: number): string[] {
 }
 const vtimezones = (zones: (string | null)[], year?: number) => [...new Set(zones.filter((z): z is string => Boolean(z)))].flatMap((z) => vtimezone(z, year));
 
-export function toIcs(events: IcsEvent[], calName = "Relaymail"): string {
-  const lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Relaymail//Calendar//EN", "CALSCALE:GREGORIAN", `X-WR-CALNAME:${esc(calName)}`, ...vtimezones(events.map(icsZone))];
+export function toIcs(events: IcsEvent[], calName = "Bishnoi"): string {
+  const lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Bishnoi//Calendar//EN", "CALSCALE:GREGORIAN", `X-WR-CALNAME:${esc(calName)}`, ...vtimezones(events.map(icsZone))];
   for (const e of events) {
     const zone = icsZone(e);
     lines.push("BEGIN:VEVENT", `UID:${e.uid}`, `DTSTAMP:${formatIcsDate(new Date())}`,
@@ -257,7 +257,7 @@ export function normalizeBirthday(v: string): string | null {
 }
 
 /**
- * Contacts from CSV: Relaymail's own export, Google Contacts (old and new export: "E-mail 1 - Value",
+ * Contacts from CSV: Bishnoi's own export, Google Contacts (old and new export: "E-mail 1 - Value",
  * "Phone 2 - Value", "Address 1 - Formatted", "Labels"/"Group Membership", several values in one cell
  * separated by " ::: ") and Outlook (Outlook.com and desktop: "E-mail 2 Address", Home/Business/Mobile
  * phones, Home/Business street, city, \u2026 columns, "Categories", M/D/YYYY birthdays).
@@ -322,7 +322,7 @@ const cn = (name?: string) => (name ? `;CN="${name.replace(/["\\\r\n;:]/g, "")}"
 
 export function buildItip(method: ItipMethod, e: ItipEvent): string {
   const zone = icsZone(e);
-  const lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Relaymail//Calendar//EN", "CALSCALE:GREGORIAN", `METHOD:${method}`, ...vtimezones([zone], Math.max(new Date().getUTCFullYear(), e.startsAt.getUTCFullYear())), "BEGIN:VEVENT",
+  const lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Bishnoi//Calendar//EN", "CALSCALE:GREGORIAN", `METHOD:${method}`, ...vtimezones([zone], Math.max(new Date().getUTCFullYear(), e.startsAt.getUTCFullYear())), "BEGIN:VEVENT",
     `UID:${e.uid}`, `SEQUENCE:${e.sequence}`, `DTSTAMP:${formatIcsDate(new Date())}`,
     dateLine("DTSTART", e.startsAt, e.allDay, zone), dateLine("DTEND", e.endsAt, e.allDay, zone),
     `SUMMARY:${esc(e.title)}`];

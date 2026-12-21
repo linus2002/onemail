@@ -1,4 +1,4 @@
-# Relaymail
+# Bishnoi
 
 A multi-tenant business email platform: real SMTP in and out, a compact three-pane mail workspace, productivity apps (calendar, contacts, tasks, notes, Streams) and an admin console. Built with Next.js (App Router), TypeScript and PostgreSQL. It is a clean-room implementation that targets functional parity with Zoho Mail's documented behaviour; it uses no Zoho code, assets or branding.
 

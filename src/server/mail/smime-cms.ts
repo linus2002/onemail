@@ -187,7 +187,7 @@ export function verifySignedData(p7: Buffer, detached: Buffer | null): VerifyRes
     const signature = octets(f[j]);
     const cert = certificates.find((c) => identifies(sid, c));
     if (!cert) continue;
-    if (!digestAlg) return fail("The signature uses a hash algorithm Relaymail doesn't support", { certificates, signer: cert });
+    if (!digestAlg) return fail("The signature uses a hash algorithm Bishnoi doesn't support", { certificates, signer: cert });
     let signingTime: Date | null = null;
     let data = content;
     if (signedAttrs) {
@@ -282,7 +282,7 @@ function kariDecrypt(kari: Node, mine: { cert: X509Certificate; key: KeyObject }
   const hash = ECDH_KDF[oidOf(kea[0])];
   const wrapOid = oidOf(kids(kea[1])[0]);
   const wrap = WRAP[wrapOid];
-  if (!hash || !wrap || !isCtx(originator, 1)) throw new CmsError("The message uses a key agreement Relaymail doesn't support");
+  if (!hash || !wrap || !isCtx(originator, 1)) throw new CmsError("The message uses a key agreement Bishnoi doesn't support");
   // An uncompressed point (04 | x | y) has an odd length; drop a leading unused-bits byte if the parser kept it.
   let ephPoint = octets(kids(originator)[1]);
   if (ephPoint.length % 2 === 0 && ephPoint[0] === 0) ephPoint = ephPoint.subarray(1);
@@ -311,7 +311,7 @@ export function encryptEnveloped(content: Buffer, recipients: X509Certificate[])
   const encrypted = Buffer.concat([c.update(content), c.final()]);
   const infos = recipients.map((cert) => {
     if (cert.publicKey.asymmetricKeyType === "ec") return kariFor(cert, cek);
-    if (!isRsa(cert.publicKey)) throw new CmsError(`${cert.subject.replace(/\n/g, ", ")} has a certificate type (${cert.publicKey.asymmetricKeyType}) Relaymail can't encrypt to`);
+    if (!isRsa(cert.publicKey)) throw new CmsError(`${cert.subject.replace(/\n/g, ", ")} has a certificate type (${cert.publicKey.asymmetricKeyType}) Bishnoi can't encrypt to`);
     const { issuer, serial } = issuerAndSerial(cert.raw);
     const key = publicEncrypt({ key: cert.publicKey, padding: constants.RSA_PKCS1_PADDING }, cek);
     return seq(int(0), seq(raw(issuer), raw(serial)), algId(OID.rsaEncryption, nul()), octet(key));
@@ -339,7 +339,7 @@ function decryptContent(eci: Node[], cek: Buffer): Buffer {
   const [, contentAlg, encrypted] = eci;
   const calg = kids(contentAlg);
   const cipher = CONTENT_CIPHER[oidOf(calg[0])];
-  if (!cipher) throw new CmsError("The message uses an encryption algorithm Relaymail doesn't support");
+  if (!cipher) throw new CmsError("The message uses an encryption algorithm Bishnoi doesn't support");
   try {
     const d = createDecipheriv(cipher, cek, octets(calg[1]));
     return Buffer.concat([d.update(octets(encrypted)), d.final()]);
@@ -412,14 +412,14 @@ function pbeDecrypt(alg: Node, data: Buffer, password: string): Buffer {
   if (o === OID.pbes2) {
     const [kdf, scheme] = kids(params);
     const [kdfId, kdfParams] = kids(kdf);
-    if (oidOf(kdfId) !== OID.pbkdf2) throw new CmsError("The file uses a key derivation Relaymail doesn't support");
+    if (oidOf(kdfId) !== OID.pbkdf2) throw new CmsError("The file uses a key derivation Bishnoi doesn't support");
     const p = kids(kdfParams);
     const salt = octets(p[0]), iterations = Number((p[1] as asn1.Integer).valueBlock.valueDec);
     const prfNode = p.find((x) => tagOf(x)?.tagNumber === 16 && tagOf(x)?.tagClass === 1);
     const prf = prfNode ? HASH_BY_OID[oidOf(kids(prfNode)[0])] ?? "sha1" : "sha1";
     const [encId, iv] = kids(scheme);
     const cipher = CONTENT_CIPHER[oidOf(encId)];
-    if (!cipher) throw new CmsError("The file uses an encryption algorithm Relaymail doesn't support");
+    if (!cipher) throw new CmsError("The file uses an encryption algorithm Bishnoi doesn't support");
     const keyLen = cipher.startsWith("aes-128") ? 16 : cipher.startsWith("aes-192") || cipher.startsWith("des") ? 24 : 32;
     const key = pbkdf2Sync(Buffer.from(password, "utf8"), salt, iterations, keyLen, prf);
     const d = createDecipheriv(cipher, key, octets(iv));
@@ -444,7 +444,7 @@ export function readPkcs12(file: Buffer, password: string): Pkcs12 {
   try { pfx = kids(parseDer(file)); } catch { throw new CmsError("This isn't a .p12 / .pfx file"); }
   const [, authSafe, macData] = pfx;
   const [ctype, ctx] = kids(authSafe);
-  if (oidOf(ctype) !== OID.data) throw new CmsError("This .p12 file uses public-key integrity, which Relaymail doesn't support");
+  if (oidOf(ctype) !== OID.data) throw new CmsError("This .p12 file uses public-key integrity, which Bishnoi doesn't support");
   const safeBytes = octets(kids(ctx)[0]);
   // Integrity (password) check, when the file has the classic HMAC.
   if (macData) {

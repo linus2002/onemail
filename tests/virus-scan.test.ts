@@ -16,7 +16,7 @@ import {
 
 // A harmless stand-in for a virus. (A real EICAR string in the repository would trip desktop antivirus.)
 const MARKER = "RELAYMAIL-TEST-MALWARE-MARKER";
-const SIGNATURE = "Relaymail.Test-Marker";
+const SIGNATURE = "Bishnoi.Test-Marker";
 
 // ------------------------------------------------------------------ fake clamd (real INSTREAM protocol)
 let clamd: net.Server;

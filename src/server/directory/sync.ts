@@ -18,7 +18,7 @@
  * and the report asks an admin to check the filter or confirm with "Run anyway".
  *
  * Directory-managed people sign in with their directory password (web and
- * mail apps; two-factor and app passwords still apply). Relaymail's own
+ * mail apps; two-factor and app passwords still apply). Bishnoi's own
  * password change, reset and expiry don't apply to them.
  */
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
@@ -110,7 +110,7 @@ export async function saveDirectoryConfig(orgId: string, actorUserId: string, ra
 export async function removeDirectoryConfig(orgId: string, actorUserId: string) {
   const db = getDb();
   await db.delete(D).where(eq(D.orgId, orgId));
-  // Disconnecting: people keep their accounts but need a Relaymail password (an admin sends reset links).
+  // Disconnecting: people keep their accounts but need a Bishnoi password (an admin sends reset links).
   const ids = (await db.select({ id: schema.users.id }).from(schema.users).innerJoin(schema.orgMembers, eq(schema.orgMembers.userId, schema.users.id))
     .where(and(eq(schema.orgMembers.orgId, orgId), eq(schema.users.directoryManaged, true)))).map((r) => r.id);
   if (ids.length) await db.update(schema.users).set({ directoryManaged: false, directorySuspended: false }).where(inArray(schema.users.id, ids));
@@ -133,7 +133,7 @@ type Item = { email: string; name?: string; reason?: string };
 export type SyncReport = {
   dryRun: boolean; directoryUsers: number; created: Item[]; linked: Item[]; updated: Item[]; suspended: Item[]; restored: Item[]; skipped: Item[];
   removalSkipped: string | null; counts: Record<string, number>;
-  /** Group sync (when on): Relaymail groups created, changed (name or members) and removed. */
+  /** Group sync (when on): Bishnoi groups created, changed (name or members) and removed. */
   groups?: { directoryGroups: number; created: Item[]; changed: Item[]; removed: Item[]; skipped: string | null };
 };
 
@@ -217,10 +217,10 @@ export async function syncDirectory(orgId: string, actorUserId: string | null, o
     }
     const existing = byEmail.get(e.email);
     if (existing) {
-      if (existing.m.role === "super_admin") { add("skipped", report.skipped, { email: e.email, reason: "The super admin keeps a Relaymail password, so the organization can't be locked out" }); continue; }
+      if (existing.m.role === "super_admin") { add("skipped", report.skipped, { email: e.email, reason: "The super admin keeps a Bishnoi password, so the organization can't be locked out" }); continue; }
       // Linking hands the account's password check to the directory server, which whoever edits the
       // connection controls: administrators (and holders of a custom admin role) keep their own password.
-      if (existing.m.role !== "user" || existing.m.customRoleId) { add("skipped", report.skipped, { email: e.email, reason: "Administrators keep their Relaymail password and aren't linked to the directory" }); continue; }
+      if (existing.m.role !== "user" || existing.m.customRoleId) { add("skipped", report.skipped, { email: e.email, reason: "Administrators keep their Bishnoi password and aren't linked to the directory" }); continue; }
       if (!c.linkExisting) { add("skipped", report.skipped, { email: e.email, reason: "Already has an account (linking is off)" }); continue; }
       seen.add(existing.u.id);
       if (!dry) await db.update(schema.users).set({ directoryManaged: true, directoryDn: e.dn, directoryId: e.id, displayName: e.name ? e.name.slice(0, 100) : existing.u.displayName, updatedAt: new Date() }).where(eq(schema.users.id, existing.u.id));
@@ -264,7 +264,7 @@ export async function syncDirectory(orgId: string, actorUserId: string | null, o
 
 /**
  * For sign-in: true / false, or throws when the directory can't be checked.
- * Anyone with admin access (an administrator, or a custom admin role) always signs in with their Relaymail
+ * Anyone with admin access (an administrator, or a custom admin role) always signs in with their Bishnoi
  * password, never the directory's: whoever can change the directory settings (a custom role can) could otherwise
  * point them at a server of their own and sign in as that administrator.
  */
@@ -298,7 +298,7 @@ export async function ensureDirectorySyncScheduled() {
 }
 
 /**
- * Group sync: each directory group becomes (or updates) a Relaymail group provisioned by "directory",
+ * Group sync: each directory group becomes (or updates) a Bishnoi group provisioned by "directory",
  * with the synced people among its members (matched by their directory DN). Directory groups that are
  * gone are removed, unless the directory returned no groups at all (then nothing is removed).
  */

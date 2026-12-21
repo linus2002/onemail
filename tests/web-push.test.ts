@@ -116,7 +116,7 @@ describe("what gets pushed", () => {
   it("only 'New message' with previews off, and nothing with new-mail pushes off", async () => {
     await updatePreferences(userId, { notifications: { preview: false } });
     await mailFromOutside("Private matter");
-    expect(b.decrypt(sent[0]!.body)).toMatchObject({ title: "Relaymail", body: "New message" });
+    expect(b.decrypt(sent[0]!.body)).toMatchObject({ title: "Bishnoi", body: "New message" });
     sent.length = 0;
     await updatePreferences(userId, { notifications: { newMail: false, preview: true } });
     await mailFromOutside("Silent");
@@ -156,7 +156,7 @@ describe("what gets pushed", () => {
     status = 410;
     await publish({ type: "notification", userId, title: "Reminder: Dentist" });
     await drainJobs();
-    expect(b.decrypt(sent[0]!.body)).toMatchObject({ title: "Relaymail", body: "Reminder: Dentist" });
+    expect(b.decrypt(sent[0]!.body)).toMatchObject({ title: "Bishnoi", body: "Reminder: Dentist" });
     expect(await listSubscriptions(userId)).toHaveLength(0);
   });
 });

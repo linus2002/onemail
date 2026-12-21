@@ -217,14 +217,14 @@ function Console({ accessLoaded, onAccess }: { accessLoaded: boolean; onAccess: 
     ["Security & compliance", ["security", "retention", "ediscovery", "audit", "reports"]],
     ["Organization", ["org", "status", "backups", "migration", "directory", "sso"]],
   ];
-  useEffect(() => { const l = ALL.find(([k]) => k === section)?.[1]; document.title = `${l ? `${tr(l)} · ` : ""}${tr("Admin console")} · Relaymail`; }, [section]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { const l = ALL.find(([k]) => k === section)?.[1]; document.title = `${l ? `${tr(l)} · ` : ""}${tr("Admin console")} · Bishnoi`; }, [section]); // eslint-disable-line react-hooks/exhaustive-deps
   return (
     <div className="admin-shell">
       <header className="admin-head">
         <SideToggle layout=".admin-shell .app-layout" />
         <Logo size={22} /><span style={{ fontSize: 17 }}>{tr("Admin console")}</span><span className="muted">{orgName}</span>{accessNow().roleName && <span className="tag-pill">{accessNow().roleName}</span>}
         <a className="btn" style={{ marginLeft: "auto" }} href="/mail"><ArrowLeft {...I} />{tr("Back to Mail")}</a>
-        <button className="btn" onClick={() => void signOut()} disabled={signingOut} title={tr("Sign out of Relaymail")}><LogOut {...I} />{signingOut ? tr("Signing out…") : tr("Sign out")}</button>
+        <button className="btn" onClick={() => void signOut()} disabled={signingOut} title={tr("Sign out of Bishnoi")}><LogOut {...I} />{signingOut ? tr("Signing out…") : tr("Sign out")}</button>
       </header>
       <div className="app-layout" style={{ minHeight: 0 }}>
         <aside className="app-side admin-nav" style={{ paddingTop: 10 }}>
@@ -490,7 +490,7 @@ function ResetLinkModal({ address, url, emailedTo, onClose }: { address: string;
       <div>{boldIn(tr("Give this link to the person who uses {address} so they can choose a new password."), "{address}", address)}{emailedTo && ` ${tr("It was also emailed to their recovery address ({email}).", { email: emailedTo })}`}</div>
       <div className="row"><input className="input" readOnly value={url} onFocus={(e) => e.target.select()} />
         <button className="btn" onClick={() => void navigator.clipboard.writeText(url).then(() => setCopied(true), () => void showAlert(tr("Couldn't copy the link. Select it and copy it yourself.")))}>{copied ? <Check {...I} /> : <Copy {...I} />}{copied ? tr("Copied") : tr("Copy")}</button></div>
-      <div className="muted" style={{ fontSize: 11.5 }}>{tr("Anyone with this link can take over the account, so share it privately (in person or by phone, not to their Relaymail inbox). It works once, expires in 24 hours, and cancels earlier reset links. Their current password keeps working until they use it.")}</div>
+      <div className="muted" style={{ fontSize: 11.5 }}>{tr("Anyone with this link can take over the account, so share it privately (in person or by phone, not to their Bishnoi inbox). It works once, expires in 24 hours, and cancels earlier reset links. Their current password keeps working until they use it.")}</div>
       <div className="row" style={{ justifyContent: "flex-end" }}><button className="btn btn-primary" onClick={onClose}>{tr("Done")}</button></div>
     </Modal>
   );
@@ -507,7 +507,7 @@ function DkimSummary({ d, chk }: { d: Domain; chk: DnsCheck }) {
   return (
     <div style={{ display: "grid", gap: 4, margin: "8px 0" }}>
       {k.status === "none" && line("none", <>{tr("Outgoing mail isn't signed. Generate a DKIM key and publish it so receivers can tell your mail is genuine.")}</>)}
-      {k.status === "waiting" && line("waiting", <>{boldIn(d.verifiedAt ? tr("Signing starts as soon as the {record} record is found. Publish it, then press Check DNS (Relaymail also checks every hour).") : tr("Signing starts as soon as the {record} record is found and the domain is verified. Publish it, then press Check DNS (Relaymail also checks every hour)."), "{record}", `${k.selector}._domainkey`)}</>)}
+      {k.status === "waiting" && line("waiting", <>{boldIn(d.verifiedAt ? tr("Signing starts as soon as the {record} record is found. Publish it, then press Check DNS (Bishnoi also checks every hour).") : tr("Signing starts as soon as the {record} record is found and the domain is verified. Publish it, then press Check DNS (Bishnoi also checks every hour)."), "{record}", `${k.selector}._domainkey`)}</>)}
       {k.status === "signing" && line("signing", <><ShieldCheck size={13} style={{ verticalAlign: -2 }} /> {boldIn(tr("Outgoing mail is signed with DKIM key {selector}."), "{selector}", k.selector)}</>)}
       {k.nextSelector && line("next", <>{tr(chk.details?.dkimNext?.status === "missing" ? "Key rotation in progress: publish the new signing key record. Mail stays signed with {current} until the record for {next} is found (not found yet)." : "Key rotation in progress: publish the new signing key record. Mail stays signed with {current} until the record for {next} is found.", { current: k.selector, next: k.nextSelector })}</>)}
       {k.retired && line("retired", new Date(k.retired.removableAfter) <= new Date()
@@ -541,7 +541,7 @@ function Disclaimer({ d, busy, run }: { d: Domain; busy: boolean; run: (fn: () =
         {d.disclaimer && <button className="btn" disabled={busy} onClick={() => void run(() => api(`admin/domains/${d.id}/disclaimer`, { method: "PUT", body: { disclaimer: null } }), tr("Disclaimer removed")).then((ok) => { if (ok) { setText(""); setOpen(false); } })}>{tr("Remove")}</button>}
         <button className="btn btn-ghost" onClick={() => setOpen(false)}>{tr("Cancel")}</button>
       </div>
-      <span className="muted" style={{ fontSize: 11.5 }}>{tr("Added below the message, whether it's sent from Relaymail on the web or from a desktop or phone app. Signed or encrypted mail from apps is left unchanged.")}</span>
+      <span className="muted" style={{ fontSize: 11.5 }}>{tr("Added below the message, whether it's sent from Bishnoi on the web or from a desktop or phone app. Signed or encrypted mail from apps is left unchanged.")}</span>
     </div>
   );
 }

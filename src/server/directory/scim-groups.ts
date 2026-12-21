@@ -1,8 +1,8 @@
 /**
  * SCIM 2.0 Groups (RFC 7643 §4.2): identity providers push groups and their members.
- * Each SCIM group is a Relaymail group provisioned by "scim" (admin/group-provisioning.ts); groups made
- * by administrators aren't listed or changed here. Member values are SCIM user ids (Relaymail user ids);
- * the group holds those people's own mailboxes. Deleting a SCIM group deletes the Relaymail group.
+ * Each SCIM group is a Bishnoi group provisioned by "scim" (admin/group-provisioning.ts); groups made
+ * by administrators aren't listed or changed here. Member values are SCIM user ids (Bishnoi user ids);
+ * the group holds those people's own mailboxes. Deleting a SCIM group deletes the Bishnoi group.
  */
 import { and, asc, eq, ilike, sql } from "drizzle-orm";
 import { z } from "zod";

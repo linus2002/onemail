@@ -42,7 +42,7 @@ export function LanguageRegion({ prefs, update, Row }: { prefs: Preferences; upd
             <option value="auto">{t("Same as my browser")}</option>
             {LANGUAGES.map((l) => <option key={l.code} value={l.code}>{l.name}</option>)}
           </select>
-          <div className="muted" style={{ fontSize: 11.5 }}>{t("Menus, buttons and messages in Relaymail. Parts not translated yet are shown in English.")}</div>
+          <div className="muted" style={{ fontSize: 11.5 }}>{t("Menus, buttons and messages in Bishnoi. Parts not translated yet are shown in English.")}</div>
         </div>
       </Row>
 

@@ -1,5 +1,5 @@
 /*
- * Relaymail service worker: push notifications (src/server/platform/web-push.ts), opening the right page when
+ * Bishnoi service worker: push notifications (src/server/platform/web-push.ts), opening the right page when
  * one is clicked, and working offline.
  *
  * Offline: the app's code (/_next/static, never changes once built) is kept; pages and a short list of mail
@@ -199,7 +199,7 @@ self.addEventListener("fetch", (event) => {
 self.addEventListener("push", (event) => {
   let data = {};
   try { data = event.data ? event.data.json() : {}; } catch { data = { body: event.data ? event.data.text() : "" }; }
-  event.waitUntil(self.registration.showNotification(data.title || "Relaymail", {
+  event.waitUntil(self.registration.showNotification(data.title || "Bishnoi", {
     body: data.body || "",
     tag: data.tag || undefined,
     icon: "/pwa-icon/192",
@@ -214,7 +214,7 @@ self.addEventListener("notificationclick", (event) => {
   if (target.origin !== self.location.origin) return;
   event.waitUntil((async () => {
     const windows = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
-    // A message opens in its own window; anything else brings an open Relaymail window forward.
+    // A message opens in its own window; anything else brings an open Bishnoi window forward.
     if (target.pathname === "/mail") {
       const open = windows.find((w) => new URL(w.url).pathname.startsWith("/mail"));
       if (open) return open.focus();

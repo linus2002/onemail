@@ -19,7 +19,7 @@ export async function generateSpKeyPair(orgId: string, now = new Date()): Promis
   const keys = await webcrypto.subtle.generateKey(ALG, true, ["sign", "verify"]) as CryptoKeyPair;
   const cert = await x509.X509CertificateGenerator.createSelfSigned({
     serialNumber: Buffer.from(webcrypto.getRandomValues(new Uint8Array(16))).toString("hex").replace(/^[89a-f]/, "1"),
-    name: `CN=Relaymail SAML ${orgId.slice(0, 8)}`,
+    name: `CN=Bishnoi SAML ${orgId.slice(0, 8)}`,
     notBefore: new Date(now.getTime() - 60_000),
     notAfter: new Date(now.getTime() + 10 * 365 * 86400_000),
     signingAlgorithm: ALG,

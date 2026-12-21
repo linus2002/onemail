@@ -51,7 +51,7 @@ export function SmimeSettings() {
                 <td><FileKey2 size={14} style={{ marginRight: 6 }} />{c.emails.join(", ")}<div className="muted" style={{ fontSize: 11 }}>{c.name} · {t("issued by {issuer}", { issuer: c.issuer })}</div></td>
                 <td className={expired ? "error" : "muted"} style={{ fontSize: 11.5 }}>{expired ? t("Expired {date} (still decrypts older mail)", { date: fmtDate(c.notAfter, "dateLong") }) : t("Valid until {date}", { date: fmtDate(c.notAfter, "dateLong") })}</td>
                 <td style={{ width: 1 }}><button className="icon-btn sm" title={t("Remove")} aria-label={t("Remove the certificate for {emails}", { emails: c.emails.join(", ") })} onClick={async () => {
-                  if (await askConfirm(t("Remove this certificate and its private key? Mail encrypted to it can no longer be read in Relaymail (keep a copy of the .p12 file)."), { ok: "Remove", danger: true })) {
+                  if (await askConfirm(t("Remove this certificate and its private key? Mail encrypted to it can no longer be read in Bishnoi (keep a copy of the .p12 file)."), { ok: "Remove", danger: true })) {
                     try { await api(`me/smime/${c.id}`, { method: "DELETE" }); toast({ text: t("Certificate removed") }); load(); } catch (e) { toast({ text: errText(e), kind: "error" }); }
                   }
                 }}><Trash2 size={15} /></button></td>
@@ -62,7 +62,7 @@ export function SmimeSettings() {
       )}
       <div className="admin-card" style={{ maxWidth: 720, display: "grid", gap: 8 }}>
         <strong>{t("Import a certificate")}</strong>
-        <div className="muted" style={{ fontSize: 12 }}>{t("A .p12 or .pfx file with the certificate and its private key, as exported from Windows, macOS Keychain, Firefox or your certificate authority. Relaymail keeps the key encrypted and uses it only to sign your mail and to open mail encrypted to you.")}</div>
+        <div className="muted" style={{ fontSize: 12 }}>{t("A .p12 or .pfx file with the certificate and its private key, as exported from Windows, macOS Keychain, Firefox or your certificate authority. Bishnoi keeps the key encrypted and uses it only to sign your mail and to open mail encrypted to you.")}</div>
         <div className="row" style={{ flexWrap: "wrap" }}>
           <label className="btn"><Upload size={15} />{file ? file.name : t("Choose file")}<input type="file" accept=".p12,.pfx,application/x-pkcs12" hidden onChange={(e) => setFile(e.target.files?.[0] ?? null)} /></label>
           <input className="input" style={{ maxWidth: 240 }} type="password" autoComplete="off" placeholder={t("The file's password")} value={password} onChange={(e) => setPassword(e.target.value)} aria-label={t("The file's password")} />

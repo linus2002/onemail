@@ -21,7 +21,7 @@ export default function VerifyEmailPage({ params }: { params: Promise<{ token: s
   return (
     <main className="auth-wrap">
       <div className="auth-card">
-        <div className="brand"><Logo size={24} />Relaymail</div>
+        <div className="brand"><Logo size={24} />Bishnoi</div>
         {!state && (
           <>
             <h1>{t("Confirm your recovery email")}</h1>
@@ -29,8 +29,8 @@ export default function VerifyEmailPage({ params }: { params: Promise<{ token: s
             <button className="btn btn-primary" disabled={busy} onClick={() => void confirm()}>{busy ? t("Confirming…") : t("Confirm this address")}</button>
           </>
         )}
-        {state?.ok && <><h1>{t("Recovery email confirmed")}</h1><div className="muted">{t("{email} will receive password reset links.", { email: state.email })}</div><a className="btn" href="/mail">{t("Go to Relaymail")}</a></>}
-        {state && !state.ok && <><h1>{t("Couldn't confirm")}</h1><div className="error">{state.error}</div><a className="btn" href="/mail">{t("Go to Relaymail")}</a></>}
+        {state?.ok && <><h1>{t("Recovery email confirmed")}</h1><div className="muted">{t("{email} will receive password reset links.", { email: state.email })}</div><a className="btn" href="/mail">{t("Go to Bishnoi")}</a></>}
+        {state && !state.ok && <><h1>{t("Couldn't confirm")}</h1><div className="error">{state.error}</div><a className="btn" href="/mail">{t("Go to Bishnoi")}</a></>}
       </div>
     </main>
   );

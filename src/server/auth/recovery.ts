@@ -62,7 +62,7 @@ async function warnIfUndeliverable(to: string, subject: string) {
 export async function queueAccountEmail(orgId: string | null | undefined, to: string, subject: string, lines: string[]) {
   const from = await senderFor(orgId);
   await warnIfUndeliverable(to, subject);
-  const raw = await composeMime({ from: { name: "Relaymail", address: from }, to, subject, text: lines.join("\n"), headers: { "Auto-Submitted": "auto-generated" } });
+  const raw = await composeMime({ from: { name: "Bishnoi", address: from }, to, subject, text: lines.join("\n"), headers: { "Auto-Submitted": "auto-generated" } });
   await enqueue(ACCOUNT_EMAIL_QUEUE, { from, to, orgId: orgId ?? null, rawEnc: encryptSecret(raw.toString("base64")) }, { maxAttempts: 6 });
 }
 
@@ -125,7 +125,7 @@ async function sendVerification(user: { id: string; displayName: string }, email
   if ((await tokensSince("email_verify", user.id, 3600_000)) >= MAX_VERIFY_PER_HOUR) throw new AppError("rate_limited", "Too many verification emails. Try again in an hour.");
   const { token, orgId } = await issueToken("email_verify", user, email, VERIFY_TTL_MS, {});
   await queueAccountEmail(orgId, email, "Confirm your recovery email", [
-    `Hello ${user.displayName},`, "", "Confirm that this address can be used to reset your Relaymail password:", appUrl(`/verify-email/${token}`), "",
+    `Hello ${user.displayName},`, "", "Confirm that this address can be used to reset your Bishnoi password:", appUrl(`/verify-email/${token}`), "",
     "The link expires in 24 hours. If you didn't ask for this, ignore this email and the address won't be used.",
   ]);
 }
@@ -204,7 +204,7 @@ export async function requestPasswordReset(rawEmail: string, client: ClientInfo)
   if (!user || user.status !== "active" || !user.recoveryEmail || !user.recoveryEmailVerifiedAt || user.directoryManaged) return; // directory passwords are reset in the directory
   if ((await tokensSince("password_reset", user.id, 3600_000)) >= MAX_RESETS_PER_HOUR) return;
   const { token, orgId } = await issueToken("password_reset", user, user.recoveryEmail, RESET_TTL_MS, { via: "email" });
-  await queueAccountEmail(orgId, user.recoveryEmail, "Reset your Relaymail password", [
+  await queueAccountEmail(orgId, user.recoveryEmail, "Reset your Bishnoi password", [
     `Hello ${user.displayName},`, "", `Someone asked to reset the password for ${user.email}. To choose a new password, open:`, appUrl(`/reset-password/${token}`), "",
     "The link works once and expires in 1 hour. If you didn't ask for this, you can ignore this email; your password stays the same.",
   ]);
@@ -267,7 +267,7 @@ export async function adminResetLink(ctx: AdminCtx, userId: string) {
   const { token } = await issueToken("password_reset", user, toRecovery ?? user.email, ADMIN_RESET_TTL_MS, { via: "admin", by: ctx.userId });
   const url = appUrl(`/reset-password/${token}`);
   if (toRecovery) {
-    await queueAccountEmail(ctx.orgId, toRecovery, "Reset your Relaymail password", [
+    await queueAccountEmail(ctx.orgId, toRecovery, "Reset your Bishnoi password", [
       `Hello ${user.displayName},`, "", `Your administrator started a password reset for ${user.email}. Choose a new password here:`, url, "", "The link works once and expires in 24 hours.",
     ]);
   }

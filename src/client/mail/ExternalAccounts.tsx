@@ -59,7 +59,7 @@ export function ExternalAccounts({ mailboxId, visible = true }: { mailboxId: str
   return (
     <>
       <h2>{t("External accounts")}</h2>
-      <div className="muted">{t("Bring mail from your other accounts (Gmail, Outlook.com, Yahoo and any IMAP or POP3 account) into Relaymail. New mail is fetched automatically; nothing is changed or deleted in the other account.")}</div>
+      <div className="muted">{t("Bring mail from your other accounts (Gmail, Outlook.com, Yahoo and any IMAP or POP3 account) into Bishnoi. New mail is fetched automatically; nothing is changed or deleted in the other account.")}</div>
       {!d.allowed && <div className="banner">{t("Your organization doesn't allow connecting outside accounts.")}{d.accounts.length ? ` ${t("Existing accounts are paused.")}` : ""}</div>}
       {d.accounts.length === 0 ? (d.allowed && <div className="muted">{t("No accounts connected.")}</div>) : (
         <div style={{ display: "grid", gap: 10 }}>
@@ -75,7 +75,7 @@ export function ExternalAccounts({ mailboxId, visible = true }: { mailboxId: str
                   <select className="input" style={{ width: "auto" }} value={a.intervalMinutes} title={t("How often to check")} aria-label={t("How often to check")} onChange={(e) => void run(() => api(`${base}/${a.id}`, { method: "PATCH", body: { intervalMinutes: Number(e.target.value) } }), t("Saved"))}>
                     {[5, 10, 15, 30, 60].map((n) => <option key={n} value={n}>{t("Every {n} min", { n })}</option>)}
                   </select>
-                  <button className="icon-btn sm" title={t("Remove")} aria-label={t("Remove {name}", { name: a.email })} onClick={async () => { if (await askConfirm(t("Stop fetching from {email}? Mail already copied stays in Relaymail.", { email: a.email }), { ok: "Remove", danger: true })) void run(() => api(`${base}/${a.id}`, { method: "DELETE" }), t("Account removed")); }}><Trash2 size={15} /></button>
+                  <button className="icon-btn sm" title={t("Remove")} aria-label={t("Remove {name}", { name: a.email })} onClick={async () => { if (await askConfirm(t("Stop fetching from {email}? Mail already copied stays in Bishnoi.", { email: a.email }), { ok: "Remove", danger: true })) void run(() => api(`${base}/${a.id}`, { method: "DELETE" }), t("Account removed")); }}><Trash2 size={15} /></button>
                 </div>
               </div>
               <div className="muted" style={{ fontSize: 11.5 }}>{t("{n} messages fetched", { n: num(a.messagesImported) })} · {t("last checked {when}", { when: ago(a.lastSyncAt) })}{a.lastSuccessAt && a.lastSuccessAt !== a.lastSyncAt ? ` · ${t("last successful {when}", { when: ago(a.lastSuccessAt) })}` : ""}</div>

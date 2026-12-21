@@ -140,8 +140,8 @@ export default function LoginForm() {
   return (
     <main className="auth-wrap">
       <form className="auth-card" onSubmit={submit}>
-        <div className="brand"><Logo size={24} />Relaymail</div>
-        <h1>{t(step === "sso" ? "Sign in with single sign-on" : step === "mfa" ? "Confirm it's you" : back ? "Add another account" : "Sign in to Relaymail")}</h1>
+        <div className="brand"><Logo size={24} />Bishnoi</div>
+        <h1>{t(step === "sso" ? "Sign in with single sign-on" : step === "mfa" ? "Confirm it's you" : back ? "Add another account" : "Sign in to Bishnoi")}</h1>
         {step === "password" && (
           <>
             <label>{t("Email address")}<input className="input" type="email" autoComplete="username" required value={email} onChange={(e) => setEmail(e.target.value)} autoFocus /></label>

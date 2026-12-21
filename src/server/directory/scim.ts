@@ -6,7 +6,7 @@
  * Users:
  * - userName is the email address. Creating a user makes an account and mailbox when the address is on
  *   one of the organization's domains (an alias domain stands for its target). New accounts have no
- *   Relaymail password: people sign in with single sign-on (or a reset link from an administrator).
+ *   Bishnoi password: people sign in with single sign-on (or a reset link from an administrator).
  * - Existing people are found by userName (the identity provider's "match existing users"), and become
  *   SCIM-managed when the provider updates them.
  * - active = false (PUT / PATCH) or DELETE suspends the person and ends their sessions; nothing is deleted.

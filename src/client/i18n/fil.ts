@@ -59,9 +59,9 @@ const fil: Record<string, string> = {
   "Send mail as": "Magpadala ng mail bilang", "Forwarding": "Pag-forward", "External accounts": "Mga panlabas na account", "API & webhooks": "API at webhook",
   "S/MIME": "S/MIME", "Mail merges": "Mga mail merge", "Storage": "Imbakan", "Import mail": "Mag-import ng mail", "Large files": "Malalaking file", "Security & sessions": "Seguridad at mga session",
   "Display language": "Wika ng interface", "Same as my browser": "Kapareho ng aking browser",
-  "Menus, buttons and messages in Relaymail. Parts not translated yet are shown in English.": "Mga menu, button at mensahe sa Relaymail. Ang mga bahaging hindi pa naisasalin ay ipinapakita sa English.",
+  "Menus, buttons and messages in Bishnoi. Parts not translated yet are shown in English.": "Mga menu, button at mensahe sa Bishnoi. Ang mga bahaging hindi pa naisasalin ay ipinapakita sa English.",
   // Sign in
-  "Sign in with single sign-on": "Mag-sign in gamit ang single sign-on", "Confirm it's you": "Kumpirmahing ikaw ito", "Sign in to Relaymail": "Mag-sign in sa Relaymail",
+  "Sign in with single sign-on": "Mag-sign in gamit ang single sign-on", "Confirm it's you": "Kumpirmahing ikaw ito", "Sign in to Bishnoi": "Mag-sign in sa Bishnoi",
   "Email address": "Email address", "Password": "Password", "Forgot password?": "Nakalimutan ang password?", "Work email address": "Email address sa trabaho",
   "You'll continue to your organization's sign-in page.": "Dadalhin ka sa sign-in page ng iyong organisasyon.",
   "Use your passkey or security key": "Gamitin ang iyong passkey o security key",

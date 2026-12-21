@@ -115,7 +115,7 @@ async function sendInviteEmail(ctx: AdminCtx, to: string, orgName: string, addre
   const mb = await primaryMailbox(ctx.userId);
   if (!mb) return false;
   const raw = await composeMime({
-    from: { name: mb.displayName, address: mb.address }, to, subject: `You're invited to join ${orgName} on Relaymail`,
+    from: { name: mb.displayName, address: mb.address }, to, subject: `You're invited to join ${orgName} on Bishnoi`,
     text: [`${mb.displayName} invited you to join ${orgName}.`, "", `Your new email address: ${address}`, "", `Accept the invitation and set your password:`, url, "", "This link expires in 7 days and can be used once."].join("\n"),
     headers: { "Auto-Submitted": "auto-generated" },
   });
@@ -187,7 +187,7 @@ export async function updateUser(ctx: AdminCtx, targetId: string, patch: { role?
   if (member.role === "admin" && ctx.role !== "super_admin" && (patch.role || patch.status)) throw new AppError("forbidden", "Only the super administrator can change another administrator's role or status");
   await db.transaction(async (tx) => {
     if (patch.role) await tx.update(schema.orgMembers).set({ role: patch.role, ...(patch.role === "admin" ? { customRoleId: null } : {}) }).where(and(eq(schema.orgMembers.orgId, ctx.orgId), eq(schema.orgMembers.userId, targetId)));
-    // An administrator signs in with a Relaymail password, never the directory's (see checkDirectoryPassword).
+    // An administrator signs in with a Bishnoi password, never the directory's (see checkDirectoryPassword).
     if (patch.role === "admin") await unlinkFromDirectory(targetId, tx);
     if (patch.status) {
       await tx.update(schema.orgMembers).set({ status: patch.status }).where(and(eq(schema.orgMembers.orgId, ctx.orgId), eq(schema.orgMembers.userId, targetId)));
@@ -436,7 +436,7 @@ export function registerAdminRoutes(baseRoute: RouteRegistrar) {
     const { name } = z.object({ name: z.string().trim().toLowerCase().regex(/^(?!-)[a-z0-9-]{1,63}(?:\.[a-z0-9-]{1,63})+$/, "Enter a valid domain such as example.com") }).parse(body);
     if (await db().query.domains.findFirst({ where: eq(schema.domains.name, name) })) throw new AppError("conflict", "This domain is already registered");
     // The check above can race another request adding the same name: the unique index decides, as a conflict.
-    const [d] = await db().insert(schema.domains).values({ orgId: ctx.orgId, name, verificationToken: `relaymail-verify=${randomToken(16)}` }).returning().catch((e: unknown) => {
+    const [d] = await db().insert(schema.domains).values({ orgId: ctx.orgId, name, verificationToken: `bishnoi-verify=${randomToken(16)}` }).returning().catch((e: unknown) => {
       const code = (e as { code?: string; cause?: { code?: string } }).cause?.code ?? (e as { code?: string }).code;
       if (code === "23505") throw new AppError("conflict", "This domain is already registered");
       throw e;

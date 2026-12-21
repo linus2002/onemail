@@ -22,7 +22,7 @@ export default function ForgotPasswordPage() {
   return (
     <main className="auth-wrap">
       <form className="auth-card" onSubmit={submit}>
-        <div className="brand"><Logo size={24} />Relaymail</div>
+        <div className="brand"><Logo size={24} />Bishnoi</div>
         {sent ? (
           <>
             <h1>{t("Check your recovery email")}</h1>
@@ -33,7 +33,7 @@ export default function ForgotPasswordPage() {
         ) : (
           <>
             <h1>{t("Reset your password")}</h1>
-            <div className="muted">{t("Enter your Relaymail address. We'll send a reset link to the recovery email you confirmed in Settings.")}</div>
+            <div className="muted">{t("Enter your Bishnoi address. We'll send a reset link to the recovery email you confirmed in Settings.")}</div>
             <label>{t("Email address")}<input className="input" type="email" autoComplete="username" required value={email} onChange={(e) => setEmail(e.target.value)} autoFocus /></label>
             {error && <div className="error" role="alert">{error}</div>}
             <button className="btn btn-primary" disabled={busy}>{busy ? t("Sending…") : t("Send reset link")}</button>

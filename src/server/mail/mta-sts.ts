@@ -102,7 +102,7 @@ export type StsDeps = {
 /** HTTPS GET of the policy: valid certificate, no redirects (RFC 8461 §3.3), 200 text/plain, size-capped. */
 export async function fetchPolicyHttps(domain: string): Promise<string> {
   const { safeRequest } = await import("../platform/safe-http");
-  const res = await safeRequest(`https://mta-sts.${domain}/.well-known/mta-sts.txt`, { timeoutMs: 15_000, maxBytes: MAX_POLICY_BYTES, headers: { "User-Agent": "Relaymail MTA-STS" } });
+  const res = await safeRequest(`https://mta-sts.${domain}/.well-known/mta-sts.txt`, { timeoutMs: 15_000, maxBytes: MAX_POLICY_BYTES, headers: { "User-Agent": "Bishnoi MTA-STS" } });
   if (res.status !== 200) throw new Error(`policy server answered ${res.status}`);
   if (!/^text\/plain\b/i.test(String(res.headers["content-type"] ?? ""))) throw new Error("policy is not text/plain");
   return res.body.toString("utf8");

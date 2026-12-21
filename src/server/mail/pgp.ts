@@ -5,7 +5,7 @@
  * Settings → Encryption; every address on it must be theirs. The private key is kept encrypted with the
  * server's key, like S/MIME keys. Others' public keys come from the Autocrypt header of mail they send
  * (only when it passed DMARC, so a forged From can't plant a key), from importing, and from the Web Key
- * Directory of their domain. Relaymail publishes its own users' keys in a Web Key Directory too.
+ * Directory of their domain. Bishnoi publishes its own users' keys in a Web Key Directory too.
  *
  * Sending: PGP/MIME signed (multipart/signed) and/or encrypted (multipart/encrypted) to every recipient
  * and the sender. Every outgoing mail of someone with a key carries an Autocrypt header.

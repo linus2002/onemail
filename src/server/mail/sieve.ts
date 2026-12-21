@@ -2,7 +2,7 @@
  * Sieve (RFC 5228) for mail apps that manage server-side rules over ManageSieve (access/managesieve.ts):
  * Thunderbird's Sieve add-on, Roundcube, K-9 / FairEmail and others.
  *
- * Relaymail has one rules engine (mail/rules.ts). A script is kept exactly as uploaded; the active one is
+ * Bishnoi has one rules engine (mail/rules.ts). A script is kept exactly as uploaded; the active one is
  * translated into filters marked as coming from it (filters.sieve_script_id), which run with the person's
  * other filters and show in Settings → Filters. Filters made on the web are never touched.
  *
@@ -193,7 +193,7 @@ function testToConditions(t: Test): Condition[] {
     const positional: Arg[] = [];
     let comparatorNext = false;
     for (const a of t.args) {
-      if (comparatorNext) { comparatorNext = false; continue; } // its name; case-insensitive matching is what Relaymail does anyway
+      if (comparatorNext) { comparatorNext = false; continue; } // its name; case-insensitive matching is what Bishnoi does anyway
       if (a.kind === "tag") {
         if ([":is", ":contains", ":matches"].includes(a.value)) match = a.value;
         else if ([":all", ":domain", ":localpart"].includes(a.value)) part = a.value;
@@ -267,7 +267,7 @@ function compileActions(block: Command[]): { actions: SieveRule["actions"]; stop
       case "stop": stop = true; break;
       case "if": case "elsif": case "else": throw new SieveError("nested if blocks aren't supported", c.line);
       case "reject": case "ereject": throw new SieveError("reject isn't supported: use a filter that moves to Spam or deletes", c.line);
-      case "vacation": throw new SieveError("vacation isn't supported here: set your vacation reply in Relaymail's settings", c.line);
+      case "vacation": throw new SieveError("vacation isn't supported here: set your vacation reply in Bishnoi's settings", c.line);
       default: throw new SieveError(`the "${c.name}" action isn't supported`, c.line);
     }
   }

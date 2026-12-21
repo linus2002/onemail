@@ -10,7 +10,7 @@ export default function ErrorPage({ error, retry }: { error: unknown; retry: () 
     <div className="auth-wrap">
       <div className="auth-card" role="alert">
         <h1>{t("Something went wrong")}</h1>
-        <p className="muted" style={{ margin: 0 }}>{t("Relaymail hit an unexpected problem showing this page. Try again; if it keeps happening, go back to your mail.")}</p>
+        <p className="muted" style={{ margin: 0 }}>{t("Bishnoi hit an unexpected problem showing this page. Try again; if it keeps happening, go back to your mail.")}</p>
         {digest && <p className="muted" style={{ margin: 0, fontSize: 11 }}>{t("Reference:")} <code>{digest}</code></p>}
         <div className="row">
           <button className="btn btn-primary" onClick={() => retry()}>{t("Try again")}</button>

@@ -152,7 +152,7 @@ async function cancelOccurrenceForGuests(userId: string, event: EventRow, occ: D
 /**
  * A changed date (an override event) was edited or deleted outside CalDAV: its series' stored device text, which
  * still holds the old version of that date (and hides the override from CalDAV, dav/server.ts), is no longer what
- * we serve. Touching the series bumps its version, so devices get Relaymail's text of the series (skipping that
+ * we serve. Touching the series bumps its version, so devices get Bishnoi's text of the series (skipping that
  * date) and the override as an item of its own, with the change.
  */
 async function staleSeriesText(e: Pick<EventRow, "uid" | "calendarId">) {

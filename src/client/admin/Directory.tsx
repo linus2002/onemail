@@ -91,7 +91,7 @@ export function DirectorySection() {
     <div className="admin-page">
       <div className="row" style={{ justifyContent: "space-between" }}><h2>{tr("Directory sync")}</h2>
         {c && <span className={`att-status ${c.enabled ? "accepted" : ""}`}>{c.enabled ? tr("On · every {n} h", { n: c.intervalHours }) : tr("Off")}</span>}</div>
-      <div className="muted">{tr("Keep people in step with your LDAP or Active Directory: new directory users get a mailbox, name changes follow, and people disabled or removed in the directory are suspended (and restored if they come back). Synced people sign in with their directory password; two-factor still applies. The super admin always keeps a Relaymail password.")}</div>
+      <div className="muted">{tr("Keep people in step with your LDAP or Active Directory: new directory users get a mailbox, name changes follow, and people disabled or removed in the directory are suspended (and restored if they come back). Synced people sign in with their directory password; two-factor still applies. The super admin always keeps a Bishnoi password.")}</div>
 
       <div className="admin-card">
         <div className="row" style={{ flexWrap: "wrap" }}><span className="muted">{tr("Directory type:")}</span>
@@ -107,7 +107,7 @@ export function DirectorySection() {
         </div>
         <label className="muted">{tr("Search under (base DN)")}<input className="input" value={f.baseDn} onChange={(e) => set("baseDn", e.target.value)} placeholder="OU=Staff,DC=example,DC=com" /></label>
         <label className="muted">{tr("Only members of this group (optional DN)")}<input className="input" value={f.groupDn ?? ""} onChange={(e) => set("groupDn", e.target.value)} placeholder="CN=Mail users,OU=Groups,DC=example,DC=com" /></label>
-        <label className="row" style={{ display: "flex" }}><input type="checkbox" className="check" checked={Boolean(f.syncGroups)} onChange={(e) => set("syncGroups", e.target.checked)} />{tr("Also sync groups: directory groups become Relaymail groups with the synced people as members")}</label>
+        <label className="row" style={{ display: "flex" }}><input type="checkbox" className="check" checked={Boolean(f.syncGroups)} onChange={(e) => set("syncGroups", e.target.checked)} />{tr("Also sync groups: directory groups become Bishnoi groups with the synced people as members")}</label>
         {f.syncGroups && <label className="muted">{tr("Groups to sync (LDAP filter, optional)")}<input className="input" value={f.groupFilter ?? ""} onChange={(e) => set("groupFilter", e.target.value)} placeholder={d.presets.ad.groupFilter} />
           <span style={{ fontSize: 11.5 }}>{tr("Empty uses (objectClass=group) for Active Directory, groupOfNames / groupOfUniqueNames for OpenLDAP. Groups keep the directory's mail address when it's on your domain, otherwise one is made from the name.")}</span></label>}
         <details open={f.preset === "custom"}>
@@ -137,7 +137,7 @@ export function DirectorySection() {
           {c && <button className="btn" disabled={busy !== null} onClick={() => void act("sync", async () => { setReport(await api<Report>("admin/directory/sync", { method: "POST", body: {} })); load(); })}><FolderSync {...I} />{busy === "sync" ? tr("Syncing…") : tr("Sync now")}</button>}
           {c && !c.enabled && <button className="btn" disabled={busy !== null} onClick={() => void save(true)}><Play {...I} />{tr("Turn on automatic sync")}</button>}
           {c?.enabled && <button className="btn" disabled={busy !== null} onClick={() => void save(false)}>{tr("Turn off automatic sync")}</button>}
-          {c && <button className="btn btn-danger" disabled={busy !== null} onClick={async () => { if (await askConfirm(tr("Disconnect the directory? The {n} synced people keep their accounts and mail, but can't sign in until they get a Relaymail password (send reset links from Users).", { n: d.managedUsers }), { ok: "Disconnect", danger: true })) void act("remove", async () => { await api("admin/directory", { method: "DELETE" }); load(); setReport(null); setTest(null); }, tr("Directory disconnected")); }}><Trash2 {...I} />{tr("Disconnect")}</button>}
+          {c && <button className="btn btn-danger" disabled={busy !== null} onClick={async () => { if (await askConfirm(tr("Disconnect the directory? The {n} synced people keep their accounts and mail, but can't sign in until they get a Bishnoi password (send reset links from Users).", { n: d.managedUsers }), { ok: "Disconnect", danger: true })) void act("remove", async () => { await api("admin/directory", { method: "DELETE" }); load(); setReport(null); setTest(null); }, tr("Directory disconnected")); }}><Trash2 {...I} />{tr("Disconnect")}</button>}
         </div>
         <div className="muted" style={{ fontSize: 11.5 }}>{tr("Use a read-only service account. Its password is stored encrypted and never shown again. Always preview before the first sync.")}</div>
       </div>
@@ -188,7 +188,7 @@ function ScimSection() {
       <h3 style={{ margin: 0 }}>{tr("User provisioning (SCIM)")}</h3>
       <p className="muted" style={{ margin: 0 }}>
         {tr("Let Okta, Microsoft Entra ID, OneLogin or another identity provider create, update and suspend people here automatically.")}{" "}
-        {tr("People it creates get a mailbox on your domain and sign in with single sign-on. Deactivating someone suspends them (their mail is kept). Groups you push become Relaymail groups with their members, and stay in step.")}
+        {tr("People it creates get a mailbox on your domain and sign in with single sign-on. Deactivating someone suspends them (their mail is kept). Groups you push become Bishnoi groups with their members, and stay in step.")}
       </p>
       <div className="row" style={{ flexWrap: "wrap" }}>
         <span className="muted">{tr("SCIM base URL")}</span><code style={{ userSelect: "all" }}>{baseUrl}</code>

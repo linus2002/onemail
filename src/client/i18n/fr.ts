@@ -59,9 +59,9 @@ const fr: Record<string, string> = {
   "Send mail as": "Envoyer en tant que", "Forwarding": "Transfert", "External accounts": "Comptes externes", "API & webhooks": "API et webhooks",
   "S/MIME": "S/MIME", "Mail merges": "Publipostages", "Storage": "Stockage", "Import mail": "Importer des e-mails", "Large files": "Fichiers volumineux", "Security & sessions": "Sécurité et sessions",
   "Display language": "Langue de l'interface", "Same as my browser": "Comme mon navigateur",
-  "Menus, buttons and messages in Relaymail. Parts not translated yet are shown in English.": "Menus, boutons et messages de Relaymail. Ce qui n'est pas encore traduit s'affiche en anglais.",
+  "Menus, buttons and messages in Bishnoi. Parts not translated yet are shown in English.": "Menus, boutons et messages de Bishnoi. Ce qui n'est pas encore traduit s'affiche en anglais.",
   // Sign in
-  "Sign in with single sign-on": "Se connecter avec l'authentification unique", "Confirm it's you": "Confirmez votre identité", "Sign in to Relaymail": "Se connecter à Relaymail",
+  "Sign in with single sign-on": "Se connecter avec l'authentification unique", "Confirm it's you": "Confirmez votre identité", "Sign in to Bishnoi": "Se connecter à Bishnoi",
   "Email address": "Adresse e-mail", "Password": "Mot de passe", "Forgot password?": "Mot de passe oublié ?", "Work email address": "Adresse e-mail professionnelle",
   "You'll continue to your organization's sign-in page.": "Vous allez être redirigé vers la page de connexion de votre organisation.",
   "Use your passkey or security key": "Utiliser votre clé d'accès ou clé de sécurité",

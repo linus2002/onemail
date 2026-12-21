@@ -34,7 +34,7 @@ class SieveSession {
     socket.on("error", () => clearTimeout(this.timer));
     socket.on("close", () => clearTimeout(this.timer));
     this.capabilities();
-    this.send(`OK "${opts.hostname ?? "Relaymail"} ManageSieve ready"`);
+    this.send(`OK "${opts.hostname ?? "Bishnoi"} ManageSieve ready"`);
   }
   private listen(s: net.Socket) {
     s.on("data", (d: Buffer) => {
@@ -51,7 +51,7 @@ class SieveSession {
   private send(s: string) { this.socket.write(`${s}\r\n`); }
   private canAuth() { return this.secure || this.opts.allowPlaintext; }
   private capabilities() {
-    this.send(`"IMPLEMENTATION" "Relaymail"`);
+    this.send(`"IMPLEMENTATION" "Bishnoi"`);
     if (this.canAuth()) this.send(`"SASL" "PLAIN"`); else this.send(`"SASL" ""`);
     this.send(`"SIEVE" ${quote(SIEVE_EXTENSIONS.join(" "))}`);
     if (!this.secure && this.opts.tls) this.send(`"STARTTLS"`);

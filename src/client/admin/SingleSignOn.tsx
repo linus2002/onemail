@@ -74,17 +74,17 @@ export function SingleSignOnSection() {
     <div className="admin-page">
       <div className="row" style={{ justifyContent: "space-between" }}><h2>{t("Single sign-on (SAML)")}</h2>
         {c && <span className={`att-status ${c.enabled ? "accepted" : ""}`}>{c.enabled ? (c.enforce ? t("On · required") : t("On")) : t("Off")}</span>}</div>
-      <div className="muted">{t("People sign in through your identity provider (Okta, Microsoft Entra ID, Google Workspace, OneLogin or any SAML 2.0 provider) by choosing “Sign in with single sign-on”. Only addresses on your organization's domains can sign in this way. Relaymail two-factor still applies to people who turned it on.")}</div>
+      <div className="muted">{t("People sign in through your identity provider (Okta, Microsoft Entra ID, Google Workspace, OneLogin or any SAML 2.0 provider) by choosing “Sign in with single sign-on”. Only addresses on your organization's domains can sign in this way. Bishnoi two-factor still applies to people who turned it on.")}</div>
       {ro && <div className="admin-card muted">{t("Only the super admin can change single sign-on: whoever controls the identity provider can sign in as anyone in the organization.")}</div>}
 
       <div className="admin-card">
-        <strong>{t("1. Add Relaymail to your identity provider")}</strong>
+        <strong>{t("1. Add Bishnoi to your identity provider")}</strong>
         <div className="muted" style={{ fontSize: 12 }}>{t("Create a SAML app with these values, or give it the metadata URL. Send the email address as the NameID (format emailAddress), or as an attribute you name below.")}</div>
         <CopyField label={t("Entity ID (Audience)")} value={d.sp.entityId} />
         <CopyField label={t("Assertion Consumer Service (ACS / Reply URL)")} value={d.sp.acsUrl} />
         <CopyField label={t("Metadata URL")} value={d.sp.metadataUrl} />
         <CopyField label={t("Single logout URL (SLO)")} value={d.sp.sloUrl} />
-        {c?.spCert && <div className="muted" style={{ fontSize: 11.5 }}>{t("Relaymail's signing and encryption certificate (in the metadata): {subject} · valid until {date}", { subject: c.spCert.subject, date: fmtDate(c.spCert.validTo) })} · SHA-256 {c.spCert.fingerprint256.slice(0, 23)}…</div>}
+        {c?.spCert && <div className="muted" style={{ fontSize: 11.5 }}>{t("Bishnoi's signing and encryption certificate (in the metadata): {subject} · valid until {date}", { subject: c.spCert.subject, date: fmtDate(c.spCert.validTo) })} · SHA-256 {c.spCert.fingerprint256.slice(0, 23)}…</div>}
       </div>
 
       <fieldset className="admin-card" disabled={ro || busy !== null} style={{ border: 0, margin: 0 }}>
@@ -112,7 +112,7 @@ export function SingleSignOnSection() {
           {f.allowIdpInitiated && <div className="muted" style={{ fontSize: 11.5, marginLeft: 24 }}>{t("Convenient, but such sign-ins can't be tied to a request from this browser. Each assertion is still checked (signature, audience, age) and accepted only once.")}</div>}
         </div>
         <label className="muted">{t("Single logout URL (SLO, HTTP-Redirect; optional)")}<input className="input" value={f.idpSloUrl} onChange={(e) => set("idpSloUrl", e.target.value)} placeholder="https://example.okta.com/app/…/slo/saml" />
-          <span style={{ fontSize: 11.5 }}>{t("When set, signing out of Relaymail also signs out of the identity provider, and logging out there ends Relaymail sessions.")}</span></label>
+          <span style={{ fontSize: 11.5 }}>{t("When set, signing out of Bishnoi also signs out of the identity provider, and logging out there ends Bishnoi sessions.")}</span></label>
         <div className="row" style={{ flexWrap: "wrap" }}>
           <button className="btn btn-primary" onClick={() => void save()}>{t("Save")}</button>
           {c && !c.enabled && <button className="btn" onClick={() => void save({ enabled: true })}>{t("Turn on")}</button>}

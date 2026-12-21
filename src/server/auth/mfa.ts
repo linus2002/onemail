@@ -8,7 +8,7 @@
  * - A sign-in waiting for its second factor allows 5 attempts in all (code, recovery code or passkey);
  *   the 5th wrong one cancels it. Attempts are reserved atomically, so parallel guesses don't get extra tries.
  * - Removing a factor, or making new recovery codes, needs the account password. Accounts created by
- *   single sign-on have no Relaymail password; for them the signed-in session is the proof.
+ *   single sign-on have no Bishnoi password; for them the signed-in session is the proof.
  * - WebAuthn challenges are single-use, tied to the session, and expire after 5 minutes. The relying
  *   party is APP_ORIGIN (its hostname is the RP ID).
  */
@@ -41,7 +41,7 @@ const C = schema.webauthnCredentials;
 const CH = schema.webauthnChallenges;
 type Db = ReturnType<typeof getDb> | Tx;
 
-export const relyingParty = () => { const u = new URL(env().APP_ORIGIN); return { origin: u.origin, id: u.hostname, name: "Relaymail" }; };
+export const relyingParty = () => { const u = new URL(env().APP_ORIGIN); return { origin: u.origin, id: u.hostname, name: "Bishnoi" }; };
 const tooMany = () => new AppError("unauthenticated", "Too many incorrect attempts. Sign in again.");
 const expired = () => new AppError("unauthenticated", "Your sign-in expired. Sign in again.");
 

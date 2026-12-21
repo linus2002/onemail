@@ -162,7 +162,7 @@ export function resolveTzid(tzid: string | null | undefined): string | null {
 
 export interface IcsDateTime {
   date: Date;
-  /** A DATE value (VALUE=DATE or 8 digits): UTC midnight, Relaymail's all-day convention. */
+  /** A DATE value (VALUE=DATE or 8 digits): UTC midnight, Bishnoi's all-day convention. */
   allDay: boolean;
   /** The zone the value was written in: the TZID's IANA zone, "UTC" for Z times, `floatingZone` for floating times, null for dates. */
   zone: string | null;
@@ -208,7 +208,7 @@ export const occurrenceZone = (e: { allDay?: boolean | null; timezone?: string |
 const DAY_MS = 86_400_000;
 const isUtcMidnight = (d: Date) => ((d.getTime() % DAY_MS) + DAY_MS) % DAY_MS === 0;
 /**
- * An all-day event's start and end as Relaymail keeps them: UTC midnights of its dates (end exclusive, at least a
+ * An all-day event's start and end as Bishnoi keeps them: UTC midnights of its dates (end exclusive, at least a
  * day later). Times that aren't midnights (e.g. local midnight in the event's zone, as the web calendar once sent)
  * are read as dates in `zone`, the way migration 0094 moved existing rows. Timed events are returned as they are.
  */

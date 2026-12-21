@@ -48,7 +48,7 @@ export function MailApps() {
   return (
     <>
       <h2>{t("Mail apps and sync")}</h2>
-      <div className="muted">{t("Use Relaymail in Outlook, Apple Mail, Thunderbird or your phone's mail app. IMAP keeps everything in sync with the web; POP only downloads your Inbox.")}</div>
+      <div className="muted">{t("Use Bishnoi in Outlook, Apple Mail, Thunderbird or your phone's mail app. IMAP keeps everything in sync with the web; POP only downloads your Inbox.")}</div>
 
       <div className="admin-card">
         <label className="row" style={{ display: "flex" }}>
@@ -62,7 +62,7 @@ export function MailApps() {
         {d.popEnabled && d.orgAllows.pop && (
           <label className="muted" style={{ maxWidth: 380 }}>{t("When a POP app deletes a message")}
             <select className="input" value={d.popDeleteAction} onChange={(e) => save({ popDeleteAction: e.target.value as Data["popDeleteAction"] }, t("Saved"))}>
-              <option value="keep">{t("Keep it in Relaymail")}</option><option value="read">{t("Keep it, marked as read")}</option><option value="trash">{t("Move it to Trash")}</option>
+              <option value="keep">{t("Keep it in Bishnoi")}</option><option value="read">{t("Keep it, marked as read")}</option><option value="trash">{t("Move it to Trash")}</option>
             </select>
           </label>
         )}
@@ -77,7 +77,7 @@ export function MailApps() {
         <thead><tr><th /><th>{t("Server")}</th><th>{t("Port")}</th><th>{t("Security")}</th></tr></thead>
         <tbody>{row(t("IMAP (incoming)"), d.servers.imap)}{row(t("POP (incoming)"), d.servers.pop)}{row(t("SMTP (outgoing)"), d.servers.smtp)}{row(t("ManageSieve (filters)"), d.servers.sieve)}</tbody>
       </table>
-      <div className="muted" style={{ fontSize: 11.5 }}>{t("User name:")} <strong>{d.username}</strong> <CopyText value={d.username} /> · {d.twoFactor ? t("Password: an app password (below), because two-factor authentication is on.") : t("Password: your Relaymail password, or an app password.")} {t("Outgoing mail needs sign-in with the same details.")}</div>
+      <div className="muted" style={{ fontSize: 11.5 }}>{t("User name:")} <strong>{d.username}</strong> <CopyText value={d.username} /> · {d.twoFactor ? t("Password: an app password (below), because two-factor authentication is on.") : t("Password: your Bishnoi password, or an app password.")} {t("Outgoing mail needs sign-in with the same details.")}</div>
 
       {d.orgAllows.imap && d.imapEnabled ? <>
       <h3>JMAP</h3>
@@ -89,14 +89,14 @@ export function MailApps() {
       <div className="row" style={{ maxWidth: 620 }}><code style={{ fontSize: 12.5, wordBreak: "break-all" }}>{d.servers.eas.url}</code><CopyText value={d.servers.eas.url} /></div>
       </> : <>
       <h3>{t("JMAP and Exchange ActiveSync")}</h3>
-      <div className="muted" style={{ fontSize: 12.5 }}>{d.orgAllows.imap ? t("Turn on IMAP, JMAP and Exchange ActiveSync access above to use JMAP apps or add Relaymail as an Exchange account on a phone.") : t("Not available: your organization has turned off IMAP, JMAP and Exchange ActiveSync access.")}</div>
+      <div className="muted" style={{ fontSize: 12.5 }}>{d.orgAllows.imap ? t("Turn on IMAP, JMAP and Exchange ActiveSync access above to use JMAP apps or add Bishnoi as an Exchange account on a phone.") : t("Not available: your organization has turned off IMAP, JMAP and Exchange ActiveSync access.")}</div>
       </>}
 
       {d.servers.dav.allowed && <>
       <h3>{t("Calendars and contacts (CalDAV, CardDAV)")}</h3>
-      <div className="muted" style={{ fontSize: 12.5 }}>{t("Sync your Relaymail calendars and contacts with your phone or computer: on iPhone and Mac add a CalDAV and a CardDAV account, on Android use DAVx⁵, in Thunderbird add a network calendar and address book. Use this address with the same user name and password as above:")}</div>
+      <div className="muted" style={{ fontSize: 12.5 }}>{t("Sync your Bishnoi calendars and contacts with your phone or computer: on iPhone and Mac add a CalDAV and a CardDAV account, on Android use DAVx⁵, in Thunderbird add a network calendar and address book. Use this address with the same user name and password as above:")}</div>
       <div className="row" style={{ maxWidth: 620 }}><code style={{ fontSize: 12.5, wordBreak: "break-all" }}>{d.servers.dav.url}</code><CopyText value={d.servers.dav.url} /></div>
-      <div className="muted" style={{ fontSize: 11.5 }}>{t("You get your own calendars, calendars shared with you and group calendars, your contacts, and the organization directory (read-only). Events with guests you create on a device are sent as invitations by Relaymail. Contacts you delete on a device go to Trash in Relaymail.")}</div>
+      <div className="muted" style={{ fontSize: 11.5 }}>{t("You get your own calendars, calendars shared with you and group calendars, your contacts, and the organization directory (read-only). Events with guests you create on a device are sent as invitations by Bishnoi. Contacts you delete on a device go to Trash in Bishnoi.")}</div>
       </>}
 
       <h3>{t("App passwords")}</h3>

@@ -1,6 +1,6 @@
 /**
  * External account sync: people connect an outside IMAP or POP3 account and new
- * mail is copied into Relaymail on a schedule.
+ * mail is copied into Bishnoi on a schedule.
  *
  * - Read-only on the source (folders are opened read-only; nothing is deleted
  *   or marked), so the other provider keeps working as before.

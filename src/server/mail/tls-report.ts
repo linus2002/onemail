@@ -1,5 +1,5 @@
 /**
- * TLS reports we send (RFC 8460): what happened when Relaymail delivered to a domain that publishes a
+ * TLS reports we send (RFC 8460): what happened when Bishnoi delivered to a domain that publishes a
  * TLS policy (MTA-STS enforce, or DANE), so its operator learns about certificate or STARTTLS problems.
  *
  * Direct-to-MX delivery records each attempt (recordTlsSession); once a day, yesterday's results go to the

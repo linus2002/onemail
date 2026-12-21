@@ -41,7 +41,7 @@ describe("week starts (round 5)", () => {
 });
 
 describe("changed-date UIDs (round 5)", () => {
-  it("recognises only Relaymail's exact override UIDs", () => {
+  it("recognises only Bishnoi's exact override UIDs", () => {
     const uid = overrideUid("abc@device", new Date("2027-07-12T09:00:00Z"));
     expect(seriesOfOverride(uid)).toBe("abc@device");
     expect(seriesOfOverride("abc@device#not-a-date")).toBeNull();

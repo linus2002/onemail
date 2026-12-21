@@ -1,5 +1,5 @@
 /**
- * Webhooks: Relaymail POSTs JSON to a person's HTTPS endpoint when something happens in a mailbox
+ * Webhooks: Bishnoi POSTs JSON to a person's HTTPS endpoint when something happens in a mailbox
  * they can read, so CRMs, Zapier / Make / n8n flows and their own code can react.
  *
  * Events: message.received (incoming mail, including Spam, with `spam` set), message.sent, message.bounced
@@ -163,7 +163,7 @@ async function post(w: typeof schema.webhooks.$inferSelect, deliveryId: string, 
   const ts = Math.floor(Date.now() / 1000);
   const url = await vetUrl(w.url);
   return transport(url, { body, headers: {
-    "Content-Type": "application/json", "User-Agent": "Relaymail-Webhooks/1.0", "X-Relaymail-Event": event, "X-Relaymail-Delivery": deliveryId,
+    "Content-Type": "application/json", "User-Agent": "Bishnoi-Webhooks/1.0", "X-Relaymail-Event": event, "X-Relaymail-Delivery": deliveryId,
     "X-Relaymail-Signature": signature(decryptSecret(w.secretEnc), ts, body),
   } });
 }
@@ -229,7 +229,7 @@ export async function webhookJob(p: Record<string, unknown>, ctx: { attempt: num
 /** Sends a "ping" right away and reports what the endpoint answered. */
 export async function testWebhook(userId: string, id: string) {
   const w = await ownWebhook(userId, id);
-  const [d] = await getDb().insert(schema.webhookDeliveries).values({ webhookId: w.id, event: "ping", payload: { message: "This is a test from Relaymail." } }).returning();
+  const [d] = await getDb().insert(schema.webhookDeliveries).values({ webhookId: w.id, event: "ping", payload: { message: "This is a test from Bishnoi." } }).returning();
   try {
     const { status } = await post(w, d!.id, "ping", d!.payload, d!.createdAt);
     const ok = status >= 200 && status < 300;

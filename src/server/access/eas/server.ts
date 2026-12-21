@@ -115,7 +115,7 @@ async function signIn(authorization: string | null, ip: string | null): Promise<
 }
 
 const wbxml = (root: WNode): EasResponse => ({ status: 200, headers: { ...BASE_HEADERS, "Content-Type": WBXML }, body: encode(root) });
-const UNAUTHORIZED: EasResponse = { status: 401, headers: { "WWW-Authenticate": 'Basic realm="Relaymail"' } };
+const UNAUTHORIZED: EasResponse = { status: 401, headers: { "WWW-Authenticate": 'Basic realm="Bishnoi"' } };
 /** A long wait found the sign-in no longer valid. */
 class SignInRevoked extends Error {}
 

@@ -1,5 +1,5 @@
 /**
- * S/MIME (RFC 8551): signed and encrypted mail, with the person's certificate held by Relaymail
+ * S/MIME (RFC 8551): signed and encrypted mail, with the person's certificate held by Bishnoi
  * (like hosted S/MIME in other business mail services).
  *
  * Certificates

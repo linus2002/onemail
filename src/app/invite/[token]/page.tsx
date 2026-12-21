@@ -45,7 +45,7 @@ export default function InvitePage({ params }: { params: Promise<{ token: string
   return (
     <main className="auth-wrap">
       <form className="auth-card" onSubmit={accept}>
-        <div className="brand"><Logo size={24} />Relaymail</div>
+        <div className="brand"><Logo size={24} />Bishnoi</div>
         {!info && !notFound && !loadFailed && <div className="muted">{t("Loading invitation…")}</div>}
         {!info && !notFound && loadFailed && <><h1>{t("Couldn't load the invitation")}</h1><div className="muted" role="alert">{t("Check your connection and try again.")}</div>
           <button type="button" className="btn btn-primary" onClick={() => { setLoadFailed(false); setAttempt((n) => n + 1); }}>{t("Try again")}</button></>}

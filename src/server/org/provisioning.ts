@@ -65,7 +65,7 @@ export async function createOrganizationWithOwner(input: {
 
     const [org] = await tx.insert(schema.organizations).values({ name: input.orgName, slug }).returning();
     const [domain] = await tx.insert(schema.domains).values({
-      orgId: org!.id, name: input.domain.toLowerCase(), isPrimary: true, verificationToken: `relaymail-verify=${randomToken(16)}`,
+      orgId: org!.id, name: input.domain.toLowerCase(), isPrimary: true, verificationToken: `bishnoi-verify=${randomToken(16)}`,
     }).returning();
     const [user] = await tx.insert(schema.users).values({ email: address, passwordHash: input.passwordHash, displayName: input.displayName }).returning();
     await tx.insert(schema.orgMembers).values({ orgId: org!.id, userId: user!.id, role: "super_admin" });

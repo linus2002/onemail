@@ -82,7 +82,7 @@ describe("password reset", () => {
     await requestPasswordReset("BEN@rec.test", client);
     await sent();
     const mail = lastTo("ben2@personal.example")!;
-    expect(mail.subject).toBe("Reset your Relaymail password");
+    expect(mail.subject).toBe("Reset your Bishnoi password");
     const token = linkIn(mail.text, "/reset-password")!;
     expect(await lookupReset(token)).toMatchObject({ state: "valid", email: "ben@rec.test" });
 
@@ -116,7 +116,7 @@ describe("password reset", () => {
     await requestPasswordReset("ben@rec.test", client);
     await requestPasswordReset("ben@rec.test", client); // 4th within the hour: ignored
     await sent();
-    expect(outbox.filter((m) => m.subject === "Reset your Relaymail password")).toHaveLength(3);
+    expect(outbox.filter((m) => m.subject === "Reset your Bishnoi password")).toHaveLength(3);
     expect((await lookupReset(first)).state).toBe("used");
   });
 

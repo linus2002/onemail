@@ -3,7 +3,7 @@
  *  - "scim": an identity provider (Okta, Entra ID…) pushing groups through SCIM (directory/scim.ts);
  *  - "directory": LDAP / Active Directory groups read by directory sync (directory/sync.ts).
  *
- * A provisioned group is an ordinary Relaymail group (mailing address, members, policies) marked with
+ * A provisioned group is an ordinary Bishnoi group (mailing address, members, policies) marked with
  * its source and the source's id. Only groups from that source are created, changed or deleted by it:
  * groups administrators made themselves are never touched. Members are the people's own mailboxes; the
  * source decides who is in the group, so members added by hand to a provisioned group are removed at the
