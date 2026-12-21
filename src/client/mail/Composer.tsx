@@ -1,5 +1,6 @@
 "use client";
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { t as tr } from "../i18n";
 import { queueOfflineSend } from "../pwa";
 import {
@@ -113,11 +114,36 @@ function SuggestionRow({ s }: { s: Suggestion }) {
   );
 }
 
-/** Beside the list on wide screens: who the highlighted suggestion is. */
-function SuggestionCard({ s }: { s: Suggestion }) {
+const CARD_W = 300, CARD_GAP = 8;
+/**
+ * Who the highlighted suggestion is, floating beside its row on wide screens. It's placed on the page itself (not in
+ * the composer, which would crop it): right of the list, or left of it when there's no room, kept inside the window.
+ */
+function SuggestionCard({ s, rowId }: { s: Suggestion; rowId: string }) {
   const toast = useToast();
-  return (
-    <div className="sug-card" aria-hidden onMouseDown={(e) => e.preventDefault()}>
+  const [pos, setPos] = useState<{ left: number; top: number } | null>(null);
+  const card = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const place = () => {
+      const row = document.getElementById(rowId);
+      const list = row?.closest<HTMLElement>("[role=listbox]");
+      if (!row || !list || window.innerWidth < 900) { setPos(null); return; }
+      const l = list.getBoundingClientRect(), r = row.getBoundingClientRect();
+      const h = card.current?.offsetHeight ?? 110;
+      let left = l.right + CARD_GAP;
+      if (left + CARD_W > window.innerWidth - CARD_GAP) left = l.left - CARD_W - CARD_GAP;
+      if (left < CARD_GAP) { setPos(null); return; }
+      setPos({ left, top: Math.max(CARD_GAP, Math.min(r.top, window.innerHeight - h - CARD_GAP)) });
+    };
+    place();
+    window.addEventListener("resize", place);
+    window.addEventListener("scroll", place, true);
+    return () => { window.removeEventListener("resize", place); window.removeEventListener("scroll", place, true); };
+  }, [rowId, s.address]);
+  if (typeof document === "undefined") return null;
+  return createPortal(
+    <div ref={card} className="sug-card" aria-hidden onMouseDown={(e) => e.preventDefault()}
+      style={pos ? { left: pos.left, top: pos.top, width: CARD_W } : { visibility: "hidden", left: 0, top: 0, width: CARD_W }}>
       <Avatar s={s} big />
       <div className="sug-card-text">
         {(s.kind === "person" || s.kind === "group") && <span className="sug-card-tag"><Building2 size={13} />{tr(s.kind === "group" ? "Group" : "Organization")}</span>}
@@ -128,7 +154,8 @@ function SuggestionCard({ s }: { s: Suggestion }) {
             onClick={() => { void navigator.clipboard?.writeText(s.address).then(() => toast({ text: tr("Address copied") }), () => undefined); }}><Copy size={14} /></button>
         </span>
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }
 
@@ -138,6 +165,9 @@ function RecipientField({ label, value, onChange, autoFocus, showErrors, extra }
   const [focused, setFocused] = useState(false);
   /** Arrow keys were used on the current suggestions: Tab then takes the highlighted one. */
   const [navigated, setNavigated] = useState(false);
+  const inputRef = useRef<HTMLInputElement>(null);
+  /** Where the list floats on the page: under the field, or above it when there's more room there. */
+  const [listPos, setListPos] = useState<{ left: number; top?: number; bottom?: number; width: number; maxHeight: number } | null>(null);
   const timer = useRef<ReturnType<typeof setTimeout>>(undefined);
   const lastToken = value.split(/[,;]/).pop()!.trim();
   const listId = useId();
@@ -161,11 +191,30 @@ function RecipientField({ label, value, onChange, autoFocus, showErrors, extra }
   };
 
   const open = sugs.length > 0;
+  useLayoutEffect(() => {
+    if (!open) return; // a stale position isn't shown: the list only renders while open, placed again before paint
+    const place = () => {
+      const field = inputRef.current?.closest<HTMLElement>(".field");
+      const input = inputRef.current;
+      if (!field || !input) return;
+      const f = field.getBoundingClientRect(), i = input.getBoundingClientRect();
+      const width = Math.min(440, window.innerWidth - 16);
+      const left = Math.max(8, Math.min(i.left - 12, window.innerWidth - width - 8));
+      const below = window.innerHeight - f.bottom - 8, above = f.top - 8;
+      setListPos(below >= 220 || below >= above
+        ? { left, width, top: f.bottom + 2, maxHeight: Math.min(380, below) }
+        : { left, width, bottom: window.innerHeight - f.top + 2, maxHeight: Math.min(380, above) });
+    };
+    place();
+    window.addEventListener("resize", place);
+    window.addEventListener("scroll", place, true);
+    return () => { window.removeEventListener("resize", place); window.removeEventListener("scroll", place, true); };
+  }, [open]);
   return (
     <div className={`field${bad.length ? " invalid" : ""}`}>
       <label>{label}</label>
       <input
-        value={value} autoFocus={autoFocus} aria-label={label} autoComplete="off"
+        ref={inputRef} value={value} autoFocus={autoFocus} aria-label={label} autoComplete="off"
         role="combobox" aria-autocomplete="list" aria-expanded={open} aria-controls={listId}
         aria-activedescendant={open ? `${listId}-${hi}` : undefined}
         aria-invalid={bad.length > 0 || undefined} aria-describedby={bad.length ? errId : undefined}
@@ -190,16 +239,21 @@ function RecipientField({ label, value, onChange, autoFocus, showErrors, extra }
       />
       {extra || <span />}
       {bad.length > 0 && <div className="field-error error" id={errId}>{tr("Check these addresses: {list}", { list: bad.join(", ") })}</div>}
-      <div className="suggest" role="listbox" id={listId} aria-label={label} hidden={!open}>
-        {lastToken.startsWith("@") && <div className="sug-head" role="presentation">{tr("People and groups in your organization")}</div>}
-        {sugs.map((s, i) => (
-          <div key={s.address} role="option" id={`${listId}-${i}`} aria-selected={i === hi} className={i === hi ? "on" : undefined}
-            onMouseEnter={() => setHi(i)} onMouseDown={(e) => { e.preventDefault(); pick(s); }}>
-            <SuggestionRow s={s} />
-          </div>
-        ))}
-        {open && sugs[hi] && <SuggestionCard s={sugs[hi]} />}
-      </div>
+      {/* Floats on the page (the composer would crop it); while closed it stays here, empty, for aria-controls. */}
+      {open && listPos && typeof document !== "undefined" ? createPortal(
+        <div className="suggest floating" role="listbox" id={listId} aria-label={label}
+          style={{ left: listPos.left, top: listPos.top, bottom: listPos.bottom, width: listPos.width, maxHeight: listPos.maxHeight }}>
+          {lastToken.startsWith("@") && <div className="sug-head" role="presentation">{tr("People and groups in your organization")}</div>}
+          {sugs.map((s, i) => (
+            <div key={s.address} role="option" id={`${listId}-${i}`} aria-selected={i === hi} className={i === hi ? "on" : undefined}
+              onMouseEnter={() => setHi(i)} onMouseDown={(e) => { e.preventDefault(); pick(s); }}>
+              <SuggestionRow s={s} />
+            </div>
+          ))}
+          {sugs[hi] && <SuggestionCard s={sugs[hi]} rowId={`${listId}-${hi}`} />}
+        </div>,
+        document.body,
+      ) : <div role="listbox" id={listId} aria-label={label} hidden />}
     </div>
   );
 }
