@@ -15,7 +15,7 @@ import { AppError, notFound } from "../platform/errors";
 import { safeRequest } from "../platform/safe-http";
 import { membershipOf } from "../auth/security-policy";
 import { getPreferences } from "../settings/preferences";
-import { LANGUAGES } from "../../lib/languages";
+import { LANGUAGES, TRANSLATE_LANGUAGES } from "../../lib/languages";
 import { htmlToText } from "./sanitize";
 import { parseSearchQuery } from "./search-query";
 
@@ -175,6 +175,24 @@ export async function summarize(userId: string, mailboxId: string, messageId: st
     { role: "user", content: `Summarize this ${count > 1 ? "conversation" : "email"}:\n${wrap(text)}` },
   ], { maxTokens: 400, temperature: 0.2 });
   return { summary: summary.trim() };
+}
+
+/** The message (not the quoted history) in another language: the reader's own language unless one is chosen. */
+export async function translate(userId: string, mailboxId: string, messageId: string, target?: string) {
+  await requireAi(userId);
+  const lang = target ? TRANSLATE_LANGUAGES.find((l) => l === target) : await languageName(userId);
+  if (!lang) throw new AppError("invalid_input", "This language isn't available for translation");
+  const msg = await loadMessage(mailboxId, messageId);
+  const body = bodyText(msg, 12_000);
+  if (!body && !msg.subject.trim()) return { language: lang, subject: msg.subject, text: "" };
+  const answer = await ask([
+    { role: "system", content: `You translate email into ${lang}. ${DATA_RULE} Translate the subject and the text faithfully, keeping names, addresses, numbers, dates, links and line breaks; add nothing and leave nothing out. If a part is already in ${lang}, keep it as it is. Answer only with JSON: {"subject": "...", "text": "..."}` },
+    { role: "user", content: wrap(`Subject: ${msg.subject}\n\n${body}`) },
+  ], { maxTokens: 4000, temperature: 0.1 });
+  const json = looseJson(answer) as { subject?: unknown; text?: unknown } | null;
+  const text = typeof json?.text === "string" ? json.text : answer.replace(/^\s*Subject:.*\n+/i, "");
+  const subject = typeof json?.subject === "string" && json.subject.trim() ? json.subject.trim() : msg.subject;
+  return { language: lang, subject: subject.slice(0, 1000), text: text.trim().slice(0, 40_000) };
 }
 
 /** Pulls a JSON value out of an answer that may wrap it in prose or a code block. */

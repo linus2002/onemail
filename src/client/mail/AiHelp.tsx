@@ -5,18 +5,28 @@
  * Nothing goes to the AI service until the person presses one of these.
  */
 import { useState } from "react";
-import { Sparkles, X } from "lucide-react";
+import { Languages, Sparkles, X } from "lucide-react";
 import { api } from "../api";
 import { t as tr } from "../i18n";
 import { askPrompt, errText } from "../apps/dialogs";
 import { useMenu } from "./ui";
+import { LANGUAGES, TRANSLATE_LANGUAGES } from "../../lib/languages";
+import { language } from "../i18n";
 
 const I = { size: 16, strokeWidth: 1.6 } as const;
 
 /** onReply: none where the person can't send from this mailbox (no suggested replies then, only the summary). */
 export function AiReaderPanel({ mailboxId, messageId, onReply }: { mailboxId: string; messageId: string; onReply?: (text: string) => void }) {
-  const [busy, setBusy] = useState<"summary" | "replies" | null>(null);
+  const [busy, setBusy] = useState<"summary" | "replies" | "translate" | null>(null);
   const [summary, setSummary] = useState<string | null>(null);
+  const [translation, setTranslation] = useState<{ language: string; subject: string; text: string } | null>(null);
+  const myLanguage = LANGUAGES.find((l) => l.code === language())?.name ?? "English";
+  const translateTo = async (to: string) => {
+    setBusy("translate"); setError(null);
+    try { setTranslation(await api<{ language: string; subject: string; text: string }>(`mailboxes/${mailboxId}/messages/${messageId}/ai/translate`, { method: "POST", body: { to } })); }
+    catch (e) { setError(errText(e)); }
+    finally { setBusy(null); }
+  };
   const [replies, setReplies] = useState<string[] | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -36,6 +46,9 @@ export function AiReaderPanel({ mailboxId, messageId, onReply }: { mailboxId: st
         <button className="btn" disabled={busy !== null} onClick={() => void run("summary")} title={tr("Sends this conversation to your organization's AI service")}>
           {busy === "summary" ? tr("Summarizing…") : tr("Summarize")}
         </button>
+        <button className="btn" disabled={busy !== null} onClick={() => void translateTo(translation?.language ?? myLanguage)} title={tr("Sends this message to your organization's AI service")}>
+          <Languages size={15} strokeWidth={1.6} aria-hidden />{busy === "translate" ? tr("Translating…") : tr("Translate")}
+        </button>
         {onReply && <button className="btn" disabled={busy !== null} onClick={() => void run("replies")} title={tr("Sends this conversation to your organization's AI service")}>
           {busy === "replies" ? tr("Thinking…") : tr("Suggest replies")}
         </button>}
@@ -46,6 +59,17 @@ export function AiReaderPanel({ mailboxId, messageId, onReply }: { mailboxId: st
           <div className="ai-head"><strong>{tr("Summary")}</strong><span className="muted">{tr("Written by AI. Check important details.")}</span>
             <button className="icon-btn" aria-label={tr("Close")} onClick={() => setSummary(null)}><X size={14} /></button></div>
           <div className="ai-text">{summary}</div>
+        </div>
+      )}
+      {translation && (
+        <div className="ai-summary" aria-live="polite">
+          <div className="ai-head"><strong>{tr("Translation")}</strong>
+            <select className="input ai-lang" aria-label={tr("Translate into")} value={translation.language} disabled={busy !== null} onChange={(e) => void translateTo(e.target.value)}>
+              {TRANSLATE_LANGUAGES.map((l) => <option key={l} value={l}>{l}</option>)}
+            </select>
+            <span className="muted">{tr("Written by AI. Check important details.")}</span>
+            <button className="icon-btn" aria-label={tr("Close")} onClick={() => setTranslation(null)}><X size={14} /></button></div>
+          <div className="ai-text"><strong>{translation.subject}</strong>{"\n\n"}{translation.text}</div>
         </div>
       )}
       {replies && onReply && (

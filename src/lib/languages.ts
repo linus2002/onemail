@@ -21,3 +21,6 @@ export function pickLanguage(preferred: readonly string[]): Lang {
   }
   return "en";
 }
+
+/** Languages an email can be translated into (AI help). Only names from this list reach the model. */
+export const TRANSLATE_LANGUAGES = ["English", "Español", "Français", "Deutsch", "Português", "Filipino", "Italiano", "Nederlands", "Polski", "Русский", "Türkçe", "العربية", "हिन्दी", "Bahasa Indonesia", "Tiếng Việt", "ไทย", "中文", "日本語", "한국어"] as const;

@@ -750,6 +750,7 @@ route("POST", "jmap/upload/:account", async ({ req, params }) => {
 
 /** AI help (mail/ai.ts): only when someone asks, for mail they can read. */
 route("POST", "mailboxes/:mb/messages/:id/ai/summary", async (c) => ai.summarize(c.user.userId, (await mb(c, "read")).mailboxId, uuid.parse(c.params.id)));
+route("POST", "mailboxes/:mb/messages/:id/ai/translate", async (c) => ai.translate(c.user.userId, (await mb(c, "read")).mailboxId, uuid.parse(c.params.id), z.object({ to: z.string().max(40).optional() }).parse(c.body ?? {}).to));
 route("POST", "mailboxes/:mb/messages/:id/ai/replies", async (c) => ai.suggestReplies(c.user.userId, (await mb(c, "read")).mailboxId, uuid.parse(c.params.id)));
 route("POST", "ai/write", async ({ user, body }) => ai.assistWriting(user.userId, body));
 route("POST", "ai/search", async ({ user, body }) => ai.smartSearch(user.userId, z.object({ question: z.string().max(500) }).parse(body).question));

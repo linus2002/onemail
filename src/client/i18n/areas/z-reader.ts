@@ -2,6 +2,12 @@ import type { AreaCatalog } from ".";
 
 /** Texts added by Zoho-parity features: quick reply, emoji picker, contact card. Each row: English (the key), then es, fr, de, pt, fil. */
 const ROWS: [string, string, string, string, string, string][] = [
+  ["Translate", "Traducir", "Traduire", "Übersetzen", "Traduzir", "Isalin"],
+  ["Translating…", "Traduciendo…", "Traduction…", "Wird übersetzt…", "Traduzindo…", "Isinasalin…"],
+  ["Translation", "Traducción", "Traduction", "Übersetzung", "Tradução", "Salin"],
+  ["Translate into", "Traducir al", "Traduire en", "Übersetzen in", "Traduzir para", "Isalin sa"],
+  ["Sends this message to your organization's AI service", "Envía este mensaje al servicio de IA de tu organización", "Envoie ce message au service d'IA de votre organisation", "Sendet diese Nachricht an den KI-Dienst Ihrer Organisation", "Envia esta mensagem ao serviço de IA da sua organização", "Ipinapadala ang mensaheng ito sa AI service ng iyong organisasyon"],
+  ["This language isn't available for translation", "Este idioma no está disponible para traducir", "Cette langue n'est pas disponible pour la traduction", "Diese Sprache ist für die Übersetzung nicht verfügbar", "Este idioma não está disponível para tradução", "Hindi available ang wikang ito para sa pagsasalin"],
   // Quick reply
   ["Reply to {name}…", "Responder a {name}…", "Répondre à {name}…", "{name} antworten…", "Responder a {name}…", "Sumagot kay {name}…"],
   ["Quick reply", "Respuesta rápida", "Réponse rapide", "Schnellantwort", "Resposta rápida", "Mabilis na sagot"],

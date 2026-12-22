@@ -845,6 +845,8 @@ button.notif-item, .notif-open { display: grid; grid-template-columns: 12px 1fr 
 .ai-head { display: flex; align-items: center; gap: 10px; margin-bottom: 6px; }
 .ai-head .muted { font-size: 11.5px; flex: 1; }
 .ai-text { white-space: pre-wrap; line-height: 1.5; }
+.ai-lang { width: auto; height: 26px; padding: 0 6px; font-size: 12px; }
+.ai-actions .btn svg { margin-right: 4px; }
 .ai-replies { display: flex; flex-wrap: wrap; gap: 6px; align-items: flex-start; }
 .ai-reply { border: 1px solid var(--border); background: var(--bg); color: inherit; border-radius: 14px; padding: 6px 12px; font: inherit; font-size: 12.5px; text-align: left; max-width: 100%; cursor: pointer; }
 .ai-reply:hover, .ai-reply:focus-visible { border-color: var(--accent); background: var(--bg-soft); }
