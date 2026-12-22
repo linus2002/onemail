@@ -351,7 +351,7 @@ mark.hit { background: var(--hit-bg); color: inherit; border-radius: 2px; }
 .reader { overflow-y: auto; min-width: 0; display: flex; flex-direction: column; container-type: inline-size; }
 /* A scrolling column: its parts keep their natural height (a toolbar that wraps must not be squeezed over the subject). */
 .reader > * { flex-shrink: 0; }
-.reader-toolbar { display: flex; gap: 2px; padding: 8px 14px; min-height: 48px; border-bottom: 1px solid var(--border); flex-wrap: wrap; position: sticky; top: 0; background: var(--bg); z-index: 1; align-items: center; }
+.reader-toolbar { display: flex; gap: 2px; padding: 8px 14px; min-height: 48px; border-bottom: 1px solid var(--border); flex-wrap: wrap; position: sticky; top: 0; background: var(--bg); z-index: 3; align-items: center; } /* above the header's links and buttons (z-index 1) as they scroll under it */
 .msg { border-bottom: 1px solid var(--border); padding: 16px 24px; }
 .msg h2 { font-size: 16.5px; margin: 0 0 8px; font-weight: 600; }
 .msg .hdr { display: flex; gap: 12px; align-items: flex-start; position: relative; }
