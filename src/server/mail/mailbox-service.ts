@@ -47,6 +47,23 @@ export async function folderSizes(mailboxId: string) {
   return rows.map((r) => ({ folderId: r.folderId, total: r.total, bytes: Math.round(r.bytes) }));
 }
 
+/**
+ * folderSizes for the Settings page: it reads every message of the mailbox, so a mailbox's answer is kept for a
+ * short while (and one scan runs at a time per mailbox) rather than rescanned for every open tab and live update.
+ */
+const SIZES_TTL_MS = 45_000;
+const sizesCache = new Map<string, { at: number; value: Promise<Awaited<ReturnType<typeof folderSizes>>> }>();
+export function folderSizesCached(mailboxId: string) {
+  const now = Date.now();
+  const hit = sizesCache.get(mailboxId);
+  if (hit && now - hit.at < SIZES_TTL_MS) return hit.value;
+  if (sizesCache.size > 500) for (const [k, v] of sizesCache) if (now - v.at >= SIZES_TTL_MS) sizesCache.delete(k);
+  const value = folderSizes(mailboxId);
+  sizesCache.set(mailboxId, { at: now, value });
+  value.catch(() => { if (sizesCache.get(mailboxId)?.value === value) sizesCache.delete(mailboxId); });
+  return value;
+}
+
 const folderNameSchema = z.string().trim().min(1, "Folder name is required").max(100).refine((s) => !/[/\\]/.test(s), "Folder names cannot contain slashes");
 
 async function assertFolder(tx: Tx | ReturnType<typeof getDb>, mailboxId: string, folderId: string) {

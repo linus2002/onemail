@@ -18,6 +18,7 @@ import { fmt as fmtDate, fromInput, toInput, zone } from "../time";
 import { templateFolderIds } from "./folders";
 import { AiWriteButton } from "./AiHelp";
 import { plainQuoteOf, plainSignatureAt, plainSignatureBlock, withPlainSignature } from "./plain-signature";
+import { fillPersonalSignature, loadSignatureProfile } from "./personal-signature";
 
 /** The organization signature for a From address: "default" can be changed, "locked" is shown read-only, "auto" is added unseen. */
 type OrgSig = { templateId: string; name: string; mode: "default" | "auto" | "locked"; html: string } | null;
@@ -84,8 +85,21 @@ export const invalidAddresses = (v: string) => splitAddresses(v).filter((s) => !
 
 /** An address offered while typing: written to before, a contact, or a colleague or group in the organization. */
 export type Suggestion = { address: string; name: string | null; kind?: "recent" | "contact" | "person" | "group" };
-/** How a suggestion goes into an address field. */
-export const formatRecipient = (s: Suggestion) => (s.name ? `"${s.name.replace(/"/g, "")}" <${s.address}>` : s.address);
+/**
+ * How a suggestion goes into an address field: the name quoted, without what would end the quotes or the line
+ * (as the server's formatAddress does) nor angle brackets, which the fields' own parsing reads as the address.
+ */
+export const formatRecipient = (s: Suggestion) => {
+  const name = (s.name ?? "").replace(/["\\<>\r\n]/g, "").trim();
+  return name ? `"${name}" <${s.address}>` : s.address;
+};
+/** Keys pressed while an input method (Chinese, Japanese, Korean…) is composing belong to it, not to the lists. */
+const imeKey = (e: React.KeyboardEvent) => e.nativeEvent.isComposing || e.keyCode === 229;
+/**
+ * The floating suggestion lists and their card sit above the composer and its menus but below dialogs
+ * (.modal-back is 60), so a dialog opened while one is showing covers it.
+ */
+const FLOAT_Z = 59;
 
 /** Initials of a name ("Erica Mari Lopez" → "EL"), or the address's first letter. */
 const initialsOf = (s: Suggestion) => {
@@ -143,7 +157,7 @@ function SuggestionCard({ s, rowId }: { s: Suggestion; rowId: string }) {
   if (typeof document === "undefined") return null;
   return createPortal(
     <div ref={card} className="sug-card" aria-hidden onMouseDown={(e) => e.preventDefault()}
-      style={pos ? { left: pos.left, top: pos.top, width: CARD_W } : { visibility: "hidden", left: 0, top: 0, width: CARD_W }}>
+      style={pos ? { left: pos.left, top: pos.top, width: CARD_W, zIndex: FLOAT_Z } : { visibility: "hidden", left: 0, top: 0, width: CARD_W, zIndex: FLOAT_Z }}>
       <Avatar s={s} big />
       <div className="sug-card-text">
         {(s.kind === "person" || s.kind === "group") && <span className="sug-card-tag"><Building2 size={13} />{tr(s.kind === "group" ? "Group" : "Organization")}</span>}
@@ -175,18 +189,31 @@ function RecipientField({ label, value, onChange, autoFocus, showErrors, extra }
   // Flagged once the person has left the field (or tried to send), not while still typing.
   const bad = !focused || showErrors ? invalidAddresses(value) : [];
 
+  /** What the suggestions shown were found for: until they're for what's typed now, Enter and Tab don't take one. */
+  const [sugsFor, setSugsFor] = useState("");
+  const fresh = sugsFor === lastToken;
+  /** Each lookup's number: an answer is only used while it's the latest and the field still has the focus. */
+  const seq = useRef(0);
+  const cancelLookup = () => { clearTimeout(timer.current); seq.current++; };
+
   useEffect(() => {
     clearTimeout(timer.current);
+    const mine = ++seq.current;
     if (lastToken.length < 1) { setSugs([]); return; }
     timer.current = setTimeout(() => {
-      api<Suggestion[]>(`contacts/suggest?q=${encodeURIComponent(lastToken)}`).then((r) => { setSugs(r); setHi(0); setNavigated(false); }, () => setSugs([]));
+      api<Suggestion[]>(`contacts/suggest?q=${encodeURIComponent(lastToken)}`).then(
+        (r) => { if (mine === seq.current && document.activeElement === inputRef.current) { setSugs(r); setSugsFor(lastToken); setHi(0); setNavigated(false); } },
+        () => { if (mine === seq.current) setSugs([]); },
+      );
     }, 150);
   }, [lastToken]);
+  useEffect(() => () => { clearTimeout(timer.current); seq.current++; }, []);
 
   const pick = (s: Suggestion) => {
     const parts = value.split(/([,;])/);
     parts[parts.length - 1] = ` ${formatRecipient(s)}, `;
     onChange(parts.join("").replace(/^\s+/, ""));
+    cancelLookup();
     setSugs([]);
   };
 
@@ -221,12 +248,14 @@ function RecipientField({ label, value, onChange, autoFocus, showErrors, extra }
         onChange={(e) => onChange(e.target.value)}
         onFocus={() => setFocused(true)}
         onKeyDown={(e) => {
-          if (!sugs.length) return;
+          if (!sugs.length || imeKey(e)) return;
           if (e.key === "ArrowDown") { e.preventDefault(); setNavigated(true); setHi((h) => Math.min(h + 1, sugs.length - 1)); }
           if (e.key === "ArrowUp") { e.preventDefault(); setNavigated(true); setHi((h) => Math.max(h - 1, 0)); }
           // Enter (also Ctrl+Enter) takes the suggestion and nothing else: the composer mustn't send as well.
-          if (e.key === "Enter") { e.preventDefault(); e.stopPropagation(); pick(sugs[hi]!); }
-          if (e.key === "Tab") {
+          // While the list is still the one for what was typed before, it waits for the new one.
+          if (e.key === "Enter") { e.preventDefault(); e.stopPropagation(); if (fresh) pick(sugs[hi]!); }
+          if (e.key === "Tab" && !fresh) setSugs([]);
+          else if (e.key === "Tab") {
             // Tab only completes when the person chose a suggestion with the arrows, or is mid-way through typing one;
             // after a complete address it just moves on to the next field.
             const s = sugs[hi]!, tok = lastToken.toLowerCase().replace(/^@+/, "");
@@ -235,14 +264,14 @@ function RecipientField({ label, value, onChange, autoFocus, showErrors, extra }
           }
           if (e.key === "Escape") { e.stopPropagation(); setSugs([]); }
         }}
-        onBlur={() => { setFocused(false); setTimeout(() => setSugs([]), 150); }}
+        onBlur={() => { cancelLookup(); setFocused(false); setTimeout(() => setSugs([]), 150); }}
       />
       {extra || <span />}
       {bad.length > 0 && <div className="field-error error" id={errId}>{tr("Check these addresses: {list}", { list: bad.join(", ") })}</div>}
       {/* Floats on the page (the composer would crop it); while closed it stays here, empty, for aria-controls. */}
       {open && listPos && typeof document !== "undefined" ? createPortal(
         <div className="suggest floating" role="listbox" id={listId} aria-label={label}
-          style={{ left: listPos.left, top: listPos.top, bottom: listPos.bottom, width: listPos.width, maxHeight: listPos.maxHeight }}>
+          style={{ left: listPos.left, top: listPos.top, bottom: listPos.bottom, width: listPos.width, maxHeight: listPos.maxHeight, zIndex: FLOAT_Z }}>
           {lastToken.startsWith("@") && <div className="sug-head" role="presentation">{tr("People and groups in your organization")}</div>}
           {sugs.map((s, i) => (
             <div key={s.address} role="option" id={`${listId}-${i}`} aria-selected={i === hi} className={i === hi ? "on" : undefined}
@@ -352,17 +381,25 @@ export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTit
   /** A send was tried with addresses that aren't valid: flag them in every field. */
   const [showAddrErrors, setShowAddrErrors] = useState(false);
   const [signatures, setSignatures] = useState<{ id: string; name: string; html: string; defaultForNew: string[]; defaultForReply: string[] }[]>([]);
+  /** Personal signatures' {{fields}} are filled in from the person's details and the From address they're put in for. */
+  const sigProfile = useRef<Awaited<ReturnType<typeof loadSignatureProfile>>>(null);
+  const ownSig = (s: { html: string } | undefined, addr: string) => s && { html: fillPersonalSignature(s.html, sigProfile.current, addr) };
   const editor = useRef<HTMLDivElement>(null);
   const dirty = useRef(false);
   const mentionListId = useId();
   /**
    * "@name" typed in the message: colleagues offered at the caret; the one chosen goes in as a link and is added
-   * to To. `range` covers the "@" and what follows it, so the choice replaces exactly that.
+   * to To. `range` covers the "@" and what follows it, so the choice replaces exactly that. `sugsFor` is the query
+   * the suggestions were found for: while it's an earlier one (the answer for what's typed now hasn't come), the
+   * list stays in view but Enter and Tab wait.
    */
-  const [mention, setMention] = useState<{ query: string; x: number; y: number; caretTop: number; range: Range; sugs: Suggestion[]; hi: number } | null>(null);
+  const [mention, setMention] = useState<{ query: string; x: number; y: number; caretTop: number; range: Range; sugs: Suggestion[]; sugsFor: string | null; hi: number } | null>(null);
   const mentionTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
   const mentionQuery = useRef<string | null>(null);
+  /** An input method is composing in the message: what's typed isn't final, so mentions wait for it to finish. */
+  const composing = useRef(false);
   const checkMention = useCallback(() => {
+    if (composing.current) return;
     const sel = window.getSelection();
     const node = sel?.rangeCount && sel.isCollapsed ? sel.anchorNode : null;
     // Only in plain text of the message, not inside a link (a mention already made, or any other).
@@ -375,56 +412,57 @@ export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTit
     range.setEnd(node, sel!.anchorOffset);
     const box = range.getBoundingClientRect();
     const query = m[1]!;
-    setMention((cur) => ({ query, x: box.left, y: box.bottom + 4, caretTop: box.top, range, sugs: cur?.query === query ? cur.sugs : cur?.sugs ?? [], hi: cur?.query === query ? cur.hi : 0 }));
+    setMention((cur) => ({ query, x: box.left, y: box.bottom + 4, caretTop: box.top, range, sugs: cur?.sugs ?? [], sugsFor: cur?.sugsFor ?? null, hi: cur?.query === query ? cur.hi : 0 }));
     if (mentionQuery.current === query) return;
     mentionQuery.current = query;
     clearTimeout(mentionTimer.current);
     mentionTimer.current = setTimeout(() => {
       api<Suggestion[]>(`contacts/suggest?q=${encodeURIComponent("@" + query)}`).then(
-        (r) => { if (mentionQuery.current === query) setMention((cur) => (cur ? { ...cur, sugs: r, hi: 0 } : cur)); },
+        // Only the answer for what's typed now, and only while the message still has the focus.
+        (r) => { if (mentionQuery.current === query && document.activeElement === editor.current) setMention((cur) => (cur ? { ...cur, sugs: r, sugsFor: query, hi: 0 } : cur)); },
         () => undefined,
       );
     }, 150);
   }, []);
-  useEffect(() => () => clearTimeout(mentionTimer.current), []);
+  useEffect(() => () => { clearTimeout(mentionTimer.current); mentionQuery.current = null; }, []);
   // The list sits at the caret on screen: scrolling the message would leave it behind, so it closes.
   const mentionOpen = mention !== null;
   useEffect(() => {
     if (!mentionOpen) return;
     const close = (e: Event) => { if (!(e.target instanceof Element && e.target.closest(".mention-suggest"))) { mentionQuery.current = null; setMention(null); } };
+    // Any caret move (arrows, Page Up, Ctrl+Home, a click, another app's selection) looks again at what's before it.
+    const moved = () => { if (document.activeElement === editor.current) checkMention(); };
     window.addEventListener("scroll", close, true);
     window.addEventListener("resize", close);
-    return () => { window.removeEventListener("scroll", close, true); window.removeEventListener("resize", close); };
-  }, [mentionOpen]);
+    document.addEventListener("selectionchange", moved);
+    return () => { window.removeEventListener("scroll", close, true); window.removeEventListener("resize", close); document.removeEventListener("selectionchange", moved); };
+  }, [mentionOpen, checkMention]);
   const pickMention = (s: Suggestion) => {
     const m = mention;
     if (!m || !editor.current) return;
-    const link = document.createElement("a");
-    link.href = `mailto:${s.address}`;
-    link.textContent = `@${s.name || s.address}`;
-    const space = document.createTextNode("\u00a0");
-    m.range.deleteContents();
-    m.range.insertNode(space);
-    m.range.insertNode(link);
+    // The "@query" must still be what the range holds (the text may have changed since): else look again instead.
+    if (m.range.toString() !== `@${m.query}`) { checkMention(); return; }
+    // Put in through the editing commands, like the rest of the composer, so Undo takes the mention back out.
+    editor.current.focus();
     const sel = window.getSelection();
-    const after = document.createRange();
-    after.setStartAfter(space);
-    after.collapse(true);
     sel?.removeAllRanges();
-    sel?.addRange(after);
+    sel?.addRange(m.range);
+    const attr = (v: string) => escapeHtml(v).replace(/"/g, "&quot;");
+    document.execCommand("insertHTML", false, `<a href="${attr(`mailto:${s.address}`)}">${escapeHtml(`@${s.name || s.address}`)}</a>&nbsp;`);
     // Mentioned people get the message: added to To unless they're already in To, Cc or Bcc.
     const has = (v: string) => splitAddresses(v).some((a) => (/<([^>]*)>\s*$/.exec(a)?.[1] ?? a).trim().toLowerCase() === s.address.toLowerCase());
     if (!has(to) && !has(cc) && !has(bcc)) setTo((v) => (v.trim() ? `${v.replace(/[\s,;]+$/, "")}, ${formatRecipient(s)}, ` : `${formatRecipient(s)}, `));
     dirty.current = true;
+    clearTimeout(mentionTimer.current);
     mentionQuery.current = null;
     setMention(null);
-    editor.current.focus();
   };
   const mentionKeys = (e: React.KeyboardEvent) => {
-    if (!mention?.sugs.length) return;
+    if (!mention?.sugs.length || imeKey(e)) return;
     if (e.key === "ArrowDown") { e.preventDefault(); setMention({ ...mention, hi: Math.min(mention.hi + 1, mention.sugs.length - 1) }); }
     else if (e.key === "ArrowUp") { e.preventDefault(); setMention({ ...mention, hi: Math.max(mention.hi - 1, 0) }); }
-    else if (e.key === "Enter" || e.key === "Tab") { e.preventDefault(); e.stopPropagation(); pickMention(mention.sugs[mention.hi]!); }
+    // A list still for an earlier query waits for the new one rather than putting in someone no longer asked for.
+    else if (e.key === "Enter" || e.key === "Tab") { e.preventDefault(); e.stopPropagation(); if (mention.sugsFor === mention.query) pickMention(mention.sugs[mention.hi]!); }
     else if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); mentionQuery.current = null; setMention(null); }
   };
 
@@ -505,7 +543,7 @@ export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTit
   };
   /** The Signature menu: swaps the signature in the message (or takes it out) instead of adding a second one. */
   const chooseSignature = (value: string) => {
-    const s = value === "org" && orgSig ? orgSig : signatures.find((x) => x.id === value);
+    const s = value === "org" && orgSig ? orgSig : ownSig(signatures.find((x) => x.id === value), from);
     if (value !== "none" && !s) return;
     dirty.current = true;
     if (plain) { const sig = s ? htmlToPlain(s.html).trim() : ""; setPlainBody((cur) => putPlainSignature(cur, sig)); return; }
@@ -525,11 +563,12 @@ export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTit
       editor.current.innerHTML = showSigAssets((init.html ?? "").replace(/src="cid:([^"]+)"/gi, (m, cid: string) =>
         byCid.has(cid) ? `src="/api/mailboxes/${mailboxId}/attachments/${byCid.get(cid)}" data-cid="${cid}"` : m));
     }
-    void Promise.all([api<typeof signatures>("signatures").catch(() => [] as typeof signatures), fetchOrgSig(mailboxId, init.from, isReply)]).then(([list, org]) => {
+    void Promise.all([api<typeof signatures>("signatures").catch(() => [] as typeof signatures), fetchOrgSig(mailboxId, init.from, isReply), loadSignatureProfile()]).then(([list, org, profile]) => {
       setSignatures(list);
+      sigProfile.current = profile;
       setOrgSig(org);
       // A personal default wins; otherwise the organization's changeable signature is put in.
-      const def = list.find((s) => (init.replyMode ? s.defaultForReply : s.defaultForNew).includes(init.from)) ?? (org?.mode === "default" ? { html: org.html } : undefined);
+      const def = ownSig(list.find((s) => (init.replyMode ? s.defaultForReply : s.defaultForNew).includes(init.from)), init.from) ?? (org?.mode === "default" ? { html: org.html } : undefined);
       const root = editor.current;
       // Not if one is there already (From was changed meanwhile and put its own in).
       if (def && !init.draftId && root && !plain && !root.querySelector("[data-signature]")) placeSignature(root, signatureEl(def.html));
@@ -559,7 +598,7 @@ export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTit
     if (root.querySelector("[data-signature]:not([data-auto])")) return; // picked from the Signature menu: leave it
     const current = root.querySelector<HTMLElement>('[data-signature][data-auto="1"]');
     if (current && current.dataset.html !== undefined && current.innerHTML !== current.dataset.html) return; // edited by hand: leave it
-    const def = signatures.find((s) => (init.replyMode ? s.defaultForReply : s.defaultForNew).map((a) => a.toLowerCase()).includes(next.toLowerCase())) ?? (org?.mode === "default" ? { html: org.html } : undefined);
+    const def = ownSig(signatures.find((s) => (init.replyMode ? s.defaultForReply : s.defaultForNew).map((a) => a.toLowerCase()).includes(next.toLowerCase())), next) ?? (org?.mode === "default" ? { html: org.html } : undefined);
     if (current) current.remove();
     if (!def) return;
     placeSignature(root, signatureEl(def.html));
@@ -1232,12 +1271,12 @@ ${tr("Send it as a download link instead? Anyone with the link can download it f
       {plain
         ? <textarea className="editor" value={plainBody} onChange={(e) => setPlainBody(e.target.value)} aria-label={tr("Message body")} />
         : <div className="editor" ref={editor} contentEditable suppressContentEditableWarning role="textbox" aria-multiline="true" aria-label={tr("Message body")}
-            style={{ fontFamily: prefs.compose.fontFamily, fontSize: prefs.compose.fontSize }} onInput={() => { dirty.current = true; checkMention(); }}
+            style={{ fontFamily: prefs.compose.fontFamily, fontSize: prefs.compose.fontSize }} onInput={(e) => { dirty.current = true; if (!(e.nativeEvent as InputEvent).isComposing) checkMention(); }}
+            onCompositionStart={() => { composing.current = true; }}
+            onCompositionEnd={() => { composing.current = false; checkMention(); }}
             aria-autocomplete="list" aria-controls={mention?.sugs.length ? mentionListId : undefined}
             aria-activedescendant={mention?.sugs.length ? `${mentionListId}-${mention.hi}` : undefined}
             onKeyDown={mentionKeys}
-            onKeyUp={(e) => { if (mention && ["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key)) checkMention(); }}
-            onMouseUp={() => { if (mention) checkMention(); }}
             onBlur={() => setTimeout(() => { mentionQuery.current = null; setMention(null); }, 150)}
             onPaste={(e) => {
               // Paste images as inline attachments; other content goes through the browser (sanitized server-side on save).
@@ -1248,7 +1287,7 @@ ${tr("Send it as a download link instead? Anyone with the link can download it f
       {!plain && mention && mention.sugs.length > 0 && typeof document !== "undefined" && createPortal(
         <div className="suggest floating mention-suggest" role="listbox" id={mentionListId} aria-label={tr("Mention someone")}
           style={{
-            left: Math.max(8, Math.min(mention.x, window.innerWidth - 336)),
+            left: Math.max(8, Math.min(mention.x, window.innerWidth - 336)), zIndex: FLOAT_Z,
             // Under the caret, or above it when the caret is near the bottom of the window.
             ...(window.innerHeight - mention.y >= 288 || mention.caretTop < 288 ? { top: mention.y } : { bottom: window.innerHeight - mention.caretTop + 4 }),
           }}>

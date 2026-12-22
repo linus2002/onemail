@@ -17,7 +17,7 @@ Phases follow the master brief. A feature counts as complete only when it meets 
 ## Next module designs (short)
 
 **Admin: Domains.**
-- Endpoints `POST /admin/domains`, `POST /admin/domains/:id/verify`. Verify checks the TXT record `relaymail-verify=…` via `dns.resolveTxt`. Then generate a 2048-bit RSA DKIM key (`crypto.generateKeyPairSync`) and display the record values:
+- Endpoints `POST /admin/domains`, `POST /admin/domains/:id/verify`. Verify checks the TXT record `bishnoi-verify=…` (domains added before the rename keep `relaymail-verify=…`) via `dns.resolveTxt`. Then generate a 2048-bit RSA DKIM key (`crypto.generateKeyPairSync`) and display the record values:
   - MX → `SMTP_HOSTNAME`
   - SPF `v=spf1 mx include:<relay> -all`
   - DKIM `rm1._domainkey`

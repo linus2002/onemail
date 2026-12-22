@@ -49,7 +49,7 @@ export function PushNotifications({ prefs, update, Row }: { prefs: Preferences; 
             : <button className="btn btn-primary" disabled={busy || needsHomeScreen()} onClick={() => void run(() => enablePush(data.publicKey), t("Notifications turned on on this device"))}>{t("Turn on")}</button>)}
         </div>
       </div>
-      <Row label="New mail"><label className="row"><input type="checkbox" checked={prefs.notifications.newMail} onChange={(e) => void update({ notifications: { newMail: e.target.checked } })} /> {t("Notify me when mail arrives in my Inbox")}</label></Row>
+      <Row label="New mail"><label className="row"><input type="checkbox" checked={prefs.notifications.newMail} onChange={(e) => void update({ notifications: { newMail: e.target.checked } })} /> {t("Notify me about new mail in my Inbox and in the folders I turn on in Settings → Folders")}</label></Row>
       <Row label="Show in notifications"><label className="row"><input type="checkbox" checked={prefs.notifications.preview} onChange={(e) => void update({ notifications: { preview: e.target.checked } })} /> {t("The sender and subject (off: just “New message”, for lock screens others can see)")}</label></Row>
       {shared.length > 0 && <Row label="Shared mailboxes"><div style={{ display: "grid", gap: 4 }}>
         {shared.map((m) => <label key={m.id} className="row"><input type="checkbox" checked={prefs.notifications.sharedMailboxes.includes(m.id)}

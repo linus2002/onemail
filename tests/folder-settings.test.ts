@@ -4,7 +4,10 @@ import { and, eq } from "drizzle-orm";
 import { resetDb } from "./helpers";
 import { register } from "@/server/auth/service";
 import { ingestRaw } from "@/server/mail/ingest";
-import { createFolder, folderSizes, listFolders } from "@/server/mail/mailbox-service";
+import { NextRequest } from "next/server";
+import { createSession } from "@/server/auth/service";
+import { dispatch } from "@/server/api/router";
+import { createFolder, deleteFolder, folderSizes, listFolders } from "@/server/mail/mailbox-service";
 import { folderNotifies, getPreferences, preferencesSchema, updatePreferences } from "@/server/settings/preferences";
 import { getDb, schema } from "@/server/db";
 import { conversationIn, folderNotifies as clientFolderNotifies } from "@/client/mail/types";
@@ -75,5 +78,38 @@ describe("folder sizes", () => {
     // A folder with nothing in it has no row (the client shows 0).
     const empty = (await listFolders(mailboxId)).find((f) => f.name === "Projects")!;
     expect(sizes.some((s) => s.folderId === empty.id)).toBe(false);
+  });
+});
+
+describe("per-folder lists stay small and merge", () => {
+  it("drop repeated ids, apply additions and removals to what is stored, and forget folders that are gone", async () => {
+    const a = await createFolder(mailboxId, "Keep A", null);
+    const b = await createFolder(mailboxId, "Keep B", null);
+    await updatePreferences(userId, { folders: { notify: [a.id, a.id], quiet: [], flat: [] } });
+    expect((await getPreferences(userId)).folders.notify).toEqual([a.id]);
+    // Two tabs: each sends only its own change, neither undoes the other.
+    await updatePreferences(userId, { folders: { add: { notify: [b.id] } } });
+    await updatePreferences(userId, { folders: { add: { flat: [a.id] }, remove: { notify: [a.id] } } });
+    expect((await getPreferences(userId)).folders).toEqual({ notify: [b.id], quiet: [], flat: [a.id] });
+    // A folder that no longer exists, or one in a mailbox the person can't use, is dropped on the next save.
+    await deleteFolder(mailboxId, b.id);
+    const stranger = "00000000-0000-4000-8000-0000000000aa";
+    await updatePreferences(userId, { folders: { add: { quiet: [stranger] } } });
+    expect((await getPreferences(userId)).folders).toEqual({ notify: [], quiet: [], flat: [a.id] });
+    await expect(updatePreferences(userId, { folders: { add: { notify: ["nope"] } } })).rejects.toThrow();
+  });
+});
+
+describe("folder sizes route", () => {
+  it("answers only for a mailbox the person can use", async () => {
+    const other = await register({ orgName: "Other", domain: "other-fold.test", localPart: "bo", displayName: "Bo", password: PASSWORD }, { ip: "127.0.0.1", userAgent: "vitest" });
+    const call = async (uid: string) => {
+      const cookie = `rm_session=${(await createSession(uid, { ip: "127.0.0.1", userAgent: "vitest" }, false)).token}`;
+      const path = `mailboxes/${mailboxId}/folders/sizes`;
+      return dispatch(new NextRequest(`http://localhost:3000/api/${path}`, { method: "GET", headers: { cookie, origin: "http://localhost:3000" } }), path.split("/"));
+    };
+    expect((await call(userId)).status).toBe(200);
+    const refused = await call(other.user.id);
+    expect([403, 404]).toContain(refused.status);
   });
 });

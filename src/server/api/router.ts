@@ -36,6 +36,7 @@ import { assertSameOrigin, browserNavigation, clientInfo, readBodyLimited, readF
 import type { SessionUser } from "../auth/service";
 import { registerAppRoutes } from "../apps/routes";
 import { registerStreamRoutes } from "../apps/streams";
+import { registerChatRoutes } from "../chat/routes";
 import { registerAdminRoutes } from "../admin/admin";
 import { DEFAULT_SECURITY, passwordRules } from "../auth/security-policy";
 import * as recovery from "../auth/recovery";
@@ -382,7 +383,7 @@ route("GET", "mailboxes/:mb/folders", async (c) => {
   const x = await mb(c, "read");
   return { folders: await mail.listFolders(x.mailboxId), tags: await mail.listTags(x.mailboxId), savedSearches: await savedSearches.listSavedSearches(x.mailboxId) };
 });
-route("GET", "mailboxes/:mb/folders/sizes", async (c) => ({ sizes: await mail.folderSizes((await mb(c, "read")).mailboxId) }));
+route("GET", "mailboxes/:mb/folders/sizes", async (c) => ({ sizes: await mail.folderSizesCached((await mb(c, "read")).mailboxId) }));
 route("POST", "mailboxes/:mb/folders", async (c) => {
   const x = await mb(c, "write");
   const { name, parentId } = z.object({ name: z.string(), parentId: uuid.nullable().default(null) }).parse(c.body);
@@ -711,7 +712,7 @@ const jmapUnauthorized = (e: unknown, req: NextRequest) => {
   if (e instanceof AppError && e.code === "unauthenticated") {
     // A browser opening the URL (a link someone sent) gets no Basic challenge: the browser's own password box on
     // this site's address would be a ready-made phishing prompt. Mail apps don't ask for HTML, so they still get it.
-    const headers: Record<string, string> = browserNavigation(req) ? {} : { "WWW-Authenticate": 'Basic realm="Bishnoi", charset="UTF-8"' };
+    const headers: Record<string, string> = browserNavigation(req) ? {} : { "WWW-Authenticate": 'Basic realm="Relaymail", charset="UTF-8"' /* kept after the rename: saved logins are per realm */ };
     return NextResponse.json({ type: "about:blank", status: 401, detail: e.message }, { status: 401, headers });
   }
   throw e;
@@ -821,15 +822,26 @@ route("GET", "public/signature-assets/:id", async ({ params }) => {
   return new NextResponse(new Uint8Array(bytes), { headers: assetHeaders(type, "public, max-age=86400") });
 }, { raw: true, public: true });
 /** The signed-in person's work profile (job title, department, phones), used by signature templates. */
+/**
+ * The person's active memberships, oldest first: the first names the company shown in signatures, and the
+ * details are theirs to edit only when every one of those organizations allows it (they're shared by all).
+ */
+async function profileOrgs(userId: string) {
+  const ms = await getDb().query.orgMembers.findMany({
+    where: and(eq(schema.orgMembers.userId, userId), eq(schema.orgMembers.status, "active")),
+    orderBy: (m, { asc }) => [asc(m.createdAt), asc(m.orgId)], columns: { orgId: true },
+  });
+  const allowed = await Promise.all(ms.map((m) => orgSignatures.selfEditAllowed(m.orgId)));
+  return { orgId: ms[0]?.orgId ?? null, canEdit: allowed.every(Boolean) };
+}
 route("GET", "me/profile", async ({ user }) => {
   const u = await getDb().query.users.findFirst({ where: eq(schema.users.id, user.userId), columns: { jobTitle: true, department: true, mobilePhone: true, officePhone: true } });
-  const m = await getDb().query.orgMembers.findFirst({ where: eq(schema.orgMembers.userId, user.userId) });
-  const org = m ? await getDb().query.organizations.findFirst({ where: eq(schema.organizations.id, m.orgId), columns: { name: true } }) : null;
-  return { ...u, company: org?.name ?? null, canEdit: m ? await orgSignatures.selfEditAllowed(m.orgId) : true };
+  const { orgId, canEdit } = await profileOrgs(user.userId);
+  const org = orgId ? await getDb().query.organizations.findFirst({ where: eq(schema.organizations.id, orgId), columns: { name: true } }) : null;
+  return { ...u, company: org?.name ?? null, canEdit };
 });
 route("PATCH", "me/profile", async ({ user, body }) => {
-  const m = await getDb().query.orgMembers.findFirst({ where: eq(schema.orgMembers.userId, user.userId) });
-  if (m && !(await orgSignatures.selfEditAllowed(m.orgId))) throw new AppError("forbidden", "Your organization manages these details; ask an administrator to change them");
+  if (!(await profileOrgs(user.userId)).canEdit) throw new AppError("forbidden", "Your organization manages these details; ask an administrator to change them");
   const values = orgSignatures.profileValues(orgSignatures.profileSchema.parse(body));
   if (Object.keys(values).length) await getDb().update(schema.users).set(values).where(eq(schema.users.id, user.userId));
   return { ok: true };
@@ -1126,7 +1138,10 @@ route("DELETE", "signatures/:id", async ({ user, params }) => {
 });
 
 // ---------------------------------------------------------------- recipient autocomplete
+// Asked on every keystroke (debounced) in To, Cc, Bcc and "@" in the body: generous, but bounded per person.
+const suggestHits = new SlidingWindow(60_000);
 route("GET", "contacts/suggest", async ({ user, query }) => {
+  if (!suggestHits.take(user.userId, 300)) throw new AppError("rate_limited", "Too many lookups. Wait a moment and try again.");
   const raw = (query.get("q") ?? "").trim().toLowerCase();
   // "@" first asks for colleagues: "@" alone lists the organization, "@ana" finds Ana there first.
   const mention = raw.startsWith("@");
@@ -1139,9 +1154,10 @@ route("GET", "contacts/suggest", async ({ user, query }) => {
     db.select({ address: schema.recipientStats.address, name: schema.recipientStats.name, score: schema.recipientStats.useCount }).from(schema.recipientStats)
       .where(and(eq(schema.recipientStats.userId, user.userId), or(ilike(schema.recipientStats.address, like), ilike(sql`coalesce(${schema.recipientStats.name}, '')`, like))))
       .orderBy(desc(schema.recipientStats.useCount)).limit(8),
-    db.execute<{ address: string; name: string }>(sql`
+    // The organization's shared contacts are a scan over their e-mail lists: only once two characters narrow it.
+    q.length < 2 ? Promise.resolve({ rows: [] as { address: string; name: string }[] }) : db.execute<{ address: string; name: string }>(sql`
       select e.value #>> '{}' as address, c.display_name as name from contacts c, jsonb_array_elements(c.emails) e
-      where c.deleted_at is null and (c.owner_user_id = ${user.userId} or (c.owner_user_id is null and c.org_id in (select org_id from org_members where user_id = ${user.userId})))
+      where c.deleted_at is null and (c.owner_user_id = ${user.userId} or (c.owner_user_id is null and c.org_id in (select org_id from org_members where user_id = ${user.userId} and status = 'active')))
         and ((e.value #>> '{}') ilike ${like} or c.display_name ilike ${like}) limit 8`),
     orgDirectory(user.userId, q, 8),
   ]);
@@ -1161,6 +1177,7 @@ route("GET", "contacts/suggest", async ({ user, query }) => {
 // ---------------------------------------------------------------- productivity apps (calendar, todo, notes, contacts, bookmarks)
 registerAppRoutes(route);
 registerStreamRoutes(route);
+registerChatRoutes(route);
 registerAdminRoutes(route);
 
 // ---------------------------------------------------------------- dispatcher

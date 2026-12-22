@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { DEFAULT_DESIGN, designSignature, fillDesign, websiteLink } from "@/client/admin/SignatureDesigner";
+import { DEFAULT_DESIGN, designFrom, designSignature, fillDesign, fitLogo, websiteLink } from "@/client/admin/SignatureDesigner";
 import { cleanTemplateHtml, fillTemplate } from "@/server/mail/org-signatures";
 
 describe("signature designer", () => {
@@ -13,7 +13,10 @@ describe("signature designer", () => {
     const filled = fillTemplate(html, { name: "Ana Cruz", job_title: "Pharmacist", company: "GetMeds", email: "ana@getmeds.example", mobile: "" });
     expect(filled).toContain("Ana Cruz");
     expect(filled).toContain("mailto:ana@getmeds.example");
-    expect(filled).not.toContain("Mobile:"); // an empty detail's line is left out
+    // An empty detail's whole line is left out, not only its value.
+    expect(filled).not.toMatch(/<div[^>]*>\s*Mobile:/);
+    expect(filled).not.toContain("{{mobile}}");
+    expect(filled).not.toContain("data-design"); // the designer's settings never go out in mail
     expect(filled).toContain("Asia · Oceania");
   });
 
@@ -36,11 +39,34 @@ describe("signature designer", () => {
     const html = fillDesign(designSignature({ ...design, fields: ["name", "job_title", "mobile", "email"] }), { name: "Ben <Ito>", job_title: "", email: "ben@x.example" });
     expect(html).toContain("Ben &lt;Ito&gt;");
     expect(html).not.toContain("{{");
-    expect(html).not.toContain("Mobile:");
+    expect(html).not.toMatch(/<div[^>]*>\s*Mobile:/);
+    expect(html).not.toMatch(/<div[^>]*>\s*<\/div>/); // no empty line left where job title was
     expect(html).toContain("mailto:ben@x.example");
   });
 
   it("text-only layout has no logo cell", () => {
-    expect(designSignature({ ...design, layout: "simple" })).not.toContain("MEDS");
+    const html = designSignature({ ...design, layout: "simple", logo: { url: "/api/signature-assets/1", cid: "sigasset-00000000-0000-0000-0000-000000000001@relaymail", alt: "Logo", width: 170, height: 50 } });
+    expect(html).not.toContain("<img");
+    expect(html.match(/<td\b/g)).toHaveLength(1); // the details cell only
+    expect(html).not.toContain(">MEDS<");
+  });
+
+  it("gives the logo a fixed width and height scaled to fit, for Outlook", () => {
+    expect(fitLogo(680, 200)).toEqual({ width: 170, height: 50 });
+    expect(fitLogo(120, 40)).toEqual({ width: 120, height: 40 }); // never enlarged
+    const html = designSignature({ ...design, logo: { url: "/api/signature-assets/1", cid: "", alt: "GetMEDS", width: 680, height: 200 } });
+    expect(html).toContain('width="170" height="50"');
+    expect(cleanTemplateHtml(html)).toContain('width="170"');
+  });
+
+  it("writes organization templates' labels in English, whatever the admin's interface language", () => {
+    expect(designSignature({ ...design, fields: ["mobile", "phone"] })).toContain("Mobile: {{mobile}}");
+  });
+
+  it("reopens a designed signature with its design, also after the template cleaner", () => {
+    const d = { ...design, layout: "stacked" as const, primary: "#112233", fields: ["name", "email"] as typeof design.fields, footer: 'A "quoted" <b>line</b> & more' };
+    expect(designFrom(cleanTemplateHtml(designSignature(d)))).toEqual({ ...d, logo: null });
+    expect(designFrom("<p>Best regards</p>")).toBeNull();
+    expect(designFrom('<table data-design="{&quot;layout&quot;:&quot;x&quot;,&quot;primary&quot;:&quot;red&quot;}"></table>')).toMatchObject({ layout: "side", primary: DEFAULT_DESIGN.primary });
   });
 });

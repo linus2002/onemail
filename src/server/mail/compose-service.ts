@@ -26,7 +26,7 @@ import { formatForUser } from "../settings/preferences";
 import { assertDownloadable } from "../security/virus-scan";
 import { withDomainAliases } from "./domain-alias";
 import type { SendRepeat } from "./send-repeat";
-import { attachSignatureAssets, renderFor, signatureBlock } from "./org-signatures";
+import { attachSignatureAssets, fillTemplate, profileFor, renderFor, signatureBlock, type Profile } from "./org-signatures";
 
 const m = schema.messages;
 
@@ -234,7 +234,9 @@ export async function sendMessage(ctx: MailboxContext, raw: ComposeInput, opts: 
     const isReply = input.replyMode === "reply" || input.replyMode === "reply_all";
     const orgSig = signer ? await renderFor(signer, ctx.orgId, ctx.mailboxId, input.from, isReply, tx) : null;
     const appended = [
-      ...await filterAppendix(tx, ctx.mailboxId, plan.appendTemplateIds, plan.appendSignatureIds),
+      // A personal signature's {{fields}} are filled in for the sender and the From address, as the composer does.
+      ...await filterAppendix(tx, ctx.mailboxId, plan.appendTemplateIds, plan.appendSignatureIds,
+        plan.appendSignatureIds.length && signer ? await profileFor(signer, ctx.orgId, input.from) : { email: input.from }),
       ...(orgSig && orgSig.mode !== "default" && orgSig.html.trim() ? [signatureBlock(orgSig.html)] : []),
       ...await disclaimerFor(tx, ctx.orgId, input.from, [...all, ...extraCc, ...extraBcc].map((a) => a.address)),
     ];
@@ -274,7 +276,7 @@ export async function sendMessage(ctx: MailboxContext, raw: ComposeInput, opts: 
  * be in this mailbox's Templates (or a category); signatures must belong to someone who has
  * access to this mailbox. Anything else (deleted since the filter was made) is skipped.
  */
-async function filterAppendix(tx: Tx, mailboxId: string, templateIds: string[], signatureIds: string[]): Promise<string[]> {
+async function filterAppendix(tx: Tx, mailboxId: string, templateIds: string[], signatureIds: string[], profile: Profile): Promise<string[]> {
   const out: string[] = [];
   if (templateIds.length) {
     const folders = await tx.select({ id: schema.folders.id, parentId: schema.folders.parentId, kind: schema.folders.kind }).from(schema.folders).where(eq(schema.folders.mailboxId, mailboxId));
@@ -289,7 +291,7 @@ async function filterAppendix(tx: Tx, mailboxId: string, templateIds: string[], 
     const sigs = await tx.select({ id: schema.signatures.id, html: schema.signatures.html }).from(schema.signatures)
       .innerJoin(schema.mailboxAccess, and(eq(schema.mailboxAccess.userId, schema.signatures.userId), eq(schema.mailboxAccess.mailboxId, mailboxId)))
       .where(inArray(schema.signatures.id, signatureIds));
-    for (const sid of signatureIds) { const s = sigs.find((x) => x.id === sid); if (s) out.push(`-- <br>${s.html}`); }
+    for (const sid of signatureIds) { const s = sigs.find((x) => x.id === sid); if (s) out.push(`-- <br>${fillTemplate(s.html, profile)}`); }
   }
   return out.map((h) => sanitizeEmailHtml(h, { allowRemoteImages: true, resolveCid: (cid) => `cid:${cid}` }).html).filter((h) => h.trim());
 }

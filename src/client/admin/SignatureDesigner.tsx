@@ -3,19 +3,23 @@
  * Admin → Signatures → Design: builds a branded signature (logo or wordmark, brand colours, company details and
  * each person's {{fields}}) as email-safe table HTML, which then goes into the template editor to be adjusted.
  */
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ImagePlus, Trash2 } from "lucide-react";
 import { api } from "../api";
 import { Modal, useToast } from "../mail/ui";
 import { errText } from "../apps/dialogs";
 import { t } from "../i18n";
+import { fillTemplate } from "../../lib/signature-fill";
 
 export type Layout = "side" | "stacked" | "simple";
 export type DesignField = "name" | "job_title" | "department" | "company" | "mobile" | "phone" | "email";
 export interface Design {
   layout: Layout;
-  /** An uploaded image: shown from `url` while editing, stored as `cid:` (see Signatures.tsx toStored). */
-  logo: { url: string; cid: string; alt: string } | null;
+  /**
+   * An uploaded image: shown from `url` while editing, stored as `cid:` (see Signatures.tsx toStored). width/height are
+   * the size it is shown at (at most LOGO_MAX wide), from the image's own size: Outlook for Windows ignores max-width.
+   */
+  logo: { url: string; cid: string; alt: string; width?: number; height?: number } | null;
   /** Without an image, the company's name as a wordmark: the first part in the second colour, the rest in the main colour. */
   wordmark: [string, string];
   tagline: string;
@@ -32,6 +36,20 @@ export const DEFAULT_DESIGN: Design = {
   layout: "side", logo: null, wordmark: ["", ""], tagline: "", website: "", footer: "",
   primary: "#1e9bd7", secondary: "#5aa63c", fields: ["name", "job_title", "company", "mobile", "email"], font: "Arial, Helvetica, sans-serif",
 };
+
+/** The widest a logo is shown, in pixels. */
+export const LOGO_MAX = 170;
+/** The size to show an image of this natural size at: scaled down (never up) to LOGO_MAX wide. */
+export function fitLogo(w: number, h: number): { width: number; height: number } {
+  const k = Math.min(1, LOGO_MAX / w);
+  return { width: Math.max(1, Math.round(w * k)), height: Math.max(1, Math.round(h * k)) };
+}
+const imageSize = (src: string) => new Promise<{ width: number; height: number } | null>((done) => {
+  const img = new Image();
+  img.onload = () => done(img.naturalWidth && img.naturalHeight ? fitLogo(img.naturalWidth, img.naturalHeight) : null);
+  img.onerror = () => done(null);
+  img.src = src;
+});
 
 const FONTS = ["Arial, Helvetica, sans-serif", "Verdana, Geneva, sans-serif", "Tahoma, Geneva, sans-serif", "Georgia, serif", "'Trebuchet MS', sans-serif"];
 const FIELD_TEXT: [DesignField, string][] = [
@@ -58,8 +76,12 @@ export function websiteLink(raw: string): { href: string; text: string } | null 
   } catch { return null; }
 }
 
-/** The signature as HTML. Each detail is its own line, so a line whose field is empty for someone is left out when sent. */
-export function designSignature(d: Design): string {
+/**
+ * The signature as HTML. Each detail is its own line, so a line whose field is empty for someone is left out when sent.
+ * Labels ("Mobile:") are in the interface language only for a personal signature (`localized`): an organization
+ * template goes into everyone's mail, so the administrator's interface language mustn't decide it.
+ */
+export function designSignature(d: Design, opts: { localized?: boolean } = {}): string {
   const primary = colour(d.primary, DEFAULT_DESIGN.primary), secondary = colour(d.secondary, DEFAULT_DESIGN.secondary);
   const font = FONTS.includes(d.font) ? d.font : DEFAULT_DESIGN.font;
   const has = (f: DesignField) => d.fields.includes(f);
@@ -70,8 +92,8 @@ export function designSignature(d: Design): string {
   if (has("job_title")) details.push(line("{{job_title}}", `font-weight:bold;color:${secondary}`));
   if (has("department")) details.push(line("{{department}}", "color:#555555"));
   if (has("company")) details.push(line("{{company}}", "color:#333333"));
-  if (has("mobile")) details.push(line(`${esc(t("Mobile:"))} {{mobile}}`, "color:#555555"));
-  if (has("phone")) details.push(line(`${esc(t("Office:"))} {{phone}}`, "color:#555555"));
+  if (has("mobile")) details.push(line(`${esc(opts.localized ? t("Mobile:") : "Mobile:")} {{mobile}}`, "color:#555555"));
+  if (has("phone")) details.push(line(`${esc(opts.localized ? t("Office:") : "Office:")} {{phone}}`, "color:#555555"));
   const site = websiteLink(d.website);
   const siteHtml = site ? `<a href="${esc(site.href)}" style="color:${primary};font-weight:bold;text-decoration:none">${esc(site.text)}</a>` : "";
   if (has("email")) details.push(line(`<a href="mailto:{{email}}" style="color:#555555;text-decoration:none">{{email}}</a>${siteHtml ? ` <span style="color:#999999">|</span> ${siteHtml}` : ""}`));
@@ -80,13 +102,15 @@ export function designSignature(d: Design): string {
 
   const tagline = d.tagline.trim() ? `<div style="margin:2px 0 0;font-size:12px;color:${primary}">${esc(d.tagline.trim())}</div>` : "";
   const [w1, w2] = [d.wordmark[0].trim(), d.wordmark[1].trim()];
+  const size = d.logo?.width && d.logo.height ? fitLogo(d.logo.width, d.logo.height) : null;
   const logo = d.logo
-    ? `<img src="${esc(d.logo.url)}"${d.logo.cid ? ` data-cid="${esc(d.logo.cid)}"` : ""} alt="${esc(d.logo.alt)}" style="max-width:170px;height:auto;display:block">${tagline}`
+    ? `<img src="${esc(d.logo.url)}"${d.logo.cid ? ` data-cid="${esc(d.logo.cid)}"` : ""} alt="${esc(d.logo.alt)}"${size ? ` width="${size.width}" height="${size.height}"` : ""} style="${size ? `width:${size.width}px;` : ""}max-width:${LOGO_MAX}px;height:auto;display:block">${tagline}`
     : w1 || w2
       ? `<div style="margin:0;font-size:30px;font-weight:bold;line-height:1.1;letter-spacing:-0.5px"><span style="color:${secondary}">${esc(w1)}</span><span style="color:${primary}">${esc(w2)}</span></div>${tagline}`
       : tagline;
 
-  const table = (rows: string) => `<table cellpadding="0" cellspacing="0" border="0" style="border-collapse:collapse;font-family:${font};font-size:13px;line-height:1.5;color:#333333">${rows}</table>`;
+  // The design itself rides along (data-design), so the designer reopens with it; it is taken off before sending.
+  const table = (rows: string) => `<table cellpadding="0" cellspacing="0" border="0" data-design="${esc(JSON.stringify({ ...d, primary, secondary, font, website: site ? d.website.trim() : "" }))}" style="border-collapse:collapse;font-family:${font};font-size:13px;line-height:1.5;color:#333333">${rows}</table>`;
   const body = details.join("");
   if (d.layout === "simple" || !logo) {
     return table(`<tr><td style="vertical-align:top;padding:0 0 0 14px;border-left:3px solid ${secondary}">${body}</td></tr>`);
@@ -98,47 +122,112 @@ export function designSignature(d: Design): string {
 }
 
 /**
- * A design with one person's own details put in (personal signatures aren't filled in when sent): a line whose
- * details are all empty is left out, as organization templates do.
+ * A design with one person's own details put in (for the preview): a line whose details are all empty is left out,
+ * as organization templates do (src/lib/signature-fill.ts).
  */
 export function fillDesign(html: string, values: Partial<Record<DesignField, string>>): string {
-  const val = (f: string) => (values[f as DesignField] ?? "").trim();
-  const out = html.replace(/<div style="[^"]*">(?:(?!<div)[\s\S])*?<\/div>/g, (line) => {
-    const fields = [...line.matchAll(/\{\{([a-z_]+)\}\}/g)].map((m) => m[1]!);
-    return fields.length && fields.every((f) => !val(f)) ? "" : line;
-  });
-  return out.replace(/\{\{([a-z_]+)\}\}/g, (_m, f: string) => esc(val(f)));
+  return fillTemplate(html, values);
+}
+
+/** The design a designed signature was made with (kept in its data-design attribute), or null. */
+export function designFrom(html: string | undefined): Design | null {
+  const m = /<table\b[^>]*\sdata-design="([^"]*)"/i.exec(html ?? "");
+  if (!m) return null;
+  try {
+    const raw = JSON.parse(m[1]!.replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&")) as Record<string, unknown>;
+    const str = (v: unknown, max: number) => (typeof v === "string" ? v.slice(0, max) : "");
+    const num = (v: unknown) => (typeof v === "number" && v > 0 && v < 10_000 ? Math.round(v) : undefined);
+    const lg = raw.logo as Record<string, unknown> | null | undefined;
+    const url = str(lg?.url, 500);
+    const wm = Array.isArray(raw.wordmark) ? raw.wordmark : [];
+    const fields = Array.isArray(raw.fields) ? raw.fields : DEFAULT_DESIGN.fields;
+    return {
+      layout: LAYOUTS.find(([k]) => k === raw.layout)?.[0] ?? DEFAULT_DESIGN.layout,
+      // A picture still waiting to be uploaded (blob:) was never stored.
+      logo: url && !url.startsWith("blob:") ? { url, cid: str(lg?.cid, 200), alt: str(lg?.alt, 200), width: num(lg?.width), height: num(lg?.height) } : null,
+      wordmark: [str(wm[0], 30), str(wm[1], 30)],
+      tagline: str(raw.tagline, 80), website: str(raw.website, 200), footer: str(raw.footer, 120),
+      primary: colour(str(raw.primary, 7), DEFAULT_DESIGN.primary), secondary: colour(str(raw.secondary, 7), DEFAULT_DESIGN.secondary),
+      fields: FIELD_TEXT.map(([f]) => f).filter((f) => fields.includes(f)),
+      font: FONTS.find((f) => f === raw.font) ?? DEFAULT_DESIGN.font,
+    };
+  } catch { return null; }
 }
 
 /** An image address recipients can load: https only (an http logo is blocked by many mail apps). */
 const logoUrl = (raw: string) => { try { const u = new URL(raw.trim()); return u.protocol === "https:" ? u.href : null; } catch { return null; } };
 
-export function SignatureDesigner({ onApply, onClose, personal }: {
+export function SignatureDesigner({ onApply, onClose, personal, current }: {
   onApply: (html: string) => void; onClose: () => void;
-  /** Settings → Signatures: the person's own details go in, and the logo is an image address (no upload). */
+  /**
+   * Settings → Signatures: the person's own details, for the preview (the signature keeps its {{fields}}, filled in
+   * when it's put in a message), and the logo is an image address (no upload).
+   */
   personal?: Partial<Record<DesignField, string>>;
+  /** The signature being edited: when it was made here, the designer starts from its design. */
+  current?: string;
 }) {
   const toast = useToast();
-  const [d, setD] = useState<Design>(DEFAULT_DESIGN);
+  const [initial] = useState<Design>(() => designFrom(current) ?? DEFAULT_DESIGN);
+  const [d, setD] = useState<Design>(initial);
   const [uploading, setUploading] = useState(false);
   const file = useRef<HTMLInputElement>(null);
   const set = <K extends keyof Design>(k: K, v: Design[K]) => setD((x) => ({ ...x, [k]: v }));
-  const upload = async (f: File) => {
-    const form = new FormData(); form.append("file", f);
-    setUploading(true);
-    try {
-      const r = await api<{ cid: string; url: string; filename: string }>("admin/signatures/assets", { method: "POST", form });
-      set("logo", { url: r.url, cid: r.cid, alt: r.filename.replace(/\.[a-z0-9]+$/i, "") });
-    } catch (e) { toast({ text: errText(e), kind: "error" }); } finally { setUploading(false); }
+  /** A chosen picture is only shown here; it is uploaded when the design is used, so abandoned picks leave nothing behind. */
+  const [picked, setPicked] = useState<File | null>(null);
+  useEffect(() => {
+    const url = d.logo?.url;
+    return () => { if (url?.startsWith("blob:")) URL.revokeObjectURL(url); };
+  }, [d.logo?.url]);
+  const pick = async (f: File) => {
+    const url = URL.createObjectURL(f);
+    const size = await imageSize(url);
+    setPicked(f);
+    set("logo", { url, cid: "", alt: "", ...size });
   };
-  const [logoAddress, setLogoAddress] = useState("");
-  const badLogo = logoAddress.trim() !== "" && !logoUrl(logoAddress);
-  const design = personal ? { ...d, logo: logoUrl(logoAddress) ? { url: logoUrl(logoAddress)!, cid: "", alt: personal.company || "Logo" } : null } : d;
-  const html = personal ? fillDesign(designSignature(design), personal) : designSignature(design);
+  // The image's alt text: the wordmark, else the organization's (or the person's company) name.
+  const [orgName, setOrgName] = useState("");
+  useEffect(() => {
+    if (personal) return;
+    void api<{ company?: string | null }>("me/profile").then((p) => setOrgName(p.company ?? ""), () => undefined);
+  }, [personal]);
+  const alt = `${d.wordmark[0].trim()}${d.wordmark[1].trim()}` || (personal ? personal.company : orgName) || t("Logo");
+
+  const [logoAddress, setLogoAddress] = useState(personal && initial.logo ? initial.logo.url : "");
+  const address = logoUrl(logoAddress);
+  /** The size of the image at the address (read when it loads), to give it a fixed width for Outlook. */
+  const [addressSize, setAddressSize] = useState<{ url: string; width: number; height: number } | null>(
+    personal && initial.logo?.width && initial.logo.height ? { url: initial.logo.url, width: initial.logo.width, height: initial.logo.height } : null);
+  useEffect(() => {
+    if (!personal || !address) return;
+    let live = true;
+    void imageSize(address).then((size) => { if (live && size) setAddressSize({ url: address, ...size }); });
+    return () => { live = false; };
+  }, [personal, address]);
+  const badLogo = d.layout !== "simple" && logoAddress.trim() !== "" && !address;
+  const sizeOf = (url: string) => (addressSize?.url === url ? { width: addressSize.width, height: addressSize.height } : {});
+  const design: Design = personal
+    ? { ...d, logo: address ? { url: address, cid: "", alt, ...sizeOf(address) } : null }
+    : { ...d, logo: d.logo && { ...d.logo, alt } };
+  const html = personal ? fillDesign(designSignature(design, { localized: true }), personal) : designSignature(design);
+  const apply = async () => {
+    if (personal) { onApply(designSignature(design, { localized: true })); return; }
+    let logo = design.logo;
+    if (design.layout === "simple" && logo?.url.startsWith("blob:")) logo = null; // not shown: not uploaded
+    else if (logo && picked && logo.url.startsWith("blob:")) {
+      const form = new FormData(); form.append("file", picked);
+      setUploading(true);
+      try {
+        const r = await api<{ cid: string; url: string }>("admin/signatures/assets", { method: "POST", form });
+        logo = { ...logo, url: r.url, cid: r.cid };
+      } catch (e) { toast({ text: errText(e), kind: "error" }); return; } finally { setUploading(false); }
+    }
+    onApply(designSignature({ ...design, logo }));
+  };
   const badSite = d.website.trim() !== "" && !websiteLink(d.website);
 
   return (
-    <Modal title={t("Design a signature")} onClose={onClose} dirty={d !== DEFAULT_DESIGN || logoAddress !== ""}>
+    <Modal title={t("Design a signature")} onClose={onClose} dirty={d !== initial || logoAddress !== (personal && initial.logo ? initial.logo.url : "")}>
       <div className="sig-designer">
         <div className="sig-designer-form">
           <div className="field"><span>{t("Layout")}</span>
@@ -158,7 +247,8 @@ export function SignatureDesigner({ onApply, onClose, personal }: {
               {badLogo
                 ? <span className="error" style={{ fontSize: 12 }}>{t("Use an image address that starts with https://.")}</span>
                 : <span className="muted" style={{ fontSize: 12 }}>{t("The address of your company's logo image, for example from its website. Leave it empty to use a wordmark:")}</span>}
-              {!logoUrl(logoAddress) && (
+              {address && <span className="warn-note" role="note" style={{ fontSize: 12 }}>{t("Many recipients see a linked logo only after they choose to show images, and the website that hosts it can see when your message is opened.")}</span>}
+              {!address && (
                 <div className="row">
                   <input value={d.wordmark[0]} maxLength={30} onChange={(e) => set("wordmark", [e.target.value, d.wordmark[1]])} placeholder={t("First part")} aria-label={t("Wordmark, first part")} />
                   <input value={d.wordmark[1]} maxLength={30} onChange={(e) => set("wordmark", [d.wordmark[0], e.target.value])} placeholder={t("Second part")} aria-label={t("Wordmark, second part")} />
@@ -173,11 +263,11 @@ export function SignatureDesigner({ onApply, onClose, personal }: {
                   {/* eslint-disable-next-line @next/next/no-img-element -- the signed-in signature image, served by the API; nothing to optimize */}
                   <img src={d.logo.url} alt="" style={{ maxHeight: 40, maxWidth: 140 }} />
                   <button type="button" className="btn" onClick={() => file.current?.click()} disabled={uploading}><ImagePlus size={16} />{t("Replace")}</button>
-                  <button type="button" className="btn btn-ghost" onClick={() => set("logo", null)} aria-label={t("Remove logo")} title={t("Remove logo")}><Trash2 size={16} /></button>
+                  <button type="button" className="btn btn-ghost" onClick={() => { set("logo", null); setPicked(null); }} aria-label={t("Remove logo")} title={t("Remove logo")}><Trash2 size={16} /></button>
                 </div>
               ) : (
                 <>
-                  <button type="button" className="btn" onClick={() => file.current?.click()} disabled={uploading}><ImagePlus size={16} />{uploading ? t("Uploading…") : t("Upload logo")}</button>
+                  <button type="button" className="btn" onClick={() => file.current?.click()} disabled={uploading}><ImagePlus size={16} />{t("Upload logo")}</button>
                   <div className="muted" style={{ fontSize: 12 }}>{t("Or type the company name as a wordmark in two colours:")}</div>
                   <div className="row">
                     <input value={d.wordmark[0]} maxLength={30} onChange={(e) => set("wordmark", [e.target.value, d.wordmark[1]])} placeholder={t("First part")} aria-label={t("Wordmark, first part")} />
@@ -185,7 +275,7 @@ export function SignatureDesigner({ onApply, onClose, personal }: {
                   </div>
                 </>
               )}
-              <input ref={file} type="file" accept="image/png,image/jpeg,image/gif,image/webp" hidden onChange={(e) => { const f = e.target.files?.[0]; e.target.value = ""; if (f) void upload(f); }} />
+              <input ref={file} type="file" accept="image/png,image/jpeg,image/gif,image/webp" hidden onChange={(e) => { const f = e.target.files?.[0]; e.target.value = ""; if (f) void pick(f); }} />
             </div>
           )}
 
@@ -221,7 +311,7 @@ export function SignatureDesigner({ onApply, onClose, personal }: {
       </div>
       <div className="row" style={{ justifyContent: "flex-end" }}>
         <button type="button" className="btn" onClick={onClose}>{t("Cancel")}</button>
-        <button type="button" className="btn btn-primary" disabled={badSite || badLogo} onClick={() => onApply(html)}>{t("Use this design")}</button>
+        <button type="button" className="btn btn-primary" disabled={badSite || badLogo || uploading} onClick={() => void apply()}>{uploading ? t("Uploading…") : t("Use this design")}</button>
       </div>
     </Modal>
   );

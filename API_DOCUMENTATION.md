@@ -124,6 +124,9 @@ Returns `{items[], nextCursor, errors?, highlight?}` with keyset pagination. Wit
 **Webhook requests.** `POST` with JSON `{id, event, createdAt, mailboxId, data}` and these headers:
 - `X-Relaymail-Event` and `X-Relaymail-Delivery` (the same as `id`; deduplicate retries on it).
 - `X-Relaymail-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256(secret, "<t>.<raw body>")>`. Reject old timestamps to stop replays.
+- `User-Agent: Bishnoi-Webhooks/1.0`.
+
+**Names after the rename to Bishnoi.** Outbound requests identify as `Bishnoi-Webhooks/1.0` (webhooks), `Bishnoi-BIMI/1` (fetching BIMI logos), `Bishnoi-Unsubscribe/1` (one-click List-Unsubscribe) and `Bishnoi MTA-STS` (MTA-STS policy fetches); allow-lists that matched the old `Relaymail` user agents need updating. Headers named `X-Relaymail-*` (the webhook headers above, and those added to mail) keep their old names, since receivers and filters already check for them; the Basic auth realm also stays `Relaymail`, so mail apps and browsers keep their saved passwords.
 
 `data` per event:
 - **message.received** carries `{messageId, messageIdHeader, conversationId, subject, from {name, address}, to, cc, snippet, folder {kind, name}, hasAttachments, spam, receivedAt, authentication {spf, dkim, dmarc}}`.

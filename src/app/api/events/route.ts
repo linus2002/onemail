@@ -11,6 +11,7 @@ import { listAccessibleMailboxes } from "@/server/auth/authz";
 import { subscribe, type StampedEvent } from "@/server/platform/realtime";
 import { membership } from "@/server/apps/streams";
 import { watchFolderShares } from "@/server/mail/folder-share-live";
+import { isConversationMember } from "@/server/chat/service";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -51,6 +52,16 @@ export async function GET(req: NextRequest) {
         groupCache.set(groupId, { member, at: Date.now() });
         return member;
       };
+      // Chat conversations, cached briefly per connection like stream groups.
+      const chatCache = new Map<string, { member: boolean; at: number }>();
+      const isChatMember = async (conversationId: string) => {
+        const hit = chatCache.get(conversationId);
+        if (hit && Date.now() - hit.at < 15_000) return hit.member;
+        const member = await isConversationMember(userId, conversationId);
+        if (chatCache.size > 500) chatCache.clear();
+        chatCache.set(conversationId, { member, at: Date.now() });
+        return member;
+      };
       // Folders shared with me: only "this share changed", never the owner's mailbox events themselves.
       const shares = watchFolderShares(userId, (shareId, modseq) => send(`id: share-${shareId}-${modseq}\nevent: shared.changed\ndata: ${JSON.stringify({ type: "shared.changed", shareId })}\n\n`));
       await shares.ready.catch(() => undefined);
@@ -69,6 +80,13 @@ export async function GET(req: NextRequest) {
         }
         if (ev.type === "stream.changed") {
           if (await isMember(ev.groupId).catch(() => false)) emit();
+          return;
+        }
+        // Team chat: only to the conversation's members (named in the event, or looked up for big conversations).
+        // The member list itself isn't passed on.
+        if (ev.type === "chat.changed") {
+          const member = ev.userIds ? ev.userIds.includes(userId) : await isChatMember(ev.conversationId).catch(() => false);
+          if (member) send(`id: ${ev.eventId}\nevent: chat.changed\ndata: ${JSON.stringify({ type: ev.type, conversationId: ev.conversationId, eventId: ev.eventId, at: ev.at })}\n\n`);
           return;
         }
         const visible = "mailboxId" in ev ? allowed.has(ev.mailboxId) : ev.userId === user.userId;

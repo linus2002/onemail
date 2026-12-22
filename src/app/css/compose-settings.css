@@ -70,17 +70,17 @@
 /* ---------- dark themes: what is written or previewed shows on white paper, as recipients will see it */
 .sig-list-preview { font-size: 12px; max-height: 140px; overflow: hidden; margin-top: 4px; padding: 6px 8px; border-radius: 6px; color: var(--fg-muted); }
 .sig-list-preview img { max-width: 100%; }
-:root[data-theme="dark"] :is(.composer div.editor, .sig-list-preview, .org-sig-locked .org-sig-body, .settings .sig-edit) {
+:root[data-theme="dark"] :is(.composer div.editor, .sig-list-preview, .org-sig-locked .org-sig-body, .settings .sig-edit, .sig-admin .sig-editor) {
   background: #fff; color: #1f2329; color-scheme: light; caret-color: #1f2329;
 }
-:root[data-theme="dark"] :is(.composer div.editor, .settings .sig-edit) a { color: #2563eb; }
+:root[data-theme="dark"] :is(.composer div.editor, .settings .sig-edit, .sig-admin .sig-editor) a { color: #2563eb; }
 :root[data-theme="dark"] .composer div.editor blockquote { border-left-color: #dfe3e8; }
 :root[data-theme="dark"] .org-sig-locked .org-sig-body { padding: 8px 10px; border-radius: 6px; }
 @media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"]):not([data-theme="white"]):not([data-theme="vintage"]) :is(.composer div.editor, .sig-list-preview, .org-sig-locked .org-sig-body, .settings .sig-edit) {
+  :root:not([data-theme="light"]):not([data-theme="white"]):not([data-theme="vintage"]) :is(.composer div.editor, .sig-list-preview, .org-sig-locked .org-sig-body, .settings .sig-edit, .sig-admin .sig-editor) {
     background: #fff; color: #1f2329; color-scheme: light; caret-color: #1f2329;
   }
-  :root:not([data-theme="light"]):not([data-theme="white"]):not([data-theme="vintage"]) :is(.composer div.editor, .settings .sig-edit) a { color: #2563eb; }
+  :root:not([data-theme="light"]):not([data-theme="white"]):not([data-theme="vintage"]) :is(.composer div.editor, .settings .sig-edit, .sig-admin .sig-editor) a { color: #2563eb; }
   :root:not([data-theme="light"]):not([data-theme="white"]):not([data-theme="vintage"]) .composer div.editor blockquote { border-left-color: #dfe3e8; }
   :root:not([data-theme="light"]):not([data-theme="white"]):not([data-theme="vintage"]) .org-sig-locked .org-sig-body { padding: 8px 10px; border-radius: 6px; }
 }

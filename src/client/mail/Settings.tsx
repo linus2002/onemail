@@ -27,6 +27,7 @@ import { askConfirm, askPassword, errText } from "../apps/dialogs";
 import { t } from "../i18n";
 import { WorkDetailsFields, type WorkDetails } from "../admin/Signatures";
 import { SignatureDesigner, type DesignField } from "../admin/SignatureDesigner";
+import { fillPersonalSignature, loadSignatureProfile } from "./personal-signature";
 
 /** Extra words the settings search matches, so "password" finds Security. */
 const KEYWORDS: Partial<Record<string, string>> = {
@@ -68,6 +69,9 @@ interface Props {
   mailboxName?: string;
   /** Set when the open mailbox is a shared one: its mailbox-level settings affect every member. */
   sharedMailbox?: { displayName: string; canChange: boolean };
+  /** The open mailbox's kind and the person's permission on it (which folders can notify: FolderSettings). */
+  mailboxKind?: string;
+  mailboxPermission?: string;
   prefs: Preferences;
   folders: Folder[];
   tags: Tag[];
@@ -150,6 +154,14 @@ export const isSettingsSection = (s: string | null | undefined): s is Section =>
 /** Whether an open Settings page has unsaved changes (MailApp asks before closing the Settings tab). */
 let settingsDirty: () => boolean = () => false;
 export const settingsHaveUnsavedChanges = () => settingsDirty();
+/** Moves the open Settings page to a section through its unsaved-changes question (set while Settings is mounted). */
+let settingsGo: ((s: string) => Promise<boolean>) | null = null;
+/**
+ * Opens a section of the Settings page that is already open, asking first when the open section has unsaved
+ * changes. Resolves true when it moved (or was there already), false when the person stayed; null when no
+ * Settings page is open (the caller then picks the section itself).
+ */
+export const goToSettingsSection = (s: string): Promise<boolean> | null => (settingsGo ? settingsGo(s) : null);
 
 export function Settings(p: Props) {
   // The open section can live with the parent (MailApp keeps it in the address: ?settings=filters).
@@ -181,11 +193,14 @@ export function Settings(p: Props) {
   const [formEpoch, setFormEpoch] = useState(0);
   const reportDirty = useCallback((key: string, dirty: boolean) => { if (dirty) dirtyKeys.current.add(key); else dirtyKeys.current.delete(key); }, []);
   const go = async (s: Section) => {
-    if (s === section) return;
-    if (dirtyKeys.current.size && !(await askDiscard())) return;
+    if (s === section) return true;
+    if (dirtyKeys.current.size && !(await askDiscard())) return false;
     dirtyKeys.current.clear();
     setSection(s);
+    return true;
   };
+  const goRef = useRef(go);
+  useEffect(() => { goRef.current = go; });
   const sectionNow = useRef(section);
   sectionNow.current = section;
   const mailboxNow = useRef(p.mailboxId);
@@ -193,6 +208,7 @@ export function Settings(p: Props) {
   useEffect(() => {
     const off = registerUnsavedWork(() => dirtyKeys.current.size > 0, "mail");
     settingsDirty = () => dirtyKeys.current.size > 0;
+    settingsGo = async (s) => (isSettingsSection(s) ? goRef.current(s) : false);
     // Through hasUnsavedWork(), so after "Leave anyway" (signing out, switching account) the browser doesn't ask again.
     const warn = (e: BeforeUnloadEvent) => { if (hasUnsavedWork() && dirtyKeys.current.size) { e.preventDefault(); e.returnValue = ""; } };
     window.addEventListener("beforeunload", warn);
@@ -219,7 +235,7 @@ export function Settings(p: Props) {
       });
     };
     window.addEventListener("popstate", onPop, { capture: true });
-    return () => { off(); settingsDirty = () => false; window.removeEventListener("beforeunload", warn); window.removeEventListener("popstate", onPop, { capture: true }); };
+    return () => { off(); settingsDirty = () => false; settingsGo = null; window.removeEventListener("beforeunload", warn); window.removeEventListener("popstate", onPop, { capture: true }); };
   }, []);
 
   // The open section stays in view in the list (it scrolls sideways on small screens).
@@ -289,7 +305,7 @@ export function Settings(p: Props) {
           </>
         )}
         {section === "signatures" && <Signatures address={p.mailboxAddress} mailboxId={p.mailboxId} />}
-        {section === "folders" && <FolderSettings mailboxId={p.mailboxId} folders={p.folders} prefs={pr} update={update} canWrite={p.canWrite ?? true} onOpenFolder={p.onOpenFolder} onNotificationSettings={() => void go("notifications")} />}
+        {section === "folders" && <FolderSettings mailboxId={p.mailboxId} folders={p.folders} prefs={pr} update={update} canWrite={p.canWrite ?? true} mailbox={{ kind: p.mailboxKind ?? "personal", permission: p.mailboxPermission ?? "owner" }} onOpenFolder={p.onOpenFolder} onNotificationSettings={() => void go("notifications")} />}
         {section === "filters" && <Filters mailboxId={p.mailboxId} folders={p.folders} tags={p.tags} />}
         {section === "autoarchive" && <AutoArchive mailboxId={p.mailboxId} folders={p.folders} />}
         {section === "moderation" && <GroupModeration />}
@@ -353,18 +369,22 @@ function Signatures({ address, mailboxId }: { address: string; mailboxId: string
     }).catch(() => undefined);
   }, [mailboxId]);
   const toggle = (list: string[] | undefined, a: string, on: boolean) => (on ? [...new Set([...(list ?? []), a])] : (list ?? []).filter((x) => x !== a));
-  /** The designer, with the person's own details to put in. */
-  const [designing, setDesigning] = useState<Partial<Record<DesignField, string>> | null>(null);
+  /** The person's details: signatures keep {{fields}}, shown here filled in for the mailbox's main address. */
+  const [profile, setProfile] = useState<Awaited<ReturnType<typeof loadSignatureProfile>>>(null);
+  useEffect(() => { void loadSignatureProfile().then(setProfile); }, []);
+  /** The designer, with the person's own details for its preview, starting from the signature being edited. */
+  const [designing, setDesigning] = useState<{ personal: Partial<Record<DesignField, string>>; current: string } | null>(null);
   const openDesigner = async () => {
     try {
-      const [me, profile] = await Promise.all([
+      const [me, work] = await Promise.all([
         api<{ user: { displayName: string } }>("me"),
         api<WorkDetails & { company?: string | null }>("me/profile").catch(() => null),
       ]);
-      setDesigning({
-        name: me.user.displayName, email: address, company: profile?.company ?? "",
-        job_title: profile?.jobTitle ?? "", department: profile?.department ?? "", mobile: profile?.mobilePhone ?? "", phone: profile?.officePhone ?? "",
-      });
+      // Only for the preview: the signature keeps {{email}} and the other fields, filled in for the From address of each message.
+      setDesigning({ current: edit?.html ?? "", personal: {
+        name: me.user.displayName, email: address, company: work?.company ?? "",
+        job_title: work?.jobTitle ?? "", department: work?.department ?? "", mobile: work?.mobilePhone ?? "", phone: work?.officePhone ?? "",
+      } });
     } catch (e) { toast({ text: errText(e), kind: "error" }); }
   };
   const applyDesign = async (html: string) => {
@@ -394,7 +414,7 @@ function Signatures({ address, mailboxId }: { address: string; mailboxId: string
         {list.map((s) => (
           <tr key={s.id}>
             {/* The signature as it shows in a message: on white paper, also in the dark theme. */}
-            <td><strong>{s.name}</strong><div className="sig-list-preview" dangerouslySetInnerHTML={{ __html: s.html }} /></td>
+            <td><strong>{s.name}</strong><div className="sig-list-preview" dangerouslySetInnerHTML={{ __html: fillPersonalSignature(s.html, profile, address) }} /></td>
             <td className="muted" style={{ fontSize: 11.5 }}>
               {addresses.filter((a) => s.defaultForNew.includes(a) || s.defaultForReply.includes(a)).map((a) => (
                 <div key={a}>{s.defaultForNew.includes(a) && s.defaultForReply.includes(a) ? t("{address}: new mail and replies", { address: a })
@@ -418,6 +438,7 @@ function Signatures({ address, mailboxId }: { address: string; mailboxId: string
           <div key={editKey ?? undefined} className="input editor sig-edit" contentEditable suppressContentEditableWarning role="textbox" aria-multiline="true" aria-label={t("Signature")} style={{ minHeight: 100 }}
             ref={(el) => { if (el && !el.dataset.init) { el.innerHTML = edit.html ?? ""; el.dataset.init = "1"; } }}
             onInput={(e) => setEdit({ ...edit, html: (e.target as HTMLDivElement).innerHTML })} />
+          {/\{\{\s*[a-z_]+\s*\}\}/i.test(edit.html ?? "") && <span className="muted" style={{ fontSize: 11.5 }}>{t("Fields such as {field} are filled in with your details and the address you send from.", { field: "{{email}}" })}</span>}
           <div className="table-scroll">
           <table className="table" style={{ fontSize: 12.5 }}>
             <thead><tr><th>{t("Use automatically when sending from")}</th><th>{t("New mail")}</th><th>{t("Replies and forwards")}</th></tr></thead>
@@ -437,7 +458,7 @@ function Signatures({ address, mailboxId }: { address: string; mailboxId: string
         </div>
       ) : <button className="btn" style={{ marginTop: 12 }} onClick={() => void open({})}>{t("+ New signature")}</button>}
       <OrgSignature address={address} mailboxId={mailboxId} />
-      {designing && <SignatureDesigner personal={designing} onApply={(html) => void applyDesign(html)} onClose={() => setDesigning(null)} />}
+      {designing && <SignatureDesigner personal={designing.personal} current={designing.current} onApply={(html) => void applyDesign(html)} onClose={() => setDesigning(null)} />}
     </>
   );
 }

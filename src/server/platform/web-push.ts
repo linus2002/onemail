@@ -204,7 +204,7 @@ export async function pushJob(p: Record<string, unknown>) {
   const event = p.event as (RealtimeEvent & { eventId?: string }) | undefined;
   if (!event) return;
   const db = getDb();
-  const { getPreferences, folderNotifies, NOTIFIABLE_FOLDER_KINDS } = await import("../settings/preferences");
+  const { getPreferencesMany, folderNotifies, NOTIFIABLE_FOLDER_KINDS } = await import("../settings/preferences");
   if (event.type === "notification") {
     // Same tag as the open tab's notification for this event (its SSE id), so a device shows it once.
     await sendPush([event.userId], { title: "Bishnoi", body: event.title, url: "/mail", tag: event.eventId ?? `n-${Date.now()}` });
@@ -218,13 +218,18 @@ export async function pushJob(p: Record<string, unknown>) {
   const shared = mailbox?.kind === "shared";
   const people = await db.select({ userId: schema.mailboxAccess.userId }).from(schema.mailboxAccess)
     .where(and(eq(schema.mailboxAccess.mailboxId, event.mailboxId), shared ? undefined : eq(schema.mailboxAccess.permission, "owner")));
+  // Everyone's preferences in one query, then one push per kind of message (with or without the preview).
+  const allPrefs = await getPreferencesMany(people.map((x) => x.userId));
+  const withPreview: string[] = [], withoutPreview: string[] = [];
   for (const { userId } of people) {
-    const all = await getPreferences(userId);
+    const all = allPrefs.get(userId)!;
     const prefs = all.notifications;
     if (!prefs.newMail || (shared && !prefs.sharedMailboxes.includes(event.mailboxId)) || !folderNotifies(all, folder)) continue;
-    const url = `/mail/message?mb=${encodeURIComponent(event.mailboxId)}&id=${encodeURIComponent(event.messageId)}`;
-    await sendPush([userId], prefs.preview
-      ? { title: shared ? `${event.from || "New message"} → ${mailbox!.displayName}` : event.from || "New message", body: event.subject || "(no subject)", url, tag: event.messageId }
-      : { title: "Bishnoi", body: "New message", url, tag: event.messageId }, { urgency: "high" });
+    (prefs.preview ? withPreview : withoutPreview).push(userId);
   }
+  const url = `/mail/message?mb=${encodeURIComponent(event.mailboxId)}&id=${encodeURIComponent(event.messageId)}`;
+  await Promise.all([
+    withPreview.length ? sendPush(withPreview, { title: shared ? `${event.from || "New message"} → ${mailbox!.displayName}` : event.from || "New message", body: event.subject || "(no subject)", url, tag: event.messageId }, { urgency: "high" }) : 0,
+    withoutPreview.length ? sendPush(withoutPreview, { title: "Bishnoi", body: "New message", url, tag: event.messageId }, { urgency: "high" }) : 0,
+  ]);
 }

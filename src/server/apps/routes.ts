@@ -418,6 +418,9 @@ export function registerAppRoutes(route: RouteRegistrar) {
     const { note, role } = await noteFor(user.userId, uuid.parse(params.id));
     const v = noteFields.partial().parse(body);
     if (role === "viewer") throw new AppError("forbidden", "You can view this note but not change it");
+    // Optional guard: a copy loaded before someone else's change doesn't overwrite it.
+    const base = z.object({ baseUpdatedAt: z.string().datetime().optional() }).parse(body).baseUpdatedAt;
+    if (base && note.updatedAt.getTime() > Date.parse(base)) throw new AppError("conflict", "This note was changed somewhere else");
     // Editors change the content; colour, pin, notebook and reminder stay the owner's.
     const patch = role === "owner" ? v : { ...(v.title !== undefined ? { title: v.title } : {}), ...(v.html !== undefined ? { html: v.html } : {}) };
     const res = await db().update(schema.notes).set({ ...cleanNote(patch), updatedAt: new Date() }).where(eq(schema.notes.id, note.id)).returning();

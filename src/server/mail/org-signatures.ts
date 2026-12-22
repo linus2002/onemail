@@ -21,12 +21,11 @@ import { AppError, notFound } from "../platform/errors";
 import { blobStore } from "../platform/storage";
 import { sanitizeEmailHtml } from "./sanitize";
 import { env } from "../env";
+import { fillTemplate, profileFields, type Profile } from "../../lib/signature-fill";
 
 export const MODES = ["default", "auto", "locked"] as const;
 export type Mode = (typeof MODES)[number];
-export const FIELDS = ["name", "first_name", "last_name", "job_title", "department", "mobile", "phone", "email", "company"] as const;
-export type Field = (typeof FIELDS)[number];
-export type Profile = Partial<Record<Field, string | null>>;
+export { FIELDS, fillTemplate, type Field, type Profile } from "../../lib/signature-fill";
 
 const MAX_ASSET = 1024 * 1024;
 const ASSET_CID = /cid:sigasset-([0-9a-f-]{36})@relaymail/gi;
@@ -48,39 +47,12 @@ export function cleanTemplateHtml(html: string): string {
   return sanitizeEmailHtml(html, { allowRemoteImages: true, resolveCid: (cid) => (/^sigasset-[0-9a-f-]{36}@relaymail$/i.test(cid) ? `cid:${cid}` : undefined) }).html;
 }
 
-// ---------------------------------------------------------------- filling in fields
-const esc = (s: string) => s.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]!);
-
-/**
- * {{field}} → the person's value (escaped). A line whose fields are all empty is left out, so
- * "Mobile: {{mobile}}" disappears for someone without a mobile number instead of showing "Mobile:".
- */
-export function fillTemplate(html: string, p: Profile): string {
-  const val = (f: string) => { const v = p[f.toLowerCase() as Field]; return typeof v === "string" ? v.trim() : ""; };
-  const known = (f: string) => (FIELDS as readonly string[]).includes(f.toLowerCase());
-  // Innermost line-like blocks (no nested block of the same kind) whose placeholders are all empty go away.
-  let out = html;
-  for (const tag of ["p", "div", "li", "tr"]) {
-    const re = new RegExp(`<${tag}\\b[^>]*>(?:(?!<${tag}\\b)[\\s\\S])*?<\\/${tag}>`, "gi");
-    out = out.replace(re, (block) => {
-      const fields = [...block.matchAll(/\{\{\s*([a-z_]+)\s*\}\}/gi)].map((m) => m[1]!).filter(known);
-      return fields.length && fields.every((f) => !val(f)) ? "" : block;
-    });
-  }
-  return out.replace(/\{\{\s*([a-z_]+)\s*\}\}/gi, (m, f: string) => (known(f) ? esc(val(f)) : m));
-}
-
+// ---------------------------------------------------------------- filling in fields (src/lib/signature-fill.ts)
 export async function profileFor(userId: string, orgId: string, from: string): Promise<Profile> {
   const db = getDb();
   const u = await db.query.users.findFirst({ where: eq(schema.users.id, userId) });
   const org = await db.query.organizations.findFirst({ where: eq(schema.organizations.id, orgId), columns: { name: true } });
-  const name = u?.displayName ?? "";
-  const parts = name.trim().split(/\s+/);
-  return {
-    name, first_name: parts[0] ?? "", last_name: parts.length > 1 ? parts[parts.length - 1]! : "",
-    job_title: u?.jobTitle ?? "", department: u?.department ?? "", mobile: u?.mobilePhone ?? "", phone: u?.officePhone ?? "",
-    email: from, company: org?.name ?? "",
-  };
+  return profileFields({ ...u, company: org?.name ?? "" }, from);
 }
 
 // ---------------------------------------------------------------- which template applies

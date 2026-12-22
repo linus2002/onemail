@@ -5,6 +5,7 @@ import { api } from "../api";
 import { askPrompt, errText } from "../apps/dialogs";
 import { folderLabel, t } from "../i18n";
 import { useToast } from "./ui";
+import { mailboxNotifyBlock } from "./mail-rules";
 import { conversationIn, folderNotifies, formatSize, notifiableFolder, type Folder, type Preferences } from "./types";
 
 /** Folders the list doesn't show (the Outbox is a queue, not a place to keep mail). */
@@ -15,8 +16,10 @@ const HIDDEN = new Set(["outbox"]);
  * the person's own (stored in their preferences, so in a shared mailbox they don't change anyone else's view):
  * whether new mail there notifies, and whether it is grouped into conversations.
  */
-export function FolderSettings({ mailboxId, folders, prefs, update, canWrite, onOpenFolder, onNotificationSettings }: {
+export function FolderSettings({ mailboxId, folders, prefs, update, canWrite, mailbox, onOpenFolder, onNotificationSettings }: {
   mailboxId: string;
+  /** The mailbox's kind and the person's permission on it: a shared or delegated mailbox may never notify. */
+  mailbox: { kind: string; permission: string };
   folders: Folder[];
   prefs: Preferences;
   update: (patch: Record<string, unknown>) => Promise<void>;
@@ -27,18 +30,20 @@ export function FolderSettings({ mailboxId, folders, prefs, update, canWrite, on
 }) {
   const toast = useToast();
   const [find, setFind] = useState("");
-  const [sizes, setSizes] = useState<Map<string, number> | null>(null);
+  const [sizes, setSizes] = useState<Map<string, { bytes: number; total: number }> | null>(null);
   const [sizeError, setSizeError] = useState(false);
   const [busy, setBusy] = useState(false);
 
-  // Sizes come from the server (they aren't part of the folder list); fetched again when the folders change.
+  // Sizes come from the server (they aren't part of the folder list); fetched again when folders are added or
+  // removed, not on every live update of the counts (the server keeps them for a short while anyway).
+  const folderKey = useMemo(() => folders.map((f) => f.id).sort().join(), [folders]);
   useEffect(() => {
     let live = true;
-    api<{ sizes: { folderId: string; bytes: number }[] }>(`mailboxes/${mailboxId}/folders/sizes`)
-      .then((r) => { if (live) { setSizes(new Map(r.sizes.map((s) => [s.folderId, s.bytes]))); setSizeError(false); } },
+    api<{ sizes: { folderId: string; bytes: number; total: number }[] }>(`mailboxes/${mailboxId}/folders/sizes`)
+      .then((r) => { if (live) { setSizes(new Map(r.sizes.map((s) => [s.folderId, { bytes: s.bytes, total: s.total }]))); setSizeError(false); } },
         () => { if (live) setSizeError(true); });
     return () => { live = false; };
-  }, [mailboxId, folders]);
+  }, [mailboxId, folderKey]);
 
   // The same order as the folder pane: system folders first, then custom folders by manual order, nested.
   const rows = useMemo(() => {
@@ -60,21 +65,19 @@ export function FolderSettings({ mailboxId, folders, prefs, update, canWrite, on
   const q = find.trim().toLowerCase();
   const visible = q ? rows.filter((r) => r.path.toLowerCase().includes(q)) : rows;
 
-  const fs = prefs.folders ?? { notify: [], quiet: [], flat: [] };
-  const save = async (patch: Record<string, unknown>) => {
+  // Changes are sent as additions and removals (not whole lists), so another tab's change to another folder stays.
+  const save = async (op: "add" | "remove", list: "notify" | "quiet" | "flat", id: string) => {
     if (busy) return;
     setBusy(true);
-    try { await update({ folders: patch }); } finally { setBusy(false); }
+    try { await update({ folders: { [op]: { [list]: [id] } } }); } finally { setBusy(false); }
   };
   const toggleNotify = (f: Folder) => {
     const on = folderNotifies(prefs, f);
-    if (f.kind === "inbox") return save({ quiet: on ? [...fs.quiet, f.id] : fs.quiet.filter((x) => x !== f.id) });
-    return save({ notify: on ? fs.notify.filter((x) => x !== f.id) : [...fs.notify, f.id] });
+    if (f.kind === "inbox") return save(on ? "add" : "remove", "quiet", f.id);
+    return save(on ? "remove" : "add", "notify", f.id);
   };
-  const toggleConversation = (f: Folder) => {
-    const on = conversationIn(prefs, f.id);
-    return save({ flat: on ? [...fs.flat, f.id] : fs.flat.filter((x) => x !== f.id) });
-  };
+  const toggleConversation = (f: Folder) => save(conversationIn(prefs, f.id) ? "add" : "remove", "flat", f.id);
+  const block = mailboxNotifyBlock(prefs, { id: mailboxId, ...mailbox });
 
   const create = async () => {
     const name = await askPrompt(t("Folder name"), "", { title: t("New folder"), ok: t("Create") });
@@ -98,9 +101,11 @@ export function FolderSettings({ mailboxId, folders, prefs, update, canWrite, on
           <input className="input" type="search" value={find} onChange={(e) => setFind(e.target.value)} placeholder={t("Search folders")} aria-label={t("Search folders")} />
         </label>
       </div>
-      {!prefs.notifications.newMail && (
+      {block && (
         <p className="muted" role="note" style={{ fontSize: 12 }}>
-          {t("New-mail notifications are turned off, so no folder notifies right now.")}{" "}
+          {block === "off" ? t("New-mail notifications are turned off, so no folder notifies right now.")
+            : block === "shared" ? t("New mail in this shared mailbox doesn't notify you. Turn it on under Notifications first.")
+            : t("New mail in a mailbox you use on someone else's behalf doesn't notify you.")}{" "}
           <button type="button" className="link-btn" onClick={onNotificationSettings}>{t("Notification settings")}</button>
         </p>
       )}
@@ -124,7 +129,8 @@ export function FolderSettings({ mailboxId, folders, prefs, update, canWrite, on
             {visible.length === 0 && <tr><td colSpan={6} className="muted">{t("No folders match “{query}”.", { query: find.trim() })}</td></tr>}
             {visible.map(({ f, depth, path }) => {
               const label = folderLabel(f);
-              const notifies = folderNotifies(prefs, f);
+              // A shared mailbox not turned on under Notifications never notifies: shown off, and changed there.
+              const notifies = folderNotifies(prefs, f) && block !== "shared";
               const grouped = conversationIn(prefs, f.id);
               return (
                 <tr key={f.id}>
@@ -132,13 +138,16 @@ export function FolderSettings({ mailboxId, folders, prefs, update, canWrite, on
                     {onOpenFolder ? <button type="button" className="link-btn folder-settings-name" title={t("Open {folder}", { folder: path })} onClick={() => onOpenFolder(f.id)}>{q ? path : label}</button> : (q ? path : label)}
                   </th>
                   <td className="num">{f.unread || "—"}</td>
-                  <td className="num">{f.total || "—"}</td>
-                  <td className="num">{sizes ? formatSize(sizes.get(f.id) ?? 0) : "…"}</td>
+                  {/* Total and Size both count every message, archived ones included (the folder pane's count leaves them out). */}
+                  <td className="num">{sizes ? (sizes.get(f.id)?.total || "—") : (f.total || "—")}</td>
+                  <td className="num">{sizes ? formatSize(sizes.get(f.id)?.bytes ?? 0) : "…"}</td>
                   <td className="center">
-                    {notifiableFolder(f) ? (
-                      <button type="button" className={`icon-btn sm${notifies ? " on" : ""}`} disabled={busy} aria-pressed={notifies}
+                    {notifiableFolder(f) && block === "delegated" ? <span className="muted" title={t("New mail in a mailbox you use on someone else's behalf doesn't notify you.")}><BellOff size={16} aria-label={t("Notifications off for {folder}", { folder: label })} /></span>
+                    : notifiableFolder(f) ? (
+                      <button type="button" className={`icon-btn sm${notifies ? " on" : ""}`} disabled={busy || block === "shared"} aria-pressed={notifies}
                         aria-label={t(notifies ? "Notifications on for {folder}" : "Notifications off for {folder}", { folder: label })}
-                        title={t(notifies ? "New mail here notifies you. Click to turn off." : "New mail here doesn't notify you. Click to turn on.")}
+                        title={block === "shared" ? t("New mail in this shared mailbox doesn't notify you. Turn it on under Notifications first.")
+                          : t(notifies ? "New mail here notifies you. Click to turn off." : "New mail here doesn't notify you. Click to turn on.")}
                         onClick={() => void toggleNotify(f)}>
                         {notifies ? <Bell size={16} /> : <BellOff size={16} />}
                       </button>

@@ -17,7 +17,7 @@
 | DMARC | `_dmarc.example.com. TXT "v=DMARC1; p=quarantine; rua=mailto:dmarc-reports@example.com"` |
 | TLS-RPT | `_smtp._tls.example.com. TXT "v=TLSRPTv1; rua=mailto:tls-reports@example.com"` |
 | MTA-STS (when turned on) | `_mta-sts.example.com. TXT "v=STSv1; id=<policy id>"` and `mta-sts.example.com. CNAME <APP_ORIGIN's host>` |
-| Ownership | `example.com. TXT "relaymail-verify=…"` (`domains.verification_token`) |
+| Ownership | `example.com. TXT "bishnoi-verify=…"` (`domains.verification_token`; domains added before the rename keep their `relaymail-verify=…` token, which still verifies) |
 | PTR (direct mode only) | Reverse DNS of the sending IP → `SMTP_HOSTNAME` |
 
 Admin → Domains lists these records with copy buttons and checks them live (`src/server/admin/domain-dns.ts`).

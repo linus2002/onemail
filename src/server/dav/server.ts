@@ -827,7 +827,7 @@ export async function handleDav(req: DavRequest): Promise<DavResponse> {
   } catch (e) {
     if (e instanceof DavError) {
       const headers: Record<string, string> = { ...base, ...(e.xml ? XML : { "Content-Type": "text/plain; charset=utf-8" }) };
-      if (e.status === 401) headers["WWW-Authenticate"] = `Basic realm="Bishnoi", charset="UTF-8"`;
+      if (e.status === 401) headers["WWW-Authenticate"] = `Basic realm="Relaymail", charset="UTF-8"`; // kept after the rename: clients keep saved passwords per realm
       return { status: e.status, headers, body: e.xml ?? `${e.message}\n` };
     }
     console.error("[dav] unhandled", e);

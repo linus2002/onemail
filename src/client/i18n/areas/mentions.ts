@@ -2,14 +2,14 @@ import type { AreaCatalog } from ".";
 
 /** Colleagues and groups offered while addressing mail, "@" mentions, the Bcc button, and the signature designer. Each row: English (the key), then es, fr, de, pt, fil. */
 const ROWS: [string, string, string, string, string, string][] = [
-  ["Colleague", "Compañero", "Collègue", "Kollege", "Colega", "Katrabaho"],
+  ["Colleague", "Compañero", "Collègue", "Kollege/Kollegin", "Colega", "Katrabaho"],
   ["People and groups in your organization", "Personas y grupos de tu organización", "Personnes et groupes de votre organisation", "Personen und Gruppen in Ihrer Organisation", "Pessoas e grupos da sua organização", "Mga tao at grupo sa iyong organisasyon"],
   ["Mention someone", "Mencionar a alguien", "Mentionner quelqu'un", "Jemanden erwähnen", "Mencionar alguém", "Banggitin ang isang tao"],
-  ["Mention someone: they're added to To", "Menciona a alguien: se añade a Para", "Mentionnez quelqu'un : il est ajouté à À", "Jemanden erwähnen: Die Person wird zu An hinzugefügt", "Mencione alguém: a pessoa é adicionada a Para", "Banggitin ang isang tao: idaragdag siya sa To"],
+  ["Mention someone: they're added to To", "Menciona a alguien: se añade a Para", "Mentionnez quelqu'un : la personne est ajoutée au champ À", "Jemanden erwähnen: Die Person wird zu An hinzugefügt", "Mencione alguém: a pessoa é adicionada a Para", "Banggitin ang isang tao: idaragdag siya sa Para kay"],
   // Signature designer, the Bcc button, and the suggestion card
   ["(not set)", "(sin definir)", "(non défini)", "(nicht festgelegt)", "(não definido)", "(hindi nakatakda)"],
-  ["Add Bcc recipients: they get the message, and the others don't see them", "Añadir destinatarios en CCO: reciben el mensaje y los demás no los ven", "Ajouter des destinataires en Cci : ils reçoivent le message sans que les autres les voient", "Bcc-Empfänger hinzufügen: Sie erhalten die Nachricht, die anderen sehen sie nicht", "Adicionar destinatários em Cco: recebem a mensagem e os outros não os veem", "Magdagdag ng Bcc: matatanggap nila ang mensahe at hindi sila makikita ng iba"],
-  ["Bcc field", "Campo CCO", "Champ Cci", "Bcc-Feld", "Campo Cco", "Field ng Bcc"],
+  ["Add Bcc recipients: they get the message, and the others don't see them", "Añadir destinatarios en Cco: reciben el mensaje y los demás no los ven", "Ajouter des destinataires en Cci : ils reçoivent le message sans que les autres les voient", "Bcc-Empfänger hinzufügen: Sie erhalten die Nachricht, die anderen sehen sie nicht", "Adicionar destinatários em Cco: recebem a mensagem e os outros não os veem", "Magdagdag ng Bcc: matatanggap nila ang mensahe at hindi sila makikita ng iba"],
+  ["Bcc field", "Campo Cco", "Champ Cci", "Bcc-Feld", "Campo Cco", "Field ng Bcc"],
   ["Build a branded signature from a layout, your logo and colours", "Crea una firma de marca a partir de un diseño, tu logotipo y tus colores", "Créez une signature à l'image de votre marque à partir d'une mise en page, de votre logo et de vos couleurs", "Eine Signatur im Firmendesign aus Layout, Logo und Farben erstellen", "Crie uma assinatura com a sua marca a partir de um layout, do seu logotipo e das suas cores", "Gumawa ng branded na signature mula sa layout, logo at kulay mo"],
   ["Copy address", "Copiar dirección", "Copier l'adresse", "Adresse kopieren", "Copiar endereço", "Kopyahin ang address"],
   ["Design a signature", "Diseñar una firma", "Concevoir une signature", "Signatur gestalten", "Criar uma assinatura", "Magdisenyo ng signature"],

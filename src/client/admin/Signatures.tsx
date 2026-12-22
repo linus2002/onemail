@@ -122,13 +122,14 @@ function TemplateEditor({ draft, domains, groups, onSaved, onBack }: { draft: Dr
   const editor = useRef<HTMLDivElement>(null);
   const file = useRef<HTMLInputElement>(null);
   const [version, setVersion] = useState(0); // bumps on every edit, to refresh the preview
-  const [designing, setDesigning] = useState(false);
+  /** The designer, open on the signature as it was when opened (a designed one reopens with its design). */
+  const [designing, setDesigning] = useState<string | null>(null);
   const applyDesign = async (html: string) => {
     const hasText = htmlMode ? source.trim() !== "" : (editor.current?.textContent ?? "").trim() !== "" || Boolean(editor.current?.querySelector("img"));
     if (hasText && !await askConfirm(t("Replace the current signature with this design?"), { title: t("Use this design"), ok: t("Replace") })) return;
     if (htmlMode) setSource(toStored(html));
     else if (editor.current) editor.current.innerHTML = html;
-    setDesigning(false);
+    setDesigning(null);
     setVersion((v) => v + 1);
   };
 
@@ -214,7 +215,7 @@ function TemplateEditor({ draft, domains, groups, onSaved, onBack }: { draft: Dr
               <button type="button" className="tb label" onMouseDown={(e) => e.preventDefault()} onClick={(e) => menu.openAt(e.currentTarget, FIELD_LABELS.map(([k, l]) => ({ label: `${t(l)}  {{${k}}}`, onClick: () => { if (htmlMode) { setSource((s) => `${s}{{${k}}}`); setVersion((v) => v + 1); } else exec("insertText", `{{${k}}}`); } })))}><Braces {...I} />{t("Insert field")}</button>
               <button type="button" className="tb label" onClick={() => file.current?.click()}><ImagePlus {...I} />{t("Image")}</button>
               <input ref={file} type="file" accept="image/png,image/jpeg,image/gif,image/webp" hidden onChange={(e) => { const f = e.target.files?.[0]; e.target.value = ""; if (f) void upload(f); }} />
-              <button type="button" className="tb label" onClick={() => setDesigning(true)} title={t("Build a branded signature from a layout, your logo and colours")}><Palette {...I} />{t("Design")}</button>
+              <button type="button" className="tb label" onClick={() => setDesigning(current())} title={t("Build a branded signature from a layout, your logo and colours")}><Palette {...I} />{t("Design")}</button>
               <span className="tb-spacer" />
               <button type="button" className={`tb label${htmlMode ? " on" : ""}`} onClick={switchMode} title={t("Edit or paste the HTML")}><Code2 {...I} />{t("HTML")}</button>
             </div>
@@ -264,7 +265,7 @@ function TemplateEditor({ draft, domains, groups, onSaved, onBack }: { draft: Dr
         </div>
       </div>
       {menu.node}
-      {designing && <SignatureDesigner onApply={(html) => void applyDesign(html)} onClose={() => setDesigning(false)} />}
+      {designing !== null && <SignatureDesigner current={designing} onApply={(html) => void applyDesign(html)} onClose={() => setDesigning(null)} />}
     </div>
   );
 }

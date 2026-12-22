@@ -16,7 +16,9 @@ export type RealtimeEvent =
   | { type: "notification"; userId: string; title: string }
   /** The person's mailbox access changed (shared mailboxes): streams recompute what they may see. */
   | { type: "access.changed"; userId: string }
-  | { type: "stream.changed"; groupId: string };
+  | { type: "stream.changed"; groupId: string }
+  /** Team chat (server/chat): something in a conversation changed. userIds: its members (left out for big ones). */
+  | { type: "chat.changed"; conversationId: string; userIds?: string[] };
 
 export type StampedEvent = RealtimeEvent & { eventId: string; at: number };
 

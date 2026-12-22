@@ -8,7 +8,7 @@ const COMMON = new Set([
   "password", "passw0rd", "123456", "12345678", "123456789", "1234567890", "qwerty", "qwertyuiop", "abc123", "111111", "letmein",
   "welcome", "admin", "iloveyou", "monkey", "dragon", "football", "baseball", "sunshine", "princess", "trustno1", "master",
   "login", "starwars", "whatever", "shadow", "superman", "michael", "password1", "qwerty123", "changeme", "secret", "summer",
-  "winter", "spring", "autumn", "relaymail", "zohomail",
+  "winter", "spring", "autumn", "relaymail", "bishnoi", "zohomail",
 ]);
 
 export type Strength = { score: 0 | 1 | 2 | 3 | 4; label: string; hints: string[] };

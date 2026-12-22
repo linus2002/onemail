@@ -108,7 +108,7 @@ export const users = pgTable("users", {
   officePhone: text("office_phone"),
   createdAt: createdAt(),
   updatedAt: updatedAt(),
-});
+}, (t) => [index("users_display_name_trgm_idx").using("gin", t.displayName.op("gin_trgm_ops"))]); // 0102: directory lookups
 
 export const sessions = pgTable("sessions", {
   id: id(),
@@ -467,7 +467,7 @@ export const mailboxes = pgTable("mailboxes", {
   /** What happens to this mailbox's copy: keep | read (keep, marked read) | trash (moved to Trash, never deleted outright). */
   forwardMode: text("forward_mode").notNull().default("keep"),
   createdAt: createdAt(),
-}, (t) => [index("mailboxes_org_idx").on(t.orgId)]);
+}, (t) => [index("mailboxes_org_idx").on(t.orgId), index("mailboxes_address_trgm_idx").using("gin", sql`(address::text) gin_trgm_ops`)]);
 
 /**
  * Send Mail As: outside addresses a person proved they own (6-digit code
@@ -646,7 +646,8 @@ export const mailGroups = pgTable("mail_groups", {
   /** Group calendar (apps/group-calendar.ts): what members may do — view or edit; null = no group calendar shown. Moderators always edit. */
   calendarAccess: text("calendar_access").$type<"view" | "edit">(),
   createdAt: createdAt(),
-}, (t) => [index("mail_groups_org_idx").on(t.orgId), uniqueIndex("mail_groups_provisioned").on(t.orgId, t.provisionedBy, t.externalId).where(sql`${t.provisionedBy} is not null`)]);
+}, (t) => [index("mail_groups_org_idx").on(t.orgId), index("mail_groups_name_trgm_idx").using("gin", t.name.op("gin_trgm_ops")),
+  index("mail_groups_address_trgm_idx").using("gin", sql`(address::text) gin_trgm_ops`), uniqueIndex("mail_groups_provisioned").on(t.orgId, t.provisionedBy, t.externalId).where(sql`${t.provisionedBy} is not null`)]);
 
 /** Group members outside the organization: group mail is relayed to them. */
 export const mailGroupExternalMembers = pgTable("mail_group_external_members", {
@@ -2038,3 +2039,68 @@ export const mailOnce = pgTable("mail_once", {
   key: text("key").primaryKey(),
   createdAt: createdAt(),
 }, (t) => [index("mail_once_created_idx").on(t.createdAt)]);
+
+// ---------------------------------------------------------------- team chat (server/chat, migration 0101)
+/**
+ * Conversations inside one organization: direct (two people, dm_key = the two user ids sorted, so there is one per
+ * pair), group (a few people) and channels (named; public = any active member of the organization may join,
+ * private = by invitation only).
+ */
+export const chatConversations = pgTable("chat_conversations", {
+  id: id(),
+  orgId: uuid("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+  kind: text("kind").$type<"dm" | "group" | "channel">().notNull(),
+  name: text("name"),
+  description: text("description").notNull().default(""),
+  visibility: text("visibility").$type<"public" | "private">().notNull().default("private"),
+  dmKey: text("dm_key").unique(),
+  createdBy: uuid("created_by").references(() => users.id, { onDelete: "set null" }),
+  createdAt: createdAt(),
+  lastMessageAt: ts("last_message_at").notNull().defaultNow(),
+}, (t) => [index("chat_conversations_org_idx").on(t.orgId, t.kind)]);
+
+export const chatMembers = pgTable("chat_members", {
+  conversationId: uuid("conversation_id").notNull().references(() => chatConversations.id, { onDelete: "cascade" }),
+  userId: uuid("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+  role: text("role").$type<"owner" | "member">().notNull().default("member"),
+  lastReadAt: ts("last_read_at").notNull().defaultNow(),
+  /** Pinned to the person's "My pins". */
+  pinnedAt: ts("pinned_at"),
+  muted: boolean("muted").notNull().default(false),
+  joinedAt: ts("joined_at").notNull().defaultNow(),
+}, (t) => [primaryKey({ columns: [t.conversationId, t.userId] }), index("chat_members_user_idx").on(t.userId)]);
+
+/** parent_id set: a reply in the thread of that message. Deleted messages keep their row (body emptied). */
+export const chatMessages = pgTable("chat_messages", {
+  id: id(),
+  conversationId: uuid("conversation_id").notNull().references(() => chatConversations.id, { onDelete: "cascade" }),
+  senderId: uuid("sender_id").references(() => users.id, { onDelete: "set null" }),
+  parentId: uuid("parent_id").references((): AnyPgColumn => chatMessages.id, { onDelete: "cascade" }),
+  body: text("body").notNull(),
+  mentions: uuid("mentions").array().notNull().default(sql`'{}'::uuid[]`),
+  createdAt: createdAt(),
+  editedAt: ts("edited_at"),
+  deletedAt: ts("deleted_at"),
+}, (t) => [index("chat_messages_conv_idx").on(t.conversationId, t.createdAt), index("chat_messages_parent_idx").on(t.parentId)]);
+
+export const chatMessagePins = pgTable("chat_message_pins", {
+  userId: uuid("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+  messageId: uuid("message_id").notNull().references(() => chatMessages.id, { onDelete: "cascade" }),
+  createdAt: createdAt(),
+}, (t) => [primaryKey({ columns: [t.userId, t.messageId] })]);
+
+/** How far the person has read a thread (the replies to one message). */
+export const chatThreadReads = pgTable("chat_thread_reads", {
+  userId: uuid("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+  parentId: uuid("parent_id").notNull().references(() => chatMessages.id, { onDelete: "cascade" }),
+  lastReadAt: ts("last_read_at").notNull().defaultNow(),
+}, (t) => [primaryKey({ columns: [t.userId, t.parentId] })]);
+
+/** status: available | busy | away | offline (appear offline), as chosen; manual_status is null when it is automatic. */
+export const chatPresence = pgTable("chat_presence", {
+  userId: uuid("user_id").primaryKey().references(() => users.id, { onDelete: "cascade" }),
+  status: text("status").notNull().default("available"),
+  manualStatus: text("manual_status").$type<"busy" | "away" | "offline">(),
+  lastActiveAt: ts("last_active_at"),
+  lastHeartbeatAt: ts("last_heartbeat_at"),
+});

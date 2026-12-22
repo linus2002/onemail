@@ -4,6 +4,7 @@ import "./globals.css";
 // Area stylesheets, after the global one (they may override it).
 import "./css/admin-apps.css";
 import "./css/compose-settings.css";
+import "./css/chat.css";
 
 // Self-hosted at build time by next/font (no runtime request to Google).
 const poppins = Poppins({ subsets: ["latin"], weight: ["300", "400", "500", "600"], display: "swap", variable: "--font-poppins" });

@@ -4,7 +4,9 @@ A multi-tenant business email platform: real SMTP in and out, a compact three-pa
 
 **Status:**
 - Mail end to end: SMTP in and out (DKIM, SPF/DKIM/DMARC/ARC checks, MTA-STS, DANE), threading, search, filters and Sieve, spam, quarantine, S/MIME, OpenPGP, confidential mail, large files, undo/scheduled send, offline mode, AI help.
-- Apps: contacts, calendar (sharing, rooms, booking pages, invitations), tasks, notes, bookmarks and Streams.
+- Apps: contacts, calendar (sharing, rooms, booking pages, invitations), tasks, notes (sticky notes can be placed anywhere on the screen), bookmarks and Streams.
+- Chat panel (opened below the sticky notes button): People, Chats, Channels, Threads and My Pins.
+- Writing: "@" picks colleagues in To/Cc/Bcc and mentions them in the message; a signature designer (layout, logo, brand colours) for personal signatures and organization templates. Settings → Folders sets new-mail notifications and conversation view per folder.
 - Admin console: users and directory sync (LDAP, SCIM), groups and aliases, shared mailboxes, roles, policies (security, spam, DLP, retention), SSO (SAML), migration and import, eDiscovery, journaling, reports and backups.
 - Mail apps and devices: IMAP, POP3, SMTP submission and ManageSieve (`services/mail-access`), JMAP, Exchange ActiveSync, and CalDAV/CardDAV (`services/dav`).
 - Interface in English, Spanish, French, German, Portuguese and Filipino.

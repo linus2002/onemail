@@ -37,7 +37,8 @@ export function sanitizeEmailHtml(html: string, opts: SanitizeOptions): { html: 
       a: ["href", "name", "target", "rel"],
       img: ["src", "alt", "data-remote-src"],
       font: ["face", "size", "color"],
-      table: ["border", "cellpadding", "cellspacing"],
+      // data-design: the signature designer's settings on a designed signature (taken off when it is filled in for sending).
+      table: ["border", "cellpadding", "cellspacing", "data-design"],
       td: ["colspan", "rowspan"],
       th: ["colspan", "rowspan"],
     },

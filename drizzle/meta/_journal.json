@@ -701,6 +701,20 @@
       "when": 1797552382055,
       "tag": "0100_audit_r5_calendar",
       "breakpoints": true
+    },
+    {
+      "idx": 101,
+      "version": "7",
+      "when": 1797552383055,
+      "tag": "0101_chat",
+      "breakpoints": true
+    },
+    {
+      "idx": 102,
+      "version": "7",
+      "when": 1797552384055,
+      "tag": "0102_r6_directory",
+      "breakpoints": true
     }
   ]
 }

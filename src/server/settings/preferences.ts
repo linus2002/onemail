@@ -4,10 +4,15 @@
  * Option sets mirror the reference product's documented settings (see FEATURE_PARITY_MATRIX.md).
  */
 import { isLang } from "../../lib/languages";
-import { eq } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import { z } from "zod";
 import { getDb, schema } from "../db";
 import { formatDate, isValidLocale, isValidTimeZone, type DateStyle, type Region } from "../../lib/time";
+
+/** A per-folder list: folder ids, each once (a repeated id is dropped rather than counted against the limit). */
+function folderIdList() {
+  return z.preprocess((v) => (Array.isArray(v) ? [...new Set(v)] : v), z.array(z.string().uuid()).max(1000)).default([]);
+}
 
 export const preferencesSchema = z.object({
   appearance: z.object({
@@ -76,10 +81,10 @@ export const preferencesSchema = z.object({
    * unless it is in `quiet`; another folder only when it is in `notify` (folderNotifies below).
    */
   folders: z.object({
-    notify: z.array(z.string().uuid()).max(1000).default([]),
-    quiet: z.array(z.string().uuid()).max(1000).default([]),
+    notify: folderIdList(),
+    quiet: folderIdList(),
     /** Folders listed message by message even when conversation view is on. */
-    flat: z.array(z.string().uuid()).max(1000).default([]),
+    flat: folderIdList(),
   }).default({ notify: [], quiet: [], flat: [] }),
   snoozePresets: z.array(z.object({ label: z.string().trim().min(1, "Give each snooze option a name").max(40), minutes: z.number().int().min(1).max(525600) })).max(7)
     .default([
@@ -107,11 +112,66 @@ export async function getPreferences(userId: string): Promise<Preferences> {
   return parsed.success ? parsed.data : preferencesSchema.parse({});
 }
 
+/** Preferences of several people in one query (pushes for a shared mailbox). People without a document get the defaults. */
+export async function getPreferencesMany(userIds: string[]): Promise<Map<string, Preferences>> {
+  const out = new Map<string, Preferences>();
+  if (!userIds.length) return out;
+  const rows = await getDb().select({ userId: schema.userPreferences.userId, prefs: schema.userPreferences.prefs })
+    .from(schema.userPreferences).where(inArray(schema.userPreferences.userId, userIds));
+  const byUser = new Map(rows.map((r) => [r.userId, r.prefs]));
+  for (const id of userIds) {
+    const parsed = preferencesSchema.safeParse(byUser.get(id) ?? {});
+    out.set(id, parsed.success ? parsed.data : preferencesSchema.parse({}));
+  }
+  return out;
+}
+
+const FOLDER_LISTS = ["notify", "quiet", "flat"] as const;
+type FolderList = (typeof FOLDER_LISTS)[number];
+const opIds = z.array(z.string().uuid()).max(1000).optional();
+const folderOpsSchema = z.object({ notify: opIds, quiet: opIds, flat: opIds } satisfies Record<FolderList, typeof opIds>);
+
+/**
+ * Per-folder changes can be sent as `folders: { add: { notify: [id] }, remove: { quiet: [id] } }`: applied to the
+ * stored lists rather than replacing them, so two tabs (or a quick second click) don't undo each other's change.
+ */
+function applyFolderOps(current: Preferences["folders"], patch: Record<string, unknown>): Record<string, unknown> {
+  const f = patch.folders;
+  if (!f || typeof f !== "object" || Array.isArray(f) || (!("add" in f) && !("remove" in f))) return patch;
+  const { add: rawAdd, remove: rawRemove, ...rest } = f as Record<string, unknown>;
+  const add = folderOpsSchema.parse(rawAdd ?? {});
+  const remove = folderOpsSchema.parse(rawRemove ?? {});
+  const lists: Record<string, unknown> = { ...rest };
+  for (const k of FOLDER_LISTS) {
+    if (!add[k] && !remove[k]) continue;
+    const base = (Array.isArray(rest[k]) ? (rest[k] as string[]) : current[k]);
+    const drop = new Set(remove[k] ?? []);
+    lists[k] = [...new Set([...base, ...(add[k] ?? [])])].filter((id) => !drop.has(id));
+  }
+  return { ...patch, folders: lists };
+}
+
+/**
+ * Per-folder ids that are no longer folders of a mailbox the person uses (deleted folders, mailboxes they lost
+ * access to) are dropped whenever the lists are saved, so they never fill up to the limit.
+ */
+async function pruneFolderLists(userId: string, folders: Preferences["folders"]): Promise<Preferences["folders"]> {
+  const ids = [...new Set(FOLDER_LISTS.flatMap((k) => folders[k]))];
+  if (!ids.length) return folders;
+  const live = await getDb().select({ id: schema.folders.id }).from(schema.folders)
+    .innerJoin(schema.mailboxAccess, and(eq(schema.mailboxAccess.mailboxId, schema.folders.mailboxId), eq(schema.mailboxAccess.userId, userId)))
+    .where(inArray(schema.folders.id, ids));
+  const keep = new Set(live.map((r) => r.id));
+  return { notify: folders.notify.filter((x) => keep.has(x)), quiet: folders.quiet.filter((x) => keep.has(x)), flat: folders.flat.filter((x) => keep.has(x)) };
+}
+
 /** Deep-merges a partial update, validates the whole document, persists it. */
 export async function updatePreferences(userId: string, patch: unknown): Promise<Preferences> {
   const current = await getPreferences(userId);
-  const merged = deepMerge(current as unknown as Record<string, unknown>, (patch ?? {}) as Record<string, unknown>);
+  const body = applyFolderOps(current.folders, (patch ?? {}) as Record<string, unknown>);
+  const merged = deepMerge(current as unknown as Record<string, unknown>, body);
   const next = preferencesSchema.parse(merged);
+  if (body.folders !== undefined) next.folders = await pruneFolderLists(userId, next.folders);
   await getDb().insert(schema.userPreferences).values({ userId, prefs: next })
     .onConflictDoUpdate({ target: schema.userPreferences.userId, set: { prefs: next, updatedAt: new Date() } });
   return next;

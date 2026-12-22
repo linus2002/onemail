@@ -7,7 +7,7 @@ import { toggleSideDrawer, useSideDrawerOpen } from "../SideDrawer";
 import { Composer, type ComposeInit } from "./Composer";
 import { MessageList } from "./MessageList";
 import { Reader } from "./Reader";
-import { isSettingsSection, Settings, settingsHaveUnsavedChanges } from "./Settings";
+import { goToSettingsSection, isSettingsSection, Settings, settingsHaveUnsavedChanges } from "./Settings";
 import {
   Bell, ChevronDown, Clock, Filter, FolderInput, Inbox, Keyboard, LayoutList, Mail, MessagesSquare, Moon, MoreVertical, ArrowDownUp,
   BookmarkPlus, PanelBottom, PanelRight, Paperclip, PenLine, RefreshCw, Rows3, Search, SearchCheck, Settings as SettingsIcon, SquarePlus, FolderCog, StickyNote, Sun, Tag as TagIcon, Trash2, X,
@@ -21,7 +21,7 @@ import { CalendarApp } from "../apps/CalendarApp";
 import { ContactsApp } from "../apps/ContactsApp";
 import { NotesApp } from "../apps/NotesApp";
 import { TodoApp } from "../apps/TodoApp";
-import { conversationIn, folderNotifies, formatAddressList, formatSize, mailboxCan, type Action, type Folder, type ListItem, type Mailbox, type MessageDetail, type Preferences, type SavedSearch, type Tag, type View } from "./types";
+import { conversationIn, formatAddressList, formatSize, mailboxCan, type Action, type Folder, type ListItem, type Mailbox, type MessageDetail, type Preferences, type SavedSearch, type Tag, type View } from "./types";
 import SecureAccount from "./SecureAccount";
 import { mailSuggestions, SCOPES, ScopeMenu, scopeFromSlash, scopeLabel, SearchResults, useContactAddress, type ResultActions, type ScopeKey } from "./SearchScope";
 import { EmptyState, isModalOpen, LoadingBar, LoadingMail, Modal, PromptModal, ToastProvider, useDialogFocus, useMenu, useToast, type MenuItem } from "./ui";
@@ -37,6 +37,9 @@ import { Logo } from "../Logo";
 import { clearOfflineMail, flushOfflineOutbox, registerServiceWorker, setOfflineUser } from "../pwa";
 import { TeamStats } from "./TeamNotes";
 import { StickyNotes } from "./StickyNotes";
+import { ChatButton, ChatPanel } from "../chat/ChatPanel";
+import { CHAT_EVENT, openChat, toggleChat } from "../chat/store";
+import { conversationView, tabNotifies } from "./mail-rules";
 import { applyAppearance } from "../appearance";
 import { ShareFolderDialog, SharedFolderView, type SharedFolder } from "./SharedFolders";
 
@@ -169,6 +172,9 @@ function Workspace({ firstMe }: { firstMe: unknown }) {
   // The live-event handler (set up once per mailbox) reads the current folders through this.
   const foldersRef = useRef<Folder[]>([]);
   useEffect(() => { foldersRef.current = folders; }, [folders]);
+  /** The latest preferences, for the live-update handler (which shouldn't reconnect on every preference change). */
+  const prefsRef = useRef<Preferences | null>(null);
+  useEffect(() => { prefsRef.current = prefs; }, [prefs]);
   const [tags, setTags] = useState<Tag[]>([]);
   const [savedSearches, setSavedSearches] = useState<SavedSearch[]>([]);
   const [view, setView] = useState<View | null>(null);
@@ -473,6 +479,8 @@ function Workspace({ firstMe }: { firstMe: unknown }) {
 
   if (prefs) configureRegion(prefs as unknown as Parameters<typeof configureRegion>[0]);
   const mailbox = me?.mailboxes.find((m) => m.id === mailboxId) ?? null;
+  const mailboxRef = useRef<Mailbox | null>(null);
+  useEffect(() => { mailboxRef.current = mailbox; }, [mailbox]);
   const canSend = mailboxCan(mailbox?.permission, "send");
   /** Read state, flags, folders, drafts, reminders: read-only access (and group archives) can't change them. */
   const canWrite = mailboxCan(mailbox?.permission, "write");
@@ -508,7 +516,7 @@ function Workspace({ firstMe }: { firstMe: unknown }) {
   const listCache = useRef(new Map<string, ListPage>());
   const listParams = useCallback((v: View, q: string) => (prefs ? new URLSearchParams({
     ...(q ? { view: "all", q } : viewParams(v)),
-    conversation: String(conversationIn(prefs, !q && v.kind === "folder" ? v.folderId : null) && sort.startsWith("date")),
+    conversation: String(conversationView(prefs, v, q, sort)),
     sort,
     limit: "50",
   }) : null), [prefs, sort]);
@@ -633,7 +641,9 @@ function Workspace({ firstMe }: { firstMe: unknown }) {
       }
       if (ev.type === "mail.new") setRecent((r) => [{ from: ev.from, subject: ev.subject, folderId: ev.folderId, messageId: ev.messageId }, ...r].slice(0, 10));
       const evFolder = ev.type === "mail.new" ? foldersRef.current.find((f) => f.id === ev.folderId) : undefined;
-      if (ev.type === "mail.new" && evFolder && prefs && folderNotifies(prefs, evFolder) && prefs.general.desktopNotifications && document.hidden && "Notification" in window && Notification.permission === "granted") {
+      // Read through refs: per-folder choices and the mailbox change without reconnecting the stream.
+      const p = prefsRef.current, box = mailboxRef.current;
+      if (ev.type === "mail.new" && evFolder && p && box && tabNotifies(p, box, evFolder) && document.hidden && "Notification" in window && Notification.permission === "granted") {
         new Notification(ev.from || tr("New message"), { body: ev.subject, tag: ev.messageId });
       }
       schedule();
@@ -643,12 +653,14 @@ function Workspace({ firstMe }: { firstMe: unknown }) {
     // Streams activity in one of my groups (server only sends it to members).
     let st: ReturnType<typeof setTimeout> | undefined;
     es.addEventListener("stream.changed", (() => { clearTimeout(st); st = setTimeout(() => setStreamTick((n) => n + 1), 300); }) as EventListener);
+    // Team chat (only my conversations' changes arrive): handed to the chat panel (chat/store.ts).
+    es.addEventListener("chat.changed", ((e: MessageEvent) => { window.dispatchEvent(new CustomEvent(CHAT_EVENT, { detail: JSON.parse(e.data) })); }) as EventListener);
     es.addEventListener("notification", ((e: MessageEvent) => {
       if (e.lastEventId && seenEvents.current.has(e.lastEventId)) return;
       if (e.lastEventId) seenEvents.current.add(e.lastEventId);
       const ev = JSON.parse(e.data) as { title: string };
       toast({ text: ev.title, ttl: 10_000 });
-      if (prefs?.general.desktopNotifications && "Notification" in window && Notification.permission === "granted") new Notification(ev.title, { tag: e.lastEventId });
+      if (prefsRef.current?.general.desktopNotifications && "Notification" in window && Notification.permission === "granted") new Notification(ev.title, { tag: e.lastEventId });
       void loadNotes();
     }) as EventListener);
     // Shared mailbox access was granted or removed: refresh the mailbox list (the server already re-filtered this stream).
@@ -658,8 +670,10 @@ function Workspace({ firstMe }: { firstMe: unknown }) {
     es.addEventListener("shared.changed", (() => { clearTimeout(sh); sh = setTimeout(() => { void loadSharedWithMe(); setSharedTick((n) => n + 1); }, 300); }) as EventListener);
     es.onopen = () => { schedule(); void loadNotes(); }; // resync after reconnect (events may have been missed)
     return () => { clearTimeout(t); clearTimeout(mt); clearTimeout(st); clearTimeout(sh); es.close(); };
-  }, [mailboxId, prefs?.general.desktopNotifications, toast, loadNotes, reloadMe, loadSharedWithMe]);
+  }, [mailboxId, toast, loadNotes, reloadMe, loadSharedWithMe]);
 
+  /** A conversation-view change from the toolbar is under way. */
+  const convBusy = useRef(false);
   const updatePrefs = useCallback(async (patch: Record<string, unknown>) => {
     try { setPrefs(await api<Preferences>("me/preferences", { method: "PATCH", body: patch })); } catch (e) { toast({ text: errText(e), kind: "error" }); }
   }, [toast]);
@@ -828,14 +842,14 @@ function Workspace({ firstMe }: { firstMe: unknown }) {
     clearTimeout(openTimer.current);
     // Read-only access can't mark it read (the server would refuse, with an error on every message opened).
     if (canWrite && !item.isRead && prefs.reading.markRead !== "never") {
-      const ids = conversationIn(prefs, item.folderId) ? items.filter((i) => i.conversationId && i.conversationId === item.conversationId).map((i) => i.id) : [];
+      const ids = conversationView(prefs, view, activeQuery, sort) ? items.filter((i) => i.conversationId && i.conversationId === item.conversationId).map((i) => i.id) : [];
       const mark = () => void act(ids.length ? ids : [item.id], { op: "mark_read" }, "");
       if (prefs.reading.markRead === "on_open") mark();
       else if (prefs.reading.markRead === "on_change") readOnLeave.current = { mailboxId, ids: ids.length ? ids : [item.id] };
       else { openTimerIds.current = ids.length ? ids : [item.id]; openTimer.current = setTimeout(mark, prefs.reading.markReadDelaySeconds * 1000); }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [prefs, mailboxId, folders, items, act, activeQuery, searchHighlight, activeTab, canWrite, canSend]);
+  }, [prefs, mailboxId, folders, items, act, activeQuery, searchHighlight, activeTab, canWrite, canSend, view, sort]);
 
   // ---------------------------------------------------------------- compose
   const composeSeq = useRef(0);
@@ -1358,7 +1372,7 @@ function Workspace({ firstMe }: { firstMe: unknown }) {
   const readerFor = (messageId: string, conversationId: string | null, onClose: () => void, highlight: ReturnType<typeof matchers> = null) => (
     // Keyed by message: a new message starts empty, so the toolbar can never act on the previous one while this one loads.
     <Reader key={messageId}
-      mailboxId={mailbox.id} shared={mailbox.kind === "shared"} userId={userId ?? null} messageId={messageId} conversationId={conversationId} conversationMode={conversationIn(prefs, view?.kind === "folder" ? view.folderId : null)}
+      mailboxId={mailbox.id} shared={mailbox.kind === "shared"} userId={userId ?? null} messageId={messageId} conversationId={conversationId} conversationMode={conversationView(prefs, view, activeQuery, sort)}
       folders={folders} tags={tags} prefs={prefs} reloadKey={reloadKey} onAction={(ids, a, l) => void act(ids, a, l)}
       highlight={highlight} onReply={(id, mode, text) => void reply(id, mode, text)} ai={Boolean(me?.ai)} onForwardAsAttachment={(ids) => void forwardAsAttachment(ids)} onEditDraft={openDraft} openMenu={menu.openAt} onClose={onClose} snoozeItems={snoozeItems} readOnly={!canOrganize} noCompose={!canSend}
     />
@@ -1382,7 +1396,12 @@ function Workspace({ firstMe }: { firstMe: unknown }) {
   };
   const openSettings = () => { if (!tabs.some((t) => t.kind === "settings")) setTabs((t) => [...t, { id: "settings", kind: "settings" }]); setActiveTab("settings"); };
   /** Settings at one section (the address follows: ?settings=folders). */
-  const openSettingsAt = (section: string) => { setSettingsSection(section); openSettings(); };
+  const openSettingsAt = (section: string) => {
+    if (isMobile) setPaneOpen(false); // like goView: the folder drawer closes on phones
+    // An open Settings page moves through its own unsaved-changes question; otherwise it opens at that section.
+    if (goToSettingsSection(section) === null) setSettingsSection(section);
+    openSettings();
+  };
   const initials = me.user.displayName.split(/\s+/).map((w) => w[0]).join("").slice(0, 2).toUpperCase() || "?";
   const paneCycle: Preferences["appearance"]["readingPane"][] = ["vertical", "horizontal", "off"];
   const densityCycle: Preferences["appearance"]["density"][] = ["classic", "compact", "super_compact"];
@@ -1560,7 +1579,7 @@ function Workspace({ firstMe }: { firstMe: unknown }) {
             {notifOpen && (
               <NotificationPanel notes={notes} recent={recent} onReload={() => void loadNotes()}
                 onClose={() => { setNotifOpen(false); setRecent([]); }}
-                onOpenNote={(n) => { if (n.link?.startsWith("message:")) { const [, mbId, msgId] = n.link.split(":"); window.open(`/mail/message?mb=${encodeURIComponent(mbId ?? "")}&id=${encodeURIComponent(msgId ?? "")}`, "_blank", "popup,width=960,height=820"); } else if (n.link?.startsWith("calendar:")) { const ev = n.link.slice(9) || null; switchApp("calendar", () => setCalendarEvent(ev)); } else if (n.link?.startsWith("todo:")) switchApp("todo"); else if (n.link?.startsWith("notes:")) switchApp("notes"); else if (n.link?.startsWith("streams:")) { const g = n.link.slice(8); switchApp("streams", () => setStreamFocus(g)); } else if (n.link?.startsWith("folder-share:")) { const id = n.link.slice(13); switchApp("mail", () => { setActiveTab("mail"); setShareQuery(""); void loadSharedWithMe().then(() => setActiveShare(id)); }); } }}
+                onOpenNote={(n) => { if (n.link?.startsWith("message:")) { const [, mbId, msgId] = n.link.split(":"); window.open(`/mail/message?mb=${encodeURIComponent(mbId ?? "")}&id=${encodeURIComponent(msgId ?? "")}`, "_blank", "popup,width=960,height=820"); } else if (n.link?.startsWith("calendar:")) { const ev = n.link.slice(9) || null; switchApp("calendar", () => setCalendarEvent(ev)); } else if (n.link?.startsWith("todo:")) switchApp("todo"); else if (n.link?.startsWith("notes:")) switchApp("notes"); else if (n.link?.startsWith("chat:")) openChat(n.link.slice(5)); else if (n.link?.startsWith("streams:")) { const g = n.link.slice(8); switchApp("streams", () => setStreamFocus(g)); } else if (n.link?.startsWith("folder-share:")) { const id = n.link.slice(13); switchApp("mail", () => { setActiveTab("mail"); setShareQuery(""); void loadSharedWithMe().then(() => setActiveShare(id)); }); } }}
                 onOpenMail={(n) => switchApp("mail", () => { const f = folders.find((x) => x.id === n.folderId); if (f) goView({ kind: "folder", folderId: f.id }); if (n.messageId) setPendingMsg(n.messageId); })} />
             )}
           </span>
@@ -1579,6 +1598,7 @@ function Workspace({ firstMe }: { firstMe: unknown }) {
               ] },
               { label: tr("Advanced search"), onClick: () => setAdvanced(true) },
               { label: tr("Sticky notes"), checked: stickyOpen, onClick: () => setStickyOpen((v) => !v) },
+              { label: tr("Chat"), onClick: toggleChat },
               { label: tr(effectiveDark ? "Switch to light mode" : "Switch to night mode"), onClick: toggleNight },
             ] as MenuItem[] : []),
             { divider: true, label: "" },
@@ -1761,7 +1781,7 @@ function Workspace({ firstMe }: { firstMe: unknown }) {
           </div>
         ); })}
         {/* Mounted while its tab is open (hidden on other tabs), so switching tab, folder or app keeps unsaved edits. */}
-        {tabs.some((t) => t.kind === "settings") && <div style={{ flex: 1, minHeight: 0, display: activeTab === "settings" ? undefined : "none" }}><Settings key={mailbox.id} visible={activeTab === "settings" && app === "mail"} section={settingsSection} onSection={setSettingsSection} onShowFolder={(folderId) => goView({ kind: "folder", folderId }, "size_desc")} onOpenFolder={(folderId) => goView({ kind: "folder", folderId })} canWrite={canWrite} mailboxId={mailbox.id} mailboxAddress={mailbox.address} mailboxName={mailbox.displayName} sharedMailbox={mailbox.permission === "owner" ? undefined : { displayName: mailbox.displayName, canChange: canSend }} prefs={prefs} folders={folders} tags={tags} onPrefs={setPrefs} /></div>}
+        {tabs.some((t) => t.kind === "settings") && <div style={{ flex: 1, minHeight: 0, display: activeTab === "settings" ? undefined : "none" }}><Settings key={mailbox.id} visible={activeTab === "settings" && app === "mail"} section={settingsSection} onSection={setSettingsSection} onShowFolder={(folderId) => goView({ kind: "folder", folderId }, "size_desc")} onOpenFolder={(folderId) => goView({ kind: "folder", folderId })} canWrite={canWrite} mailboxId={mailbox.id} mailboxAddress={mailbox.address} mailboxName={mailbox.displayName} mailboxKind={mailbox.kind} mailboxPermission={mailbox.permission} sharedMailbox={mailbox.permission === "owner" ? undefined : { displayName: mailbox.displayName, canChange: canSend }} prefs={prefs} folders={folders} tags={tags} onPrefs={setPrefs} /></div>}
         {app === "mail" && messageTab && readerFor(messageTab.messageId, messageTab.conversationId, () => closeMessageTab(messageTab), matchers(messageTab.highlight))}
 
         {app === "mail" && activeTab === "mail" && activeShare && (() => {
@@ -1805,11 +1825,20 @@ function Workspace({ firstMe }: { firstMe: unknown }) {
                     // elsewhere (Unread, All mail, a search) it is the general setting.
                     const here = view?.kind === "folder" && !activeQuery ? view.folderId : null;
                     const on = conversationIn(prefs, here);
-                    const flat = prefs.folders?.flat ?? [];
                     const toggle = () => {
-                      if (!prefs.conversation.enabled) return void updatePrefs({ conversation: { enabled: true }, ...(here ? { folders: { flat: flat.filter((x) => x !== here) } } : {}) });
-                      if (here) return void updatePrefs({ folders: { flat: on ? [...flat, here] : flat.filter((x) => x !== here) } });
-                      void updatePrefs({ conversation: { enabled: false } });
+                      // One change at a time: a quick second click would send its change on top of the first one's.
+                      if (convBusy.current) return;
+                      convBusy.current = true;
+                      const done = () => { convBusy.current = false; };
+                      // Turned on in one folder while conversation view is off everywhere: on in general, with every other
+                      // folder kept as it was (single messages), so only this folder changes.
+                      if (!prefs.conversation.enabled && here) {
+                        const others = folders.map((f) => f.id).filter((id) => id !== here);
+                        return void updatePrefs({ conversation: { enabled: true }, folders: { add: { flat: others }, remove: { flat: [here] } } }).finally(done);
+                      }
+                      if (!prefs.conversation.enabled) return void updatePrefs({ conversation: { enabled: true } }).finally(done);
+                      if (here) return void updatePrefs({ folders: on ? { add: { flat: [here] } } : { remove: { flat: [here] } } }).finally(done);
+                      void updatePrefs({ conversation: { enabled: false } }).finally(done);
                     };
                     return <button className="icon-btn" title={tr(on ? "Conversation view on" : "Conversation view off")} aria-label={tr("Conversation view")} aria-pressed={on} onClick={toggle}
                       style={on ? { color: "var(--accent)" } : undefined}><MessagesSquare {...ic} /></button>;
@@ -1879,8 +1908,10 @@ function Workspace({ firstMe }: { firstMe: unknown }) {
         <button className="icon-btn" title={tr("Keyboard shortcuts")} onClick={() => setShortcutsHelp(true)}><Keyboard {...ic} /></button>
         <button className="icon-btn" title={tr("Advanced search")} onClick={() => setAdvanced(true)}><SearchCheck {...ic} /></button>
         <button className={`icon-btn${stickyOpen ? " active" : ""}`} title={tr("Sticky notes")} aria-pressed={stickyOpen} onClick={() => setStickyOpen((v) => !v)}><StickyNote {...ic} /></button>
+        <ChatButton onOpen={() => setStickyOpen(false)} />
       </aside>
-      <StickyNotes open={stickyOpen} onClose={() => setStickyOpen(false)} />
+      <StickyNotes key={me.user.id} userId={me.user.id} open={stickyOpen} onClose={() => setStickyOpen(false)} />
+      <ChatPanel key={me.user.id} />
 
       {menu.node}
       {folderColor && (

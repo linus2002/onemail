@@ -243,7 +243,7 @@ function AddAccountsModal({ migrationId, people, onTest, onClose, onAdded }: { m
     const rows: { mailboxId: string; username: string; password: string }[] = [];
     const problems: string[] = [];
     csv.split(/\r?\n/).forEach((line, i) => {
-      if (!line.trim() || /^\s*(destination|email|relaymail)/i.test(line)) return;
+      if (!line.trim() || /^\s*(destination|email|relaymail|bishnoi)/i.test(line)) return;
       const [dest, username, ...pw] = line.split(",");
       const mailboxId = byEmail.get((dest ?? "").trim().toLowerCase());
       if (!mailboxId) problems.push(tr("Line {line}: no one here uses {email}", { line: i + 1, email: (dest ?? "").trim() || tr("(blank)") }));

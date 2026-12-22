@@ -102,7 +102,7 @@ export function DirectorySection() {
         </div>
         {f.url.toLowerCase().startsWith("ldap://") && !f.startTls && <div className="error" style={{ fontSize: 11.5 }}>{tr("Without ldaps:// or StartTLS, directory passwords travel unencrypted.")}</div>}
         <div className="row" style={{ flexWrap: "wrap" }}>
-          <label className="muted" style={{ flex: 1, minWidth: 260 }}>{tr("Service account (bind DN)")}<input className="input" value={f.bindDn} onChange={(e) => set("bindDn", e.target.value)} placeholder="CN=relaymail-sync,OU=Service,DC=example,DC=com" /></label>
+          <label className="muted" style={{ flex: 1, minWidth: 260 }}>{tr("Service account (bind DN)")}<input className="input" value={f.bindDn} onChange={(e) => set("bindDn", e.target.value)} placeholder="CN=bishnoi-sync,OU=Service,DC=example,DC=com" /></label>
           <label className="muted" style={{ flex: 1, minWidth: 200 }}>{tr("Password")}<input className="input" type="password" autoComplete="new-password" value={f.bindPassword} onChange={(e) => set("bindPassword", e.target.value)} placeholder={c ? tr("Unchanged") : ""} /></label>
         </div>
         <label className="muted">{tr("Search under (base DN)")}<input className="input" value={f.baseDn} onChange={(e) => set("baseDn", e.target.value)} placeholder="OU=Staff,DC=example,DC=com" /></label>
