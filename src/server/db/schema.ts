@@ -977,6 +977,8 @@ export const messages = pgTable("messages", {
   imapUid: integer("imap_uid"),
   /** IMAP \Deleted flag (removed by EXPUNGE). */
   imapDeleted: boolean("imap_deleted").notNull().default(false),
+  /** Smart views (mail/smart-views.ts, migration 0104): received bulk mail is a newsletter or a notification; null otherwise. */
+  category: text("category").$type<"newsletter" | "notification">(),
   searchVector: tsvector("search_vector").generatedAlwaysAs(
     sql`setweight(to_tsvector('simple', coalesce(subject, '')), 'A') ||
         setweight(to_tsvector('simple', coalesce(from_name, '') || ' ' || coalesce(from_address::text, '')), 'B') ||
@@ -992,6 +994,7 @@ export const messages = pgTable("messages", {
   index("messages_search_idx").using("gin", t.searchVector),
   index("messages_imap_idx").on(t.folderId, t.imapUid),
   index("messages_folder_modseq_idx").on(t.folderId, t.imapModseq),
+  index("messages_category_idx").on(t.mailboxId, t.category, t.receivedAt.desc()).where(sql`${t.category} is not null`),
 ]);
 
 /** App passwords: for mail clients (IMAP, POP, SMTP), required when two-factor is on. Only a SHA-256 is stored. */
@@ -1024,7 +1027,9 @@ export const attachments = pgTable("attachments", {
   /** Text of text-based files, for the attachment: search operator (see attachment-text.ts). */
   textContent: text("text_content"),
   createdAt: createdAt(),
-}, (t) => [index("attachments_message_idx").on(t.messageId), index("attachments_mailbox_idx").on(t.mailboxId, t.createdAt)]);
+}, (t) => [index("attachments_message_idx").on(t.messageId), index("attachments_mailbox_idx").on(t.mailboxId, t.createdAt),
+  // The attachments browser (mail/attachment-files.ts): a mailbox's files, joined to their messages.
+  index("attachments_mailbox_files_idx").on(t.mailboxId, t.messageId).where(sql`${t.isInline} = false`)]);
 
 export const deliveries = pgTable("deliveries", {
   id: id(),
@@ -2104,3 +2109,50 @@ export const chatPresence = pgTable("chat_presence", {
   lastActiveAt: ts("last_active_at"),
   lastHeartbeatAt: ts("last_heartbeat_at"),
 });
+
+// ---------------------------------------------------------------- chat reactions, Streams polls (migration 0103)
+/** One person's emoji reaction to a chat message (server/chat/service.ts). Files of messages live in app_files. */
+export const chatReactions = pgTable("chat_reactions", {
+  messageId: uuid("message_id").notNull().references(() => chatMessages.id, { onDelete: "cascade" }),
+  userId: uuid("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+  emoji: text("emoji").notNull(),
+  createdAt: createdAt(),
+}, (t) => [primaryKey({ columns: [t.messageId, t.userId, t.emoji] })]);
+
+/** A poll on a Streams post (one per post; apps/stream-polls.ts). Closed when closed_at is set or closes_at has passed. */
+export const streamPolls = pgTable("stream_polls", {
+  id: id(),
+  postId: uuid("post_id").notNull().references(() => streamPosts.id, { onDelete: "cascade" }),
+  question: text("question").notNull(),
+  multiple: boolean("multiple").notNull().default(false),
+  closesAt: ts("closes_at"),
+  closedAt: ts("closed_at"),
+  createdBy: uuid("created_by").references(() => users.id, { onDelete: "set null" }),
+  createdAt: createdAt(),
+}, (t) => [uniqueIndex("stream_polls_post_idx").on(t.postId)]);
+
+export const streamPollOptions = pgTable("stream_poll_options", {
+  id: id(),
+  pollId: uuid("poll_id").notNull().references(() => streamPolls.id, { onDelete: "cascade" }),
+  position: integer("position").notNull(),
+  label: text("label").notNull(),
+}, (t) => [index("stream_poll_options_poll_idx").on(t.pollId, t.position)]);
+
+export const streamPollVotes = pgTable("stream_poll_votes", {
+  pollId: uuid("poll_id").notNull().references(() => streamPolls.id, { onDelete: "cascade" }),
+  optionId: uuid("option_id").notNull().references(() => streamPollOptions.id, { onDelete: "cascade" }),
+  userId: uuid("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+  createdAt: createdAt(),
+}, (t) => [primaryKey({ columns: [t.optionId, t.userId] }), index("stream_poll_votes_poll_idx").on(t.pollId, t.userId)]);
+
+/**
+ * Smart views (mail/smart-views.ts): senders a mailbox said are not newsletters / notifications ("Not a newsletter"
+ * in the reader). Their later mail is never categorized. category: which view it was taken out of; created_by: who did it.
+ */
+export const smartViewSenders = pgTable("smart_view_senders", {
+  mailboxId: uuid("mailbox_id").notNull().references(() => mailboxes.id, { onDelete: "cascade" }),
+  address: citext("address").notNull(),
+  category: text("category").notNull(),
+  createdBy: uuid("created_by").references((): AnyPgColumn => users.id, { onDelete: "set null" }),
+  createdAt: createdAt(),
+}, (t) => [primaryKey({ columns: [t.mailboxId, t.address] })]);

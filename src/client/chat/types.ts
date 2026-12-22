@@ -20,8 +20,13 @@ export interface ChatMessage {
   id: string; conversationId: string; parentId: string | null; senderId: string | null; senderName: string;
   body: string; mentions: string[]; createdAt: string; editedAt: string | null; deleted: boolean; mine: boolean;
   pinned: boolean; replyCount: number; lastReplyAt: string | null;
+  /** Each emoji once, in the order first used; names: who reacted (the first 20). */
+  reactions: Reaction[]; files: ChatFile[];
   conversationTitle?: string; conversationKind?: Kind;
 }
+
+export interface Reaction { emoji: string; count: number; mine: boolean; names: string[] }
+export interface ChatFile { id: string; filename: string; contentType: string; sizeBytes: number; scanStatus: string }
 
 export interface MessagePage { messages: ChatMessage[]; nextBefore: string | null; lastReadAt: string }
 export interface ThreadView { root: ChatMessage; replies: ChatMessage[]; lastReadAt: string | null }

@@ -201,3 +201,100 @@ describe("team chat", () => {
     expect(people.filter((p) => p.group === "recent").length).toBeGreaterThan(0);
   });
 });
+
+describe("chat reactions, files and typing", () => {
+  const file = (name: string, text: string, type = "text/plain") => ({ name, type, data: Buffer.from(text) });
+
+  it("toggles reactions per person, only for members, and counts them", async () => {
+    const g = await chat.startChat(ann, { userIds: [ben, cat], name: "Reactions" });
+    const msg = await chat.postMessage(ann, g.id, { body: "Ship it?" });
+    expect(await chat.toggleReaction(ben, msg.id, "👍")).toEqual({ reacted: true });
+    await chat.toggleReaction(cat, msg.id, "👍");
+    await chat.toggleReaction(cat, msg.id, "🎉");
+    let m = (await chat.listMessages(ann, g.id)).messages.find((x) => x.id === msg.id)!;
+    expect(m.reactions).toEqual([
+      { emoji: "👍", count: 2, mine: false, names: ["Ben Ito", "Cat Roy"] },
+      { emoji: "🎉", count: 1, mine: false, names: ["Cat Roy"] },
+    ]);
+    // Again: taken back.
+    expect(await chat.toggleReaction(ben, msg.id, "👍")).toEqual({ reacted: false });
+    m = (await chat.listMessages(cat, g.id)).messages.find((x) => x.id === msg.id)!;
+    expect(m.reactions[0]).toMatchObject({ emoji: "👍", count: 1, mine: true });
+    // Skin tones and joined emojis are one emoji; text isn't.
+    await chat.toggleReaction(ann, msg.id, "👍🏽");
+    await chat.toggleReaction(ann, msg.id, "👩‍💻");
+    expect(await err(chat.toggleReaction(ann, msg.id, "lol"))).toBe("invalid_input");
+    expect(await err(chat.toggleReaction(ann, msg.id, "<b>"))).toBe("invalid_input");
+    expect(await err(chat.toggleReaction(ann, msg.id, "😀".repeat(20)))).toBe("invalid_input");
+    // Not a member: as if there were no such message.
+    expect(await err(chat.toggleReaction(dan, msg.id, "👍"))).toBe("not_found");
+    expect(await err(chat.toggleReaction(zed, msg.id, "👍"))).toBe("not_found");
+    // Deleting the message takes its reactions with it.
+    await chat.deleteMessage(ann, msg.id);
+    expect(await err(chat.toggleReaction(ben, msg.id, "👍"))).toBe("not_found");
+    expect(await getDb().select().from(schema.chatReactions).where(eq(schema.chatReactions.messageId, msg.id))).toEqual([]);
+  });
+
+  it("sends files with a message for the conversation's members only, and deleting the message deletes them", async () => {
+    const dm = await chat.openDirect(ann, ben);
+    const a = await chat.uploadDraftFile(ann, dm.id, file("plan.txt", "step one"));
+    const b = await chat.uploadDraftFile(ann, dm.id, file("dot.png", "png-bytes", "image/png"));
+    expect(a).toMatchObject({ filename: "plan.txt", sizeBytes: 8 });
+    // Not a member: can't upload. Someone else's draft can't be sent or removed.
+    expect(await err(chat.uploadDraftFile(cat, dm.id, file("x.txt", "x")))).toBe("not_found");
+    expect(await err(chat.uploadDraftFile(ann, dm.id, file("empty.txt", "")))).toBe("invalid_input");
+    expect(await err(chat.postMessage(ben, dm.id, { body: "mine now", fileIds: [a.id] }))).toBe("not_found");
+    expect(await err(chat.discardDraftFile(ben, dm.id, a.id))).toBe("not_found");
+    // Text is optional with files.
+    const msg = await chat.postMessage(ann, dm.id, { body: "", fileIds: [a.id, b.id] });
+    expect(msg.body).toBe("");
+    expect(msg.files.map((f) => f.filename)).toEqual(["plan.txt", "dot.png"]);
+    // A sent file can't be sent again.
+    expect(await err(chat.postMessage(ann, dm.id, { body: "again", fileIds: [a.id] }))).toBe("not_found");
+    expect(await err(chat.postMessage(ann, dm.id, { body: "" }))).toBe("invalid_input");
+
+    const res = await chat.downloadMessageFile(ben, msg.id, a.id, true);
+    expect(res.headers.get("content-disposition")).toMatch(/^attachment/);
+    expect(await res.text()).toBe("step one");
+    const img = await chat.downloadMessageFile(ben, msg.id, b.id, false);
+    expect(img.headers.get("content-type")).toBe("image/png");
+    expect(await err(chat.downloadMessageFile(cat, msg.id, a.id, false))).toBe("not_found");
+    expect(await err(chat.downloadMessageFile(zed, msg.id, a.id, false))).toBe("not_found");
+    // The id of a file of another message doesn't open through this one.
+    const other = await chat.postMessage(ann, dm.id, { body: "other" });
+    expect(await err(chat.downloadMessageFile(ben, other.id, a.id, false))).toBe("not_found");
+
+    await chat.deleteMessage(ann, msg.id);
+    expect(await err(chat.downloadMessageFile(ben, msg.id, a.id, false))).toBe("not_found");
+    const left = await getDb().select().from(schema.appFiles).where(eq(schema.appFiles.ownerId, msg.id));
+    expect(left).toEqual([]);
+  });
+
+  it("limits files: 20 per message, and drafts can be removed", async () => {
+    const dm = await chat.openDirect(ann, cat);
+    const ids: string[] = [];
+    for (let i = 0; i < 21; i++) ids.push((await chat.uploadDraftFile(cat, dm.id, file(`f${i}.txt`, `file ${i}`))).id);
+    expect(await err(chat.postMessage(cat, dm.id, { body: "all", fileIds: ids }))).toBe("invalid_input");
+    await chat.discardDraftFile(cat, dm.id, ids[0]!);
+    expect(await err(chat.discardDraftFile(cat, dm.id, ids[0]!))).toBe("not_found");
+    const msg = await chat.postMessage(cat, dm.id, { body: "files", fileIds: ids.slice(1, 21) });
+    expect(msg.files).toHaveLength(20);
+  });
+
+  it("tells only the conversation's members that someone is typing", async () => {
+    const { subscribe } = await import("@/server/platform/realtime");
+    const g = await chat.startChat(ben, { userIds: [cat], name: "Typing" });
+    const seen: { type: string; conversationId?: string; userId?: string; name?: string; userIds?: string[] }[] = [];
+    const stop = await subscribe((ev) => { if (ev.type === "chat.typing") seen.push(ev); });
+    try {
+      await chat.typing(ben, g.id);
+      expect(await err(chat.typing(dan, g.id))).toBe("not_found");
+      for (let i = 0; i < 40 && !seen.length; i++) await new Promise((r) => setTimeout(r, 50));
+      expect(seen).toHaveLength(1);
+      expect(seen[0]).toMatchObject({ conversationId: g.id, userId: ben, name: "Ben Ito" });
+      expect([...seen[0]!.userIds!].sort()).toEqual([ben, cat].sort());
+    } finally { stop(); }
+    // Nothing is stored for it.
+    expect((await chat.listMessages(cat, g.id)).messages).toEqual([]);
+  });
+});

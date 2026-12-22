@@ -6,6 +6,7 @@ import { askPrompt, errText } from "../apps/dialogs";
 import { folderLabel, t } from "../i18n";
 import { useToast } from "./ui";
 import { mailboxNotifyBlock } from "./mail-rules";
+import { SmartViewSettings } from "./SmartViews";
 import { conversationIn, folderNotifies, formatSize, notifiableFolder, type Folder, type Preferences } from "./types";
 
 /** Folders the list doesn't show (the Outbox is a queue, not a place to keep mail). */
@@ -163,6 +164,7 @@ export function FolderSettings({ mailboxId, folders, prefs, update, canWrite, ma
           </tbody>
         </table>
       </div>
+      <SmartViewSettings mailboxId={mailboxId} prefs={prefs} update={update} canWrite={canWrite} />
     </>
   );
 }

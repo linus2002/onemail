@@ -65,7 +65,11 @@ async function fileRow(userId: string, kind: FileOwner, ownerId: string, fileId:
 }
 
 export async function downloadFile(userId: string, kind: FileOwner, ownerId: string, fileId: string, forceDownload: boolean) {
-  const f = await fileRow(userId, kind, ownerId, fileId);
+  return serveAppFile(await fileRow(userId, kind, ownerId, fileId), forceDownload);
+}
+
+/** The stored file as a response (after the caller checked access); chat files use it too. */
+export async function serveAppFile(f: { filename: string; contentType: string; blobKey: string; scanStatus: string }, forceDownload: boolean) {
   assertDownloadable(f);
   const data = await blobStore().get(f.blobKey);
   // Only plain images render inline; everything else downloads, and nothing active is ever served inline.

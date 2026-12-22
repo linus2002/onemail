@@ -17,7 +17,8 @@ export const canPreview = (a: Attachment) => a.scanStatus !== "infected" && prev
 type Loaded = { state: "loading" } | { state: "error"; message: string } | { state: "text"; text: string; truncated: boolean };
 
 /** Full-window preview of a message's attachments, with previous / next between them. */
-export function AttachmentViewer({ mailboxId, base, attachments, start, onClose }: { mailboxId: string; base?: string; attachments: Attachment[]; start: number; onClose: () => void }) {
+/** actions: more buttons for the file shown (the attachments browser's "Open message"). */
+export function AttachmentViewer({ mailboxId, base, attachments, start, onClose, actions }: { mailboxId: string; base?: string; attachments: Attachment[]; start: number; onClose: () => void; actions?: (a: Attachment) => React.ReactNode }) {
   const n = attachments.length;
   const [i, setI] = useState(Math.min(start, n - 1));
   const a = attachments[i]!;
@@ -80,6 +81,7 @@ export function AttachmentViewer({ mailboxId, base, attachments, start, onClose 
         {n > 1 && <button className="icon-btn" title={t("Previous (←)")} aria-label={t("Previous (←)")} onClick={() => go(-1)}><ChevronLeft {...I} /></button>}
         {n > 1 && <button className="icon-btn" title={t("Next (→)")} aria-label={t("Next (→)")} onClick={() => go(1)}><ChevronRight {...I} /></button>}
         {p?.kind === "pdf" && <a className="icon-btn" title={t("Open in a new tab")} aria-label={t("Open in a new tab")} href={`${url}?preview=1`} target="_blank" rel="noopener noreferrer"><ExternalLink {...I} /></a>}
+        {actions?.(a)}
         <a className="icon-btn" title={t("Download")} aria-label={t("Download")} href={`${url}?download=1`}><Download {...I} /></a>
         <button className="icon-btn" title={t("Close (Esc)")} aria-label={t("Close (Esc)")} onClick={onClose}><X {...I} /></button>
       </div>

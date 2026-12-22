@@ -231,7 +231,7 @@ function Loading({ error }: { error: string | null }) {
 // ---------------------------------------------------------------- rows
 function ConversationRow({ c, now, onOpen }: { c: ConversationItem; now: number; onOpen: (id: string) => void }) {
   const title = c.kind === "channel" ? `#${c.title}` : c.title || t("Unknown person");
-  const preview = c.lastMessage ? (c.lastMessage.deleted ? t("This message was deleted") : `${c.lastMessage.mine ? t("You") : c.lastMessage.senderName}: ${c.lastMessage.body}`) : c.kind === "channel" ? c.description : "";
+  const preview = c.lastMessage ? (c.lastMessage.deleted ? t("This message was deleted") : `${c.lastMessage.mine ? t("You") : c.lastMessage.senderName}: ${c.lastMessage.body || t("Sent a file")}`) : c.kind === "channel" ? c.description : "";
   return (
     <li>
       <button className={`chat-row${c.unread ? " unread" : ""}`} onClick={() => onOpen(c.id)}>

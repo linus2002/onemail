@@ -7,6 +7,7 @@
  *   → thread → rules engine → persist message/attachments/tags → follow-up jobs → realtime event
  */
 import { journalReceived } from "./journal";
+import { categoryFor, classifyMessage } from "./smart-views";
 import { scoreFor, spamProbability, tokenize } from "./spam-learning";
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { groupSpamThreshold } from "./group-policy";
@@ -570,6 +571,8 @@ export async function ingestRaw(raw: Buffer, envelope: Envelope, opts: IngestOpt
   const inReplyTo = normalizeMessageId(parsed.inReplyTo);
   const headerPairs = storedHeaders(parsed.headerLines, opts.importToFolderId ? null : envelope.mailFrom ?? "");
   const headerMap = new Map(parsed.headerLines.map((h) => [h.key.toLowerCase(), h.line]));
+  // Smart views (smart-views.ts): newsletter / notification, decided from the headers once per message.
+  const smartCategory = classifyMessage(headerPairs, from.address);
   const subject = (parsed.subject ?? "").slice(0, 998);
   // The message for side effects that must happen once (stream post, held copy, relay): by its Message-ID with its
   // sender when it has one (a copy through a backup MX differs in its trace headers), else by its content.
@@ -875,6 +878,7 @@ export async function ingestRaw(raw: Buffer, envelope: Envelope, opts: IngestOpt
         sizeBytes: raw.length, rawBlobKey: rawBlob.key, sentAt: parsed.date ?? null, receivedAt,
         isRead: muted || (importRules ? Boolean(meta?.isRead || plan.read) : meta?.isRead ?? (forward && forward.mode !== "keep" ? true : plan.read ?? false)), flag: meta?.flagged ? "important" : plan.flag ?? "none", isAnswered: meta?.answered ?? false, priority: priorityOf(parsed), hasAttachments: storedAttachments.some((a) => !a.isInline),
         isArchived: muted || (plan.archive ?? false), spamScore, authResults, headers: headerPairs,
+        category: await categoryFor(tx, mailboxId, smartCategory, from.address, meta?.direction ?? "inbound"),
         readReceiptRequested: headerMap.has("disposition-notification-to"),
         smime: smimeStatus ? { status: smimeStatus } : null,
         pgp: pgpStatus ? { status: pgpStatus } : null,

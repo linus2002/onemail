@@ -5,7 +5,7 @@ import { t as tr } from "../i18n";
 import { queueOfflineSend } from "../pwa";
 import {
   AlignCenter, AlignLeft, AlignRight, Baseline, Bold, CalendarClock, FileText, Highlighter, Paintbrush, PilcrowLeft, PilcrowRight, Subscript, Superscript, Image as ImageIcon, IndentDecrease, IndentIncrease, Italic, Link2,
-  List, ListOrdered, Minus, MoreHorizontal, Paperclip, Quote, Redo2, RemoveFormatting, Strikethrough, Table, Underline, Undo2, Users, X, Building2, Copy,
+  List, ListOrdered, Minus, MoreHorizontal, Smile, Paperclip, Quote, Redo2, RemoveFormatting, Strikethrough, Table, Underline, Undo2, Users, X, Building2, Copy,
 } from "lucide-react";
 
 const I = { size: 18, strokeWidth: 1.6 } as const;
@@ -19,11 +19,33 @@ import { templateFolderIds } from "./folders";
 import { AiWriteButton } from "./AiHelp";
 import { plainQuoteOf, plainSignatureAt, plainSignatureBlock, withPlainSignature } from "./plain-signature";
 import { fillPersonalSignature, loadSignatureProfile } from "./personal-signature";
+import { EmojiPicker } from "../ui/EmojiPicker";
 
 /** The organization signature for a From address: "default" can be changed, "locked" is shown read-only, "auto" is added unseen. */
 type OrgSig = { templateId: string; name: string; mode: "default" | "auto" | "locked"; html: string } | null;
 const fetchOrgSig = (mailboxId: string, from: string, reply: boolean) =>
   api<OrgSig>(`mailboxes/${mailboxId}/org-signature?from=${encodeURIComponent(from)}${reply ? "&reply=1" : ""}`).catch(() => null);
+type SignatureItem = { id: string; name: string; html: string; defaultForNew: string[]; defaultForReply: string[] };
+/**
+ * The signature a message starts with: the person's own default for new messages or replies from `from` (its
+ * {{fields}} filled in), otherwise the organization's changeable one. Shared with the reader's quick reply.
+ */
+export function defaultSignature(list: SignatureItem[], org: OrgSig, profile: Awaited<ReturnType<typeof loadSignatureProfile>>, from: string, reply: boolean): { html: string } | undefined {
+  const own = list.find((s) => (reply ? s.defaultForReply : s.defaultForNew).includes(from));
+  return own ? { html: fillPersonalSignature(own.html, profile, from) } : org?.mode === "default" ? { html: org.html } : undefined;
+}
+/** Loads what defaultSignature needs (for a reply from `from`); undefined when there's none or it can't be loaded. */
+export async function loadReplySignature(mailboxId: string, from: string): Promise<{ html: string } | undefined> {
+  const [list, org, profile] = await Promise.all([api<SignatureItem[]>("signatures").catch(() => [] as SignatureItem[]), fetchOrgSig(mailboxId, from, true), loadSignatureProfile()]);
+  return defaultSignature(list, org, profile, from, true);
+}
+/** After a send that goes out now: "Message sent", or the countdown with Undo while the undo-send delay runs. */
+export function announceSend(mailboxId: string, r: { messageId: string; sendAt: string }, toast: ReturnType<typeof useToast>) {
+  const seconds = Math.round((new Date(r.sendAt).getTime() - Date.now()) / 1000);
+  if (seconds > 0) {
+    toast({ text: tr("Sending… ({n}s)", { n: seconds }), ttl: seconds * 1000, action: { label: tr("Undo"), run: () => void api(`mailboxes/${mailboxId}/send/${r.messageId}/cancel`, { method: "POST" }).then(() => toast({ text: tr("Sending cancelled — message moved to Drafts") }), (e: unknown) => toast({ text: errText(e), kind: "error" })) } });
+  } else toast({ text: tr("Message sent") });
+}
 /** Images of an organization signature are referenced by cid; show them from the server while editing. */
 const showSigAssets = (html: string) => html.replace(/src="cid:(sigasset-([0-9a-f-]{36})@relaymail)"/gi, (_m, cid: string, id: string) => `src="/api/signature-assets/${id}" data-cid="${cid}"`);
 
@@ -568,7 +590,7 @@ export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTit
       sigProfile.current = profile;
       setOrgSig(org);
       // A personal default wins; otherwise the organization's changeable signature is put in.
-      const def = ownSig(list.find((s) => (init.replyMode ? s.defaultForReply : s.defaultForNew).includes(init.from)), init.from) ?? (org?.mode === "default" ? { html: org.html } : undefined);
+      const def = defaultSignature(list, org, profile, init.from, Boolean(init.replyMode));
       const root = editor.current;
       // Not if one is there already (From was changed meanwhile and put its own in).
       if (def && !init.draftId && root && !plain && !root.querySelector("[data-signature]")) placeSignature(root, signatureEl(def.html));
@@ -806,9 +828,7 @@ export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTit
       if (onSent && (scheduledAt || seconds > 0)) { onSent({ messageId: r.messageId, sendAt: r.sendAt, scheduled: Boolean(scheduledAt) }); return; }
       onClose();
       if (scheduledAt) toast({ text: tr("Scheduled for {when}", { when: fmtDate(fromInput(scheduledAt)) }), action: { label: tr("Cancel"), run: () => void api(`mailboxes/${mailboxId}/send/${r.messageId}/cancel`, { method: "POST" }).then(() => toast({ text: tr("Schedule cancelled — message moved to Drafts") }), (e: unknown) => toast({ text: errText(e), kind: "error" })) } });
-      else if (seconds > 0) {
-        toast({ text: tr("Sending… ({n}s)", { n: seconds }), ttl: seconds * 1000, action: { label: tr("Undo"), run: () => void api(`mailboxes/${mailboxId}/send/${r.messageId}/cancel`, { method: "POST" }).then(() => toast({ text: tr("Sending cancelled — message moved to Drafts") }), (e: unknown) => toast({ text: errText(e), kind: "error" })) } });
-      } else toast({ text: tr("Message sent") });
+      else announceSend(mailboxId, r, toast);
     } catch (e) {
       // No connection: it waits on this device and goes out when the connection is back (MailApp sends it).
       if (e instanceof ApiError && e.code === "offline" && sendBody && queueOfflineSend(mailboxId, sendBody, subject)) {
@@ -1039,6 +1059,15 @@ ${tr("Send it as a download link instead? Anyone with the link can download it f
     sel?.addRange(range);
   };
   const exec = (cmd: string, arg?: string) => { editor.current?.focus(); document.execCommand(cmd, false, arg); dirty.current = true; readFormat(); };
+  /** The emoji picker, with the caret it was opened at (the picker takes focus). */
+  const [emojiAt, setEmojiAt] = useState<{ anchor: HTMLElement; range: Range | null } | null>(null);
+  const insertEmoji = (emoji: string) => {
+    restoreSelection(emojiAt?.range ?? null);
+    // insertText keeps the browser's undo history.
+    document.execCommand("insertText", false, emoji);
+    dirty.current = true;
+    setEmojiAt(null);
+  };
 
   /** Which formatting is on where the caret is, for the toolbar's pressed buttons (aria-pressed). */
   const [fmtOn, setFmtOn] = useState<Record<string, boolean>>({});
@@ -1255,6 +1284,8 @@ ${tr("Send it as a download link instead? Anyone with the link can download it f
             if (r > 0 && c > 0 && r <= 50 && c <= 20) exec("insertHTML", `<table border="1" cellpadding="4" style="border-collapse:collapse">${Array.from({ length: r }, () => `<tr>${"<td>&nbsp;</td>".repeat(c)}</tr>`).join("")}</table><br>`);
           }}><Table {...I} /></button>
           <button title={tr("Horizontal line")} onClick={() => exec("insertHorizontalRule")}><Minus {...I} /></button>
+          <button title={tr("Insert emoji")} aria-haspopup="dialog" aria-expanded={Boolean(emojiAt)}
+            onClick={(e) => { const anchor = e.currentTarget; setEmojiAt((cur) => (cur ? null : { anchor, range: saveSelection() })); }}><Smile {...I} /></button>
           <button title={tr("Remove formatting")} onClick={() => exec("removeFormat")}><RemoveFormatting {...I} /></button>
           <button title={tr("Undo")} onClick={() => exec("undo")}><Undo2 {...I} /></button>
           <button title={tr("Redo")} onClick={() => exec("redo")}><Redo2 {...I} /></button>
@@ -1268,6 +1299,7 @@ ${tr("Send it as a download link instead? Anyone with the link can download it f
           )}
         </div>
       )}
+      {!plain && emojiAt && <EmojiPicker anchor={emojiAt.anchor} onPick={insertEmoji} onClose={() => { setEmojiAt(null); restoreSelection(emojiAt.range); }} />}
       {plain
         ? <textarea className="editor" value={plainBody} onChange={(e) => setPlainBody(e.target.value)} aria-label={tr("Message body")} />
         : <div className="editor" ref={editor} contentEditable suppressContentEditableWarning role="textbox" aria-multiline="true" aria-label={tr("Message body")}
@@ -1440,7 +1472,7 @@ ${tr("Send it as a download link instead? Anyone with the link can download it f
 function escapeHtml(s: string) {
   return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
-function htmlToPlain(html: string): string {
+export function htmlToPlain(html: string): string {
   const div = document.createElement("div");
   div.innerHTML = html.replace(/<(br|\/p|\/div|\/li|\/tr)[^>]*>/gi, "\n");
   return (div.textContent ?? "").replace(/\n{3,}/g, "\n\n");

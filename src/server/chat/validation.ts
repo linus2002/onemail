@@ -3,6 +3,8 @@ import { z } from "zod";
 
 export const MAX_MESSAGE_CHARS = 4000;
 export const MAX_PAGE = 100;
+/** An emoji with skin tone, joiners and the like fits easily; anything longer isn't one emoji. */
+export const MAX_EMOJI_CHARS = 32;
 
 const uuid = z.string().uuid();
 export const idSchema = uuid;
@@ -11,7 +13,9 @@ export const messageInput = z.object({
   body: z.string().max(MAX_MESSAGE_CHARS, "A message can be at most 4000 characters"),
   parentId: uuid.nullish(),
   mentions: z.array(uuid).max(50).default([]),
+  fileIds: z.array(uuid).max(20, "A message can have at most 20 files").default([]),
 });
+export const reactionInput = z.object({ emoji: z.string().min(1).max(MAX_EMOJI_CHARS, "Choose an emoji to react with") });
 export const editInput = z.object({ body: z.string().max(MAX_MESSAGE_CHARS, "A message can be at most 4000 characters") });
 
 export const startChatInput = z.object({

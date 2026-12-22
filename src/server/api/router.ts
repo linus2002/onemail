@@ -37,6 +37,7 @@ import type { SessionUser } from "../auth/service";
 import { registerAppRoutes } from "../apps/routes";
 import { registerStreamRoutes } from "../apps/streams";
 import { registerChatRoutes } from "../chat/routes";
+import { registerSmartViewRoutes } from "../mail/smart-view-routes";
 import { registerAdminRoutes } from "../admin/admin";
 import { DEFAULT_SECURITY, passwordRules } from "../auth/security-policy";
 import * as recovery from "../auth/recovery";
@@ -1178,6 +1179,7 @@ route("GET", "contacts/suggest", async ({ user, query }) => {
 registerAppRoutes(route);
 registerStreamRoutes(route);
 registerChatRoutes(route);
+registerSmartViewRoutes(route);
 registerAdminRoutes(route);
 
 // ---------------------------------------------------------------- dispatcher

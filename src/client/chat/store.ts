@@ -10,6 +10,8 @@ import { useSyncExternalStore } from "react";
 import { api } from "../api";
 
 export const CHAT_EVENT = "bishnoi:chat-changed";
+/** "chat.typing" events, re-sent the same way: detail { conversationId, userId, name }. */
+export const CHAT_TYPING_EVENT = "bishnoi:chat-typing";
 
 export type ChatSummary = { unread: number; chats: number; channels: number; threads: number };
 type State = { open: boolean; target: string | null; summary: ChatSummary; tick: number; changed: string | null };

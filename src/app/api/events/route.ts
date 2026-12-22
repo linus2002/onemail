@@ -89,6 +89,12 @@ export async function GET(req: NextRequest) {
           if (member) send(`id: ${ev.eventId}\nevent: chat.changed\ndata: ${JSON.stringify({ type: ev.type, conversationId: ev.conversationId, eventId: ev.eventId, at: ev.at })}\n\n`);
           return;
         }
+        if (ev.type === "chat.typing") {
+          if (ev.userId === userId) return;
+          const member = ev.userIds ? ev.userIds.includes(userId) : await isChatMember(ev.conversationId).catch(() => false);
+          if (member) send(`event: chat.typing\ndata: ${JSON.stringify({ type: ev.type, conversationId: ev.conversationId, userId: ev.userId, name: ev.name })}\n\n`);
+          return;
+        }
         const visible = "mailboxId" in ev ? allowed.has(ev.mailboxId) : ev.userId === user.userId;
         if (visible) emit();
         else if ("mailboxId" in ev) shares.onEvent(ev);

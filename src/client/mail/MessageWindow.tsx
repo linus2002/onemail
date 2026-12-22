@@ -5,6 +5,7 @@
  * pop-out composer; moving to Trash, archiving and the like close the window.
  */
 import { useCallback, useEffect, useRef, useState } from "react";
+import { textToHtml } from "../ui/quick-reply";
 import { applyAppearance } from "../appearance";
 import { api, ApiError } from "../api";
 import { configureRegion, fmt as fmtDate, fromInput, toInput, zone } from "../time";
@@ -118,10 +119,12 @@ function Window() {
       setReloadKey((k) => k + 1);
     } catch (e) { toast({ text: e instanceof ApiError ? errText(e) : t("Action failed"), kind: "error" }); }
   };
-  const onReply = (id: string, mode: "reply" | "reply_all" | "forward") => withComposerWindow(box.id, async () => {
+  const onReply = (id: string, mode: "reply" | "reply_all" | "forward", text?: string) => withComposerWindow(box.id, async () => {
     const r = await api<Prefill>(`mailboxes/${box.id}/prepare/${id}?mode=${mode}`);
+    // Text already written (the quick reply's "Open full editor") goes in above the quoted message.
+    const start = text ? textToHtml(text) : "";
     const draft = await api<{ id: string }>(`mailboxes/${box.id}/drafts`, { body: {
-      from: r.from, to: r.to, cc: r.cc, bcc: "", subject: r.subject, html: r.html, plainText: false, priority: "normal", requestReadReceipt: false,
+      from: r.from, to: r.to, cc: r.cc, bcc: "", subject: r.subject, html: start + r.html, plainText: false, priority: "normal", requestReadReceipt: false,
       attachmentIds: (r.forwardAttachments ?? []).map((a) => a.id), saveAsTemplate: false, replyMode: mode, inReplyToMessageId: r.inReplyToMessageId, forwardOfMessageId: r.forwardOfMessageId,
     } });
     return draft.id;
@@ -162,7 +165,7 @@ function Window() {
       <Reader
         mailboxId={box.id} shared={box.kind === "shared"} messageId={msg.id} conversationId={msg.conversationId} conversationMode={conversationIn(st.prefs, msg.folderId)}
         folders={folders} tags={tags} prefs={st.prefs} reloadKey={reloadKey} onAction={(ids, a, l) => void onAction(ids, a, l)}
-        onReply={(id, mode) => void onReply(id, mode)} onForwardAsAttachment={(ids) => void onForwardAsAttachment(ids)} readOnly={!canOrganize} noCompose={!canSend}
+        onReply={(id, mode, text) => void onReply(id, mode, text)} onForwardAsAttachment={(ids) => void onForwardAsAttachment(ids)} readOnly={!canOrganize} noCompose={!canSend}
         onEditDraft={(m) => openDraft(box.id, m.id)} openMenu={menu.openAt} onClose={leave} snoozeItems={snoozeItems}
       />
       <KeyShortcuts onKey={onKey} />

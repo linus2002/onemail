@@ -1,0 +1,126 @@
+"use client";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
+import { Search, X } from "lucide-react";
+import { useT } from "@/client/i18n";
+import { EMOJI, EMOJI_CATEGORIES, moveInGrid, readRecent, rememberRecent, searchEmoji, type Emoji, type EmojiCategory } from "./emoji-data";
+
+const COLS = 9;
+const WIDTH = 332;
+const HEIGHT = 360;
+
+/** Where a popover of `w`×`h` goes next to `anchor`: below it, flipped above when there is no room, kept on screen. */
+export function popoverPosition(anchor: DOMRect | null, w: number, h: number, vw: number, vh: number): { left: number; top: number } {
+  if (!anchor) return { left: Math.max(8, (vw - w) / 2), top: Math.max(8, (vh - h) / 2) };
+  let top = anchor.bottom + 6;
+  if (top + h > vh - 8) top = anchor.top - h - 6 >= 8 ? anchor.top - h - 6 : Math.max(8, vh - h - 8);
+  const left = Math.min(Math.max(8, anchor.left), Math.max(8, vw - w - 8));
+  return { left, top };
+}
+
+/** A floating emoji picker: category tabs, search by English name, recently used, arrow-key navigation. */
+export function EmojiPicker({ onPick, onClose, anchor }: { onPick: (emoji: string) => void; onClose: () => void; anchor?: HTMLElement | null }) {
+  const tr = useT();
+  const box = useRef<HTMLDivElement>(null);
+  const grid = useRef<HTMLDivElement>(null);
+  const search = useRef<HTMLInputElement>(null);
+  const [query, setQuery] = useState("");
+  const [cat, setCat] = useState<EmojiCategory | "recent">(() => (readRecent().length ? "recent" : "smileys"));
+  const [recent, setRecent] = useState<string[]>(readRecent);
+  const [active, setActive] = useState(0);
+
+  const labels: Record<EmojiCategory | "recent", string> = {
+    recent: tr("Recently used"), smileys: tr("Smileys"), people: tr("People"), nature: tr("Nature"), food: tr("Food"),
+    activities: tr("Activities"), travel: tr("Travel"), objects: tr("Objects"), symbols: tr("Symbols"),
+  };
+  const icons: Record<EmojiCategory | "recent", string> = {
+    recent: "🕘", smileys: "😀", people: "👋", nature: "🌿", food: "🍔", activities: "⚽", travel: "✈️", objects: "💡", symbols: "❤️",
+  };
+
+  const shown: Emoji[] = useMemo(() => {
+    if (query.trim()) return searchEmoji(query);
+    if (cat === "recent") return recent.map((c) => EMOJI.find((e) => e.char === c) ?? { char: c, name: c, cat: "symbols" as const });
+    return EMOJI.filter((e) => e.cat === cat);
+  }, [query, cat, recent]);
+
+  // Re-placed when the window is resized or scrolled (the anchor may move).
+  const [, setLayoutTick] = useState(0);
+  useEffect(() => {
+    const again = () => setLayoutTick((n) => n + 1);
+    window.addEventListener("resize", again);
+    window.addEventListener("scroll", again, true);
+    return () => { window.removeEventListener("resize", again); window.removeEventListener("scroll", again, true); };
+  }, []);
+  const pos = typeof window === "undefined" ? null
+    : popoverPosition(anchor?.getBoundingClientRect() ?? null, WIDTH, HEIGHT, window.innerWidth, window.innerHeight);
+
+  useEffect(() => { search.current?.focus(); }, []);
+
+  useEffect(() => {
+    const down = (e: MouseEvent) => {
+      const target = e.target as Node;
+      if (box.current?.contains(target) || anchor?.contains(target)) return;
+      onClose();
+    };
+    document.addEventListener("mousedown", down);
+    return () => document.removeEventListener("mousedown", down);
+  }, [anchor, onClose]);
+
+  useEffect(() => {
+    grid.current?.querySelector<HTMLElement>(`[data-i="${active}"]`)?.scrollIntoView({ block: "nearest" });
+  }, [active]);
+
+  const pick = (e: string) => {
+    setRecent(rememberRecent(e));
+    onPick(e);
+  };
+
+  const onKey = (e: React.KeyboardEvent) => {
+    // React events bubble through the portal to the opener's handlers (toolbars, the composer's shortcuts): not these keys.
+    e.stopPropagation();
+    if (e.key === "Escape") { e.preventDefault(); onClose(); return; }
+    if (e.key === "Enter") {
+      const em = shown[active];
+      if (em) { e.preventDefault(); pick(em.char); }
+      return;
+    }
+    if (["ArrowRight", "ArrowLeft", "ArrowDown", "ArrowUp"].includes(e.key)) {
+      // In the search box, left/right still move the caret.
+      if (e.target === search.current && (e.key === "ArrowLeft" || e.key === "ArrowRight")) return;
+      e.preventDefault();
+      setActive((i) => moveInGrid(i, e.key, COLS, shown.length));
+    }
+  };
+
+  const tabs: (EmojiCategory | "recent")[] = recent.length ? ["recent", ...EMOJI_CATEGORIES] : EMOJI_CATEGORIES;
+  if (typeof document === "undefined") return <></>;
+  return createPortal(
+    <div ref={box} className="emoji-pop" role="dialog" aria-label={tr("Emoji")} onKeyDown={onKey}
+      style={{ left: pos?.left ?? -9999, top: pos?.top ?? -9999, width: WIDTH, height: HEIGHT }}>
+      <div className="emoji-search">
+        <Search size={14} aria-hidden />
+        <input ref={search} value={query} placeholder={tr("Search emoji")} aria-label={tr("Search emoji")}
+          onChange={(e) => { setQuery(e.target.value); setActive(0); }} />
+        {query && <button type="button" className="icon-btn sm" aria-label={tr("Clear search")} onClick={() => { setQuery(""); setActive(0); search.current?.focus(); }}><X size={14} /></button>}
+      </div>
+      {!query.trim() && (
+        <div className="emoji-tabs" role="tablist">
+          {tabs.map((c) => (
+            <button key={c} type="button" role="tab" aria-selected={cat === c} title={labels[c]} aria-label={labels[c]}
+              className={cat === c ? "on" : undefined} onClick={() => { setCat(c); setActive(0); }}>{icons[c]}</button>
+          ))}
+        </div>
+      )}
+      <div className="emoji-head">{query.trim() ? tr("Search results") : labels[cat]}</div>
+      <div ref={grid} className="emoji-grid" role="grid" aria-label={query.trim() ? tr("Search results") : labels[cat]}
+        style={{ gridTemplateColumns: `repeat(${COLS}, 1fr)` }}>
+        {shown.map((e, i) => (
+          <button key={`${e.char}-${i}`} type="button" data-i={i} title={e.name} aria-label={e.name} tabIndex={-1}
+            className={i === active ? "on" : undefined} onMouseEnter={() => setActive(i)} onClick={() => pick(e.char)}>{e.char}</button>
+        ))}
+        {shown.length === 0 && <div className="emoji-empty">{tr("No emoji found")}</div>}
+      </div>
+    </div>,
+    document.body,
+  );
+}

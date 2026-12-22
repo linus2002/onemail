@@ -1,0 +1,42 @@
+/* Shared pop-ups: emoji picker, contact card, and the reader's quick reply. */
+
+/* Emoji picker (below .modal-back's 60 so a dialog still covers it). */
+.emoji-pop { position: fixed; z-index: 58; background: var(--bg); border: 1px solid var(--border); border-radius: 10px; box-shadow: var(--shadow); display: flex; flex-direction: column; overflow: hidden; }
+.emoji-search { display: flex; align-items: center; gap: 6px; margin: 8px 8px 4px; padding: 0 6px 0 8px; border: 1px solid var(--border); border-radius: 7px; color: var(--fg-muted); }
+.emoji-search input { flex: 1; min-width: 0; border: 0; outline: 0; background: transparent; padding: 6px 0; color: var(--fg); }
+.emoji-search:focus-within { border-color: var(--accent); }
+.emoji-tabs { display: flex; gap: 2px; padding: 0 6px; border-bottom: 1px solid var(--border); }
+.emoji-tabs button { border: 0; background: none; padding: 5px 4px 6px; flex: 1; font-size: 16px; line-height: 1; border-bottom: 2px solid transparent; border-radius: 0; filter: grayscale(.6); }
+.emoji-tabs button:hover { background: var(--hover); filter: none; }
+.emoji-tabs button.on { border-bottom-color: var(--accent); filter: none; }
+.emoji-head { padding: 6px 12px 2px; font-size: 12px; color: var(--fg-muted); }
+.emoji-grid { flex: 1; overflow-y: auto; display: grid; align-content: start; gap: 2px; padding: 2px 8px 8px; }
+.emoji-grid button { border: 0; background: none; border-radius: 6px; font-size: 20px; line-height: 1; height: 32px; padding: 0; display: grid; place-items: center; }
+.emoji-grid button.on { background: var(--selected); }
+.emoji-empty { grid-column: 1 / -1; padding: 24px 0; text-align: center; color: var(--fg-muted); }
+
+/* Names in a message header open a contact card. */
+.contact-link { border: 0; background: none; padding: 0; color: inherit; font: inherit; cursor: pointer; border-radius: 3px; position: relative; z-index: 1; }
+.contact-link:hover { text-decoration: underline; }
+.contact-link:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.contact-card { position: fixed; z-index: 58; background: var(--bg); border: 1px solid var(--border); border-radius: 10px; box-shadow: var(--shadow); padding: 14px 0 6px; }
+.contact-card-head { display: flex; gap: 12px; align-items: center; padding: 0 14px 10px; border-bottom: 1px solid var(--border); }
+.contact-card-name { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.contact-card-sub { font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.contact-card-actions { padding-top: 4px; }
+.contact-card-actions button { display: flex; width: 100%; gap: 10px; align-items: center; border: 0; background: none; padding: 7px 14px; text-align: left; color: var(--fg); }
+.contact-card-actions button:hover, .contact-card-actions button:focus-visible { background: var(--hover); outline: 0; }
+.contact-card-actions button svg { color: var(--fg-muted); flex: none; }
+.contact-card-actions button.danger, .contact-card-actions button.danger svg { color: var(--danger); }
+.contact-card-form { display: grid; gap: 8px; padding: 10px 14px 6px; }
+
+/* Quick reply at the end of an open message. */
+.quick-reply { margin: 4px 24px 24px; }
+.quick-reply-start { width: 100%; text-align: left; border: 1px solid var(--border); background: var(--bg); color: var(--fg-muted); border-radius: 8px; padding: 10px 14px; }
+.quick-reply-start:hover { border-color: var(--accent); color: var(--fg); }
+.quick-reply.open { border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; }
+.quick-reply.open:focus-within { border-color: var(--accent); }
+.quick-reply-to { font-size: 12px; padding: 0 4px 4px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.quick-reply-text { width: 100%; min-height: 84px; resize: vertical; border: 0; outline: 0; background: transparent; padding: 4px; line-height: 1.5; }
+.quick-reply-bar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; padding-top: 6px; }
+.quick-reply-all { gap: 6px; font-size: 12.5px; color: var(--fg-muted); }

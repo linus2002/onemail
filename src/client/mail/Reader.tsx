@@ -37,6 +37,9 @@ import { BellRing, BellOff, MailMinus } from "lucide-react";
 import { muteConversation, ReplyReminderDialog, UnsubscribeDialog } from "./MailExtras";
 import { TeamNotes } from "./TeamNotes";
 import { AiReaderPanel } from "./AiHelp";
+import { QuickReply } from "../ui/QuickReply";
+import { useContactCard, type ContactActions } from "../ui/ContactCard";
+import { notCategoryItems } from "./SmartViews";
 
 interface Props {
   mailboxId: string;
@@ -68,6 +71,8 @@ interface Props {
   noSnooze?: boolean;
   /** No permission to send from this mailbox: no Reply, Reply all, Forward, draft editing, share links or recall (the server refuses them). */
   noCompose?: boolean;
+  /** What a person's contact card (click a name in the header) can do here: write to them, search their mail, chat. */
+  contactActions?: ContactActions;
 }
 
 function buildSrcDoc(html: string, allowRemote: boolean): string {
@@ -283,6 +288,7 @@ export function Reader(p: Props) {
   const [sharing, setSharing] = useState(false);
   const [unsubscribing, setUnsubscribing] = useState<MessageDetail | null>(null);
   const [reminding, setReminding] = useState<MessageDetail | null>(null);
+  const contactCard = useContactCard({ mailboxId: p.mailboxId, canBlock: !p.readOnly, actions: p.contactActions ?? {} });
 
   // Only the Trash folder matters to loading (the folder list is a new array after every update).
   const trashId = p.folders.find((f) => f.kind === "trash")?.id;
@@ -417,6 +423,7 @@ export function Reader(p: Props) {
     ...(!ro && !isDraft && m.direction === "outbound" ? [{ label: tr(m.replyReminder?.status === "pending" ? "Change reply reminder…" : "Remind me if no reply…"), onClick: () => setReminding(m) }] : []),
     ...(!ro && !isDraft && m.conversationId ? [{ label: tr(muted ? "Unmute conversation" : "Mute conversation"), onClick: () => void toggleMute() }] : []),
     ...(!ro && canUnsubscribe(m) ? [{ label: tr("Unsubscribe…"), onClick: () => setUnsubscribing(m) }] : []),
+    ...(ro ? [] : notCategoryItems(p.mailboxId, m, toast, (id) => setMessages((list) => list && list.map((x) => (x.id === id ? { ...x, category: null } : x))))),
     ...(!p.noCompose && canRecall(m, folder?.kind) ? [{ label: tr("Recall message…"), onClick: () => void recall(m) }] : []),
     ...(isDraft || p.noCompose ? [] : [{ label: tr("Share link…"), onClick: () => setShareOpen(true) }]),
     ...(ro ? [] : [
@@ -431,6 +438,14 @@ export function Reader(p: Props) {
         : { label: tr("Delete"), danger: true, onClick: () => p.onAction([m.id], { op: "trash" }, tr("Moved to Trash")) },
     ] as MenuItem[]),
   ];
+
+  /** Recipients in the header: each opens its contact card. */
+  const people = (list: { name?: string; address: string }[]) => list.map((a, i) => (
+    <span key={`${a.address}-${i}`}>{i > 0 && ", "}<button type="button" className="contact-link" title={a.address} {...contactCard.trigger({ address: a.address, name: a.name })}>{a.name || a.address}</button></span>
+  ));
+  /** The quick reply answers the newest message shown (not a draft). */
+  const replyTarget = isDraft ? null : [...messages].filter((x) => p.folders.find((f) => f.id === x.folderId)?.kind !== "drafts")
+    .sort((a, b) => Date.parse(b.sentAt ?? b.receivedAt) - Date.parse(a.sentAt ?? a.receivedAt))[0] ?? null;
 
   return (
     <div className="reader">
@@ -478,14 +493,16 @@ export function Reader(p: Props) {
                 aria-label={tr("Message from {name}, {time}", { name: displayFrom(m), time: fmtDate(m.sentAt ?? m.receivedAt) })} />}
               <SenderAvatar m={m} />
               <div style={{ flex: 1, minWidth: 0 }}>
-                <div><strong>{displayFrom(m)}</strong> {m.fromName && <span className="muted">&lt;{m.fromAddress}&gt;</span>}
+                <div>{open && m.fromAddress
+                  ? <button type="button" className="contact-link" {...contactCard.trigger({ address: m.fromAddress, name: m.fromName ?? undefined, self: m.direction === "outbound" })}><strong>{displayFrom(m)}</strong></button>
+                  : <strong>{displayFrom(m)}</strong>} {m.fromName && <span className="muted">&lt;{m.fromAddress}&gt;</span>}
                   {open && !ro && canUnsubscribe(m) && <button type="button" className="unsub-link" onClick={(e) => { e.stopPropagation(); setUnsubscribing(m); }}><MailMinus size={13} />{tr("Unsubscribe")}</button>}
                   {open && m.unsubscribe?.doneAt && !inSpam && <span className="muted" style={{ fontSize: 11, marginLeft: 8 }} title={tr("Unsubscribed {time}", { time: fmtDate(m.unsubscribe.doneAt) })}>{tr("Unsubscribed")}</span>}
                 </div>
                 {open ? (
                   <div className="muted" style={{ fontSize: 12 }}>
-                    {tr("To:")} {m.toList.map((a) => a.name || a.address).join(", ") || "—"}
-                    {m.ccList.length > 0 && <> · {tr("Cc:")} {m.ccList.map((a) => a.name || a.address).join(", ")}</>}
+                    {tr("To:")} {m.toList.length ? people(m.toList) : "—"}
+                    {m.ccList.length > 0 && <> · {tr("Cc:")} {people(m.ccList)}</>}
                     {m.bccList.length > 0 && <> · {tr("Bcc:")} {m.bccList.map((a) => a.address).join(", ")}</>}
                   </div>
                 ) : <div className="collapsed-body">{m.snippet}</div>}
@@ -536,6 +553,10 @@ export function Reader(p: Props) {
           </article>
         );
       })}
+      {replyTarget && !ro && !p.noCompose && !inSpam && (
+        <QuickReply key={replyTarget.id} mailboxId={p.mailboxId} m={replyTarget} prefs={p.prefs} onOpenFull={(mode, text) => p.onReply(replyTarget.id, mode, text)} />
+      )}
+      {contactCard.node}
       {unsubscribing && <UnsubscribeDialog mailboxId={p.mailboxId} m={unsubscribing} onClose={() => setUnsubscribing(null)}
         onDone={(doneAt) => { const key = unsubscribing.unsubscribe!.listKey; setMessages((list) => list && list.map((x) => (x.unsubscribe?.listKey === key ? { ...x, unsubscribe: { ...x.unsubscribe, doneAt } } : x))); }} />}
       {reminding && <ReplyReminderDialog mailboxId={p.mailboxId} m={reminding} onClose={() => setReminding(null)} onSaved={(r) => patch(reminding.id, { replyReminder: r })} />}

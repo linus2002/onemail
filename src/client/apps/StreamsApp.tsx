@@ -1,11 +1,12 @@
 "use client";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ChevronDown, Copy, Heart, LayoutList, Mail, MessageCircle, MoreHorizontal, Paperclip, Pin, Plus, Rows3, Send, Settings2, UserPlus, Users, X } from "lucide-react";
+import { BarChart3, ChevronDown, Copy, Heart, LayoutList, Mail, MessageCircle, MoreHorizontal, Paperclip, Pin, Plus, Rows3, Send, Settings2, UserPlus, Users, X } from "lucide-react";
 import { api, ApiError } from "../api";
 import { Modal, useMenu, useToast } from "../mail/ui";
 import { dayKey, fmt as fmtDate } from "../time";
 import { askConfirm, askPrompt, errText } from "./dialogs";
 import { t as tr } from "../i18n";
+import { AddPollDialog, emptyPoll, PollCard, PollEditor, pollBody, pollReady, type Poll, type PollDraft } from "./StreamPoll";
 
 interface Group { id: string; name: string; description: string; color: string; role: "moderator" | "member"; memberCount: number; unread: number; postAddress: string | null }
 interface Member { userId: string; displayName: string; email: string; role: "moderator" | "member" }
@@ -15,6 +16,7 @@ interface Post {
   groupName: string; groupColor: string; canModerate: boolean; mine: boolean; likes: string[]; likedByMe: boolean; comments: Comment[];
   sharedEmail: { subject: string; from: string; date: string; html: string; snippet: string } | null;
   files?: PostFile[];
+  poll?: Poll | null;
 }
 interface PostFile { id: string; filename: string; contentType: string; sizeBytes: number; scanStatus?: string }
 const MAX_FILE = 25 * 1024 * 1024;
@@ -103,6 +105,7 @@ export function StreamsApp({ tick, focusGroupId }: { tick: number; focusGroupId:
   const [nextBefore, setNextBefore] = useState<string | null>(null);
   const [draft, setDraft] = useState("");
   const [pending, setPending] = useState<File[]>([]);
+  const [pollDraft, setPollDraft] = useState<PollDraft | null>(null);
   const [mentions, setMentions] = useState<string[]>([]);
   const [postGroup, setPostGroup] = useState<string>("");
   const [emailing, setEmailing] = useState(false);
@@ -177,19 +180,22 @@ export function StreamsApp({ tick, focusGroupId }: { tick: number; focusGroupId:
 
   const [posting, setPosting] = useState(false);
   async function publishPost() {
-    if ((!draft.trim() && !pending.length) || !target || posting) return;
+    if ((!draft.trim() && !pending.length && !pollDraft) || !target || posting || (pollDraft && !pollReady(pollDraft))) return;
     setPosting(true);
     try {
-      const post = await api<{ id: string }>("streams/posts", { body: { groupId: target, text: draft, mentions, withFiles: pending.length > 0 } });
+      const post = await api<{ id: string }>("streams/posts", { body: { groupId: target, text: draft, mentions, withFiles: pending.length > 0, withPoll: !!pollDraft } });
+      let pollFailed = false;
+      if (pollDraft) await api(`streams/posts/${post.id}/poll`, { body: pollBody(pollDraft) }).catch((e: unknown) => { pollFailed = true; toast({ text: errText(e), kind: "error" }); });
       const failed: string[] = [];
       for (const f of pending) {
         const form = new FormData(); form.append("file", f);
         await api(`streams/posts/${post.id}/files`, { form }).catch((e: unknown) => { failed.push(`${f.name}: ${errText(e)}`); });
       }
       if (failed.length) toast({ text: tr("Not attached: {files}", { files: failed.join("; ") }) });
-      // Nothing to show: no text and no file made it.
-      if (!draft.trim() && failed.length === pending.length) await api(`streams/posts/${post.id}`, { method: "DELETE" }).catch(() => undefined);
-      setDraft(""); setMentions([]); setPending([]);
+      // Nothing to show: no text, no file and no poll made it (the poll stays in the box to try again).
+      if (!draft.trim() && failed.length === pending.length && (!pollDraft || pollFailed)) await api(`streams/posts/${post.id}`, { method: "DELETE" }).catch(() => undefined);
+      if (pollFailed && !draft.trim() && failed.length === pending.length) return;
+      setDraft(""); setMentions([]); setPending([]); setPollDraft(null);
       await loadFeed("refresh");
     } catch (e) { toast({ text: errText(e), kind: "error" }); }
     finally { setPosting(false); }
@@ -253,10 +259,14 @@ export function StreamsApp({ tick, focusGroupId }: { tick: number; focusGroupId:
                 {pending.length > 0 && <div className="row" style={{ flexWrap: "wrap", gap: 6 }}>{pending.map((f, i) => (
                   <span key={`${f.name}-${i}`} className="tag-pill">{f.name} · {fileSize(f.size)} <button className="icon-btn sm" title={tr("Remove")} onClick={() => setPending((p) => p.filter((_, k) => k !== i))}><X size={12} /></button></span>
                 ))}</div>}
+                {pollDraft && <PollEditor value={pollDraft} onChange={setPollDraft} onRemove={() => setPollDraft(null)} />}
                 <div className="row" style={{ justifyContent: "space-between" }}>
-                  <label className="icon-btn sm" title={tr("Attach files (up to 25 MB each)")}><Paperclip size={16} strokeWidth={1.6} /><input type="file" multiple hidden onChange={(e) => { pickFiles(e.target.files); e.target.value = ""; }} /></label>
+                  <div className="row" style={{ gap: 2 }}>
+                    <label className="icon-btn sm" title={tr("Attach files (up to 25 MB each)")}><Paperclip size={16} strokeWidth={1.6} /><input type="file" multiple hidden onChange={(e) => { pickFiles(e.target.files); e.target.value = ""; }} /></label>
+                    <button type="button" className={`icon-btn sm${pollDraft ? " active" : ""}`} aria-pressed={!!pollDraft} title={tr("Add poll")} aria-label={tr("Add poll")} onClick={() => setPollDraft(pollDraft ? null : emptyPoll())}><BarChart3 size={16} strokeWidth={1.6} /></button>
+                  </div>
                   <span className="muted" style={{ fontSize: 11 }} title={"**bold**  *italic*  ~~strike~~  `code`\n- list   1. numbered   > quote   # heading\n``` code block ```\n[text](https://link)"}>{tr("Ctrl+Enter to post · **bold**, *italic*, `code`, - lists, > quotes")}</span>
-                  <button className="btn btn-primary" disabled={posting || (!draft.trim() && !pending.length)} onClick={() => void publishPost()}><Send size={16} strokeWidth={1.6} />{posting ? tr("Posting…") : tr("Post")}</button>
+                  <button className="btn btn-primary" disabled={posting || (!draft.trim() && !pending.length && !pollDraft) || (!!pollDraft && !pollReady(pollDraft))} onClick={() => void publishPost()}><Send size={16} strokeWidth={1.6} />{posting ? tr("Posting…") : tr("Post")}</button>
                 </div>
               </div>
             )}
@@ -309,12 +319,14 @@ function PostCard({ post, showGroup, compact, members: given, onChanged, onEdit,
   const [mentions, setMentions] = useState<string[]>([]);
   const [showComments, setShowComments] = useState(post.comments.length > 0 && post.comments.length <= 3);
   const [open, setOpen] = useState(false);
+  const [addingPoll, setAddingPoll] = useState(false);
   // In "My Streams" posts come from several groups: comments mention people of the post's own group.
   const members = useGroupMembers(post.groupId, given, showComments);
   const fail = useCallback((e: unknown) => toast({ text: errText(e), kind: "error" }), [toast]);
   const items = useMemo(() => [
     ...(post.canModerate ? [{ label: post.pinned ? tr("Unpin post") : tr("Pin to top"), onClick: () => void api(`streams/posts/${post.id}/pin`, { body: { pinned: !post.pinned } }).then(onChanged, fail) }] : []),
     ...(post.mine ? [{ label: tr("Edit post"), onClick: onEdit }] : []),
+    ...((post.mine || post.canModerate) && !post.poll ? [{ label: tr("Add poll"), onClick: () => setAddingPoll(true) }] : []),
     ...(post.mine || post.canModerate ? [{ label: tr("Delete post"), danger: true, onClick: async () => { if (await askConfirm(tr("Delete this post?"), { ok: "Delete post", danger: true })) void api(`streams/posts/${post.id}`, { method: "DELETE" }).then(onChanged, fail); } }] : []),
   ], [post, onChanged, onEdit, fail]);
   // "in {group}", split around the group name so the name keeps its colour.
@@ -341,6 +353,7 @@ function PostCard({ post, showGroup, compact, members: given, onChanged, onEdit,
       </div>
       {post.text && <div className="post-body" dangerouslySetInnerHTML={{ __html: post.html }} />}
       {post.sharedEmail && <SharedEmailCard email={post.sharedEmail} />}
+      {post.poll && <PollCard key={post.poll.id} poll={post.poll} canClose={post.poll.mineToClose || post.mine || post.canModerate} onChanged={onChanged} />}
       {(post.files ?? []).length > 0 && <div className="post-files">{post.files!.map((f) => {
         const href = `/api/streams/posts/${post.id}/files/${f.id}`;
         const image = /^image\/(png|jpe?g|gif|webp)$/i.test(f.contentType) && f.scanStatus !== "infected";
@@ -374,6 +387,7 @@ function PostCard({ post, showGroup, compact, members: given, onChanged, onEdit,
           </div>
         </div>
       )}
+      {addingPoll && <AddPollDialog postId={post.id} onClose={() => setAddingPoll(false)} onAdded={() => { setAddingPoll(false); void onChanged(); }} />}
     </article>
   );
 }

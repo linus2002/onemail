@@ -18,7 +18,9 @@ export type RealtimeEvent =
   | { type: "access.changed"; userId: string }
   | { type: "stream.changed"; groupId: string }
   /** Team chat (server/chat): something in a conversation changed. userIds: its members (left out for big ones). */
-  | { type: "chat.changed"; conversationId: string; userIds?: string[] };
+  | { type: "chat.changed"; conversationId: string; userIds?: string[] }
+  /** Someone is typing in a conversation (never stored). Sent on like chat.changed, minus the typist themselves. */
+  | { type: "chat.typing"; conversationId: string; userId: string; name: string; userIds?: string[] };
 
 export type StampedEvent = RealtimeEvent & { eventId: string; at: number };
 

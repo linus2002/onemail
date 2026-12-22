@@ -5,6 +5,9 @@ import "./globals.css";
 import "./css/admin-apps.css";
 import "./css/compose-settings.css";
 import "./css/chat.css";
+import "./css/streams-polls.css";
+import "./css/ui-extras.css";
+import "./css/smart-views.css";
 
 // Self-hosted at build time by next/font (no runtime request to Google).
 const poppins = Poppins({ subsets: ["latin"], weight: ["300", "400", "500", "600"], display: "swap", variable: "--font-poppins" });

@@ -7,16 +7,25 @@
  * can be joined by any active member of their organization, private ones only by invitation.
  *
  * Realtime: changes publish "chat.changed" with the conversation id and its members' ids (ids only); clients
- * refetch through these functions.
+ * refetch through these functions. Typing publishes "chat.typing" (not stored).
+ *
+ * Reactions: one row per person, message and emoji. Files: stored like notes' and tasks' files (app_files, blobs,
+ * virus-scanned on upload). They are uploaded first as the person's drafts in the conversation (owner_kind
+ * "chat-draft", owner_id the conversation) and become the message's (owner_kind "chat", owner_id the message) when
+ * it is sent; only the conversation's members can open them, and deleting the message deletes them.
  */
 import { and, asc, desc, eq, ilike, inArray, isNull, lt, ne, or, sql } from "drizzle-orm";
 import { getDb, schema, type DBOrTx } from "../db";
 import { AppError, notFound } from "../platform/errors";
 import { publish } from "../platform/realtime";
 import { SlidingWindow } from "../platform/rate-limit";
-import { MAX_MESSAGE_CHARS } from "./validation";
+import { blobStore } from "../platform/storage";
+import { scanUpload } from "../security/virus-scan";
+import { MAX_APP_FILE_BYTES, MAX_FILES_PER_ITEM, serveAppFile } from "../apps/app-files";
+import { MAX_EMOJI_CHARS, MAX_MESSAGE_CHARS } from "./validation";
 
 const C = schema.chatConversations, M = schema.chatMembers, MSG = schema.chatMessages, U = schema.users;
+const F = schema.appFiles, R = schema.chatReactions;
 
 export type PresenceStatus = "available" | "busy" | "away" | "idle" | "offline";
 export type ManualStatus = "available" | "busy" | "away" | "offline";
@@ -29,6 +38,12 @@ export const IDLE_MS = 5 * 60_000;
 const MAX_EVENT_USERS = 100;
 const SEND_PER_MINUTE = 60;
 const sends = new SlidingWindow(60_000);
+const typings = new SlidingWindow(60_000);
+/** Different emojis on one message, at most. */
+const MAX_REACTIONS_PER_MESSAGE = 20;
+/** Files someone has uploaded but not sent yet (all conversations); older drafts are cleared away. */
+const MAX_DRAFT_FILES = 60;
+const DRAFT_TTL_MS = 24 * 60 * 60_000;
 
 const escapeLike = (q: string) => `%${q.replace(/[\\%_]/g, (ch) => "\\" + ch)}%`;
 const clip = (s: string, n = 140) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
@@ -280,7 +295,13 @@ export async function leaveConversation(userId: string, conversationId: string) 
   await getDb().transaction(async (tx) => {
     await tx.delete(M).where(and(eq(M.conversationId, conversationId), eq(M.userId, userId)));
     const rest = await tx.select({ userId: M.userId, role: M.role }).from(M).where(eq(M.conversationId, conversationId)).orderBy(asc(M.joinedAt));
-    if (!rest.length) { await tx.delete(C).where(eq(C.id, conversationId)); return; }
+    if (!rest.length) {
+      const msgIds = (await tx.select({ id: MSG.id }).from(MSG).where(eq(MSG.conversationId, conversationId))).map((r) => r.id);
+      for (let i = 0; i < msgIds.length; i += 500) await tx.delete(F).where(and(eq(F.ownerKind, "chat"), inArray(F.ownerId, msgIds.slice(i, i + 500))));
+      await tx.delete(F).where(and(eq(F.ownerKind, "chat-draft"), eq(F.ownerId, conversationId)));
+      await tx.delete(C).where(eq(C.id, conversationId));
+      return;
+    }
     // Someone stays in charge: the longest-standing member becomes an owner.
     if (!rest.some((r) => r.role === "owner")) await tx.update(M).set({ role: "owner" }).where(and(eq(M.conversationId, conversationId), eq(M.userId, rest[0]!.userId)));
     await changed(conversationId, tx, [userId]);
@@ -336,19 +357,38 @@ type MsgRow = typeof MSG.$inferSelect;
 async function toDto(userId: string, rows: (MsgRow & { senderName: string | null })[]) {
   const ids = rows.map((r) => r.id);
   const db = getDb();
-  const [replies, pins] = ids.length ? await Promise.all([
+  const live = rows.filter((r) => !r.deletedAt).map((r) => r.id);
+  const [replies, pins, reacts, files] = ids.length ? await Promise.all([
     db.select({ parentId: MSG.parentId, n: sql<number>`count(*)::int`, last: sql<string>`max(${MSG.createdAt})` }).from(MSG)
       .where(and(inArray(MSG.parentId, ids), isNull(MSG.deletedAt))).groupBy(MSG.parentId),
     db.select({ messageId: schema.chatMessagePins.messageId }).from(schema.chatMessagePins)
       .where(and(eq(schema.chatMessagePins.userId, userId), inArray(schema.chatMessagePins.messageId, ids))),
-  ]) : [[], []];
+    live.length ? db.select({ messageId: R.messageId, emoji: R.emoji, userId: R.userId, name: U.displayName }).from(R)
+      .innerJoin(U, eq(U.id, R.userId)).where(inArray(R.messageId, live)).orderBy(asc(R.createdAt)) : [],
+    live.length ? db.select({ id: F.id, ownerId: F.ownerId, filename: F.filename, contentType: F.contentType, sizeBytes: F.sizeBytes, scanStatus: F.scanStatus }).from(F)
+      .where(and(eq(F.ownerKind, "chat"), inArray(F.ownerId, live))).orderBy(asc(F.createdAt)) : [],
+  ]) : [[], [], [], []];
   const replyBy = new Map(replies.map((r) => [r.parentId, r]));
   const pinned = new Set(pins.map((p) => p.messageId));
+  // Reactions per message, each emoji once (in the order first used) with who chose it.
+  const reactionsBy = new Map<string, { emoji: string; count: number; mine: boolean; names: string[] }[]>();
+  for (const r of reacts) {
+    const list = reactionsBy.get(r.messageId) ?? [];
+    let e = list.find((x) => x.emoji === r.emoji);
+    if (!e) { e = { emoji: r.emoji, count: 0, mine: false, names: [] }; list.push(e); }
+    e.count++;
+    if (r.userId === userId) e.mine = true;
+    if (e.names.length < 20) e.names.push(r.name);
+    reactionsBy.set(r.messageId, list);
+  }
+  const filesBy = new Map<string, { id: string; filename: string; contentType: string; sizeBytes: number; scanStatus: string }[]>();
+  for (const { ownerId, ...f } of files) filesBy.set(ownerId, [...(filesBy.get(ownerId) ?? []), f]);
   return rows.map((r) => ({
     id: r.id, conversationId: r.conversationId, parentId: r.parentId, senderId: r.senderId, senderName: r.senderName ?? "",
     body: r.deletedAt ? "" : r.body, mentions: r.deletedAt ? [] : r.mentions, createdAt: r.createdAt, editedAt: r.editedAt,
     deleted: !!r.deletedAt, mine: r.senderId === userId, pinned: pinned.has(r.id),
     replyCount: replyBy.get(r.id)?.n ?? 0, lastReplyAt: replyBy.get(r.id)?.last ? new Date(replyBy.get(r.id)!.last) : null,
+    reactions: reactionsBy.get(r.id) ?? [], files: filesBy.get(r.id) ?? [],
   }));
 }
 export type ChatMessageDto = Awaited<ReturnType<typeof toDto>>[number];
@@ -409,9 +449,12 @@ function cleanBody(body: string) {
   return text;
 }
 
-export async function postMessage(userId: string, conversationId: string, input: { body: string; parentId?: string | null; mentions?: string[] }) {
+export async function postMessage(userId: string, conversationId: string, input: { body: string; parentId?: string | null; mentions?: string[]; fileIds?: string[] }) {
   if (!sends.take(userId, SEND_PER_MINUTE)) throw new AppError("rate_limited", "You're sending messages too quickly. Wait a moment and try again.");
-  const body = cleanBody(input.body);
+  const fileIds = [...new Set(input.fileIds ?? [])];
+  if (fileIds.length > MAX_FILES_PER_ITEM) throw new AppError("invalid_input", "A message can have at most 20 files");
+  // With files the text is optional.
+  const body = fileIds.length && !input.body.trim() ? "" : cleanBody(input.body);
   const { c } = await requireMember(userId, conversationId);
   const db = getDb();
   if (input.parentId) {
@@ -425,6 +468,12 @@ export async function postMessage(userId: string, conversationId: string, input:
   const row = await db.transaction(async (tx) => {
     const now = new Date();
     const [msg] = await tx.insert(MSG).values({ conversationId, senderId: userId, parentId: input.parentId ?? null, body, mentions: mentionIds, createdAt: now }).returning();
+    if (fileIds.length) {
+      // Only the sender's own drafts in this conversation; anything else (sent already, someone else's) fails it all.
+      const claimed = await tx.update(F).set({ ownerKind: "chat", ownerId: msg!.id })
+        .where(and(inArray(F.id, fileIds), eq(F.ownerKind, "chat-draft"), eq(F.ownerId, conversationId), eq(F.uploadedBy, userId))).returning({ id: F.id });
+      if (claimed.length !== fileIds.length) throw notFound("File");
+    }
     await tx.update(C).set({ lastMessageAt: now }).where(eq(C.id, conversationId));
     if (input.parentId) await readThread(tx, userId, input.parentId, now);
     else await tx.update(M).set({ lastReadAt: now }).where(and(eq(M.conversationId, conversationId), eq(M.userId, userId)));
@@ -461,6 +510,8 @@ export async function deleteMessage(userId: string, messageId: string) {
   await getDb().transaction(async (tx) => {
     await tx.update(MSG).set({ body: "", mentions: [], deletedAt: new Date() }).where(eq(MSG.id, messageId));
     await tx.delete(schema.chatMessagePins).where(eq(schema.chatMessagePins.messageId, messageId));
+    await tx.delete(R).where(eq(R.messageId, messageId));
+    await tx.delete(F).where(and(eq(F.ownerKind, "chat"), eq(F.ownerId, messageId)));
     await changed(msg.conversationId, tx);
   });
   return { ok: true };
@@ -474,6 +525,92 @@ export async function pinMessage(userId: string, messageId: string, pinned: bool
     await getDb().insert(P).values({ userId, messageId }).onConflictDoNothing();
   } else await getDb().delete(P).where(and(eq(P.userId, userId), eq(P.messageId, messageId)));
   await changedForMe(userId, msg.conversationId);
+  return { ok: true };
+}
+
+// ================================================================ reactions, files, typing
+/** A single emoji (with its modifiers and joiners), not text. */
+export function cleanEmoji(raw: string): string {
+  const e = raw.trim();
+  if (!e || e.length > MAX_EMOJI_CHARS || !/^[\p{Emoji}\p{Emoji_Component}\u200d\ufe0f\u20e3]+$/u.test(e) || !/[^\x00-\x7f]/.test(e)) {
+    throw new AppError("invalid_input", "Choose an emoji to react with");
+  }
+  return e;
+}
+
+/** Adds the person's reaction, or takes it back when they had already reacted with this emoji. */
+export async function toggleReaction(userId: string, messageId: string, emoji: string) {
+  const e = cleanEmoji(emoji);
+  const { msg } = await messageFor(userId, messageId);
+  if (msg.deletedAt) throw notFound("Message");
+  const reacted = await getDb().transaction(async (tx) => {
+    const gone = await tx.delete(R).where(and(eq(R.messageId, messageId), eq(R.userId, userId), eq(R.emoji, e))).returning({ emoji: R.emoji });
+    if (gone.length) { await changed(msg.conversationId, tx); return false; }
+    const kinds = await tx.selectDistinct({ emoji: R.emoji }).from(R).where(eq(R.messageId, messageId));
+    if (kinds.length >= MAX_REACTIONS_PER_MESSAGE && !kinds.some((k) => k.emoji === e)) throw new AppError("invalid_input", "This message can't take any more different reactions");
+    await tx.insert(R).values({ messageId, userId, emoji: e }).onConflictDoNothing();
+    await changed(msg.conversationId, tx);
+    return true;
+  });
+  return { reacted };
+}
+
+const fileColumns = { id: F.id, filename: F.filename, contentType: F.contentType, sizeBytes: F.sizeBytes, scanStatus: F.scanStatus };
+
+/** A file for a message not sent yet: kept as the person's draft in the conversation until the message takes it. */
+export async function uploadDraftFile(userId: string, conversationId: string, file: { name: string; type: string; data: Buffer }) {
+  await requireMember(userId, conversationId);
+  if (!file.data.length) throw new AppError("invalid_input", "The file is empty");
+  if (file.data.length > MAX_APP_FILE_BYTES) throw new AppError("quota_exceeded", `Files are limited to ${MAX_APP_FILE_BYTES / 1024 / 1024} MB`);
+  const db = getDb();
+  // Drafts never sent (the window closed before sending) go after a day.
+  await db.delete(F).where(and(eq(F.ownerKind, "chat-draft"), eq(F.uploadedBy, userId), lt(F.createdAt, new Date(Date.now() - DRAFT_TTL_MS))));
+  const [{ n }] = await db.select({ n: sql<number>`count(*)::int` }).from(F).where(and(eq(F.ownerKind, "chat-draft"), eq(F.uploadedBy, userId))) as [{ n: number }];
+  if (n >= MAX_DRAFT_FILES) throw new AppError("invalid_input", "You have too many files waiting to be sent. Send or remove some first.");
+  const filename = (file.name || "file").replace(/[\r\n"\\/]/g, "_").slice(0, 255);
+  const scanStatus = await scanUpload(file.data, filename); // throws for a virus or an unreachable scanner, before storing
+  const { key } = await blobStore().put(file.data);
+  const [row] = await db.insert(F).values({
+    ownerKind: "chat-draft", ownerId: conversationId, uploadedBy: userId, filename, contentType: file.type || "application/octet-stream",
+    sizeBytes: file.data.length, blobKey: key, scanStatus,
+  }).returning(fileColumns);
+  return row!;
+}
+
+/** Removes a file the person uploaded for a message they haven't sent. */
+export async function discardDraftFile(userId: string, conversationId: string, fileId: string) {
+  await requireMember(userId, conversationId);
+  const gone = await getDb().delete(F).where(and(eq(F.id, fileId), eq(F.ownerKind, "chat-draft"), eq(F.ownerId, conversationId), eq(F.uploadedBy, userId))).returning({ id: F.id });
+  if (!gone.length) throw notFound("File");
+  return { ok: true };
+}
+
+/** A message's file, for the conversation's members only. */
+export async function messageFile(userId: string, messageId: string, fileId: string) {
+  const { msg } = await messageFor(userId, messageId);
+  const f = msg.deletedAt ? undefined : await getDb().query.appFiles.findFirst({ where: and(eq(F.id, fileId), eq(F.ownerKind, "chat"), eq(F.ownerId, messageId)) });
+  if (!f) throw notFound("File");
+  return f;
+}
+
+export async function downloadMessageFile(userId: string, messageId: string, fileId: string, forceDownload: boolean) {
+  return serveAppFile(await messageFile(userId, messageId, fileId), forceDownload);
+}
+
+/**
+ * The person is typing in the conversation: the others are told at once ("chat.typing", nothing stored). The
+ * client sends this every few seconds while typing; the others show it for a few seconds after the last one.
+ */
+export async function typing(userId: string, conversationId: string) {
+  await requireMember(userId, conversationId);
+  if (!typings.take(userId, 40)) return { ok: true };
+  const db = getDb();
+  const [ids, me] = await Promise.all([
+    db.select({ u: M.userId }).from(M).where(eq(M.conversationId, conversationId)).limit(MAX_EVENT_USERS + 1),
+    db.query.users.findFirst({ where: eq(U.id, userId), columns: { displayName: true } }),
+  ]);
+  const userIds = ids.map((r) => r.u);
+  await publish({ type: "chat.typing", conversationId, userId, name: clip(me?.displayName ?? "", 60), ...(userIds.length <= MAX_EVENT_USERS ? { userIds } : {}) });
   return { ok: true };
 }
 

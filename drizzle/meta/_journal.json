@@ -715,6 +715,20 @@
       "when": 1797552384055,
       "tag": "0102_r6_directory",
       "breakpoints": true
+    },
+    {
+      "idx": 103,
+      "version": "7",
+      "when": 1797552385055,
+      "tag": "0103_chat_extras_polls",
+      "breakpoints": true
+    },
+    {
+      "idx": 104,
+      "version": "7",
+      "when": 1797552386055,
+      "tag": "0104_smart_views",
+      "breakpoints": true
     }
   ]
 }

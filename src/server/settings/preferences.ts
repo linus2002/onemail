@@ -86,6 +86,11 @@ export const preferencesSchema = z.object({
     /** Folders listed message by message even when conversation view is on. */
     flat: folderIdList(),
   }).default({ notify: [], quiet: [], flat: [] }),
+  /** Smart views (mail/smart-views.ts) shown in the folder pane (Settings → Folders). */
+  views: z.object({
+    newsletters: z.boolean().default(true),
+    notifications: z.boolean().default(true),
+  }).default({ newsletters: true, notifications: true }),
   snoozePresets: z.array(z.object({ label: z.string().trim().min(1, "Give each snooze option a name").max(40), minutes: z.number().int().min(1).max(525600) })).max(7)
     .default([
       { label: "Later today (3 hours)", minutes: 180 },

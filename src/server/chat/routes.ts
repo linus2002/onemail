@@ -1,5 +1,8 @@
 /** JSON routes for team chat (service.ts). Every route needs a signed-in person; the service checks membership. */
 import type { RouteRegistrar } from "../api/router";
+import { readFormLimited } from "../api/http";
+import { MAX_APP_FILE_BYTES } from "../apps/app-files";
+import { AppError } from "../platform/errors";
 import * as chat from "./service";
 import * as v from "./validation";
 
@@ -28,6 +31,18 @@ export function registerChatRoutes(route: RouteRegistrar) {
   route("DELETE", "chat/messages/:id", ({ user, params }) => chat.deleteMessage(user.userId, id(params.id)));
   route("GET", "chat/messages/:id/thread", ({ user, params }) => chat.getThread(user.userId, id(params.id)));
   route("POST", "chat/messages/:id/thread/read", ({ user, params }) => chat.markThreadRead(user.userId, id(params.id)));
+  route("POST", "chat/messages/:id/reactions", ({ user, params, body }) => chat.toggleReaction(user.userId, id(params.id), v.reactionInput.parse(body).emoji));
+  route("GET", "chat/messages/:id/files/:fileId", ({ user, params, query }) => chat.downloadMessageFile(user.userId, id(params.id), id(params.fileId), query.get("download") === "1"), { raw: true });
+  route("POST", "chat/conversations/:id/uploads", async ({ user, params, req }) => {
+    const limit = `Files are limited to ${MAX_APP_FILE_BYTES / 1024 / 1024} MB`;
+    // Room for the multipart framing around the file itself.
+    const file = (await readFormLimited(req, MAX_APP_FILE_BYTES + 64 * 1024, limit)).get("file");
+    if (!(file instanceof File)) throw new AppError("invalid_input", "No file uploaded");
+    if (file.size > MAX_APP_FILE_BYTES) throw new AppError("quota_exceeded", limit);
+    return chat.uploadDraftFile(user.userId, id(params.id), { name: file.name, type: file.type, data: Buffer.from(await file.arrayBuffer()) });
+  });
+  route("DELETE", "chat/conversations/:id/uploads/:fileId", ({ user, params }) => chat.discardDraftFile(user.userId, id(params.id), id(params.fileId)));
+  route("POST", "chat/conversations/:id/typing", ({ user, params }) => chat.typing(user.userId, id(params.id)));
   route("POST", "chat/messages/:id/pin", ({ user, params }) => chat.pinMessage(user.userId, id(params.id), true));
   route("DELETE", "chat/messages/:id/pin", ({ user, params }) => chat.pinMessage(user.userId, id(params.id), false));
 

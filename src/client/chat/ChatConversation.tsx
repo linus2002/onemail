@@ -2,9 +2,11 @@
 /**
  * One conversation in the chat panel: its messages by day (older ones on request), the message box, and the
  * thread of a message (its replies) in place of the list. Messages are marked read while they are on screen.
+ * Messages carry reactions and files; files can be dropped anywhere on the conversation; who is typing shows
+ * above the message box.
  */
 import { Fragment, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { ArrowLeft, MessageSquareReply, MoreHorizontal, Pencil, Pin, PinOff, Trash2 } from "lucide-react";
+import { ArrowLeft, MessageSquareReply, MoreHorizontal, Pencil, Pin, PinOff, SmilePlus, Trash2, Upload } from "lucide-react";
 import { api, ApiError } from "../api";
 import { askConfirm, errText } from "../apps/dialogs";
 import { t } from "../i18n";
@@ -12,12 +14,42 @@ import { useMenu, useToast } from "../mail/ui";
 import { fmt } from "../time";
 import { ChatComposer, type ComposerHandle } from "./ChatComposer";
 import { AddPeopleDialog } from "./ChatDialogs";
+import { MessageFiles, ReactionPicker, Reactions, TypingLine } from "./ChatExtras";
 import { Avatar, dayLabel, MessageText, PRESENCE_LABEL } from "./parts";
-import { chatChanged, useChat } from "./store";
+import { CHAT_TYPING_EVENT, chatChanged, useChat } from "./store";
 import type { ChatMessage, ConversationDetail, MessagePage, ThreadView } from "./types";
 
 /** Messages from the same person this close together are shown under one name. */
 const GROUP_MS = 5 * 60_000;
+/** "Is typing" shows this long after the last sign of it (the typist's client repeats it every 3 s). */
+const TYPING_SHOWN_MS = 5000;
+
+/** Who is typing in the conversation now (live "chat.typing" events), each until a few seconds after the last one. */
+function useTyping(id: string) {
+  const [typers, setTypers] = useState<Map<string, { name: string; until: number }>>(new Map());
+  useEffect(() => {
+    const on = (e: Event) => {
+      const d = (e as CustomEvent<{ conversationId: string; userId: string; name: string }>).detail;
+      if (d?.conversationId !== id) return;
+      setTypers((m) => new Map(m).set(d.userId, { name: d.name, until: Date.now() + TYPING_SHOWN_MS }));
+    };
+    window.addEventListener(CHAT_TYPING_EVENT, on);
+    return () => window.removeEventListener(CHAT_TYPING_EVENT, on);
+  }, [id]);
+  const active = typers.size > 0;
+  useEffect(() => {
+    if (!active) return;
+    const i = setInterval(() => setTypers((m) => {
+      const now = Date.now();
+      const left = new Map([...m].filter(([, v]) => v.until > now));
+      return left.size === m.size ? m : left;
+    }), 1000);
+    return () => clearInterval(i);
+  }, [active]);
+  /** Someone's message arrived: they've stopped typing it. */
+  const stopped = useCallback((userIds: string[]) => setTypers((m) => (userIds.some((u) => m.has(u)) ? new Map([...m].filter(([k]) => !userIds.includes(k))) : m)), []);
+  return { names: [...typers.values()].map((v) => v.name), stopped };
+}
 
 function useNow() {
   const [now, setNow] = useState(() => Date.now());
@@ -55,6 +87,10 @@ export function ChatConversation({ id, initialThread, onBack, announce }: {
   const [editing, setEditing] = useState<{ id: string; text: string } | null>(null);
   const [adding, setAdding] = useState(false);
   const [loadingOlder, setLoadingOlder] = useState(false);
+  const [reacting, setReacting] = useState<{ messageId: string; anchor: HTMLElement } | null>(null);
+  const [dragging, setDragging] = useState(false);
+  const typing = useTyping(id);
+  const stoppedTyping = typing.stopped;
   const list = useRef<HTMLDivElement>(null);
   const composer = useRef<ComposerHandle>(null);
   const stick = useRef(true);
@@ -72,6 +108,7 @@ export function ChatConversation({ id, initialThread, onBack, announce }: {
       setError(null);
       const fresh = p.messages.filter((m) => !m.mine && known.current && !known.current.has(m.id));
       if (fresh.length) announceRef.current(t("New message from {name}", { name: fresh[fresh.length - 1]!.senderName }));
+      stoppedTyping(fresh.map((m) => m.senderId ?? ""));
       setPage((old) => {
         if (!old || !p.messages.length) return p;
         const first = p.messages[0]!.createdAt;
@@ -83,7 +120,7 @@ export function ChatConversation({ id, initialThread, onBack, announce }: {
       if (unread && document.visibilityState === "visible") void api(`chat/conversations/${id}/read`, { method: "POST" }).then(() => chatChanged(id), () => undefined);
     }, (e: unknown) => { if (live) setError(e instanceof ApiError && e.status === 404 ? t("This conversation isn't available any more.") : errText(e)); });
     return () => { live = false; };
-  }, [id, refresh]);
+  }, [id, refresh, stoppedTyping]);
 
   useEffect(() => { if (!thread) composer.current?.focus(); }, [thread, detail?.id]);
 
@@ -107,15 +144,18 @@ export function ChatConversation({ id, initialThread, onBack, announce }: {
   };
 
   const fail = useCallback((e: unknown) => toast({ text: errText(e), kind: "error" }), [toast]);
-  const send = async (body: string, mentions: string[], parentId?: string) => {
+  const send = async (body: string, mentions: string[], fileIds: string[], parentId?: string) => {
     try {
-      await api(`chat/conversations/${id}/messages`, { body: { body, mentions, parentId } });
+      await api(`chat/conversations/${id}/messages`, { body: { body, mentions, fileIds, parentId } });
       stick.current = true;
       chatChanged(id);
       return true;
     } catch (e) { fail(e); return false; }
   };
   const act = (p: Promise<unknown>) => p.then(() => chatChanged(id), fail);
+  const react = (messageId: string, emoji: string) => void act(api(`chat/messages/${messageId}/reactions`, { body: { emoji } }));
+  const signalTyping = () => void api(`chat/conversations/${id}/typing`, { method: "POST" }).catch(() => undefined);
+  const hasFiles = (e: React.DragEvent) => [...e.dataTransfer.types].includes("Files");
   const saveEdit = async () => {
     if (!editing) return;
     const text = editing.text.trim();
@@ -159,7 +199,7 @@ export function ChatConversation({ id, initialThread, onBack, announce }: {
     const grouped = prev && !prev.deleted && prev.senderId === m.senderId && new Date(m.createdAt).getTime() - new Date(prev.createdAt).getTime() < GROUP_MS;
     const isEditing = editing?.id === m.id;
     return (
-      <div key={m.id} className={`chat-msg${grouped ? " grouped" : ""}${m.mine ? " mine" : ""}`}>
+      <div key={m.id} className={`chat-msg${grouped ? " grouped" : ""}${m.mine ? " mine" : ""}${reacting?.messageId === m.id ? " reacting" : ""}`}>
         {grouped ? <span className="chat-msg-gutter" aria-hidden="true" /> : <Avatar name={m.senderName || "?"} size={28} />}
         <div className="chat-msg-main">
           {!grouped && <div className="chat-msg-head"><strong>{m.senderName || t("Unknown person")}</strong> <time dateTime={m.createdAt} className="muted">{fmt(m.createdAt, "time")}</time></div>}
@@ -172,8 +212,12 @@ export function ChatConversation({ id, initialThread, onBack, announce }: {
                 <div className="row"><button className="btn btn-primary" onClick={() => void saveEdit()}>{t("Save")}</button><button className="btn" onClick={() => setEditing(null)}>{t("Cancel")}</button></div>
               </div>
             ) : (
-              <p className="chat-msg-body"><MessageText body={m.body} names={names} />{m.editedAt && <span className="muted chat-edited"> ({t("edited")})</span>}</p>
+              <>
+                {(m.body || m.editedAt) && <p className="chat-msg-body"><MessageText body={m.body} names={names} />{m.editedAt && <span className="muted chat-edited"> ({t("edited")})</span>}</p>}
+                <MessageFiles messageId={m.id} files={m.files} />
+              </>
             )}
+          {!m.deleted && <Reactions reactions={m.reactions} onToggle={(e) => react(m.id, e)} onAdd={(anchor) => setReacting({ messageId: m.id, anchor })} />}
           {!inThread && m.replyCount > 0 && (
             <button className="chat-replies" onClick={() => setThread(m.id)}>
               {m.replyCount === 1 ? t("1 reply") : t("{n} replies", { n: m.replyCount })}
@@ -183,6 +227,7 @@ export function ChatConversation({ id, initialThread, onBack, announce }: {
         </div>
         {!m.deleted && !isEditing && (
           <div className="chat-msg-actions" role="toolbar" aria-label={t("Message actions")}>
+            <button className="tb" title={t("Add reaction")} aria-label={t("Add reaction")} aria-haspopup="true" onClick={(e) => setReacting({ messageId: m.id, anchor: e.currentTarget })}><SmilePlus size={15} /></button>
             {!inThread && <button className="tb" title={t("Reply in thread")} aria-label={t("Reply in thread")} onClick={() => setThread(m.id)}><MessageSquareReply size={15} /></button>}
             <button className="tb" title={m.pinned ? t("Unpin") : t("Pin")} aria-label={m.pinned ? t("Unpin") : t("Pin")} aria-pressed={m.pinned}
               onClick={() => void act(api(`chat/messages/${m.id}/pin`, { method: m.pinned ? "DELETE" : "POST" }))}>{m.pinned ? <PinOff size={15} /> : <Pin size={15} />}</button>
@@ -212,7 +257,12 @@ export function ChatConversation({ id, initialThread, onBack, announce }: {
   };
 
   return (
-    <div className="chat-conv">
+    <div className={`chat-conv${dragging ? " dropping" : ""}`}
+      onDragEnter={(e) => { if (hasFiles(e)) { e.preventDefault(); setDragging(true); } }}
+      onDragOver={(e) => { if (hasFiles(e)) { e.preventDefault(); e.dataTransfer.dropEffect = "copy"; } }}
+      onDragLeave={(e) => { if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDragging(false); }}
+      onDrop={(e) => { if (!hasFiles(e)) return; e.preventDefault(); setDragging(false); composer.current?.addFiles([...e.dataTransfer.files]); }}>
+      {dragging && <div className="chat-drop" aria-hidden="true"><Upload size={26} /><span>{t("Drop files to send them")}</span></div>}
       <div className="chat-conv-head">
         <button className="tb" onClick={thread ? () => setThread(null) : onBack} aria-label={thread ? t("Back to the conversation") : t("Back")} title={thread ? t("Back to the conversation") : t("Back")}><ArrowLeft size={17} /></button>
         <Avatar name={detail.title || "?"} kind={detail.kind} visibility={detail.visibility} presence={other?.presence} size={30} />
@@ -236,7 +286,8 @@ export function ChatConversation({ id, initialThread, onBack, announce }: {
               <div className="chat-thread-count muted">{v.replies.length === 1 ? t("1 reply") : t("{n} replies", { n: v.replies.length })}</div>
               {withDays(v.replies, true, v.lastReadAt)}
             </div>
-            {!v.root.deleted && <ChatComposer members={mentionable} placeholder={t("Reply in thread")} onSend={(b, mm) => send(b, mm, v.root.id)} />}
+            <TypingLine names={typing.names} />
+            {!v.root.deleted && <ChatComposer ref={composer} conversationId={id} members={mentionable} placeholder={t("Reply in thread")} onSend={(b, mm, f) => send(b, mm, f, v.root.id)} onTyping={signalTyping} />}
           </>
         )} />
       ) : (
@@ -248,10 +299,12 @@ export function ChatConversation({ id, initialThread, onBack, announce }: {
             {detail.kind === "channel" && detail.description && !page.nextBefore && <p className="muted chat-pad chat-desc">{detail.description}</p>}
             {withDays(page.messages, false, page.lastReadAt)}
           </div>
-          <ChatComposer ref={composer} members={mentionable} placeholder={placeholder} onSend={(b, mm) => send(b, mm)} />
+          <TypingLine names={typing.names} />
+          <ChatComposer ref={composer} conversationId={id} members={mentionable} placeholder={placeholder} onSend={(b, mm, f) => send(b, mm, f)} onTyping={signalTyping} />
         </>
       )}
       {menu.node}
+      {reacting && <ReactionPicker anchor={reacting.anchor} onPick={(e) => react(reacting.messageId, e)} onClose={() => setReacting(null)} />}
       {adding && <AddPeopleDialog conversation={detail} onClose={() => setAdding(false)} onDone={() => { setAdding(false); chatChanged(id); }} />}
     </div>
   );

@@ -29,6 +29,8 @@ export interface MessageDetail extends Omit<ListItem, "threadCount" | "tagIds"> 
   ccList: Address[]; bccList: Address[]; replyTo: Address[]; htmlBody: string | null; textBody: string | null; sentAt: string | null;
   messageIdHeader: string | null; direction: "inbound" | "outbound" | "local"; isAnswered: boolean; isForwarded: boolean;
   readReceiptRequested: boolean; spamScore: number | null; authResults: Record<string, string> | null; headers: [string, string][] | null;
+  /** Smart views: received bulk mail sorted as a newsletter or a notification. */
+  category?: "newsletter" | "notification" | null;
   /** Sender's BIMI logo (authenticated mail only), or null. */
   brandLogo?: string | null;
   /** S/MIME (server: mail/smime.ts): what was asked for when sending, and what was found when receiving. */
@@ -66,6 +68,8 @@ export interface Preferences {
   notifications: { newMail: boolean; preview: boolean; sharedMailboxes: string[] };
   /** Per-folder settings (Settings → Folders); server: settings/preferences.ts. */
   folders: { notify: string[]; quiet: string[]; flat: string[] };
+  /** Smart views shown in the folder pane (Settings → Folders); server: settings/preferences.ts. */
+  views?: { newsletters: boolean; notifications: boolean };
 }
 
 /** Folder kinds whose new mail can notify (server: NOTIFIABLE_FOLDER_KINDS). */
@@ -85,6 +89,8 @@ export const conversationIn = (prefs: Pick<Preferences, "conversation" | "folder
 export type View =
   | { kind: "folder"; folderId: string }
   | { kind: "unread" } | { kind: "flagged"; flag?: "info" | "important" | "followup" } | { kind: "archived" } | { kind: "attachments" } | { kind: "all" }
+  /** Smart views (server: mail/smart-views.ts), and the attachments browser (files, not messages). */
+  | { kind: "newsletters" } | { kind: "notifications" } | { kind: "files" }
   | { kind: "tag"; tagId: string }
   /** Shared mailboxes. */
   | { kind: "assigned"; who: "me" | "none" | "open" };

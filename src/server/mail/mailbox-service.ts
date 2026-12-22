@@ -135,7 +135,7 @@ export const queryBool = z.union([z.boolean(), z.enum(["true", "false", "1", "0"
 
 export const listQuerySchema = z.object({
   folderId: z.string().uuid().optional(),
-  view: z.enum(["folder", "unread", "flagged", "archived", "attachments", "tag", "all"]).default("folder"),
+  view: z.enum(["folder", "unread", "flagged", "archived", "attachments", "tag", "all", "newsletters", "notifications"]).default("folder"),
   flag: z.enum(["info", "important", "followup"]).optional(),
   tagId: z.string().uuid().optional(),
   q: z.string().max(500).optional(),
@@ -262,6 +262,9 @@ export async function listMessages(mailboxId: string, q: ListQuery, viewerUserId
     if (q.view === "flagged") where.push(q.flag ? eq(m.flag, q.flag) : ne(m.flag, "none"));
     if (q.view === "archived") where.push(eq(m.isArchived, true));
     if (q.view === "attachments") where.push(eq(m.hasAttachments, true));
+    // Smart views (smart-views.ts): like the views above, Spam, Trash, Drafts, Outbox and templates are left out.
+    if (q.view === "newsletters") where.push(eq(m.category, "newsletter"));
+    if (q.view === "notifications") where.push(eq(m.category, "notification"));
     if (q.view === "tag") {
       if (!q.tagId) throw new AppError("invalid_input", "tagId is required");
       where.push(sql`exists (select 1 from message_tags mt where mt.message_id = ${m.id} and mt.tag_id = ${q.tagId})`);

@@ -1,0 +1,31 @@
+/* Streams polls (client/apps/StreamPoll.tsx) */
+.composer-card .icon-btn.active { background: var(--accent-soft); color: var(--accent); }
+.poll-editor { border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; margin: 0; display: grid; gap: 6px; background: var(--bg-soft); }
+.poll-editor .input { flex: 1; min-width: 0; }
+.poll-editor-head { gap: 8px; color: var(--accent); }
+.poll-editor-head .input { font-weight: 500; }
+.poll-editor-option { gap: 6px; padding-left: 24px; }
+.poll-editor-option .input[aria-invalid="true"] { border-color: var(--danger); }
+.poll-editor-foot { flex-wrap: wrap; gap: 4px 14px; padding-left: 20px; font-size: 12.5px; color: var(--fg-muted); }
+.poll-editor-foot .input { width: auto; padding: 3px 6px; font-size: 12.5px; }
+.poll-check { gap: 6px; cursor: pointer; }
+.poll-note { margin: 0 0 0 24px; font-size: 12px; }
+
+.poll-card { border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; display: grid; gap: 8px; }
+.poll-head { gap: 8px; color: var(--accent); }
+.poll-question { color: var(--fg); font-size: 14px; }
+.poll-meta { font-size: 11.5px; display: flex; align-items: center; gap: 3px; flex-wrap: wrap; }
+.poll-options { display: grid; gap: 6px; }
+.poll-option { position: relative; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 7px 10px; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; cursor: pointer; font-size: 13px; isolation: isolate; }
+.poll-option.readonly { cursor: default; }
+.poll-option:not(.readonly):hover { border-color: color-mix(in srgb, var(--accent) 45%, var(--border)); }
+.poll-option.on { border-color: var(--accent); }
+.poll-bar { position: absolute; inset: 0 auto 0 0; z-index: -1; background: color-mix(in srgb, var(--accent) 12%, transparent); transition: width .25s ease; }
+.poll-option.on .poll-bar { background: color-mix(in srgb, var(--accent) 20%, transparent); }
+.poll-option svg { color: var(--accent); flex: none; }
+.poll-label { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.poll-count { font-size: 12px; color: var(--fg-muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.poll-voters { flex-basis: 100%; font-size: 11.5px; padding-left: 24px; }
+.poll-card.closed .poll-voters { padding-left: 0; }
+.poll-actions { gap: 6px; flex-wrap: wrap; }
+@media (prefers-reduced-motion: reduce) { .poll-bar { transition: none; } }

@@ -7,6 +7,7 @@
 import { claimOnce } from "../mail/once";
 import { renderMarkdown } from "./markdown";
 import { deleteFilesOf, filesOfPosts } from "./app-files";
+import { pollsOfPosts, registerStreamPollRoutes, type PollView } from "./stream-polls";
 import { and, desc, eq, inArray, lt, sql } from "drizzle-orm";
 import { z } from "zod";
 import { getDb, schema, type DBOrTx } from "../db";
@@ -113,7 +114,7 @@ export class AlreadyPosted extends Error {}
  * `onceKey` (mail to a posting address): claimed in the post's own transaction, so a resent message never posts
  * twice and a crash can't leave the claim without its post.
  */
-export async function createPost(userId: string, input: { groupId: string; text: string; mentions: string[]; share?: { mailboxId: string; messageId: string }; withFiles?: boolean }, opts?: { onceKey?: string }) {
+export async function createPost(userId: string, input: { groupId: string; text: string; mentions: string[]; share?: { mailboxId: string; messageId: string }; withFiles?: boolean; withPoll?: boolean }, opts?: { onceKey?: string }) {
   await membership(userId, input.groupId);
   let sharedEmail: typeof schema.streamPosts.$inferInsert["sharedEmail"] = null;
   if (input.share) {
@@ -123,8 +124,8 @@ export async function createPost(userId: string, input: { groupId: string; text:
     const html = msg.htmlBody ? sanitizeEmailHtml(msg.htmlBody, { allowRemoteImages: false }).html : textToHtml(msg.textBody ?? "");
     sharedEmail = { subject: msg.subject, from: msg.fromName ? `${msg.fromName} <${msg.fromAddress}>` : msg.fromAddress ?? "", date: (msg.sentAt ?? msg.receivedAt).toISOString(), html: html.slice(0, 500_000), snippet: msg.snippet };
   }
-  // A post may be only files: the client uploads them right after creating it.
-  if (!input.text.trim() && !sharedEmail && !input.withFiles) throw new AppError("invalid_input", "Write something to post");
+  // A post may be only files or a poll: the client adds them right after creating it.
+  if (!input.text.trim() && !sharedEmail && !input.withFiles && !input.withPoll) throw new AppError("invalid_input", "Write something to post");
   const mentioned = await validMentions(input.groupId, input.mentions);
   return getDb().transaction(async (tx) => {
     if (opts?.onceKey && !(await claimOnce(opts.onceKey, tx))) throw new AlreadyPosted();
@@ -169,19 +170,21 @@ export async function feed(userId: string, opts: { groupId?: string; before?: Da
     .orderBy(...(opts.groupId && !opts.before ? [desc(schema.streamPosts.pinned)] : []), desc(schema.streamPosts.createdAt)).limit(limit + 1);
   const page = posts.slice(0, limit);
   const postIds = page.map((p) => p.post.id);
-  const [comments, likes, files] = postIds.length ? await Promise.all([
+  const [comments, likes, files, polls] = postIds.length ? await Promise.all([
     db.select({ c: schema.streamComments, authorName: schema.users.displayName }).from(schema.streamComments)
       .leftJoin(schema.users, eq(schema.users.id, schema.streamComments.authorId)).where(inArray(schema.streamComments.postId, postIds)).orderBy(schema.streamComments.createdAt),
     db.select({ postId: schema.streamLikes.postId, userId: schema.streamLikes.userId, name: schema.users.displayName }).from(schema.streamLikes)
       .innerJoin(schema.users, eq(schema.users.id, schema.streamLikes.userId)).where(inArray(schema.streamLikes.postId, postIds)),
     filesOfPosts(postIds),
-  ]) : [[], [], []];
+    pollsOfPosts(userId, postIds),
+  ]) : [[], [], [], new Map<string, PollView>()];
   const roleIn = new Map(myGroups.map((g) => [g.groupId, g.role]));
   return {
     posts: page.map(({ post, ...rest }) => ({
       ...post, ...rest, canModerate: roleIn.get(post.groupId) === "moderator", mine: post.authorId === userId,
       likes: likes.filter((l) => l.postId === post.id).map((l) => l.name), likedByMe: likes.some((l) => l.postId === post.id && l.userId === userId),
       files: files.filter((f) => f.ownerId === post.id).map(({ ownerId: _o, ...f }) => f),
+      poll: polls.get(post.id) ?? null,
       comments: comments.filter((c) => c.c.postId === post.id).map((c) => ({ ...c.c, authorName: c.authorName, mine: c.c.authorId === userId })),
     })),
     nextBefore: posts.length > limit ? page[page.length - 1]!.post.createdAt.toISOString() : null,
@@ -196,6 +199,7 @@ async function deleteGroupFiles(groupId: string) {
 
 // ================================================================ routes
 export function registerStreamRoutes(route: RouteRegistrar) {
+  registerStreamPollRoutes(route);
   const db = () => getDb();
   const textSchema = z.string().max(20_000);
   const mentionsSchema = z.array(uuid).max(50).default([]);
@@ -293,7 +297,7 @@ export function registerStreamRoutes(route: RouteRegistrar) {
     before: query.get("before") ? z.coerce.date().parse(query.get("before")) : undefined,
   }));
   route("POST", "streams/posts", async ({ user, body }) => {
-    const v = z.object({ groupId: uuid, text: textSchema.default(""), mentions: mentionsSchema, share: z.object({ mailboxId: uuid, messageId: uuid }).optional(), withFiles: z.boolean().default(false) }).parse(body);
+    const v = z.object({ groupId: uuid, text: textSchema.default(""), mentions: mentionsSchema, share: z.object({ mailboxId: uuid, messageId: uuid }).optional(), withFiles: z.boolean().default(false), withPoll: z.boolean().default(false) }).parse(body);
     return createPost(user.userId, v);
   });
   route("PATCH", "streams/posts/:id", async ({ user, params, body }) => {

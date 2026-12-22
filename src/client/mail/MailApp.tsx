@@ -38,15 +38,19 @@ import { clearOfflineMail, flushOfflineOutbox, registerServiceWorker, setOffline
 import { TeamStats } from "./TeamNotes";
 import { StickyNotes } from "./StickyNotes";
 import { ChatButton, ChatPanel } from "../chat/ChatPanel";
-import { CHAT_EVENT, openChat, toggleChat } from "../chat/store";
+import { CHAT_EVENT, CHAT_TYPING_EVENT, openChat, toggleChat } from "../chat/store";
 import { conversationView, tabNotifies } from "./mail-rules";
 import { applyAppearance } from "../appearance";
 import { ShareFolderDialog, SharedFolderView, type SharedFolder } from "./SharedFolders";
+import { AttachmentBrowser } from "./AttachmentBrowser";
+import { smartViewOn } from "./SmartViews";
 
 const VIEWS: [View, string, boolean?][] = [
   [{ kind: "unread" }, "Unread", true], [{ kind: "all" }, "All messages"], [{ kind: "flagged" }, "Flagged"],
   [{ kind: "flagged", flag: "important" }, "  Important"], [{ kind: "flagged", flag: "info" }, "  Info"], [{ kind: "flagged", flag: "followup" }, "  Follow-up"],
-  [{ kind: "archived" }, "Archived"], [{ kind: "attachments" }, "With attachments"],
+  [{ kind: "archived" }, "Archived"], [{ kind: "attachments" }, "With attachments"], [{ kind: "files" }, "  Attachments"],
+  // Smart views (server: mail/smart-views.ts); each can be hidden in Settings → Folders.
+  [{ kind: "newsletters" }, "Newsletters"], [{ kind: "notifications" }, "Notifications"],
 ];
 
 type AppKey = "mail" | "calendar" | "todo" | "notes" | "contacts" | "bookmarks" | "streams";
@@ -86,7 +90,7 @@ function decodeView(s: string | null): View | null {
   if (kind === "tag" && arg) return { kind: "tag", tagId: arg };
   if (kind === "flagged") return arg === "info" || arg === "important" || arg === "followup" ? { kind: "flagged", flag: arg } : { kind: "flagged" };
   if (kind === "assigned" && (arg === "me" || arg === "none" || arg === "open")) return { kind: "assigned", who: arg };
-  if (kind === "unread" || kind === "archived" || kind === "attachments" || kind === "all") return { kind };
+  if (kind === "unread" || kind === "archived" || kind === "attachments" || kind === "all" || kind === "newsletters" || kind === "notifications" || kind === "files") return { kind };
   return null;
 }
 function readUrl(): UrlState {
@@ -154,6 +158,8 @@ function viewParams(v: View): Record<string, string> {
     case "flagged": return v.flag ? { view: "flagged", flag: v.flag } : { view: "flagged" };
     case "tag": return { view: "tag", tagId: v.tagId };
     case "assigned": return v.who === "open" ? { view: "all", open: "true" } : { view: "all", assignee: v.who };
+    // The attachments browser loads its own list; behind it, the messages with attachments ("Open message" goes there).
+    case "files": return { view: "attachments" };
     default: return { view: v.kind };
   }
 }
@@ -655,6 +661,7 @@ function Workspace({ firstMe }: { firstMe: unknown }) {
     es.addEventListener("stream.changed", (() => { clearTimeout(st); st = setTimeout(() => setStreamTick((n) => n + 1), 300); }) as EventListener);
     // Team chat (only my conversations' changes arrive): handed to the chat panel (chat/store.ts).
     es.addEventListener("chat.changed", ((e: MessageEvent) => { window.dispatchEvent(new CustomEvent(CHAT_EVENT, { detail: JSON.parse(e.data) })); }) as EventListener);
+    es.addEventListener("chat.typing", ((e: MessageEvent) => { window.dispatchEvent(new CustomEvent(CHAT_TYPING_EVENT, { detail: JSON.parse(e.data) })); }) as EventListener);
     es.addEventListener("notification", ((e: MessageEvent) => {
       if (e.lastEventId && seenEvents.current.has(e.lastEventId)) return;
       if (e.lastEventId) seenEvents.current.add(e.lastEventId);
@@ -1177,7 +1184,9 @@ function Workspace({ firstMe }: { firstMe: unknown }) {
   const savedHere = activeQuery ? savedSearches.find((x) => x.query === activeQuery) : undefined;
   const title = savedHere ? savedHere.name : activeQuery ? tr("Search: {query}", { query: activeQuery }) : (currentFolder ? folderLabel(currentFolder) : undefined)
     ?? (view?.kind === "assigned" ? tr({ me: "Assigned to me", none: "Unassigned", open: "Not handled yet" }[view.who])
-      : view?.kind === "tag" ? tr("Tag: {name}", { name: tags.find((t) => t.id === view.tagId)?.name ?? "" }) : tr({ unread: "Unread", flagged: "Flagged", archived: "Archived", attachments: "With attachments", all: "All messages" }[view?.kind as string] ?? ""));
+      : view?.kind === "tag" ? tr("Tag: {name}", { name: tags.find((t) => t.id === view.tagId)?.name ?? "" }) : tr({ unread: "Unread", flagged: "Flagged", archived: "Archived", attachments: "With attachments", all: "All messages", newsletters: "Newsletters", notifications: "Notifications", files: "Attachments" }[view?.kind as string] ?? ""));
+  const shownViews = VIEWS.filter(([v]) => smartViewOn(prefs, v.kind));
+  const browsingFiles = activeTab === "mail" && !activeShare && !activeQuery && view?.kind === "files";
   const goView = (v: View, nextSort: Sort = "date_desc") => { setActiveShare(null); setActiveQuery(""); setQuery(""); setSort(nextSort); setView(v); setActiveTab("mail"); if (isMobile) setPaneOpen(false); };
   goViewRef.current = goView;
   const isView = (v: View) => !activeShare && !activeQuery && JSON.stringify(v) === JSON.stringify(view);
@@ -1375,6 +1384,7 @@ function Workspace({ firstMe }: { firstMe: unknown }) {
       mailboxId={mailbox.id} shared={mailbox.kind === "shared"} userId={userId ?? null} messageId={messageId} conversationId={conversationId} conversationMode={conversationView(prefs, view, activeQuery, sort)}
       folders={folders} tags={tags} prefs={prefs} reloadKey={reloadKey} onAction={(ids, a, l) => void act(ids, a, l)}
       highlight={highlight} onReply={(id, mode, text) => void reply(id, mode, text)} ai={Boolean(me?.ai)} onForwardAsAttachment={(ids) => void forwardAsAttachment(ids)} onEditDraft={openDraft} openMenu={menu.openAt} onClose={onClose} snoozeItems={snoozeItems} readOnly={!canOrganize} noCompose={!canSend}
+      contactActions={{ compose: canSend ? (to) => openCompose({ from: mailbox.address, to }) : undefined, search: runSearch, chat: true }}
     />
   );
   /** A message tab closes the message too (the address loses ?msg=, shortcuts no longer act on it), back to the list it came from. */
@@ -1703,7 +1713,7 @@ function Workspace({ firstMe }: { firstMe: unknown }) {
                 ...(tags.length ? [{ label: tr("Tags"), items: tags.map((t) => ({ label: t.name, checked: isView({ kind: "tag", tagId: t.id }), radio: true, onClick: () => goView({ kind: "tag", tagId: t.id }) })) }] : []),
                 { label: tr("Views"), items: [
                   ...(mailbox.kind === "shared" ? ([[{ kind: "assigned", who: "me" }, "Assigned to me"], [{ kind: "assigned", who: "none" }, "Unassigned"], [{ kind: "assigned", who: "open" }, "Not handled yet"]] as [View, string][]) : []).map(([v, l]) => ({ label: tr(l), checked: isView(v), radio: true, onClick: () => goView(v) })),
-                  ...VIEWS.map(([v, l]) => ({ label: tr(l.trim()), checked: isView(v), radio: true, onClick: () => goView(v) })),
+                  ...shownViews.map(([v, l]) => ({ label: tr(l.trim()), checked: isView(v), radio: true, onClick: () => goView(v) })),
                 ] },
                 ...(sharedWithMe.length ? [{ label: tr("Shared with me"), items: sharedWithMe.map((x) => ({ label: `${x.folderName} · ${x.ownerName}${x.unread > 0 ? ` (${x.unread})` : ""}`, checked: activeShare === x.id, radio: true, onClick: () => { setShareQuery(""); setActiveShare(x.id); setActiveTab("mail"); setOpen(null); } })) }] : []),
                 ...(savedSearches.length ? [{ label: tr("Saved searches"), items: savedSearches.map((x) => ({ label: x.name, checked: activeQuery === x.query, radio: true, onClick: () => runSearch(x.query) })) }] : []),
@@ -1750,7 +1760,7 @@ function Workspace({ firstMe }: { firstMe: unknown }) {
             <button key={l} className={`navitem${isView(v) ? " active" : ""}`} onClick={() => goView(v)}><span>{tr(l)}</span></button>
           ))}
           {mailbox.kind === "shared" && <button className="navitem" onClick={() => setTeamStatsOpen(true)}><span>{tr("Team figures")}</span></button>}
-          {VIEWS.map(([v, l, unreadCount]) => (
+          {shownViews.map(([v, l, unreadCount]) => (
             <button key={l} className={`navitem${isView(v) ? " active" : ""}`} onClick={() => goView(v)} onMouseEnter={() => prefetchView(v)}>
               <span className={l.startsWith("  ") ? "sub" : undefined} style={l.startsWith("  ") ? { paddingLeft: 14 } : undefined}>{tr(l.trim())}</span>
               {unreadCount && totalUnread > 0 && <span className="count">{totalUnread}</span>}
@@ -1790,7 +1800,9 @@ function Workspace({ firstMe }: { firstMe: unknown }) {
             : !sharesLoaded ? <div className="reader"><LoadingMail compact /></div>
             : <div className="reader"><EmptyState kind="reader" text={tr("This folder is no longer shared with you.")} /></div>;
         })()}
-        {app === "mail" && (activeTab === "search" || (activeTab === "mail" && !activeShare)) && (
+        {app === "mail" && browsingFiles && <AttachmentBrowser key={mailbox.id} mailboxId={mailbox.id} onShowMessages={() => goView({ kind: "attachments" })}
+          onOpenMessage={(id) => { goView({ kind: "attachments" }); setPendingMsg(id); }} />}
+        {app === "mail" && !browsingFiles && (activeTab === "search" || (activeTab === "mail" && !activeShare)) && (
           <div ref={setMailviewRef} className={`mailview ${prefs.appearance.readingPane}${open ? " has-open" : ""}`}
             style={paneFrac[prefs.appearance.readingPane as "vertical" | "horizontal"] ? { ["--list-frac" as string]: paneFrac[prefs.appearance.readingPane as "vertical" | "horizontal"], ["--list-size" as string]: `${(paneFrac[prefs.appearance.readingPane as "vertical" | "horizontal"]! * 100).toFixed(2)}%` } : undefined}>
             {prefs.appearance.readingPane !== "off" && (
@@ -1860,9 +1872,10 @@ function Workspace({ firstMe }: { firstMe: unknown }) {
                 ])}><ChevronDown size={16} /></button>
                 {bulkBar || (
                   <>
-                    <button className="tool" title={tr("Views")} aria-label={tr("Views")} onClick={(e) => menu.openAt(e.currentTarget, VIEWS.map(([v, l]) => ({ label: tr(l.trim()), checked: isView(v), radio: true, onClick: () => goView(v) })))}><Filter size={16} strokeWidth={1.6} />{tr("Views")}</button>
+                    <button className="tool" title={tr("Views")} aria-label={tr("Views")} onClick={(e) => menu.openAt(e.currentTarget, shownViews.map(([v, l]) => ({ label: tr(l.trim()), checked: isView(v), radio: true, onClick: () => goView(v) })))}><Filter size={16} strokeWidth={1.6} />{tr("Views")}</button>
                     <button className="tool" title={tr("Attachment options")} aria-label={tr("Attachment options")} onClick={(e) => menu.openAt(e.currentTarget, [
                       { label: tr("Emails with attachments"), onClick: () => goView({ kind: "attachments" }) },
+                      { label: tr("Browse attachment files"), onClick: () => goView({ kind: "files" }) },
                       ...(currentFolder ? [{ label: tr("Attachments in this folder"), onClick: () => { const s = `in:${currentFolder.kind === "custom" ? `"${currentFolder.name}"` : currentFolder.kind} has:attachment`; setQuery(s); setActiveQuery(s); } }] : []),
                     ])}><Paperclip size={16} strokeWidth={1.6} />{tr("Attachment options")}</button>
                     {currentFolder && <button className="icon-btn" title={tr("More")} onClick={(e) => menu.openAt(e.currentTarget, folderMenu(currentFolder))}><MoreVertical size={17} strokeWidth={1.6} /></button>}
