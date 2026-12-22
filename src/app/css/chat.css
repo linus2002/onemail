@@ -64,11 +64,12 @@ button.chat-row:focus-visible { outline: 2px solid var(--accent); outline-offset
 .chat-empty { display: grid; justify-items: center; gap: 8px; padding: 36px 20px; text-align: center; color: var(--fg-muted); font-size: 13px; }
 .chat-empty strong { color: var(--fg); font-weight: 500; }
 .chat-empty p { margin: 0; max-width: 260px; }
-.chat-empty svg { width: 104px; height: auto; color: var(--accent); margin-bottom: 4px; }
+.chat-empty > svg { width: 104px; height: auto; color: var(--accent); margin-bottom: 4px; }
 .chat-empty .ill-soft { fill: var(--accent-soft); }
 .chat-empty .ill-line { stroke: currentColor; fill: none; stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
 .chat-empty .ill-muted { stroke: var(--fg-muted); opacity: .55; fill: none; stroke-width: 2; stroke-linecap: round; }
-.chat-empty .btn { margin-top: 6px; }
+.chat-empty .btn { margin-top: 6px; display: inline-flex; align-items: center; justify-content: center; gap: 6px; width: auto; }
+.chat-empty .btn svg { width: 15px; height: 15px; margin: 0; }
 
 /* conversation */
 .chat-conv { flex: 1; min-height: 0; display: flex; flex-direction: column; }
