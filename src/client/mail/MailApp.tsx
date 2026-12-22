@@ -1923,8 +1923,8 @@ function Workspace({ firstMe }: { firstMe: unknown }) {
         <button className={`icon-btn${stickyOpen ? " active" : ""}`} title={tr("Sticky notes")} aria-pressed={stickyOpen} onClick={() => setStickyOpen((v) => !v)}><StickyNote {...ic} /></button>
         <ChatButton onOpen={() => setStickyOpen(false)} />
       </aside>
-      <StickyNotes key={me.user.id} userId={me.user.id} open={stickyOpen} onClose={() => setStickyOpen(false)} />
-      <ChatPanel key={me.user.id} />
+      <StickyNotes key={`sticky-${me.user.id}`} userId={me.user.id} open={stickyOpen} onClose={() => setStickyOpen(false)} />
+      <ChatPanel key={`chat-${me.user.id}`} />
 
       {menu.node}
       {folderColor && (
