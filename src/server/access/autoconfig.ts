@@ -17,7 +17,7 @@ export type Server = { host: string; port: number; security: "SSL/TLS" | "STARTT
 
 /** The servers mail apps connect to (the same ones Settings → Mail apps shows). */
 export function clientServers() {
-  const host = process.env.MAIL_CLIENT_HOST ?? process.env.SMTP_HOSTNAME ?? "localhost";
+  const host = process.env.MAIL_CLIENT_HOST || process.env.SMTP_HOSTNAME || "localhost";
   const port = (v: string | undefined, d: number) => Number(v ?? d);
   return {
     host,

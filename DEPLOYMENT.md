@@ -16,6 +16,29 @@
 4. Start web, worker, smtp, mail-access and dav under a supervisor (systemd, PM2 or Kubernetes Deployments) with restart-on-failure.
 5. Configure DNS per EMAIL_INFRASTRUCTURE.md, and set `OUTBOUND_MODE` plus the relay credentials.
 
+## Docker and Coolify
+One image (`Dockerfile`) runs every process; its first argument picks the role: `web` (applies migrations, then serves on 3000), `worker`, `smtp`, `mail-access`, `dav`, or `migrate`. `docker-compose.yml` runs all of them with PostgreSQL 17 and shared volumes for stored files (`storage`), backups and TLS files (`certs`). The image runs without root, so the mail services listen on high ports inside the container and the compose file maps the standard ones (25 → 2525, 993 → 1993, 587 → 1587, ...). The web role answers `GET /api/health` (200 when the database answers, 503 otherwise).
+
+**In Coolify**
+1. New resource → your Git repository → build pack **Docker Compose**, file `docker-compose.yml`.
+2. Domains: **web** `https://mail.example.com:3000`; **dav** `https://dav.example.com:5232` (the `:port` tells Coolify's proxy which container port to use; it issues the HTTPS certificates).
+3. Environment variables (Coolify fills in `SERVICE_USER_POSTGRES` and `SERVICE_PASSWORD_POSTGRES` itself):
+   - `APP_ORIGIN=https://mail.example.com` (required)
+   - `APP_ENCRYPTION_KEY` (required): run `openssl rand -base64 32` once and keep a copy outside the server. Without it, stored secrets (DKIM keys, connected accounts, two-step sign-in) can't be decrypted.
+   - `SMTP_HOSTNAME=mx.example.com`, `MAIL_CLIENT_HOST=mail.example.com`, `DAV_PUBLIC_URL=https://dav.example.com/dav/`
+   - Sending: `SMTP_RELAY_HOST`, `SMTP_RELAY_PORT`, `SMTP_RELAY_USER`, `SMTP_RELAY_PASS` (or `OUTBOUND_MODE=direct` on a server allowed to send on port 25).
+   - Optional: `AI_BASE_URL`, `AI_MODEL`, `AI_API_KEY`; `ALLOW_PUBLIC_SIGNUP=true` to let anyone create an organization.
+4. Open ports 25, 465, 587, 993, 995 (and 143, 110, 4190 if wanted) in the server's firewall and your cloud provider's. Many providers block port 25 until you ask.
+5. Deploy. The first start applies all migrations; then open `APP_ORIGIN` and create the first organization.
+
+**TLS for the mail ports.** Coolify's proxy only covers the web and DAV domains. For IMAP/POP3/submission and STARTTLS on port 25, put a certificate for `MAIL_CLIENT_HOST` / `SMTP_HOSTNAME` (for example from certbot) into the `certs` volume and set `SMTP_TLS_KEY=/app/certs/privkey.pem` and `SMTP_TLS_CERT=/app/certs/fullchain.pem`. Restart smtp and mail-access after renewing it.
+
+**More than one web replica.** Set `MIGRATE_ON_START=false` on web and run the image once with `migrate` before each release, so replicas don't race to migrate.
+
+**Virus scanning.** Uncomment the `clamav` service in the compose file and set `CLAMAV_HOST=clamav`.
+
+**Backups.** Back up the `postgres-data` and `storage` volumes together (Coolify's scheduled database backups cover PostgreSQL only), plus `APP_ENCRYPTION_KEY`.
+
 ## Production settings
 - **`NODE_ENV=production`** on every process (web, worker, smtp, mail-access, dav). Without it the development defaults apply: open sign-up, mail-app passwords over plaintext when `MAIL_ALLOW_PLAINTEXT=true`, and a built-in, public encryption key when `APP_ENCRYPTION_KEY` is unset. That key is only used when `APP_ORIGIN` is unset or points at this machine or a private network (localhost, 10.x, 192.168.x, `.local`); with a public `APP_ORIGIN` the services refuse to start without `APP_ENCRYPTION_KEY` (`src/server/security/crypto.ts`, `src/server/env.ts`). A warning is logged when the development key is in use.
 - **`APP_ORIGIN`**: the public `https://` address of the web app. In production the web app refuses to start when it is unset or points at localhost. The environment is checked when the server starts (`src/instrumentation.ts`), so a missing `DATABASE_URL` stops it there instead of on the first request.

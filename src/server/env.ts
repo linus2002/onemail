@@ -79,7 +79,8 @@ export function isPrivateOrigin(origin: string): boolean {
 /** Validated server-only environment. Never import from client components. */
 export function env(): Env {
   if (!cached) {
-    const parsed = schema.safeParse(process.env);
+    // An empty value means "not set" (container platforms pass `VAR=` for optional settings), so defaults apply.
+    const parsed = schema.safeParse(Object.fromEntries(Object.entries(process.env).filter(([, v]) => v !== "")));
     if (!parsed.success) throw new Error(`Invalid environment: ${parsed.error.message}`);
     const d = parsed.data;
     if (d.NODE_ENV === "production") {

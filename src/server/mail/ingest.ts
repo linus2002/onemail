@@ -234,7 +234,7 @@ export async function groupAllowsSender(group: Pick<GroupTarget, "id" | "orgId" 
 export const createMailauthAuthenticator = (opts: { resolver?: (name: string, rr: string) => Promise<unknown> } = {}): Authenticator => async (raw, env) => {
   const { authenticate } = await import("mailauth");
   const res = (await authenticate(raw, {
-    ip: env.remoteIp, helo: env.heloHost, sender: env.mailFrom, mta: process.env.SMTP_HOSTNAME ?? "mx.localhost",
+    ip: env.remoteIp, helo: env.heloHost, sender: env.mailFrom, mta: process.env.SMTP_HOSTNAME || "mx.localhost",
     ...(opts.resolver ? { resolver: opts.resolver } : {}),
   } as Parameters<typeof authenticate>[1])) as unknown as {
     spf?: { status?: { result?: string } } | false;

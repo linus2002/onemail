@@ -27,8 +27,8 @@ guardProcess("mail-access");
 const e = env();
 // Refuses to start in production with MAIL_ALLOW_PLAINTEXT=true (passwords would travel unencrypted).
 assertProductionMailSafety();
-const keyPath = process.env.MAIL_TLS_KEY ?? e.SMTP_TLS_KEY;
-const certPath = process.env.MAIL_TLS_CERT ?? e.SMTP_TLS_CERT;
+const keyPath = process.env.MAIL_TLS_KEY || e.SMTP_TLS_KEY;
+const certPath = process.env.MAIL_TLS_CERT || e.SMTP_TLS_CERT;
 const tls = keyPath && certPath ? { key: readFileSync(keyPath), cert: readFileSync(certPath) } : undefined;
 const allowPlaintext = process.env.MAIL_ALLOW_PLAINTEXT === "true";
 if (!tls && e.NODE_ENV === "production") console.warn("[mail-access] WARNING: no TLS certificate; mail apps can't sign in safely");
