@@ -10,7 +10,7 @@ import { pruneJmapDestroyed } from "../access/jmap";
 import { and, eq, inArray, isNotNull, sql } from "drizzle-orm";
 import { getDb, schema } from "../db";
 import type { JobHandler } from "../platform/jobs";
-import { enqueue, PermanentJobError } from "../platform/jobs";
+import { enqueue, onFinalFailure, PermanentJobError } from "../platform/jobs";
 import { releaseBlobs, sweepBlobs } from "../platform/blob-gc";
 import { blobStore } from "../platform/storage";
 import { publish } from "../platform/realtime";
@@ -63,6 +63,8 @@ import { runReputationChecks } from "../mail/reputation";
 import { messageSummary, pruneDeliveries, queueWebhooks, WEBHOOK_QUEUE, webhookJob } from "../platform/webhooks";
 import { purgeExpiredTokens } from "../api/tokens";
 import { pruneHeartbeats } from "../platform/heartbeat";
+import { sweepChatFiles } from "../chat/service";
+import { backfillStep as smartViewBackfillStep } from "../mail/smart-views";
 
 const m = schema.messages;
 const str = (v: unknown) => (typeof v === "string" ? v : "");
@@ -85,6 +87,26 @@ const send: JobHandler = async (p, ctx) => {
     throw err;
   }
 };
+
+/** Why a message went back to Drafts when its sending stopped without an error of its own (worker stopped, time limit). */
+export const SEND_STOPPED = "Sending stopped before it finished. Try sending it again.";
+// A send job that failed for good where the handler above couldn't run its own last-attempt handling.
+onFinalFailure("mail.send", async (p) => returnToDrafts(str(p.mailboxId), str(p.messageId), SEND_STOPPED));
+
+/**
+ * Maintenance: messages still in an Outbox well after their send time with no send job waiting or running (it failed
+ * for good, or was lost) go back to Drafts, and the sender is told, instead of staying there forever.
+ */
+export async function returnStuckOutbox(olderThanMinutes = 15): Promise<number> {
+  const { rows } = await getDb().execute<{ id: string; mailbox_id: string }>(sql`
+    select msg.id, msg.mailbox_id from messages msg join folders f on f.id = msg.folder_id
+    where f.kind = 'outbox' and msg.scheduled_send_at is not null
+      and msg.scheduled_send_at < now() - make_interval(mins => ${olderThanMinutes})
+      and not exists (select 1 from jobs j where j.queue = 'mail.send' and j.dedupe_key = msg.id::text and j.status in ('pending', 'running'))
+    limit 500`);
+  for (const r of rows) await returnToDrafts(r.mailbox_id, r.id, SEND_STOPPED).catch((e: unknown) => console.error("[maintenance] could not return a stuck message to Drafts", e));
+  return rows.length;
+}
 
 async function sendFromOutbox(p: Record<string, unknown>, mailboxId: string, messageId: string) {
   const db = getDb();
@@ -182,9 +204,10 @@ async function returnToDrafts(mailboxId: string, messageId: string, reason: stri
     await tx.delete(schema.replyReminders).where(eq(schema.replyReminders.messageId, messageId));
     const owner = msg.sentByUserId ? { userId: msg.sentByUserId }
       : await tx.query.mailboxAccess.findFirst({ where: and(eq(schema.mailboxAccess.mailboxId, mailboxId), eq(schema.mailboxAccess.permission, "owner")) });
+    // Fixed English templates (client/apps/server-messages.ts PATTERNS): the notification centre shows them translated.
     const title = `Couldn't send "${(msg.subject || "(no subject)").slice(0, 150)}"`;
     if (owner) {
-      await tx.insert(schema.notifications).values({ userId: owner.userId, kind: "mail.send_failed", title, body: `It is back in Drafts. ${reason}`.slice(0, 1000), link: `message:${mailboxId}:${messageId}` });
+      await tx.insert(schema.notifications).values({ userId: owner.userId, kind: "mail.send_failed", title, body: `It is back in Drafts. ${reason.slice(0, 900)}`, link: `message:${mailboxId}:${messageId}` });
     }
     return owner ? { userId: owner.userId, title } : { userId: null, title };
   });
@@ -481,6 +504,9 @@ const maintenance: JobHandler = async (_p, ctx) => {
   await step("service heartbeat prune", () => pruneHeartbeats());
   await step("once-only claims prune", () => pruneOnce());
   await step("expired sign-in links purge", () => purgeAuthTokens());
+  await step("chat file drafts sweep", () => sweepChatFiles());
+  await step("stuck Outbox messages", () => returnStuckOutbox());
+  await step("smart views backfill", () => smartViewBackfillStep()); // older mail, a few batches per run until done once
   return { requeueAt: new Date(Date.now() + 3600_000) };
 };
 

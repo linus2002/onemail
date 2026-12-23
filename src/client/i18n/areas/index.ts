@@ -31,7 +31,12 @@ import r5Apps from "./r5-apps";
 import r5Server from "./r5-server";
 import folderSettings from "./folder-settings";
 import mentions from "./mentions";
+import r7Previews from "./r7-previews";
+import r7Send from "./r7-send";
+import r7Reader from "./r7-reader";
+import r7Chat from "./r7-chat";
+import r7Views from "./r7-views";
 
 export type AreaCatalog = { es: Record<string, string>; fr: Record<string, string>; de: Record<string, string>; pt: Record<string, string>; fil: Record<string, string> };
 
-export const AREAS: AreaCatalog[] = [calendarStreams, appsSmall, adminShell, adminMigrationReports, adminPoliciesSecurity, adminDirectory, features, fixesCalendar, fixesSync, fixesMail, fixesUi, toolbar, signatures, auditDec2026, uxMail, uxAdmin, uxCompose, r4Mail, r4Apps, r4Server, r5Mail, r5Apps, r5Server, folderSettings, mentions, r6Mail, r6Folders, r6Sig, chat, zReader, zChat, zViews];
+export const AREAS: AreaCatalog[] = [calendarStreams, appsSmall, adminShell, adminMigrationReports, adminPoliciesSecurity, adminDirectory, features, fixesCalendar, fixesSync, fixesMail, fixesUi, toolbar, signatures, auditDec2026, uxMail, uxAdmin, uxCompose, r4Mail, r4Apps, r4Server, r5Mail, r5Apps, r5Server, folderSettings, mentions, r6Mail, r6Folders, r6Sig, chat, zReader, zChat, zViews, r7Previews, r7Send, r7Reader, r7Chat, r7Views];

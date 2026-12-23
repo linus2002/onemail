@@ -23,6 +23,13 @@ export function startHeartbeat(kind: ServiceKind): () => void {
   return () => { clearInterval(t); void getDb().delete(schema.serviceHeartbeats).where(sql`${schema.serviceHeartbeats.instance} = ${instance}`).catch(() => undefined); };
 }
 
+/** Whether at least one process of this kind has been heard from recently (a read of a few rows: cheap enough for every signed-in person). */
+export async function serviceRunning(kind: ServiceKind): Promise<boolean> {
+  const { rows } = await getDb().execute<{ ok: boolean }>(sql`
+    select exists (select 1 from service_heartbeats where kind = ${kind} and last_seen_at > now() - make_interval(secs => ${STALE_MS / 1000})) as ok`);
+  return Boolean(rows[0]?.ok);
+}
+
 /** Maintenance: forget processes not seen for a day. */
 export async function pruneHeartbeats() {
   await getDb().execute(sql`delete from service_heartbeats where last_seen_at < now() - interval '1 day'`);

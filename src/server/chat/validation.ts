@@ -39,10 +39,14 @@ export const conversationPatch = z.object({
   pinned: z.boolean().optional(),
 });
 
+/** before: the id of the oldest message (or reply) already shown. */
 export const pageQuery = z.object({
-  before: z.string().datetime({ offset: true }).optional(),
+  before: uuid.optional(),
   limit: z.coerce.number().int().min(1).max(MAX_PAGE).default(50),
 });
+/** How many conversations a list shows (more on "Show more"). */
+export const listLimit = z.coerce.number().int().min(1).max(1000).optional();
+export const typingInput = z.object({ parentId: uuid.nullish() });
 
 export const searchQuery = z.string().trim().max(100).default("");
 

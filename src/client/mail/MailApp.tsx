@@ -6,6 +6,8 @@ import { askConfirm, errText } from "../apps/dialogs";
 import { toggleSideDrawer, useSideDrawerOpen } from "../SideDrawer";
 import { Composer, type ComposeInit } from "./Composer";
 import { MessageList } from "./MessageList";
+import { OutboxNotice } from "./OutboxBanner";
+import { translateServerMessage } from "../apps/server-messages";
 import { Reader } from "./Reader";
 import { goToSettingsSection, isSettingsSection, Settings, settingsHaveUnsavedChanges } from "./Settings";
 import {
@@ -666,8 +668,9 @@ function Workspace({ firstMe }: { firstMe: unknown }) {
       if (e.lastEventId && seenEvents.current.has(e.lastEventId)) return;
       if (e.lastEventId) seenEvents.current.add(e.lastEventId);
       const ev = JSON.parse(e.data) as { title: string };
-      toast({ text: ev.title, ttl: 10_000 });
-      if (prefsRef.current?.general.desktopNotifications && "Notification" in window && Notification.permission === "granted") new Notification(ev.title, { tag: e.lastEventId });
+      const title = translateServerMessage(ev.title); // fixed English templates from the server ("Couldn't send …")
+      toast({ text: title, ttl: 10_000 });
+      if (prefsRef.current?.general.desktopNotifications && "Notification" in window && Notification.permission === "granted") new Notification(title, { tag: e.lastEventId });
       void loadNotes();
     }) as EventListener);
     // Shared mailbox access was granted or removed: refresh the mailbox list (the server already re-filtered this stream).
@@ -900,17 +903,19 @@ function Workspace({ firstMe }: { firstMe: unknown }) {
   const newMessage = useCallback(() => { if (mailbox && canSend) openCompose({ from: mailbox.address }); }, [mailbox, canSend, openCompose]);
   /** Replies being prepared (r pressed twice, a double click): one composer each, not two. */
   const preparing = useRef(new Set<string>());
-  const reply = useCallback(async (messageId: string, mode: "reply" | "reply_all" | "forward", text?: string) => {
-    if (!mailboxId || !canSend) return; // a reply from a mailbox I can't send from could never be saved or sent
+  /** Resolves true once the composer is open with the reply (the quick reply forgets its text only then). */
+  const reply = useCallback(async (messageId: string, mode: "reply" | "reply_all" | "forward", text?: string): Promise<boolean> => {
+    if (!mailboxId || !canSend) return false; // a reply from a mailbox I can't send from could never be saved or sent
     const k = `${mailboxId}:${messageId}:${mode}`;
-    if (preparing.current.has(k)) return;
+    if (preparing.current.has(k)) return false;
     preparing.current.add(k);
     try {
       const r = await api<Prefill & { inReplyToMessageId?: string }>(`mailboxes/${mailboxId}/prepare/${messageId}?mode=${mode}`);
       // A suggested reply (AI) goes in above the quoted message.
       const start = text ? `<div>${text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/\n/g, "<br>")}</div>` : "";
       openCompose({ ...r, html: start + (r.html ?? ""), replyMode: mode, attachments: r.forwardAttachments });
-    } catch (e) { toast({ text: errText(e), kind: "error" }); }
+      return true;
+    } catch (e) { toast({ text: errText(e), kind: "error" }); return false; }
     finally { preparing.current.delete(k); }
   }, [mailboxId, canSend, openCompose, toast]);
   /** Each message goes along as an .eml attachment, headers and attachments intact. */
@@ -1383,8 +1388,9 @@ function Workspace({ firstMe }: { firstMe: unknown }) {
     <Reader key={messageId}
       mailboxId={mailbox.id} shared={mailbox.kind === "shared"} userId={userId ?? null} messageId={messageId} conversationId={conversationId} conversationMode={conversationView(prefs, view, activeQuery, sort)}
       folders={folders} tags={tags} prefs={prefs} reloadKey={reloadKey} onAction={(ids, a, l) => void act(ids, a, l)}
-      highlight={highlight} onReply={(id, mode, text) => void reply(id, mode, text)} ai={Boolean(me?.ai)} onForwardAsAttachment={(ids) => void forwardAsAttachment(ids)} onEditDraft={openDraft} openMenu={menu.openAt} onClose={onClose} snoozeItems={snoozeItems} readOnly={!canOrganize} noCompose={!canSend}
+      highlight={highlight} onReply={(id, mode, text) => reply(id, mode, text)} ai={Boolean(me?.ai)} onForwardAsAttachment={(ids) => void forwardAsAttachment(ids)} onEditDraft={openDraft} openMenu={menu.openAt} onClose={onClose} snoozeItems={snoozeItems} readOnly={!canOrganize} noCompose={!canSend}
       contactActions={{ compose: canSend ? (to) => openCompose({ from: mailbox.address, to }) : undefined, search: runSearch, chat: true }}
+      ownAddresses={[mailbox.address, ...(mailbox.aliases ?? []), ...(mailbox.domainAliasAddresses ?? [])]}
     />
   );
   /** A message tab closes the message too (the address loses ?msg=, shortcuts no longer act on it), back to the list it came from. */
@@ -1893,6 +1899,7 @@ function Workspace({ firstMe }: { firstMe: unknown }) {
                   ))}
                 </div>
               )}
+              {currentFolder?.kind === "outbox" && <OutboxNotice />}
               <LoadingBar active={loading && items.length > 0} />
               {listError !== null && !loading && items.length === 0 ? <div className="list" style={{ padding: "0 24px" }}><LoadError error={listError} what="the messages" onRetry={() => void loadList(false)} /></div> : <MessageList grouped={sort.startsWith("date")} items={items} loading={loading} hasMore={Boolean(cursor)} loadMore={() => void loadList(true)} selected={selected} openId={open?.id ?? null} tags={tags} prefs={prefs}
                 highlight={activeQuery ? hl : null}

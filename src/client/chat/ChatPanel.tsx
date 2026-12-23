@@ -14,8 +14,8 @@ import { t } from "../i18n";
 import { isModalOpen, useMenu, useToast } from "../mail/ui";
 import { ChatConversation } from "./ChatConversation";
 import { NewChannelDialog, NewChatDialog } from "./ChatDialogs";
-import { Avatar, Empty, MessageText, PRESENCE_LABEL, PresenceDot, shortWhen } from "./parts";
-import { CHAT_EVENT, chatChanged, clearTarget, refreshSummary, setChatOpen, toggleChat, useChat } from "./store";
+import { Avatar, Empty, MessageText, PRESENCE_LABEL, PresenceDot, shortWhen, useSlowTick } from "./parts";
+import { CHAT_EVENT, chatChanged, clearTarget, liveChatChanged, refreshSummary, setChatOpen, toggleChat, useChat } from "./store";
 import type { ChannelItem, ChatMessage, ConversationDetail, ConversationItem, ManualStatus, Person, Pins, Presence, SearchResult, ThreadItem } from "./types";
 
 type Tab = "pins" | "chats" | "channels" | "threads" | "people";
@@ -29,9 +29,16 @@ const TABS: { key: Tab; label: string; icon: typeof Pin }[] = [
 const STATUS_LABEL: Record<ManualStatus, string> = { available: "Available", busy: "Busy", away: "Away", offline: "Appear offline" };
 const HEARTBEAT_MS = 60_000;
 const PEOPLE_POLL_MS = 60_000;
+/** Lists that needn't follow every change (people, channels to join, mentions) refetch at most this often. */
+const SLOW_MS = 30_000;
+/** Conversations per "Show more" (the server's page), and at most. */
+const LIST_PAGE = 100, LIST_MAX = 1000;
 
-/** Loads `path` now and again whenever `deps` change; null while loading the first time. */
-function useLoad<T>(path: string | null, refresh: number) {
+/**
+ * Loads `path` now and again whenever `refresh` changes; null while loading the first time. keep: while another
+ * path loads (a longer list), the last one's data stays on screen.
+ */
+function useLoad<T>(path: string | null, refresh: number, keep = false) {
   const [state, setState] = useState<{ path: string | null; data: T | null; error: string | null }>({ path: null, data: null, error: null });
   useEffect(() => {
     if (!path) return;
@@ -40,7 +47,19 @@ function useLoad<T>(path: string | null, refresh: number) {
     return () => { live = false; };
   }, [path, refresh]);
   // Data for another path (the search changed) isn't shown as this one's.
-  return state.path === path ? state : { path, data: null, error: null };
+  return state.path === path || keep ? state : { path, data: null, error: null };
+}
+
+/** The person's chats or channels, LIST_PAGE more at a time. */
+function useConversations(kind: "chats" | "channels", tick: number) {
+  const [limit, setLimit] = useState(LIST_PAGE);
+  const res = useLoad<ConversationItem[]>(`chat/conversations?kind=${kind}&limit=${limit}`, tick, true);
+  const more = !!res.data && res.data.length >= limit && limit < LIST_MAX ? () => setLimit((n) => Math.min(n + LIST_PAGE, LIST_MAX)) : null;
+  return { ...res, more };
+}
+
+function ShowMore({ onMore }: { onMore: (() => void) | null }) {
+  return onMore ? <div className="chat-older"><button className="btn" onClick={onMore}>{t("Show more")}</button></div> : null;
 }
 
 // ---------------------------------------------------------------- the rail button
@@ -75,19 +94,21 @@ export function ChatPanel() {
   const [announcement, setAnnouncement] = useState("");
   const [peopleTick, setPeopleTick] = useState(0);
 
-  // A notification's link (or anything else) asked for a conversation: show it.
-  const [seenTarget, setSeenTarget] = useState<string | null>(null);
-  if (target && target !== seenTarget) {
-    setSeenTarget(target);
-    setConversation({ id: target, thread: null });
+  // A notification's link (or anything else) asked for a conversation: show it, each time it is asked for (also
+  // the same one again, after going back to the list).
+  const [seenTarget, setSeenTarget] = useState(0);
+  if (target && target.seq !== seenTarget) {
+    setSeenTarget(target.seq);
+    setConversation({ id: target.id, thread: target.thread });
     setMentionsOnly(false);
+    setSearching(false);
   }
   useEffect(() => { if (target) clearTarget(); }, [target]);
 
-  // Live changes from the app's events stream, and the badge on start.
+  // Live changes from the app's events stream (gathered: store.ts), and the badge on start.
   useEffect(() => {
     void refreshSummary();
-    const on = (e: Event) => chatChanged((e as CustomEvent<{ conversationId?: string }>).detail?.conversationId ?? null);
+    const on = (e: Event) => liveChatChanged((e as CustomEvent<{ conversationId?: string }>).detail?.conversationId ?? null);
     window.addEventListener(CHAT_EVENT, on);
     // Missed events (a dropped connection) are caught up every few minutes.
     const poll = setInterval(() => void refreshSummary(), 5 * 60_000);
@@ -178,7 +199,7 @@ export function ChatPanel() {
         </div>
       )}
       <div className="chat-body">
-        {searching && debounced ? <SearchView q={debounced} tick={tick} onPerson={openPerson} onConversation={(id) => openConversation(id)} onJoin={join} onMessage={(m) => openConversation(m.conversationId, m.parentId)} />
+        {searching && debounced ? <SearchView q={debounced} onPerson={openPerson} onConversation={(id) => openConversation(id)} onJoin={join} onMessage={(m) => openConversation(m.conversationId, m.parentId)} />
           : conversation ? <ChatConversation key={`${conversation.id}:${conversation.thread ?? ""}`} id={conversation.id} initialThread={conversation.thread} onBack={backToList} announce={announce} />
             : mentionsOnly ? <MentionsView tick={tick} onMessage={(m) => openConversation(m.conversationId, m.parentId)} />
               : (
@@ -186,7 +207,7 @@ export function ChatPanel() {
                   {tab === "chats" && <ChatsTab tick={tick} onOpen={(id) => openConversation(id)} onNew={() => setDialog("chat")} />}
                   {tab === "channels" && <ChannelsTab tick={tick} onOpen={(id) => openConversation(id)} onJoin={join} onNew={() => setDialog("channel")} />}
                   {tab === "threads" && <ThreadsTab tick={tick} onOpen={(m) => openConversation(m.conversationId, m.id)} />}
-                  {tab === "people" && <PeopleTab tick={tick + peopleTick} onOpen={openPerson} />}
+                  {tab === "people" && <PeopleTab tick={tick} extra={peopleTick} onOpen={openPerson} />}
                   {tab === "pins" && <PinsTab tick={tick} onConversation={(id) => openConversation(id)} onMessage={(m) => openConversation(m.conversationId, m.parentId)} />}
                 </div>
               )}
@@ -280,7 +301,7 @@ function PersonRow({ p, onOpen }: { p: Person; onOpen: (p: Person) => void }) {
 
 // ---------------------------------------------------------------- tabs
 function ChatsTab({ tick, onOpen, onNew }: { tick: number; onOpen: (id: string) => void; onNew: () => void }) {
-  const { data, error } = useLoad<ConversationItem[]>("chat/conversations?kind=chats", tick);
+  const { data, error, more: showMore } = useConversations("chats", tick);
   const [filter, setFilter] = useState<"recent" | "unread">("recent");
   const now = useNow();
   if (!data) return <Loading error={error} />;
@@ -299,14 +320,14 @@ function ChatsTab({ tick, onOpen, onNew }: { tick: number; onOpen: (id: string) 
       {shown.length === 0 ? (
         filter === "unread" && data.length ? <Empty title={t("You're all caught up")} />
           : <Empty title={t("No chats yet")} hint={t("Chat one-to-one or with a few colleagues.")} action={<button className="btn btn-primary" onClick={onNew}><Plus size={15} />{t("Start a chat")}</button>} />
-      ) : <ul className="chat-list">{shown.map((c) => <ConversationRow key={c.id} c={c} now={now} onOpen={onOpen} />)}</ul>}
+      ) : <><ul className="chat-list">{shown.map((c) => <ConversationRow key={c.id} c={c} now={now} onOpen={onOpen} />)}</ul><ShowMore onMore={showMore} /></>}
     </>
   );
 }
 
 function ChannelsTab({ tick, onOpen, onJoin, onNew }: { tick: number; onOpen: (id: string) => void; onJoin: (c: ChannelItem) => void; onNew: () => void }) {
-  const mine = useLoad<ConversationItem[]>("chat/conversations?kind=channels", tick);
-  const more = useLoad<ChannelItem[]>("chat/channels/browse", tick);
+  const mine = useConversations("channels", tick);
+  const more = useLoad<ChannelItem[]>("chat/channels/browse", useSlowTick(tick, SLOW_MS));
   const now = useNow();
   if (!mine.data) return <Loading error={mine.error} />;
   const others = more.data ?? [];
@@ -322,7 +343,7 @@ function ChannelsTab({ tick, onOpen, onJoin, onNew }: { tick: number; onOpen: (i
       ) : (
         <>
           {mine.data.length === 0 ? <p className="muted chat-pad">{t("You haven't joined any channels yet.")}</p>
-            : <ul className="chat-list">{mine.data.map((c) => <ConversationRow key={c.id} c={c} now={now} onOpen={onOpen} />)}</ul>}
+            : <><ul className="chat-list">{mine.data.map((c) => <ConversationRow key={c.id} c={c} now={now} onOpen={onOpen} />)}</ul><ShowMore onMore={mine.more} /></>}
           {others.length > 0 && (
             <>
               <h4 className="chat-section">{t("More channels to join")}</h4>
@@ -370,8 +391,8 @@ function ThreadsTab({ tick, onOpen }: { tick: number; onOpen: (m: ChatMessage) =
   );
 }
 
-function PeopleTab({ tick, onOpen }: { tick: number; onOpen: (p: Person) => void }) {
-  const { data, error } = useLoad<Person[]>("chat/people", tick);
+function PeopleTab({ tick, extra, onOpen }: { tick: number; extra: number; onOpen: (p: Person) => void }) {
+  const { data, error } = useLoad<Person[]>("chat/people", useSlowTick(tick, SLOW_MS) + extra);
   if (!data) return <Loading error={error} />;
   if (!data.length) return <Empty title={t("No colleagues yet")} hint={t("People in your organization show here.")} />;
   const groups: { key: Person["group"]; label: string }[] = [{ key: "recent", label: "Recent" }, { key: "frequent", label: "Frequent" }, { key: "other", label: "Everyone" }];
@@ -405,7 +426,7 @@ function PinsTab({ tick, onConversation, onMessage }: { tick: number; onConversa
 }
 
 function MentionsView({ tick, onMessage }: { tick: number; onMessage: (m: ChatMessage) => void }) {
-  const { data, error } = useLoad<ChatMessage[]>("chat/mentions", tick);
+  const { data, error } = useLoad<ChatMessage[]>("chat/mentions", useSlowTick(tick, SLOW_MS));
   const now = useNow();
   return (
     <div className="chat-tabpanel">
@@ -416,10 +437,11 @@ function MentionsView({ tick, onMessage }: { tick: number; onMessage: (m: ChatMe
   );
 }
 
-function SearchView({ q, tick, onPerson, onConversation, onJoin, onMessage }: {
-  q: string; tick: number; onPerson: (p: Person) => void; onConversation: (id: string) => void; onJoin: (c: ChannelItem) => void; onMessage: (m: ChatMessage) => void;
+/** Results for what was typed; not refetched on every chat change (typing again searches again). */
+function SearchView({ q, onPerson, onConversation, onJoin, onMessage }: {
+  q: string; onPerson: (p: Person) => void; onConversation: (id: string) => void; onJoin: (c: ChannelItem) => void; onMessage: (m: ChatMessage) => void;
 }) {
-  const { data, error } = useLoad<SearchResult>(`chat/search?q=${encodeURIComponent(q)}`, tick);
+  const { data, error } = useLoad<SearchResult>(`chat/search?q=${encodeURIComponent(q)}`, 0);
   const now = useNow();
   if (!data) return <Loading error={error} />;
   const nothing = !data.people.length && !data.conversations.length && !data.channels.length && !data.messages.length;

@@ -1,20 +1,24 @@
 "use client";
 /**
  * Shared state of the chat panel: whether it is open, which conversation to show, unread counts for the rail
- * badge, and a counter bumped on every live chat change (lists refetch when it moves).
+ * badge, and a counter bumped on chat changes (what is on screen refetches when it moves).
  *
  * Live changes arrive through the app's one events stream (MailApp): it re-sends "chat.changed" events to the
- * window as CHAT_EVENT, so chat doesn't open a second connection.
+ * window as CHAT_EVENT, so chat doesn't open a second connection. In a busy organization these come often, so they
+ * are gathered: one refetch for a burst of changes, none while the page is hidden (one when it shows again), and
+ * the badge's counts at most every few seconds.
  */
 import { useSyncExternalStore } from "react";
 import { api } from "../api";
 
 export const CHAT_EVENT = "bishnoi:chat-changed";
-/** "chat.typing" events, re-sent the same way: detail { conversationId, userId, name }. */
+/** "chat.typing" events, re-sent the same way: detail { conversationId, parentId, userId, name }. */
 export const CHAT_TYPING_EVENT = "bishnoi:chat-typing";
 
 export type ChatSummary = { unread: number; chats: number; channels: number; threads: number };
-type State = { open: boolean; target: string | null; summary: ChatSummary; tick: number; changed: string | null };
+/** A conversation (and thread) to show; seq tells a second request for the same one from the first. */
+export type ChatTarget = { id: string; thread: string | null; seq: number };
+type State = { open: boolean; target: ChatTarget | null; summary: ChatSummary; tick: number; changed: string | null };
 
 const EMPTY: ChatSummary = { unread: 0, chats: 0, channels: 0, threads: 0 };
 let state: State = { open: false, target: null, summary: EMPTY, tick: 0, changed: null };
@@ -29,20 +33,67 @@ export function useChat(): State {
 
 export function setChatOpen(open: boolean) { set({ open, ...(open ? {} : { target: null }) }); }
 export function toggleChat() { setChatOpen(!state.open); }
-/** Opens the panel on a conversation (a notification's "chat:<id>" link). */
-export function openChat(conversationId: string) { set({ open: true, target: conversationId }); }
+let targetSeq = 0;
+/**
+ * Opens the panel on a conversation: its id, or a notification's link after "chat:" ("<conversation>:<message>"
+ * or "<conversation>:<message>:<thread>" for a reply in a thread).
+ */
+export function openChat(link: string) {
+  const [id, , thread] = link.split(":");
+  if (id) set({ open: true, target: { id, thread: thread || null, seq: ++targetSeq } });
+}
 export function clearTarget() { set({ target: null }); }
 
+/** The badge's counts are fetched at most this often. */
+const SUMMARY_EVERY_MS = 3000;
 let loading: Promise<void> | null = null;
+let lastSummary = 0;
+let summaryTimer: ReturnType<typeof setTimeout> | undefined;
 export function refreshSummary(): Promise<void> {
+  lastSummary = Date.now();
   loading ??= api<ChatSummary>("chat/summary").then((s) => set({ summary: s }), () => undefined).finally(() => { loading = null; });
   return loading;
 }
+/** Recounts the badge soon: right away when it hasn't been for a while, else once the few seconds are up. */
+function summarySoon() {
+  if (summaryTimer) return;
+  const wait = Math.max(300, SUMMARY_EVERY_MS - (Date.now() - lastSummary));
+  summaryTimer = setTimeout(() => { summaryTimer = undefined; void refreshSummary(); }, wait);
+}
 
-let timer: ReturnType<typeof setTimeout> | undefined;
-/** A conversation changed (live event or this tab's own action): lists refetch, the badge is recounted. */
+/** A conversation changed through this tab's own action: what is on screen refetches now, the badge is recounted. */
 export function chatChanged(conversationId: string | null) {
   set({ tick: state.tick + 1, changed: conversationId });
-  clearTimeout(timer);
-  timer = setTimeout(() => void refreshSummary(), 300);
+  summarySoon();
+}
+
+const hidden = () => typeof document !== "undefined" && document.visibilityState === "hidden";
+let pending: Set<string | null> | null = null;
+let pendingTimer: ReturnType<typeof setTimeout> | undefined;
+let waitingForVisible = false;
+function flush() {
+  pendingTimer = undefined;
+  if (!pending) return;
+  if (hidden()) {
+    // Nothing on screen to refresh: once, when the page shows again.
+    if (!waitingForVisible) {
+      waitingForVisible = true;
+      const onVisible = () => {
+        if (hidden()) return;
+        document.removeEventListener("visibilitychange", onVisible);
+        waitingForVisible = false;
+        flush();
+      };
+      document.addEventListener("visibilitychange", onVisible);
+    }
+    return;
+  }
+  const ids = [...pending];
+  pending = null;
+  chatChanged(ids.length === 1 ? ids[0]! : null);
+}
+/** A live change from the events stream: changes within a short time are refetched together. */
+export function liveChatChanged(conversationId: string | null) {
+  (pending ??= new Set()).add(conversationId);
+  if (!pendingTimer && !waitingForVisible) pendingTimer = setTimeout(flush, 400);
 }

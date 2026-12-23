@@ -105,6 +105,48 @@ Returns `{items[], nextCursor, errors?, highlight?}` with keyset pagination. Wit
 | GET/PUT `…/vacation` | Vacation responder document |
 | GET/POST `signatures` · PUT/DELETE `signatures/:id` | `{name, html, defaultForNew[], defaultForReply[]}` (HTML sanitized) |
 
+## Smart views and the attachments browser (`src/server/mail/smart-view-routes.ts`)
+| Method & path | Body / query | Result |
+|---|---|---|
+| GET `mailboxes/:mb/messages?view=newsletters\|notifications` *(read)* | Same query as the other views | Received mail with that `category` (Spam, Trash, Drafts, Outbox and templates left out) |
+| POST `mailboxes/:mb/messages/:id/not-category` *(write)* | — | "Not a newsletter / notification": clears the category of the message and the sender's other categorized mail, locks the sender's mail already received (`category_locked`) and remembers the sender → `{cleared, address}` (`address` null when the message has no sender: only that message is cleared) |
+| GET `mailboxes/:mb/smart-view-senders` *(read)* | — | Senders kept out of both views `[{address, category (the view they were taken out of), createdAt}]` |
+| DELETE `mailboxes/:mb/smart-view-senders?address=` *(write)* | — | "Sort mail from X again": their new mail is categorized again; mail already received stays as it is → `{ok}` |
+| GET `mailboxes/:mb/attachment-files` *(read)* | `kind?` (image, document, pdf, spreadsheet, presentation, archive, other), `q?` (≤200, file name or sender), `sort` (date_desc · date_asc · size_desc · size_asc · name_asc · name_desc), `all?` (Spam and Trash too), `cursor?`, `limit` (1–200, default 60) | `{items[{id, filename, kind, contentType, sizeBytes, scanStatus, messageId, subject, fromAddress, …}], nextCursor}`; inline pictures left out |
+
+## AI (`src/server/mail/ai.ts`; only when the organization has an AI service set up)
+| Method & path | Body | Result |
+|---|---|---|
+| POST `mailboxes/:mb/messages/:id/ai/translate` *(read)* | `{to?}` (a language name or code, ≤40; default the reader's language) | The message's text in that language; `cut` when a very long message was translated in part, `incomplete` when the answer stopped early |
+| POST `mailboxes/:mb/messages/:id/ai/summary` · `…/ai/replies` *(read)* | — | Summary · suggested replies |
+| POST `ai/write` · POST `ai/search` `{question≤500}` | | Writing help · search from a question |
+
+## Streams polls (`src/server/apps/stream-polls.ts`)
+| Method & path | Body | Result |
+|---|---|---|
+| POST `streams/posts/:id/poll` *(the post's author or a group moderator)* | `{question 1–300, options[2–10] (each ≤200, distinct), multiple?, closesAt? (ISO time in the future)}` | Adds the poll (one per post) |
+| POST `streams/polls/:id/vote` *(group member; 30 votes a minute)* | `{optionIds[]}` (one unless `multiple`; empty takes the vote back) | Records the vote; 400 when the poll is closed |
+| POST `streams/polls/:id/close` · DELETE `streams/polls/:id` *(the poll's or post's author, or a moderator)* | — | Closes · removes the poll |
+
+## Chat (`src/server/chat/routes.ts`; people of the same organization; every conversation route checks membership)
+| Method & path | Body / query | Result |
+|---|---|---|
+| GET `chat/summary` · GET `chat/conversations?limit=` | | Unread counts · the person's conversations |
+| POST `chat/conversations` | `{userIds[1–50], name?≤80}` | Starts (or reopens) a direct or group chat |
+| GET · PATCH `chat/conversations/:id` | PATCH `{name?, description?≤500, muted?, pinned?}` | Conversation · update it |
+| POST `chat/conversations/:id/join` · `…/leave` · `…/read` · `…/members` `{userIds[1–500]}` | | Join a public channel · leave · mark read · add people |
+| GET `chat/conversations/:id/messages?before=&limit=` · POST `{body≤4000, parentId?, mentions[≤50], fileIds[≤20]}` | | Messages, newest page first · post (a reply when `parentId`) |
+| PATCH `chat/messages/:id` `{body}` · DELETE `chat/messages/:id` | | Edit · delete your own message |
+| GET `chat/messages/:id/thread` · POST `chat/messages/:id/thread/read` | | Replies · mark the thread read |
+| POST `chat/messages/:id/reactions` | `{emoji}` | Adds the reaction, or takes it away if you had it (`chat_reactions`) |
+| POST `chat/conversations/:id/uploads` (multipart `file`) · DELETE `…/uploads/:fileId` | | Uploads a file for the next message (size limit as for app files) · discards it |
+| GET `chat/messages/:id/files/:fileId[?download=1]` | | A message's file (members only) |
+| POST `chat/conversations/:id/typing` | `{parentId?}` | "Is typing…" to the other members (realtime only, not stored) |
+| POST · DELETE `chat/messages/:id/pin` | | Pin · unpin |
+| POST `chat/channels` · GET `chat/channels/browse?q=` | `{name 1–80, description?≤500, visibility public\|private, userIds[]}` | Create · find public channels |
+| GET `chat/threads` · `chat/pins` · `chat/mentions` · `chat/people?q=` · `chat/search?q=` | | Lists for the chat panel |
+| GET · PUT `chat/presence` `{status: available\|busy\|away\|offline}` · POST `chat/presence/heartbeat` `{active}` | | Presence |
+
 ## API tokens and webhooks (`src/server/api/tokens.ts`, `src/server/platform/webhooks.ts`)
 **API tokens.** Created in Settings → API & webhooks, shown once, stored as a hash.
 - **Scope.** A token acts as the person who made it, with their mailbox access. `read` tokens may only GET; `write` tokens may also change things and send mail.

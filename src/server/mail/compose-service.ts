@@ -100,7 +100,8 @@ export async function saveDraft(ctx: MailboxContext, raw: ComposeInput): Promise
     };
     let id = input.draftId;
     if (id) {
-      const existing = await tx.query.messages.findFirst({ where: and(eq(m.id, id), eq(m.mailboxId, ctx.mailboxId)) });
+      // Locked: a send of this draft running at the same moment is seen once it commits (then it's no longer a draft).
+      const [existing] = await tx.select().from(m).where(and(eq(m.id, id), eq(m.mailboxId, ctx.mailboxId))).for("update");
       if (!existing) throw notFound("Draft");
       const draftFolders = [folder.id, (await folderByKind(tx, ctx.mailboxId, "drafts")).id];
       if (!draftFolders.includes(existing.folderId)) throw new AppError("conflict", "This message is no longer a draft");
@@ -208,6 +209,12 @@ export async function sendMessage(ctx: MailboxContext, raw: ComposeInput, opts: 
   const { id } = await saveDraft(ctx, input);
   const runAt = opts.scheduledAt ?? new Date(Date.now() + Math.max(0, Math.min(opts.undoSeconds, 120)) * 1000);
   await db.transaction(async (tx) => {
+    // Two sends of the same draft at once (a double click, two tabs) both got past saveDraft: the row lock makes the
+    // second wait for the first, then find the message gone from Drafts, instead of adding the signature and
+    // disclaimer twice and queueing it again (or re-sending a sent message).
+    const savedIn = await folderByKind(tx, ctx.mailboxId, input.saveAsTemplate ? "templates" : "drafts");
+    const [locked] = await tx.select({ folderId: m.folderId }).from(m).where(and(eq(m.id, id), eq(m.mailboxId, ctx.mailboxId))).for("update");
+    if (!locked || locked.folderId !== savedIn.id) throw new AppError("conflict", "This message is already being sent or was sent");
     const filterRows = await tx.select().from(schema.filters)
       .where(and(eq(schema.filters.mailboxId, ctx.mailboxId), eq(schema.filters.direction, "outgoing"), eq(schema.filters.enabled, true)));
     const plan = evaluateFilters(filterRows.map((f): RuleFilter => ({
@@ -268,8 +275,38 @@ export async function sendMessage(ctx: MailboxContext, raw: ComposeInput, opts: 
     for (const f of plan.matched) await tx.update(schema.filters).set({ matchCount: sql`${schema.filters.matchCount} + 1` }).where(eq(schema.filters.id, f.filterId));
     await publish({ type: "mail.changed", mailboxId: ctx.mailboxId, messageIds: [id] }, tx);
   });
-  return { messageId: id, sendAt: runAt.toISOString() };
+  // undoSeconds: how long until it goes, by the server's clock, so the sender's countdown doesn't depend on their own clock.
+  return { messageId: id, sendAt: runAt.toISOString(), undoSeconds: Math.max(0, Math.round((runAt.getTime() - Date.now()) / 1000)) };
 }
+
+/**
+ * Where a message just sent stands, for the sender's "Sending… / Message sent" notice: still waiting in the Outbox
+ * (and whether it is overdue), gone out, back in Drafts (cancelled or failed), or gone.
+ */
+export async function sendState(ctx: MailboxContext, messageId: string): Promise<{ state: "waiting" | "sent" | "draft" | "gone"; overdue: boolean }> {
+  const db = getDb();
+  const msg = await db.query.messages.findFirst({ where: and(eq(m.id, messageId), eq(m.mailboxId, ctx.mailboxId)), columns: { folderId: true, scheduledSendAt: true, sentAt: true } });
+  if (!msg) return { state: "gone", overdue: false };
+  const folder = await db.query.folders.findFirst({ where: eq(schema.folders.id, msg.folderId), columns: { kind: true } });
+  if (folder?.kind === "outbox") {
+    return { state: "waiting", overdue: Boolean(msg.scheduledSendAt && msg.scheduledSendAt.getTime() < Date.now() - OVERDUE_MS) };
+  }
+  if (folder?.kind === "drafts") return { state: "draft", overdue: false };
+  return { state: msg.sentAt ? "sent" : "gone", overdue: false };
+}
+
+/**
+ * Whether mail can leave right now, for every signed-in person: a worker is running (it sends the Outbox), and
+ * outgoing delivery isn't held by the server's settings. No details: those are for Admin console → Status.
+ */
+export async function sendingStatus(): Promise<{ workerRunning: boolean; outgoingPaused: boolean }> {
+  const { serviceRunning } = await import("../platform/heartbeat");
+  const { relayConfigProblem } = await import("./delivery");
+  return { workerRunning: await serviceRunning("worker"), outgoingPaused: Boolean(relayConfigProblem()) };
+}
+
+/** A message still in the Outbox this long after its send time is late: something is keeping it from going out. */
+export const OVERDUE_MS = 2 * 60_000;
 
 /**
  * Outgoing filter "add template / add signature": the HTML to append, sanitized. Templates must

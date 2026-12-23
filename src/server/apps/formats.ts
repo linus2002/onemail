@@ -5,6 +5,7 @@
 import { isValidTimeZone, pad2, wallOf } from "../../lib/time";
 import { rulesFor, type TzRule } from "../access/eas/timezone";
 import { acceptedRRule, formatIcsDate, parseIcsDateTime } from "./recurrence";
+import { parseDelimited } from "../../lib/delimited";
 
 // ---------------------------------------------------------------- shared line folding
 function unfold(text: string): string[] {
@@ -220,20 +221,9 @@ export function toCsv(contacts: CardContact[]): string {
   return [CSV_COLS.map(csvCell).join(","), ...rows].join("\r\n") + "\r\n";
 }
 
+/** CSV rows (comma-separated; quoted cells, doubled quotes, blank rows dropped): the same reader as the attachment table view. */
 export function parseCsvRows(text: string): string[][] {
-  const rows: string[][] = [];
-  let row: string[] = [], cell = "", q = false;
-  for (let i = 0; i < text.length; i++) {
-    const ch = text[i]!;
-    if (q) {
-      if (ch === '"' && text[i + 1] === '"') { cell += '"'; i++; } else if (ch === '"') q = false; else cell += ch;
-    } else if (ch === '"') q = true;
-    else if (ch === ",") { row.push(cell); cell = ""; }
-    else if (ch === "\n" || ch === "\r") { if (ch === "\r" && text[i + 1] === "\n") i++; row.push(cell); rows.push(row); row = []; cell = ""; }
-    else cell += ch;
-  }
-  if (cell || row.length) { row.push(cell); rows.push(row); }
-  return rows.filter((r) => r.some((c) => c.trim()));
+  return parseDelimited(text, ",");
 }
 
 /**

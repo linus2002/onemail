@@ -43,6 +43,29 @@ export type JobHandler = (payload: Record<string, unknown>, ctx: JobContext) => 
 /** Throw to fail a job immediately without further retries. */
 export class PermanentJobError extends Error {}
 
+/**
+ * Throw to put the job back in the queue without counting this attempt: it is waiting for something outside
+ * itself (an administrator fixing the configuration), so retrying can't use up its attempts.
+ */
+export class RequeueJobError extends Error {
+  constructor(message: string, readonly delayMs = 5 * 60_000) { super(message); }
+}
+
+/**
+ * Runs when a job of the queue has failed for good on a path where its handler couldn't settle things itself:
+ * a run past its time limit, or a worker that died during the last attempt (recoverStaleJobs).
+ */
+export type FinalFailureHook = (payload: Record<string, unknown>, info: { jobId: string; error: string }) => Promise<void>;
+const finalFailureHooks = new Map<string, FinalFailureHook>();
+export function onFinalFailure(queue: string, hook: FinalFailureHook): void {
+  finalFailureHooks.set(queue, hook);
+}
+async function finalFailure(queue: string, payload: Record<string, unknown>, jobId: string, error: string): Promise<void> {
+  const hook = finalFailureHooks.get(queue);
+  if (!hook) return;
+  await hook(payload, { jobId, error }).catch((e: unknown) => console.error(`[jobs] final-failure handling of ${queue} ${jobId} failed:`, e));
+}
+
 export async function enqueue(
   queue: string,
   payload: Record<string, unknown>,
@@ -107,6 +130,12 @@ export async function runJob(job: ClaimedJob, handler: JobHandler): Promise<"don
     return "done";
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
+    if (err instanceof RequeueJobError) {
+      // Not counted: the claim's attempt is given back.
+      await db.update(schema.jobs).set({ status: "pending", lastError: message, attempts: sql`greatest(0, ${schema.jobs.attempts} - 1)`, runAt: new Date(Date.now() + err.delayMs), lockedAt: null })
+        .where(mine).catch((dbErr: unknown) => console.error(`[jobs] could not record the outcome of ${job.queue} ${job.id}:`, dbErr));
+      return "retry";
+    }
     const permanent = err instanceof PermanentJobError || job.attempts >= job.max_attempts;
     if (err instanceof HeldTimeoutError) return permanent ? "failed" : "retry";
     try {
@@ -173,11 +202,14 @@ async function afterTimeout(job: ClaimedJob, running: Promise<JobResult>, messag
     }
     const permanent = s.error instanceof PermanentJobError || job.attempts >= job.max_attempts;
     const lastError = s.error === "grace" || !(s.error instanceof Error) ? message : `${message}; then: ${s.error.message}`.slice(0, 2000);
-    await getDb().update(schema.jobs).set(
+    const recorded = await getDb().update(schema.jobs).set(
       permanent
         ? { status: "failed", lastError, finishedAt: new Date(), lockedAt: null }
         : { status: "pending", lastError, runAt: new Date(Date.now() + backoffMs(job.attempts)), lockedAt: null },
-    ).where(mine).catch((e: unknown) => console.error(`[jobs] could not record the outcome of ${job.queue} ${job.id}:`, e));
+    ).where(mine).returning({ id: schema.jobs.id }).catch((e: unknown) => { console.error(`[jobs] could not record the outcome of ${job.queue} ${job.id}:`, e); return []; });
+    // Failed for good while the handler may still be running (or never settled): its own last-attempt handling
+    // can't be relied on, so the queue's hook settles things (e.g. a message stuck in the Outbox back to Drafts).
+    if (permanent && recorded.length) await finalFailure(job.queue, job.payload, job.id, lastError);
   });
   throw new HeldTimeoutError(message);
 }
@@ -192,10 +224,10 @@ export async function touchJobs(ids: string[], workerId: string): Promise<void> 
     .where(and(inArray(schema.jobs.id, ids), eq(schema.jobs.status, "running"), eq(schema.jobs.lockedBy, workerId)));
 }
 
-/** Shutdown: give jobs this worker could not finish back to the queue right away. */
+/** Shutdown: give jobs this worker could not finish back to the queue right away, with the attempt their claim counted. */
 export async function releaseJobs(ids: string[], workerId: string): Promise<void> {
   if (!ids.length) return;
-  await getDb().update(schema.jobs).set({ status: "pending", lockedAt: null, lockedBy: null, runAt: new Date() })
+  await getDb().update(schema.jobs).set({ status: "pending", lockedAt: null, lockedBy: null, runAt: new Date(), attempts: sql`greatest(0, ${schema.jobs.attempts} - 1)` })
     .where(and(inArray(schema.jobs.id, ids), eq(schema.jobs.status, "running"), eq(schema.jobs.lockedBy, workerId)));
 }
 
@@ -207,9 +239,12 @@ export async function recoverStaleJobs(olderThanMs = 10 * 60_000): Promise<void>
   const stale = and(eq(schema.jobs.status, "running"), lt(schema.jobs.lockedAt, new Date(Date.now() - olderThanMs)));
   // A job that has used all its attempts (for example one that crashes the worker each time) fails for good
   // instead of being retried forever.
-  await getDb().update(schema.jobs)
+  const failed = await getDb().update(schema.jobs)
     .set({ status: "failed", lockedAt: null, lockedBy: null, finishedAt: new Date(), lastError: sql`coalesce(${schema.jobs.lastError}, 'The worker stopped while running this job')` })
-    .where(and(stale, sql`${schema.jobs.attempts} >= ${schema.jobs.maxAttempts}`));
+    .where(and(stale, sql`${schema.jobs.attempts} >= ${schema.jobs.maxAttempts}`))
+    .returning({ id: schema.jobs.id, queue: schema.jobs.queue, payload: schema.jobs.payload, lastError: schema.jobs.lastError });
+  // The handler never got to its last-attempt handling: the queue's hook does it.
+  for (const j of failed) await finalFailure(j.queue, j.payload as Record<string, unknown>, j.id, j.lastError ?? "The worker stopped while running this job");
   await getDb().update(schema.jobs)
     .set({ status: "pending", lockedAt: null, lockedBy: null })
     .where(stale);

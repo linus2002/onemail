@@ -21,6 +21,33 @@ const pg = new EmbeddedPostgres({
   initdbFlags: ["--encoding=UTF8", "--locale=C"],
 });
 
+/**
+ * A cluster made before initdbFlags asked for UTF-8 (or by another tool) can hold databases in the
+ * Windows code page, which can't store emoji or most non-Latin text: saving them fails with 22P05.
+ * The flags only apply to a new cluster, so say so rather than fail later in confusing ways.
+ */
+async function warnIfNotUtf8() {
+  const client = pg.getPgClient("postgres");
+  try {
+    await client.connect();
+    const { rows } = await client.query<{ datname: string; enc: string }>(
+      "select datname, pg_encoding_to_char(encoding) as enc from pg_database where datname like 'relaymail%' and encoding <> pg_char_to_encoding('UTF8') order by datname",
+    );
+    if (rows.length) {
+      console.warn(
+        `[dev-postgres] not UTF-8: ${rows.map((r) => `${r.datname} (${r.enc})`).join(", ")}. ` +
+          "Emoji and most non-Latin text can't be saved there. To fix, stop this script, move .data/postgres aside and start it again " +
+          "(a new UTF-8 cluster; run db:migrate and the seed again), or recreate one database with " +
+          "CREATE DATABASE … ENCODING 'UTF8' LC_COLLATE 'C' LC_CTYPE 'C' TEMPLATE template0.",
+      );
+    }
+  } catch {
+    // only a hint: never stop the database over it
+  } finally {
+    await client.end().catch(() => {});
+  }
+}
+
 async function main() {
   const fresh = !existsSync(path.join(dataDir, "PG_VERSION"));
   if (fresh) await pg.initialise();
@@ -29,6 +56,7 @@ async function main() {
     await pg.createDatabase("relaymail");
     await pg.createDatabase("relaymail_test");
   }
+  await warnIfNotUtf8();
   console.log(`[dev-postgres] ready: postgres://relaymail:relaymail@127.0.0.1:${port}/relaymail`);
   const stop = async () => {
     await pg.stop();

@@ -24,14 +24,27 @@ export function quickReplyPlain(opts: { text: string; quote: string; signature?:
   return opts.signature ? withPlainSignature(body, opts.signature, { aboveQuote: !opts.signatureBelowQuote, quote: plainQuoteOf(body) }) : body;
 }
 
-/** Unsent quick-reply text, per mailbox and message: kept when another message is opened, gone on reload. */
-export type QuickDraft = { text: string; all: boolean };
+/**
+ * Unsent quick-reply text, per mailbox and conversation (a message on its own: per message), kept when another
+ * message is opened, gone on reload. `messageId` is the message the text was started as an answer to.
+ */
+export type QuickDraft = { text: string; all: boolean; messageId?: string };
 const drafts = new Map<string, QuickDraft>();
-const keyOf = (mailboxId: string, messageId: string) => `${mailboxId}:${messageId}`;
-export const getQuickDraft = (mailboxId: string, messageId: string): QuickDraft | undefined => drafts.get(keyOf(mailboxId, messageId));
-export function setQuickDraft(mailboxId: string, messageId: string, d: QuickDraft | null) {
-  if (d && d.text.trim()) drafts.set(keyOf(mailboxId, messageId), d);
-  else drafts.delete(keyOf(mailboxId, messageId));
+const keyOf = (mailboxId: string, key: string) => `${mailboxId}:${key}`;
+export const getQuickDraft = (mailboxId: string, key: string): QuickDraft | undefined => drafts.get(keyOf(mailboxId, key));
+export function setQuickDraft(mailboxId: string, key: string, d: QuickDraft | null) {
+  if (d && d.text.trim()) drafts.set(keyOf(mailboxId, key), d);
+  else drafts.delete(keyOf(mailboxId, key));
+}
+/** The draft kept for a conversation, or one kept under an older key (a single message's id) moved there. */
+export function takeQuickDraft(mailboxId: string, key: string, oldKeys: string[]): QuickDraft | undefined {
+  const d = getQuickDraft(mailboxId, key);
+  if (d) return d;
+  for (const k of oldKeys) {
+    const old = k !== key ? getQuickDraft(mailboxId, k) : undefined;
+    if (old) { setQuickDraft(mailboxId, k, null); setQuickDraft(mailboxId, key, old); return old; }
+  }
+  return undefined;
 }
 /** Some quick reply has text not sent yet (leaving the page asks first). */
 export const hasQuickDrafts = () => [...drafts.values()].some((d) => d.text.trim() !== "");
@@ -50,3 +63,29 @@ export function initials(name: string | null | undefined, address: string): stri
   if (words.length === 1) return words[0]![0]!.toUpperCase();
   return (address[0] ?? "?").toUpperCase();
 }
+
+type Addr = { address: string };
+type ReplyInfo = {
+  direction: string; fromAddress: string | null; replyTo: Addr[]; toList: Addr[]; ccList: Addr[];
+  smime?: { request?: { sign: boolean; encrypt: boolean }; status?: { encrypted?: unknown; signed?: unknown } } | null;
+  pgp?: { request?: { sign: boolean; encrypt: boolean }; status?: { encrypted?: unknown; signed?: unknown } } | null;
+};
+
+/**
+ * Whether "Reply all" would reach anyone a plain reply doesn't: someone on To/Cc besides the sender and the
+ * mailbox's own addresses. A reply to my own sent message goes to its first recipient, so there it takes two.
+ */
+export function replyAllUseful(m: ReplyInfo, ownAddresses: string[]): boolean {
+  const lc = (a: string | null | undefined) => (a ?? "").trim().toLowerCase();
+  const skip = new Set(ownAddresses.map(lc));
+  if (m.direction === "inbound") { skip.add(lc(m.fromAddress)); for (const r of m.replyTo) skip.add(lc(r.address)); }
+  const others = new Set([...m.toList, ...m.ccList].map((a) => lc(a.address)).filter((a) => a && !skip.has(a)));
+  return m.direction === "inbound" ? others.size > 0 : others.size > 1;
+}
+
+/**
+ * A signed or encrypted message (S/MIME or OpenPGP): the quick reply would quote it in clear and send unsigned, so
+ * such replies go through the full composer, which offers signing and encryption.
+ */
+export const isProtectedMessage = (m: ReplyInfo): boolean =>
+  [m.smime, m.pgp].some((x) => Boolean(x?.status?.encrypted || x?.status?.signed || x?.request?.encrypt || x?.request?.sign));

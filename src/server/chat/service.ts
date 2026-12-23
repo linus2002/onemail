@@ -6,15 +6,21 @@
  * of the conversation; anything else is "Conversation not found", so conversations can't be probed. Public channels
  * can be joined by any active member of their organization, private ones only by invitation.
  *
- * Realtime: changes publish "chat.changed" with the conversation id and its members' ids (ids only); clients
- * refetch through these functions. Typing publishes "chat.typing" (not stored).
+ * Realtime: changes publish "chat.changed" with the conversation id, its organization and its members' ids (ids
+ * only; big conversations leave the members out); clients refetch through these functions. Typing publishes
+ * "chat.typing" (not stored). Only active members of the conversation's organization count as its members:
+ * suspended people keep their membership rows but see, receive and are mentioned in nothing.
  *
  * Reactions: one row per person, message and emoji. Files: stored like notes' and tasks' files (app_files, blobs,
  * virus-scanned on upload). They are uploaded first as the person's drafts in the conversation (owner_kind
  * "chat-draft", owner_id the conversation) and become the message's (owner_kind "chat", owner_id the message) when
- * it is sent; only the conversation's members can open them, and deleting the message deletes them.
+ * it is sent; only the conversation's members can open them, and deleting the message deletes them. Each person
+ * has CHAT_FILE_QUOTA_BYTES for the chat files they uploaded; drafts not sent within a day are swept away hourly.
+ *
+ * Mentions notify with a link "chat:<conversation>:<message>[:<thread root>]", so editing or deleting the message
+ * updates or removes those notifications.
  */
-import { and, asc, desc, eq, ilike, inArray, isNull, lt, ne, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, ilike, inArray, isNotNull, isNull, lt, ne, or, sql } from "drizzle-orm";
 import { getDb, schema, type DBOrTx } from "../db";
 import { AppError, notFound } from "../platform/errors";
 import { publish } from "../platform/realtime";
@@ -39,6 +45,32 @@ const MAX_EVENT_USERS = 100;
 const SEND_PER_MINUTE = 60;
 const sends = new SlidingWindow(60_000);
 const typings = new SlidingWindow(60_000);
+const reactionLimit = new SlidingWindow(60_000);
+const editLimit = new SlidingWindow(60_000);
+const deleteLimit = new SlidingWindow(60_000);
+const uploadLimit = new SlidingWindow(3600_000);
+const REACTIONS_PER_MINUTE = 60, EDITS_PER_MINUTE = 30, DELETES_PER_MINUTE = 30, UPLOADS_PER_HOUR = 300;
+const UPLOAD_BYTES_PER_HOUR = 500 * 1024 * 1024;
+/** Chat files one person may keep (sent and drafts), all conversations. */
+export const CHAT_FILE_QUOTA_BYTES = 1024 * 1024 * 1024;
+const tooFast = () => new AppError("rate_limited", "You're doing that too often. Wait a moment and try again.");
+
+/** Bytes per key inside a sliding window (uploads per hour), in this process's memory like SlidingWindow. */
+class ByteWindow {
+  private readonly hits = new Map<string, { at: number; n: number }[]>();
+  constructor(private readonly windowMs: number) {}
+  take(key: string, bytes: number, limit: number, now = Date.now()): boolean {
+    const recent = (this.hits.get(key) ?? []).filter((h) => now - h.at < this.windowMs);
+    this.hits.delete(key);
+    if (recent.reduce((n, h) => n + h.n, 0) + bytes > limit) { if (recent.length) this.hits.set(key, recent); return false; }
+    recent.push({ at: now, n: bytes });
+    this.hits.set(key, recent);
+    // Keys are signed-in people: dropping the least recently used one only makes room.
+    if (this.hits.size > 10_000) this.hits.delete(this.hits.keys().next().value!);
+    return true;
+  }
+}
+const uploadBytes = new ByteWindow(3600_000);
 /** Different emojis on one message, at most. */
 const MAX_REACTIONS_PER_MESSAGE = 20;
 /** Files someone has uploaded but not sent yet (all conversations); older drafts are cleared away. */
@@ -58,11 +90,21 @@ export async function activeOrgIds(userId: string, db: DBOrTx = getDb()): Promis
   return rows.map((r) => r.orgId);
 }
 
-async function primaryOrg(userId: string): Promise<string> {
+/**
+ * The organization a new group or channel goes in: the person's first one that everyone chosen is an active member
+ * of too (the pickers list colleagues from all the person's organizations). "User not found" when there is none.
+ */
+async function sharedOrg(userId: string, others: string[]): Promise<string> {
   const orgs = await activeOrgIds(userId);
   if (!orgs.length) throw new AppError("forbidden", "You are not a member of an organization");
-  return orgs[0]!;
+  if (!others.length) return orgs[0]!;
+  for (const orgId of orgs) if ((await colleaguesIn(orgId, others)).length === new Set(others).size) return orgId;
+  throw notFound("User");
 }
+
+/** The chat_members row's person is an active member, with an active account, of organization `orgId`. */
+const activeIn = (orgId: unknown) => sql`exists (select 1 from org_members om join users ou on ou.id = om.user_id
+  where om.user_id = ${M.userId} and om.org_id = ${orgId} and om.status = 'active' and ou.status = 'active')`;
 
 /** Of `userIds`, those who are active members (with active accounts) of the organization. */
 async function colleaguesIn(orgId: string, userIds: string[], db: DBOrTx = getDb()) {
@@ -86,10 +128,23 @@ export async function isConversationMember(userId: string, conversationId: strin
   return requireMember(userId, conversationId).then(() => true, () => false);
 }
 
+/** For the events stream: the person's active organizations and their conversations in them. */
+export async function chatScope(userId: string): Promise<{ orgs: string[]; conversations: string[] }> {
+  const orgs = await activeOrgIds(userId);
+  if (!orgs.length) return { orgs, conversations: [] };
+  const rows = await getDb().select({ id: M.conversationId }).from(M).innerJoin(C, eq(C.id, M.conversationId))
+    .where(and(eq(M.userId, userId), inArray(C.orgId, orgs)));
+  return { orgs, conversations: rows.map((r) => r.id) };
+}
+
+/** Tells the conversation's (active) members, and `extra` people, that it changed. */
 async function changed(conversationId: string, tx?: DBOrTx, extra: string[] = []) {
-  const ids = (await (tx ?? getDb()).select({ u: M.userId }).from(M).where(eq(M.conversationId, conversationId))).map((r) => r.u);
-  const all = [...new Set([...ids, ...extra])];
-  await publish(all.length <= MAX_EVENT_USERS ? { type: "chat.changed", conversationId, userIds: all } : { type: "chat.changed", conversationId }, tx);
+  const db = tx ?? getDb();
+  const rows = await db.select({ u: M.userId, orgId: C.orgId }).from(M).innerJoin(C, eq(C.id, M.conversationId))
+    .where(and(eq(M.conversationId, conversationId), activeIn(C.orgId))).limit(MAX_EVENT_USERS + 1);
+  const orgId = rows[0]?.orgId ?? (await db.select({ orgId: C.orgId }).from(C).where(eq(C.id, conversationId)))[0]?.orgId;
+  const all = [...new Set([...rows.map((r) => r.u), ...extra])];
+  await publish(rows.length <= MAX_EVENT_USERS ? { type: "chat.changed", conversationId, orgId, userIds: all } : { type: "chat.changed", conversationId, orgId }, tx);
 }
 /** Only the person's own view changed (read, pinned, muted): their other tabs refresh. */
 const changedForMe = (userId: string, conversationId: string) => publish({ type: "chat.changed", conversationId, userIds: [userId] });
@@ -141,7 +196,8 @@ async function membersOf(conversationIds: string[]): Promise<Map<string, Member[
   const out = new Map<string, Member[]>();
   if (!conversationIds.length) return out;
   const rows = await getDb().select({ conversationId: M.conversationId, id: U.id, name: U.displayName }).from(M)
-    .innerJoin(U, eq(U.id, M.userId)).where(inArray(M.conversationId, conversationIds)).orderBy(asc(M.joinedAt));
+    .innerJoin(U, eq(U.id, M.userId)).innerJoin(C, eq(C.id, M.conversationId))
+    .where(and(inArray(M.conversationId, conversationIds), activeIn(C.orgId))).orderBy(asc(M.joinedAt));
   for (const r of rows) out.set(r.conversationId, [...(out.get(r.conversationId) ?? []), { id: r.id, name: r.name }]);
   return out;
 }
@@ -160,29 +216,41 @@ async function titles(userId: string, convs: ConvRow[]) {
 
 export type ConversationSummary = Awaited<ReturnType<typeof listConversations>>[number];
 
-/** The person's conversations, latest message first. kinds: "chats" (direct and group), "channels", or all. */
-export async function listConversations(userId: string, kinds: "chats" | "channels" | "all" = "all") {
+/** Conversations in one list request: the client asks for more ("Show more") up to MAX_LIST. */
+export const LIST_PAGE = 100;
+const MAX_LIST = 1000;
+
+/**
+ * The person's conversations, latest message first. kinds: "chats" (direct and group), "channels", or all.
+ * limit: how many (LIST_PAGE by default, at most MAX_LIST); a full list means there may be more.
+ */
+export async function listConversations(userId: string, kinds: "chats" | "channels" | "all" = "all", opts: { limit?: number; pinnedOnly?: boolean } = {}) {
   const orgs = await activeOrgIds(userId);
   if (!orgs.length) return [];
   const db = getDb();
+  const limit = Math.min(Math.max(Math.trunc(opts.limit ?? LIST_PAGE), 1), MAX_LIST);
   const kindList = kinds === "chats" ? ["dm", "group"] as const : kinds === "channels" ? ["channel"] as const : null;
   const unread = sql<number>`(select count(*)::int from chat_messages x where x.conversation_id = ${C.id} and x.parent_id is null
     and x.deleted_at is null and x.created_at > ${M.lastReadAt} and x.sender_id is distinct from ${userId})`;
   const rows = await db.select({ c: C, role: M.role, pinnedAt: M.pinnedAt, muted: M.muted, lastReadAt: M.lastReadAt, unread })
     .from(M).innerJoin(C, eq(C.id, M.conversationId))
-    .where(and(eq(M.userId, userId), inArray(C.orgId, orgs), kindList ? inArray(C.kind, [...kindList]) : undefined))
-    .orderBy(desc(C.lastMessageAt)).limit(300);
+    .where(and(eq(M.userId, userId), inArray(C.orgId, orgs), kindList ? inArray(C.kind, [...kindList]) : undefined, opts.pinnedOnly ? isNotNull(M.pinnedAt) : undefined))
+    .orderBy(desc(C.lastMessageAt), desc(C.id)).limit(limit);
   if (!rows.length) return [];
   const ids = rows.map((r) => r.c.id);
+  // The latest top-level message of each: one index lookup per conversation, not a sort of all their messages.
   const [last, members] = await Promise.all([
-    db.selectDistinctOn([MSG.conversationId], { conversationId: MSG.conversationId, body: MSG.body, senderId: MSG.senderId, senderName: U.displayName, createdAt: MSG.createdAt, deletedAt: MSG.deletedAt })
-      .from(MSG).leftJoin(U, eq(U.id, MSG.senderId)).where(and(inArray(MSG.conversationId, ids), isNull(MSG.parentId)))
-      .orderBy(MSG.conversationId, desc(MSG.createdAt)),
+    db.execute<{ conversation_id: string; body: string; sender_id: string | null; sender_name: string | null; created_at: string | Date; deleted_at: string | Date | null }>(sql`
+      select c.id as conversation_id, l.body, l.sender_id, u.display_name as sender_name, l.created_at, l.deleted_at
+      from unnest(${`{${ids.join(",")}}`}::uuid[]) as c(id)
+      cross join lateral (select x.body, x.sender_id, x.created_at, x.deleted_at from chat_messages x
+        where x.conversation_id = c.id and x.parent_id is null order by x.created_at desc, x.id desc limit 1) l
+      left join users u on u.id = l.sender_id`).then((r) => r.rows),
     membersOf(rows.filter((r) => r.c.kind !== "channel").map((r) => r.c.id)),
   ]);
   const dmOthers = rows.filter((r) => r.c.kind === "dm").map((r) => members.get(r.c.id)?.find((m) => m.id !== userId)?.id).filter((x): x is string => !!x);
   const presence = await presenceOf(dmOthers);
-  const lastBy = new Map(last.map((l) => [l.conversationId, l]));
+  const lastBy = new Map(last.map((l) => [l.conversation_id, { senderName: l.sender_name, senderId: l.sender_id, body: l.body, createdAt: new Date(l.created_at), deletedAt: l.deleted_at }]));
   return rows.map(({ c, role, pinnedAt, muted, lastReadAt, unread: n }) => {
     const l = lastBy.get(c.id);
     const others = (members.get(c.id) ?? []).filter((m) => m.id !== userId);
@@ -200,11 +268,17 @@ export async function listConversations(userId: string, kinds: "chats" | "channe
 /** One conversation with its members and their presence. */
 export async function getConversation(userId: string, conversationId: string) {
   const { c, m } = await requireMember(userId, conversationId);
-  const members = await getDb().select({ id: U.id, name: U.displayName, email: U.email, role: M.role }).from(M)
-    .innerJoin(U, eq(U.id, M.userId)).where(eq(M.conversationId, conversationId)).orderBy(asc(U.displayName)).limit(1000);
+  const db = getDb();
+  const [members, [count]] = await Promise.all([
+    db.select({ id: U.id, name: U.displayName, email: U.email, role: M.role }).from(M)
+      .innerJoin(U, eq(U.id, M.userId)).where(and(eq(M.conversationId, conversationId), activeIn(c.orgId))).orderBy(asc(U.displayName)).limit(1000),
+    db.select({ n: sql<number>`count(*)::int` }).from(M).where(and(eq(M.conversationId, conversationId), activeIn(c.orgId))),
+  ]);
   const presence = await presenceOf(members.map((x) => x.id));
   return {
     id: c.id, kind: c.kind, name: c.name, description: c.description, visibility: c.visibility, meId: userId,
+    /** Active members (members lists at most 1000); 1: the person is the last one. */
+    memberCount: count?.n ?? members.length,
     title: titleFor(c, members, userId), role: m.role, pinned: !!m.pinnedAt, muted: m.muted, lastReadAt: m.lastReadAt,
     members: members.map((x) => ({ ...x, presence: presence.get(x.id) ?? "offline" })),
   };
@@ -233,9 +307,7 @@ export async function startChat(userId: string, input: { userIds: string[]; name
   const others = [...new Set(input.userIds)].filter((id) => id !== userId);
   if (!others.length) throw new AppError("invalid_input", "Choose someone other than yourself");
   if (others.length === 1 && !input.name) return openDirect(userId, others[0]!);
-  const orgId = await primaryOrg(userId);
-  const found = await colleaguesIn(orgId, others);
-  if (found.length !== others.length) throw notFound("User");
+  const orgId = await sharedOrg(userId, others);
   const id = await getDb().transaction(async (tx) => {
     const [c] = await tx.insert(C).values({ orgId, kind: "group", name: input.name || null, createdBy: userId }).returning({ id: C.id });
     await tx.insert(M).values([{ conversationId: c!.id, userId, role: "owner" as const }, ...others.map((u) => ({ conversationId: c!.id, userId: u }))]);
@@ -245,20 +317,29 @@ export async function startChat(userId: string, input: { userIds: string[]; name
   return getConversation(userId, id);
 }
 
+const CHANNEL_TAKEN = "A channel with this name already exists";
+const isUniqueViolation = (e: unknown) => {
+  for (let x: unknown = e, i = 0; x && i < 5; x = (x as { cause?: unknown }).cause, i++) if ((x as { code?: string }).code === "23505") return true;
+  return false;
+};
+
+/** Refuses a channel name already used in the organization, whatever its case (the unique index decides races). */
+async function checkChannelName(orgId: string, name: string, except?: string) {
+  const clash = await getDb().select({ id: C.id }).from(C)
+    .where(and(eq(C.orgId, orgId), eq(C.kind, "channel"), sql`lower(${C.name}) = lower(${name})`, except ? ne(C.id, except) : undefined)).limit(1);
+  if (clash.length) throw new AppError("conflict", CHANNEL_TAKEN);
+}
+
 export async function createChannel(userId: string, input: { name: string; description: string; visibility: "public" | "private"; userIds: string[] }) {
-  const orgId = await primaryOrg(userId);
-  const db = getDb();
-  const clash = await db.select({ id: C.id }).from(C).where(and(eq(C.orgId, orgId), eq(C.kind, "channel"), sql`lower(${C.name}) = lower(${input.name})`)).limit(1);
-  if (clash.length) throw new AppError("conflict", "A channel with this name already exists");
   const others = [...new Set(input.userIds)].filter((id) => id !== userId);
-  const found = await colleaguesIn(orgId, others);
-  if (found.length !== others.length) throw notFound("User");
-  const id = await db.transaction(async (tx) => {
+  const orgId = await sharedOrg(userId, others);
+  await checkChannelName(orgId, input.name);
+  const id = await getDb().transaction(async (tx) => {
     const [c] = await tx.insert(C).values({ orgId, kind: "channel", name: input.name, description: input.description, visibility: input.visibility, createdBy: userId }).returning({ id: C.id });
     await tx.insert(M).values([{ conversationId: c!.id, userId, role: "owner" as const }, ...others.map((u) => ({ conversationId: c!.id, userId: u }))]);
     await changed(c!.id, tx);
     return c!.id;
-  });
+  }).catch((e: unknown) => { throw isUniqueViolation(e) ? new AppError("conflict", CHANNEL_TAKEN) : e; });
   return getConversation(userId, id);
 }
 
@@ -283,12 +364,27 @@ export async function joinChannel(userId: string, conversationId: string) {
   // Private channels (and chats) can't be joined, nor told apart from ones that don't exist.
   if (!c || c.kind !== "channel" || c.visibility !== "public" || !(await activeOrgIds(userId)).includes(c.orgId)) throw notFound("Conversation");
   await getDb().transaction(async (tx) => {
-    await tx.insert(M).values({ conversationId, userId }).onConflictDoNothing();
+    // A channel everyone had left has no owner: the first to join again looks after it.
+    const owned = await tx.select({ u: M.userId }).from(M).where(and(eq(M.conversationId, conversationId), eq(M.role, "owner"))).limit(1);
+    await tx.insert(M).values({ conversationId, userId, role: owned.length ? "member" : "owner" }).onConflictDoNothing();
     await changed(conversationId, tx);
   });
   return getConversation(userId, conversationId);
 }
 
+/** Deletes a conversation with its messages and their files (the blobs go with the next blob sweep). */
+async function deleteConversation(tx: DBOrTx, conversationId: string) {
+  await tx.execute(sql`delete from app_files f using chat_messages x where f.owner_kind = 'chat' and f.owner_id = x.id and x.conversation_id = ${conversationId}`);
+  await tx.delete(F).where(and(eq(F.ownerKind, "chat-draft"), eq(F.ownerId, conversationId)));
+  await tx.delete(schema.notifications).where(and(eq(schema.notifications.kind, "chat"), sql`${schema.notifications.link} like ${`chat:${conversationId}%`}`,
+    sql`${schema.notifications.userId} in (select distinct unnest(x.mentions) from chat_messages x where x.conversation_id = ${conversationId})`));
+  await tx.delete(C).where(eq(C.id, conversationId));
+}
+
+/**
+ * Leaves a group or channel. The last one to leave a group or private channel deletes it, with its history (the
+ * client warns first: memberCount 1); a public channel stays, empty, for others to find and join.
+ */
 export async function leaveConversation(userId: string, conversationId: string) {
   const { c } = await requireMember(userId, conversationId);
   if (c.kind === "dm") throw new AppError("invalid_input", "You can't leave a direct chat");
@@ -296,10 +392,8 @@ export async function leaveConversation(userId: string, conversationId: string) 
     await tx.delete(M).where(and(eq(M.conversationId, conversationId), eq(M.userId, userId)));
     const rest = await tx.select({ userId: M.userId, role: M.role }).from(M).where(eq(M.conversationId, conversationId)).orderBy(asc(M.joinedAt));
     if (!rest.length) {
-      const msgIds = (await tx.select({ id: MSG.id }).from(MSG).where(eq(MSG.conversationId, conversationId))).map((r) => r.id);
-      for (let i = 0; i < msgIds.length; i += 500) await tx.delete(F).where(and(eq(F.ownerKind, "chat"), inArray(F.ownerId, msgIds.slice(i, i + 500))));
-      await tx.delete(F).where(and(eq(F.ownerKind, "chat-draft"), eq(F.ownerId, conversationId)));
-      await tx.delete(C).where(eq(C.id, conversationId));
+      if (c.kind === "channel" && c.visibility === "public") { await changed(conversationId, tx, [userId]); return; }
+      await deleteConversation(tx, conversationId);
       return;
     }
     // Someone stays in charge: the longest-standing member becomes an owner.
@@ -331,7 +425,9 @@ export async function updateConversation(userId: string, conversationId: string,
   if (patch.name !== undefined || patch.description !== undefined) {
     if (c.kind === "dm") throw new AppError("invalid_input", "A direct chat has no name");
     if (c.kind === "channel" && m.role !== "owner") throw new AppError("forbidden", "Only the channel's owners can change it");
-    await db.update(C).set({ ...(patch.name !== undefined ? { name: patch.name } : {}), ...(patch.description !== undefined ? { description: patch.description } : {}) }).where(eq(C.id, conversationId));
+    if (c.kind === "channel" && patch.name !== undefined) await checkChannelName(c.orgId, patch.name, c.id);
+    await db.update(C).set({ ...(patch.name !== undefined ? { name: patch.name } : {}), ...(patch.description !== undefined ? { description: patch.description } : {}) }).where(eq(C.id, conversationId))
+      .catch((e: unknown) => { throw isUniqueViolation(e) ? new AppError("conflict", CHANNEL_TAKEN) : e; });
     await changed(conversationId);
   }
   if (patch.muted !== undefined || patch.pinned !== undefined) {
@@ -396,17 +492,23 @@ export type ChatMessageDto = Awaited<ReturnType<typeof toDto>>[number];
 const withSender = { m: MSG, senderName: U.displayName };
 const flat = (rows: { m: MsgRow; senderName: string | null }[]) => rows.map((r) => ({ ...r.m, senderName: r.senderName }));
 
-/** Messages of the conversation (not thread replies), oldest first; `before` pages back to older ones. */
-export async function listMessages(userId: string, conversationId: string, opts: { before?: Date; limit?: number } = {}) {
+/**
+ * Messages are paged by their place in the order (created_at, id): `before` is the id of the oldest message
+ * already shown, so messages sent in the same instant are neither skipped nor repeated.
+ */
+const olderThan = (before: string | undefined) => (before ? sql`(${MSG.createdAt}, ${MSG.id}) < (select b.created_at, b.id from chat_messages b where b.id = ${before})` : undefined);
+
+/** Messages of the conversation (not thread replies), oldest first; `before` (a message id) pages back to older ones. */
+export async function listMessages(userId: string, conversationId: string, opts: { before?: string; limit?: number } = {}) {
   const { m } = await requireMember(userId, conversationId);
   const limit = Math.min(Math.max(opts.limit ?? 50, 1), 100);
   const rows = await getDb().select(withSender).from(MSG).leftJoin(U, eq(U.id, MSG.senderId))
-    .where(and(eq(MSG.conversationId, conversationId), isNull(MSG.parentId), opts.before ? lt(MSG.createdAt, opts.before) : undefined))
+    .where(and(eq(MSG.conversationId, conversationId), isNull(MSG.parentId), olderThan(opts.before)))
     .orderBy(desc(MSG.createdAt), desc(MSG.id)).limit(limit + 1);
   const page = rows.slice(0, limit);
   return {
     messages: (await toDto(userId, flat(page))).reverse(),
-    nextBefore: rows.length > limit ? page[page.length - 1]!.m.createdAt.toISOString() : null,
+    nextBefore: rows.length > limit ? page[page.length - 1]!.m.id : null,
     lastReadAt: m.lastReadAt,
   };
 }
@@ -419,15 +521,24 @@ async function messageFor(userId: string, messageId: string) {
   return { msg, ...member };
 }
 
-/** A message and its replies, oldest first. */
-export async function getThread(userId: string, messageId: string) {
+/** A message and its latest replies (oldest first); `before` (a reply's id) pages back to older replies. */
+export async function getThread(userId: string, messageId: string, opts: { before?: string; limit?: number } = {}) {
   const { msg } = await messageFor(userId, messageId);
   const rootId = msg.parentId ?? msg.id;
-  const rows = await getDb().select(withSender).from(MSG).leftJoin(U, eq(U.id, MSG.senderId))
-    .where(or(eq(MSG.id, rootId), eq(MSG.parentId, rootId))).orderBy(asc(MSG.createdAt), asc(MSG.id)).limit(501);
-  const all = await toDto(userId, flat(rows));
-  const read = await getDb().query.chatThreadReads.findFirst({ where: and(eq(schema.chatThreadReads.userId, userId), eq(schema.chatThreadReads.parentId, rootId)) });
-  return { root: all.find((x) => x.id === rootId)!, replies: all.filter((x) => x.id !== rootId), lastReadAt: read?.lastReadAt ?? null };
+  const limit = Math.min(Math.max(opts.limit ?? 100, 1), 200);
+  const db = getDb();
+  const [rootRows, rows, read] = await Promise.all([
+    db.select(withSender).from(MSG).leftJoin(U, eq(U.id, MSG.senderId)).where(eq(MSG.id, rootId)),
+    db.select(withSender).from(MSG).leftJoin(U, eq(U.id, MSG.senderId))
+      .where(and(eq(MSG.parentId, rootId), olderThan(opts.before))).orderBy(desc(MSG.createdAt), desc(MSG.id)).limit(limit + 1),
+    db.query.chatThreadReads.findFirst({ where: and(eq(schema.chatThreadReads.userId, userId), eq(schema.chatThreadReads.parentId, rootId)) }),
+  ]);
+  const page = rows.slice(0, limit).reverse();
+  const all = await toDto(userId, flat([...rootRows, ...page]));
+  return {
+    root: all.find((x) => x.id === rootId)!, replies: all.filter((x) => x.id !== rootId), lastReadAt: read?.lastReadAt ?? null,
+    nextBefore: rows.length > limit ? page[0]!.m.id : null,
+  };
 }
 
 async function readThread(tx: DBOrTx, userId: string, parentId: string, at = new Date()) {
@@ -449,6 +560,30 @@ function cleanBody(body: string) {
   return text;
 }
 
+/** The link of a mention's notification: the conversation, the message and, for a reply, its thread's first message. */
+const mentionLink = (m: { conversationId: string; id: string; parentId: string | null }) => `chat:${m.conversationId}:${m.id}${m.parentId ? `:${m.parentId}` : ""}`;
+const N = schema.notifications;
+
+/** "Ann mentioned you in #design": English, as stored; the client translates these patterns (client/apps/server-messages.ts). */
+async function mentionTitle(tx: DBOrTx, userId: string, c: ConvRow) {
+  const me = await tx.query.users.findFirst({ where: eq(U.id, userId), columns: { displayName: true } });
+  const where = c.kind === "channel" ? `#${c.name}` : c.kind === "group" ? (c.name ?? "a group chat") : "a direct chat";
+  return clip(`${me?.displayName ?? "Someone"} mentioned you in ${where}`, 200);
+}
+
+async function notifyMentions(tx: DBOrTx, userIds: string[], title: string, body: string, link: string) {
+  if (!userIds.length) return;
+  await tx.insert(N).values(userIds.map((u) => ({ userId: u, kind: "chat", title, body: clip(body), link })));
+  for (const u of userIds) await publish({ type: "notification", userId: u, title }, tx);
+}
+
+/** Of `wanted`, the conversation's active members other than the sender: only they can be mentioned (and told). */
+async function mentionable(c: ConvRow, senderId: string, wanted: string[], db: DBOrTx = getDb()) {
+  const ids = [...new Set(wanted)].filter((id) => id !== senderId).slice(0, 50);
+  if (!ids.length) return [];
+  return (await db.select({ id: M.userId }).from(M).where(and(eq(M.conversationId, c.id), inArray(M.userId, ids), activeIn(c.orgId)))).map((x) => x.id);
+}
+
 export async function postMessage(userId: string, conversationId: string, input: { body: string; parentId?: string | null; mentions?: string[]; fileIds?: string[] }) {
   if (!sends.take(userId, SEND_PER_MINUTE)) throw new AppError("rate_limited", "You're sending messages too quickly. Wait a moment and try again.");
   const fileIds = [...new Set(input.fileIds ?? [])];
@@ -462,9 +597,7 @@ export async function postMessage(userId: string, conversationId: string, input:
     if (!parent || parent.conversationId !== conversationId || parent.parentId || parent.deletedAt) throw notFound("Message");
   }
   // Only people in the conversation can be mentioned (and so told about it).
-  const wanted = [...new Set(input.mentions ?? [])].filter((id) => id !== userId).slice(0, 50);
-  const mentioned = wanted.length ? await db.select({ id: M.userId }).from(M).where(and(eq(M.conversationId, conversationId), inArray(M.userId, wanted))) : [];
-  const mentionIds = mentioned.map((x) => x.id);
+  const mentionIds = await mentionable(c, userId, input.mentions ?? []);
   const row = await db.transaction(async (tx) => {
     const now = new Date();
     const [msg] = await tx.insert(MSG).values({ conversationId, senderId: userId, parentId: input.parentId ?? null, body, mentions: mentionIds, createdAt: now }).returning();
@@ -477,13 +610,7 @@ export async function postMessage(userId: string, conversationId: string, input:
     await tx.update(C).set({ lastMessageAt: now }).where(eq(C.id, conversationId));
     if (input.parentId) await readThread(tx, userId, input.parentId, now);
     else await tx.update(M).set({ lastReadAt: now }).where(and(eq(M.conversationId, conversationId), eq(M.userId, userId)));
-    if (mentionIds.length) {
-      const me = await tx.query.users.findFirst({ where: eq(U.id, userId), columns: { displayName: true } });
-      const where = c.kind === "channel" ? `#${c.name}` : c.kind === "group" ? (c.name ?? "a group chat") : "a direct chat";
-      const title = `${me?.displayName ?? "Someone"} mentioned you in ${where}`;
-      await tx.insert(schema.notifications).values(mentionIds.map((u) => ({ userId: u, kind: "chat", title: clip(title, 200), body: clip(body), link: `chat:${conversationId}` })));
-      for (const u of mentionIds) await publish({ type: "notification", userId: u, title: clip(title, 200) }, tx);
-    }
+    if (mentionIds.length) await notifyMentions(tx, mentionIds, await mentionTitle(tx, userId, c), body, mentionLink(msg!));
     await changed(conversationId, tx);
     return msg!;
   });
@@ -491,24 +618,43 @@ export async function postMessage(userId: string, conversationId: string, input:
   return (await toDto(userId, [{ ...row, senderName: me?.displayName ?? "" }]))[0]!;
 }
 
+/**
+ * Mentions follow the edited text: people whose "@Name" is still in it stay mentioned, members newly named in it
+ * are mentioned (and only they are notified); the others' notifications go, and the rest show the new text.
+ */
 export async function editMessage(userId: string, messageId: string, body: string) {
-  const { msg } = await messageFor(userId, messageId);
+  if (!editLimit.take(userId, EDITS_PER_MINUTE)) throw tooFast();
+  const { msg, c } = await messageFor(userId, messageId);
   if (msg.deletedAt) throw notFound("Message");
   if (msg.senderId !== userId) throw new AppError("forbidden", "You can only edit your own messages");
   const text = cleanBody(body);
-  await getDb().transaction(async (tx) => {
-    await tx.update(MSG).set({ body: text, editedAt: new Date() }).where(eq(MSG.id, messageId));
+  const db = getDb();
+  const members = await db.select({ id: U.id, name: U.displayName }).from(M).innerJoin(U, eq(U.id, M.userId))
+    .where(and(eq(M.conversationId, c.id), ne(M.userId, userId), activeIn(c.orgId)));
+  const mentions = members.filter((m) => m.name && text.includes(`@${m.name}`)).map((m) => m.id).slice(0, 50);
+  const added = mentions.filter((id) => !msg.mentions.includes(id));
+  const dropped = msg.mentions.filter((id) => !mentions.includes(id));
+  const kept = mentions.filter((id) => msg.mentions.includes(id));
+  const link = mentionLink(msg);
+  await db.transaction(async (tx) => {
+    await tx.update(MSG).set({ body: text, mentions, editedAt: new Date() }).where(eq(MSG.id, messageId));
+    if (dropped.length) await tx.delete(N).where(and(inArray(N.userId, dropped), eq(N.kind, "chat"), eq(N.link, link)));
+    if (kept.length) await tx.update(N).set({ body: clip(text) }).where(and(inArray(N.userId, kept), eq(N.kind, "chat"), eq(N.link, link)));
+    if (added.length) await notifyMentions(tx, added, await mentionTitle(tx, userId, c), text, link);
     await changed(msg.conversationId, tx);
   });
   return { ok: true };
 }
 
 export async function deleteMessage(userId: string, messageId: string) {
+  if (!deleteLimit.take(userId, DELETES_PER_MINUTE)) throw tooFast();
   const { msg } = await messageFor(userId, messageId);
   if (msg.deletedAt) return { ok: true };
   if (msg.senderId !== userId) throw new AppError("forbidden", "You can only delete your own messages");
   await getDb().transaction(async (tx) => {
     await tx.update(MSG).set({ body: "", mentions: [], deletedAt: new Date() }).where(eq(MSG.id, messageId));
+    // Its text stays in no one's notifications.
+    if (msg.mentions.length) await tx.delete(N).where(and(inArray(N.userId, msg.mentions), eq(N.kind, "chat"), eq(N.link, mentionLink(msg))));
     await tx.delete(schema.chatMessagePins).where(eq(schema.chatMessagePins.messageId, messageId));
     await tx.delete(R).where(eq(R.messageId, messageId));
     await tx.delete(F).where(and(eq(F.ownerKind, "chat"), eq(F.ownerId, messageId)));
@@ -541,6 +687,7 @@ export function cleanEmoji(raw: string): string {
 /** Adds the person's reaction, or takes it back when they had already reacted with this emoji. */
 export async function toggleReaction(userId: string, messageId: string, emoji: string) {
   const e = cleanEmoji(emoji);
+  if (!reactionLimit.take(userId, REACTIONS_PER_MINUTE)) throw tooFast();
   const { msg } = await messageFor(userId, messageId);
   if (msg.deletedAt) throw notFound("Message");
   const reacted = await getDb().transaction(async (tx) => {
@@ -557,24 +704,61 @@ export async function toggleReaction(userId: string, messageId: string, emoji: s
 
 const fileColumns = { id: F.id, filename: F.filename, contentType: F.contentType, sizeBytes: F.sizeBytes, scanStatus: F.scanStatus };
 
-/** A file for a message not sent yet: kept as the person's draft in the conversation until the message takes it. */
+const TOO_MANY_DRAFTS = "You have too many files waiting to be sent. Send or remove some first.";
+const CHAT_STORAGE_FULL = "You've used all the storage for files in chat. Delete messages with files you no longer need first.";
+
+/** The person's chat files: bytes of all (sent and drafts) and the number of drafts. */
+async function chatFileUse(db: DBOrTx, userId: string) {
+  const [row] = await db.select({
+    bytes: sql<number>`coalesce(sum(${F.sizeBytes}), 0)::float8`,
+    drafts: sql<number>`(count(*) filter (where ${F.ownerKind} = 'chat-draft'))::int`,
+  }).from(F).where(and(eq(F.uploadedBy, userId), inArray(F.ownerKind, ["chat", "chat-draft"])));
+  return { bytes: Number(row?.bytes ?? 0), drafts: row?.drafts ?? 0 };
+}
+
+function checkFileUse(use: { bytes: number; drafts: number }, size: number) {
+  if (use.drafts >= MAX_DRAFT_FILES) throw new AppError("invalid_input", TOO_MANY_DRAFTS);
+  if (use.bytes + size > CHAT_FILE_QUOTA_BYTES) throw new AppError("quota_exceeded", CHAT_STORAGE_FULL);
+}
+
+/**
+ * A file for a message not sent yet: kept as the person's draft in the conversation until the message takes it.
+ * The routes check membership before reading the upload (requireMember), and this checks it again.
+ */
 export async function uploadDraftFile(userId: string, conversationId: string, file: { name: string; type: string; data: Buffer }) {
   await requireMember(userId, conversationId);
   if (!file.data.length) throw new AppError("invalid_input", "The file is empty");
   if (file.data.length > MAX_APP_FILE_BYTES) throw new AppError("quota_exceeded", `Files are limited to ${MAX_APP_FILE_BYTES / 1024 / 1024} MB`);
+  if (!uploadLimit.take(userId, UPLOADS_PER_HOUR) || !uploadBytes.take(userId, file.data.length, UPLOAD_BYTES_PER_HOUR)) throw tooFast();
   const db = getDb();
-  // Drafts never sent (the window closed before sending) go after a day.
+  // Drafts never sent (the window closed before sending) go after a day (and everyone's hourly: sweepChatFiles).
   await db.delete(F).where(and(eq(F.ownerKind, "chat-draft"), eq(F.uploadedBy, userId), lt(F.createdAt, new Date(Date.now() - DRAFT_TTL_MS))));
-  const [{ n }] = await db.select({ n: sql<number>`count(*)::int` }).from(F).where(and(eq(F.ownerKind, "chat-draft"), eq(F.uploadedBy, userId))) as [{ n: number }];
-  if (n >= MAX_DRAFT_FILES) throw new AppError("invalid_input", "You have too many files waiting to be sent. Send or remove some first.");
+  checkFileUse(await chatFileUse(db, userId), file.data.length); // early, before scanning and storing
   const filename = (file.name || "file").replace(/[\r\n"\\/]/g, "_").slice(0, 255);
   const scanStatus = await scanUpload(file.data, filename); // throws for a virus or an unreachable scanner, before storing
   const { key } = await blobStore().put(file.data);
-  const [row] = await db.insert(F).values({
-    ownerKind: "chat-draft", ownerId: conversationId, uploadedBy: userId, filename, contentType: file.type || "application/octet-stream",
-    sizeBytes: file.data.length, blobKey: key, scanStatus,
-  }).returning(fileColumns);
-  return row!;
+  // Checked again under a lock per person, so uploads at the same time can't pass the limits together. A refused
+  // file's blob is left to the blob sweep.
+  return db.transaction(async (tx) => {
+    await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`chat-files:${userId}`}))`);
+    checkFileUse(await chatFileUse(tx, userId), file.data.length);
+    const [row] = await tx.insert(F).values({
+      ownerKind: "chat-draft", ownerId: conversationId, uploadedBy: userId, filename, contentType: file.type || "application/octet-stream",
+      sizeBytes: file.data.length, blobKey: key, scanStatus,
+    }).returning(fileColumns);
+    return row!;
+  });
+}
+
+/**
+ * Hourly (maintenance job): drafts not sent within a day, and files whose message or conversation is gone. Their
+ * blobs go with the blob sweep.
+ */
+export async function sweepChatFiles() {
+  const db = getDb();
+  await db.delete(F).where(and(eq(F.ownerKind, "chat-draft"), lt(F.createdAt, new Date(Date.now() - DRAFT_TTL_MS))));
+  await db.execute(sql`delete from app_files f where f.owner_kind = 'chat-draft' and not exists (select 1 from chat_conversations c where c.id = f.owner_id)`);
+  await db.execute(sql`delete from app_files f where f.owner_kind = 'chat' and not exists (select 1 from chat_messages x where x.id = f.owner_id and x.deleted_at is null)`);
 }
 
 /** Removes a file the person uploaded for a message they haven't sent. */
@@ -601,16 +785,16 @@ export async function downloadMessageFile(userId: string, messageId: string, fil
  * The person is typing in the conversation: the others are told at once ("chat.typing", nothing stored). The
  * client sends this every few seconds while typing; the others show it for a few seconds after the last one.
  */
-export async function typing(userId: string, conversationId: string) {
-  await requireMember(userId, conversationId);
+export async function typing(userId: string, conversationId: string, parentId: string | null = null) {
+  const { c } = await requireMember(userId, conversationId);
   if (!typings.take(userId, 40)) return { ok: true };
   const db = getDb();
   const [ids, me] = await Promise.all([
-    db.select({ u: M.userId }).from(M).where(eq(M.conversationId, conversationId)).limit(MAX_EVENT_USERS + 1),
+    db.select({ u: M.userId }).from(M).where(and(eq(M.conversationId, conversationId), activeIn(c.orgId))).limit(MAX_EVENT_USERS + 1),
     db.query.users.findFirst({ where: eq(U.id, userId), columns: { displayName: true } }),
   ]);
   const userIds = ids.map((r) => r.u);
-  await publish({ type: "chat.typing", conversationId, userId, name: clip(me?.displayName ?? "", 60), ...(userIds.length <= MAX_EVENT_USERS ? { userIds } : {}) });
+  await publish({ type: "chat.typing", conversationId, orgId: c.orgId, parentId, userId, name: clip(me?.displayName ?? "", 60), ...(userIds.length <= MAX_EVENT_USERS ? { userIds } : {}) });
   return { ok: true };
 }
 
@@ -663,14 +847,14 @@ async function messageList(userId: string, where: ReturnType<typeof and>, limit:
 /** Pinned conversations and messages. */
 export async function listPins(userId: string) {
   const [conversations, messages] = await Promise.all([
-    listConversations(userId).then((all) => all.filter((c) => c.pinned)),
+    listConversations(userId, "all", { pinnedOnly: true, limit: MAX_LIST }),
     messageList(userId, sql`exists (select 1 from chat_message_pins pn where pn.message_id = ${MSG.id} and pn.user_id = ${userId})`, 100),
   ]);
   return { conversations, messages };
 }
 
 /** Messages that @mention the person, newest first. */
-export const listMentions = (userId: string) => messageList(userId, sql`${userId}::uuid = any(${MSG.mentions})`, 50);
+export const listMentions = (userId: string) => messageList(userId, sql`${MSG.mentions} @> array[${userId}::uuid]`, 50);
 
 /**
  * Colleagues (active members of the person's organizations, active accounts, not the person), with presence.
@@ -710,16 +894,36 @@ export async function listPeople(userId: string, q = "", limit = 300) {
     .sort((a, b) => order(a.id) - order(b.id) || a.name.localeCompare(b.name));
 }
 
-/** Unread counts for the rail badge: conversations (not muted), threads, and mentions among them. */
+/**
+ * Unread counts for the rail badge: messages in conversations (not muted) and threads with unread replies, over
+ * all the person's conversations (two aggregate queries, not the lists).
+ */
 export async function summary(userId: string) {
-  const [convs, threads] = await Promise.all([listConversations(userId), listThreads(userId)]);
-  const live = convs.filter((c) => !c.muted);
-  return {
-    unread: live.reduce((n, c) => n + c.unread, 0) + threads.filter((t) => t.unread).length,
-    chats: live.filter((c) => c.kind !== "channel").reduce((n, c) => n + c.unread, 0),
-    channels: live.filter((c) => c.kind === "channel").reduce((n, c) => n + c.unread, 0),
-    threads: threads.filter((t) => t.unread).length,
-  };
+  const orgs = await activeOrgIds(userId);
+  if (!orgs.length) return { unread: 0, chats: 0, channels: 0, threads: 0 };
+  const inOrgs = sql`${`{${orgs.join(",")}}`}::uuid[]`;
+  const db = getDb();
+  const [byKind, threads] = await Promise.all([
+    db.execute<{ kind: string; n: number }>(sql`
+      select c.kind, count(*)::int as n from chat_members m
+      join chat_conversations c on c.id = m.conversation_id and c.org_id = any(${inOrgs})
+      join chat_messages x on x.conversation_id = m.conversation_id and x.parent_id is null and x.deleted_at is null
+        and x.created_at > m.last_read_at and x.sender_id is distinct from ${userId}
+      where m.user_id = ${userId} and not m.muted
+      group by c.kind`),
+    // Threads the person started or replied in (as listThreads) with a reply from someone else since they read it.
+    db.execute<{ n: number }>(sql`
+      select count(*)::int as n from (select distinct coalesce(s.parent_id, s.id) as id from chat_messages s where s.sender_id = ${userId}) mine
+      join chat_messages p on p.id = mine.id and p.parent_id is null and p.deleted_at is null
+      join chat_members m on m.conversation_id = p.conversation_id and m.user_id = ${userId}
+      join chat_conversations c on c.id = p.conversation_id and c.org_id = any(${inOrgs})
+      left join chat_thread_reads tr on tr.parent_id = p.id and tr.user_id = ${userId}
+      where exists (select 1 from chat_messages r where r.parent_id = p.id and r.deleted_at is null
+        and r.sender_id is distinct from ${userId} and r.created_at > coalesce(tr.last_read_at, '-infinity'::timestamptz))`),
+  ]);
+  const count = (kinds: string[]) => byKind.rows.filter((r) => kinds.includes(r.kind)).reduce((n, r) => n + Number(r.n), 0);
+  const chats = count(["dm", "group"]), channels = count(["channel"]), threadCount = Number(threads.rows[0]?.n ?? 0);
+  return { unread: chats + channels + threadCount, chats, channels, threads: threadCount };
 }
 
 export async function search(userId: string, q: string) {
@@ -728,7 +932,7 @@ export async function search(userId: string, q: string) {
   const lower = text.toLowerCase();
   const [people, convs, channels, messages] = await Promise.all([
     listPeople(userId, text, 8),
-    listConversations(userId),
+    listConversations(userId, "all", { limit: MAX_LIST }),
     browseChannels(userId, text),
     messageList(userId, ilike(MSG.body, escapeLike(text)), 20),
   ]);

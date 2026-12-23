@@ -1,6 +1,6 @@
 "use client";
 /** Small pieces shared by the chat panel: avatars with presence, message text, times. */
-import { Fragment, type ReactNode } from "react";
+import { Fragment, useEffect, useRef, useState, type ReactNode } from "react";
 import { Hash, Lock, Users } from "lucide-react";
 import { t } from "../i18n";
 import { fmt, dayKey } from "../time";
@@ -75,4 +75,21 @@ export function Empty({ title, hint, action }: { title: string; hint?: string; a
       {action}
     </div>
   );
+}
+
+/**
+ * `tick` (bumped on chat changes), moving at most once every `ms`: for what needn't follow every change. A change
+ * is caught up at most `ms` later, however busy the chat is.
+ */
+export function useSlowTick(tick: number, ms: number) {
+  const [slow, setSlow] = useState(tick);
+  const latest = useRef(tick);
+  useEffect(() => { latest.current = tick; }, [tick]);
+  const behind = tick !== slow;
+  useEffect(() => {
+    if (!behind) return;
+    const timer = setTimeout(() => setSlow(latest.current), ms);
+    return () => clearTimeout(timer);
+  }, [behind, ms]);
+  return slow;
 }

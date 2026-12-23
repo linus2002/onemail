@@ -10,6 +10,7 @@ import { fmtSmart } from "../time";
 import { askConfirm, errText } from "../apps/dialogs";
 import { useToast } from "./ui";
 import { t as tr } from "../i18n";
+import { translateServerMessage } from "../apps/server-messages";
 
 export type Note = { id: string; kind?: string; title: string; body: string | null; link: string | null; readAt: string | null; createdAt?: string };
 export type RecentMail = { from: string; subject: string; folderId: string; messageId?: string };
@@ -87,11 +88,12 @@ export function NotificationPanel({ notes, recent, onReload, onOpenNote, onOpenM
           <div key={n.id} className={`notif-item${n.readAt ? "" : " unread"}`}>
             <button className="notif-open" onClick={() => void open(n)}>
               {!n.readAt && <span className="dot" aria-label={tr("Unread")} />}
-              <span className="t">{n.title}</span>
-              {n.body && <span className="b">{n.body}</span>}
+              {/* Written by the server in English from fixed templates ("Couldn't send …"): shown in the interface language. */}
+              <span className="t">{translateServerMessage(n.title)}</span>
+              {n.body && <span className="b">{translateServerMessage(n.body)}</span>}
               {n.createdAt && <span className="when">{fmtSmart(n.createdAt)}</span>}
             </button>
-            <button className="icon-btn sm" title={tr("Dismiss")} aria-label={tr("Dismiss {name}", { name: n.title })} onClick={() => void dismiss(n)}><X size={14} /></button>
+            <button className="icon-btn sm" title={tr("Dismiss")} aria-label={tr("Dismiss {name}", { name: translateServerMessage(n.title) })} onClick={() => void dismiss(n)}><X size={14} /></button>
           </div>
         ))}
         {!shown.length && !(recent.length && filter === "all") && <div className="muted" style={{ padding: 16, textAlign: "center" }}>{filter === "unread" ? tr("Nothing unread.") : tr("No notifications.")}</div>}

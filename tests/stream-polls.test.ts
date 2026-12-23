@@ -30,7 +30,7 @@ beforeAll(async () => {
 });
 
 const err = async (p: Promise<unknown>) => p.then(() => null, (e: { code?: string }) => e.code ?? "error");
-const post = (by: string, text = "") => createPost(by, { groupId, text, mentions: [], withPoll: true });
+const post = (by: string, text = "Poll") => createPost(by, { groupId, text, mentions: [] });
 const future = () => new Date(Date.now() + 3_600_000).toISOString();
 
 describe("Streams polls", () => {
@@ -112,5 +112,24 @@ describe("Streams polls", () => {
     expect(await err(polls.deletePoll(ben, poll.id))).toBe("forbidden");
     await polls.deletePoll(ann, poll.id);
     expect(await err(polls.vote(ben, poll.id, [poll.options[0]!.id]))).toBe("not_found");
+  });
+
+  it("takes concurrent votes on a single-choice poll one at a time: one vote stays", async () => {
+    const p = await post(ann);
+    const poll = await polls.createPoll(ann, p.id, { question: "Race?", options: ["A", "B", "C"] }) as polls.PollView;
+    const ids = poll.options.map((o) => o.id);
+    await Promise.all([0, 1, 2, 0, 1, 2].map((i) => polls.vote(ben, poll.id, [ids[i]!]).catch(() => null)));
+    const rows = await getDb().select().from(schema.streamPollVotes).where(eq(schema.streamPollVotes.pollId, poll.id));
+    expect(rows.filter((r) => r.userId === ben)).toHaveLength(1);
+  });
+
+  it("creates a post with its poll in one request, and refuses an empty post or a bad poll without leaving a post", async () => {
+    const before = (await feed(ann, { groupId })).posts.length;
+    const made = await createPost(ann, { groupId, text: "", mentions: [], poll: { question: "Only a poll?", options: ["Yes", "No"] } });
+    const shown = (await feed(ann, { groupId })).posts.find((x) => x.id === made.id)!;
+    expect(shown.poll!.question).toBe("Only a poll?");
+    expect(await err(createPost(ann, { groupId, text: "", mentions: [], withPoll: true } as never))).toBe("invalid_input");
+    expect(await err(createPost(ann, { groupId, text: "", mentions: [], poll: { question: "Bad", options: ["Same", "same"] } }))).toBe("invalid_input");
+    expect((await feed(ann, { groupId })).posts.length).toBe(before + 1);
   });
 });

@@ -172,6 +172,8 @@ export interface ListItem {
   /** Shared mailboxes: who it's assigned to, and whether it's been handled. */
   assignedUserId: string | null;
   handled: boolean;
+  /** Outbox: when it is due to go. */
+  scheduledSendAt?: string | null;
 }
 
 function encodeCursor(v: string | number, id: string) {
@@ -293,7 +295,7 @@ export async function listMessages(mailboxId: string, q: ListQuery, viewerUserId
   // Only what a list row shows: never bodies, headers or the search vector (they can be large, and
   // conversation grouping reads every message in the folder, not just the page).
   const cols = sql.raw(`id, conversation_id, folder_id, subject, from_address, from_name, to_list, snippet, received_at, is_read, flag, priority,
-    has_attachments, size_bytes, is_archived, snoozed_until, assigned_user_id, handled_at`);
+    has_attachments, size_bytes, is_archived, snoozed_until, assigned_user_id, handled_at, scheduled_send_at`);
   const base = grouped
     ? sql`select distinct on (coalesce(conversation_id, id)) ${cols}, count(*) over (partition by coalesce(conversation_id, id))::int as thread_count
           from messages where ${whereSql} order by coalesce(conversation_id, id), received_at desc`
@@ -328,6 +330,8 @@ export async function listMessages(mailboxId: string, q: ListQuery, viewerUserId
     tagIds: tagRows.filter((t) => t.messageId === r.id).map((t) => t.tagId),
     assignedUserId: (r.assigned_user_id as string | null) ?? null,
     handled: Boolean(r.handled_at),
+    // Outbox: when it goes (the row shows "Sends 10:02", or "Overdue" once it's late).
+    scheduledSendAt: r.scheduled_send_at ? new Date(r.scheduled_send_at as string).toISOString() : null,
   }));
   const last = page[page.length - 1];
   const nextCursor = rows.rows.length > q.limit && last

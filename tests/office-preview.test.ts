@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import { NextRequest } from "next/server";
 import { resetDb } from "./helpers";
 import { ZipWriter } from "@/server/platform/zip";
-import { officePreviewHtml } from "@/server/mail/office-preview";
+import { listHtml, officePreviewHtml } from "@/server/mail/office-preview";
 import { createSession, register } from "@/server/auth/service";
 import { listAccessibleMailboxes } from "@/server/auth/authz";
 import { dispatch } from "@/server/api/router";
@@ -131,5 +131,125 @@ describe("Office document preview", () => {
     const svg = await get(await add("logo.svg", "image/svg+xml", Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>')));
     expect(svg.headers.get("content-type")).toBe("image/svg+xml");
     expect(svg.headers.get("content-security-policy")).toBe("default-src 'none'; sandbox");
+  });
+});
+
+describe("Office document preview: limits and harder files", () => {
+  const P = 'xmlns:p="p" xmlns:a="a" xmlns:r="r"';
+  const slideXml = (t: string, extra = "") => `<p:sld ${P}><p:cSld>${extra}<p:spTree><p:sp><p:txBody><a:p><a:r><a:t>${t}</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>`;
+  const sheet = (rows: string) => zip({
+    "xl/workbook.xml": '<workbook xmlns:r="r"><sheets><sheet name="S" sheetId="1" r:id="rId1"/></sheets></workbook>',
+    "xl/_rels/workbook.xml.rels": '<Relationships><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>',
+    "xl/worksheets/sheet1.xml": `<worksheet><sheetData>${rows}</sheetData></worksheet>`,
+  });
+
+  it("keeps a workbook that repeats one huge shared string in every cell small, and stops with a note", () => {
+    const cells = Array.from({ length: 60 }, () => '<c t="s"><v>0</v></c>').join("");
+    const xlsx = zip({
+      "xl/workbook.xml": '<workbook xmlns:r="r"><sheets><sheet name="Big" sheetId="1" r:id="rId1"/></sheets></workbook>',
+      "xl/_rels/workbook.xml.rels": '<Relationships><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>',
+      "xl/sharedStrings.xml": `<sst><si><t>${"&amp;".repeat(3_000_000)}</t></si></sst>`,
+      "xl/worksheets/sheet1.xml": `<worksheet><sheetData>${Array.from({ length: 1000 }, (_, i) => `<row r="${i + 1}">${cells}</row>`).join("")}</sheetData></worksheet>`,
+    });
+    const started = Date.now();
+    const html = officePreviewHtml(xlsx, "big.xlsx")!;
+    expect(Date.now() - started).toBeLessThan(15_000);
+    expect(html.length).toBeLessThan(4 * 1024 * 1024);
+    expect(html).toContain("The preview stops here.");
+    expect(body(html).match(/<\/table><\/div>/g)).toHaveLength(1); // the table is closed, not cut
+  });
+
+  it("builds deeply alternating Word lists in linear time", () => {
+    const many = Array.from({ length: 100_000 }, (_, i) => ({ level: i % 2, tag: "ul" as const, html: `i${i}` }));
+    const started = Date.now();
+    const html = listHtml(many);
+    expect(Date.now() - started).toBeLessThan(2_000); // the quadratic version took minutes
+    expect(html.startsWith("<ul><li>i0<ul><li>i1</li></ul></li><li>i2<ul><li>i3</li></ul></li>")).toBe(true);
+    expect(html.match(/<li>/g)).toHaveLength(100_000);
+    expect(listHtml([{ level: 0, tag: "ol", html: "a" }, { level: 2, tag: "ul", html: "b" }, { level: 1, tag: "ul", html: "c" }, { level: 0, tag: "ul", html: "d" }]))
+      .toBe("<ol><li>a<ul><li>b</li></ul><ul><li>c</li></ul></li></ol><ul><li>d</li></ul>");
+    // Through a whole document too.
+    const items = Array.from({ length: 2_000 }, (_, i) => `<w:p><w:pPr><w:numPr><w:ilvl w:val="${i % 2}"/><w:numId w:val="1"/></w:numPr></w:pPr><w:r><w:t>i${i}</w:t></w:r></w:p>`).join("");
+    const doc = body(officePreviewHtml(zip({ "word/document.xml": `<w:document ${W}><w:body>${items}</w:body></w:document>` }), "list.docx")!);
+    expect(doc.startsWith('<div class="page"><ul><li>i0<ul><li>i1</li></ul></li><li>i2')).toBe(true);
+    expect(doc.match(/<li>/g)).toHaveLength(2_000);
+  });
+
+  it("splits pages inside formatted runs into well-formed pieces, and leaves out empty headings", () => {
+    const docx = zip({ "word/document.xml": `<w:document ${W}><w:body>
+      <w:p><w:r><w:rPr><w:b/></w:rPr><w:t>Before</w:t><w:br w:type="page"/><w:t>After</w:t></w:r></w:p>
+      <w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:br w:type="page"/><w:t>Chapter</w:t></w:r></w:p>
+    </w:body></w:document>` });
+    const html = body(officePreviewHtml(docx, "b.docx")!);
+    expect(html).toBe('<div class="page"><p><strong>Before</strong></p></div><div class="page"><p><strong>After</strong></p></div><div class="page"><h1>Chapter</h1></div>');
+  });
+
+  it("decides Word lists by their numbering, and reads tables wrapped in content controls", () => {
+    const docx = zip({ "word/document.xml": `<w:document ${W}><w:body>
+      <w:p><w:pPr><w:pStyle w:val="ListParagraph"/></w:pPr><w:r><w:t>Indented</w:t></w:r></w:p>
+      <w:p><w:pPr><w:pStyle w:val="ListBullet"/><w:numPr><w:numId w:val="0"/></w:numPr></w:pPr><w:r><w:t>Numbering off</w:t></w:r></w:p>
+      <w:p><w:pPr><w:pStyle w:val="ListNumber"/></w:pPr><w:r><w:t>Numbered</w:t></w:r></w:p>
+      <w:tbl><w:sdt><w:sdtContent><w:tr><w:customXml><w:tc><w:p><w:r><w:t>Wrapped</w:t></w:r></w:p></w:tc></w:customXml></w:tr></w:sdtContent></w:sdt></w:tbl>
+      <w:p><w:r><w:rPr><w:sz/></w:rPr><w:t>Default size</w:t></w:r></w:p>
+    </w:body></w:document>` });
+    const html = body(officePreviewHtml(docx, "c.docx")!);
+    expect(html).toContain("<p>Indented</p><p>Numbering off</p><ol><li>Numbered</li></ol>");
+    expect(html).toContain("<table><tr><td><p>Wrapped</p></td></tr></table>");
+    expect(html).toContain('<span style="font-size:11pt">Default size</span>');
+  });
+
+  it("places cells without references, rounds floats, and formats dates and percentages", () => {
+    const xlsx = zip({
+      "xl/workbook.xml": '<workbook xmlns:r="r"><sheets><sheet name="S" sheetId="1" r:id="rId1"/></sheets></workbook>',
+      "xl/_rels/workbook.xml.rels": '<Relationships><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>',
+      "xl/styles.xml": '<styleSheet><numFmts><numFmt numFmtId="164" formatCode="yyyy\\-mm\\-dd hh:mm"/><numFmt numFmtId="165" formatCode="0.0%"/></numFmts><cellXfs><xf numFmtId="0"/><xf numFmtId="14"/><xf numFmtId="9"/><xf numFmtId="164"/><xf numFmtId="165"/></cellXfs></styleSheet>',
+      "xl/worksheets/sheet1.xml": '<worksheet><sheetData><row><c><v>0.30000000000000004</v></c><c s="1"><v>45292</v></c><c s="2"><v>0.25</v></c></row><row><c r="C2" s="3"><v>45292.5</v></c><c s="4"><v>0.1234</v></c></row></sheetData></worksheet>',
+    });
+    const html = body(officePreviewHtml(xlsx, "f.xlsx")!);
+    expect(html).toContain('<tr><th>1</th><td class="num">0.3</td><td class="num">2024-01-01</td><td class="num">25%</td><td></td></tr>');
+    expect(html).toContain('<tr><th>2</th><td></td><td></td><td class="num">2024-01-01 12:00</td><td class="num">12.3%</td></tr>');
+    expect(body(officePreviewHtml(sheet('<row r="2"><c r="B2"><v>1</v></c></row><row><c><v>2</v></c></row>'), "g.xlsx")!)).toContain('<tr><th>3</th><td class="num">2</td><td></td></tr>');
+  });
+
+  it("orders slides by the deck's list, finds notes through the slide's links, and keeps a default size without presentation.xml", () => {
+    const pptx = zip({
+      "ppt/presentation.xml": `<p:presentation ${P}><p:sldIdLst><p:sldId id="257" r:id="rId3"/><p:sldId id="256" r:id="rId2"/></p:sldIdLst></p:presentation>`,
+      "ppt/_rels/presentation.xml.rels": '<Relationships><Relationship Id="rId2" Target="slides/slide1.xml"/><Relationship Id="rId3" Target="/ppt/slides/slide2.xml"/></Relationships>',
+      "ppt/slides/slide1.xml": slideXml("First file"), "ppt/slides/slide2.xml": slideXml("Shown first"), "ppt/slides/slide3.xml": slideXml("Orphan"),
+      "ppt/slides/_rels/slide2.xml.rels": '<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide" Target="../notesSlides/notesSlide9.xml"/></Relationships>',
+      "ppt/notesSlides/notesSlide9.xml": slideXml("Linked notes"), "ppt/notesSlides/notesSlide2.xml": slideXml("Wrong notes"),
+    });
+    const html = body(officePreviewHtml(pptx, "deck.pptx")!);
+    expect(html.indexOf("Shown first")).toBeLessThan(html.indexOf("First file"));
+    expect(html).not.toContain("Orphan");
+    expect(html).toContain("Slide 1 of 2");
+    expect(html).toContain("<strong>Notes:</strong> Linked notes");
+    expect(html).not.toContain("Wrong notes");
+    const bare = body(officePreviewHtml(zip({ "ppt/slides/slide1.xml": slideXml("Hi") }), "bare.pptx")!);
+    expect(bare).toContain("aspect-ratio:12192/6858");
+  });
+
+  it("drops white text on a slide whose background it can't know, and keeps it on a coloured one", () => {
+    const run = '<p:sp><p:txBody><a:p><a:r><a:rPr><a:solidFill><a:srgbClr val="FFFFFF"/></a:solidFill></a:rPr><a:t>White</a:t></a:r></a:p></p:txBody></p:sp>';
+    const sld = (bg: string) => `<p:sld ${P}><p:cSld>${bg}<p:spTree>${run}</p:spTree></p:cSld></p:sld>`;
+    expect(body(officePreviewHtml(zip({ "ppt/slides/slide1.xml": sld("") }), "w.pptx")!)).not.toContain("color:#ffffff");
+    expect(body(officePreviewHtml(zip({ "ppt/slides/slide1.xml": sld('<p:bg><p:bgPr><a:solidFill><a:srgbClr val="203040"/></a:solidFill></p:bgPr></p:bg>') }), "w.pptx")!)).toContain("color:#ffffff");
+  });
+
+  it("reads odd OpenDocument spacing, repeated spreadsheet cells, and labels presentation pages", () => {
+    const odt = zip({ "content.xml": '<office:document-content xmlns:office="o" xmlns:text="t"><office:body><office:text><text:p>a<text:s text:c="-3"/>b<text:s text:c="x"/>c</text:p></office:text></office:body></office:document-content>' });
+    expect(body(officePreviewHtml(odt, "s.odt")!)).toBe('<div class="page"><p>a b c</p></div>');
+    const ods = zip({ "content.xml": '<office:document-content xmlns:office="o" xmlns:table="t" xmlns:text="x"><office:body><office:spreadsheet><table:table table:name="T"><table:table-row table:number-rows-repeated="2"><table:table-cell table:number-columns-repeated="2"><text:p>7</text:p></table:table-cell><table:table-cell table:number-columns-repeated="16000"/></table:table-row><table:table-row table:number-rows-repeated="1048570"><table:table-cell table:number-columns-repeated="16384"/></table:table-row></table:table></office:spreadsheet></office:body></office:document-content>' });
+    expect(body(officePreviewHtml(ods, "r.ods")!)).toContain("<table><tr><td><p>7</p></td><td><p>7</p></td></tr><tr><td><p>7</p></td><td><p>7</p></td></tr></table>");
+    const odp = zip({ "content.xml": '<office:document-content xmlns:office="o" xmlns:draw="d" xmlns:text="x"><office:body><office:presentation><draw:page draw:name="Intro"><draw:frame><draw:text-box><text:p>Hi</text:p></draw:text-box></draw:frame></draw:page></office:presentation></office:body></office:document-content>' });
+    expect(body(officePreviewHtml(odp, "p.odp")!)).toBe('<h2 class="slide-label">Intro</h2><div class="slide-box"><p>Hi</p></div>');
+  });
+
+  it("writes its own labels in the reader's language", () => {
+    const pptx = zip({ "ppt/slides/slide1.xml": `<p:sld ${P}><p:cSld><p:spTree><p:pic><p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="10" cy="10"/></a:xfrm></p:spPr></p:pic></p:spTree></p:cSld></p:sld>` });
+    const es = body(officePreviewHtml(pptx, "d.pptx", "es")!);
+    expect(es).toContain("Diapositiva 1 de 1");
+    expect(es).toContain(">Imagen</div>");
+    expect(body(officePreviewHtml(pptx, "d.pptx", "xx")!)).toContain("Slide 1 of 1");
   });
 });

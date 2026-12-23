@@ -979,6 +979,8 @@ export const messages = pgTable("messages", {
   imapDeleted: boolean("imap_deleted").notNull().default(false),
   /** Smart views (mail/smart-views.ts, migration 0104): received bulk mail is a newsletter or a notification; null otherwise. */
   category: text("category").$type<"newsletter" | "notification">(),
+  /** The user took it out of the smart views ("Not a newsletter"; migration 0106): never categorized again. */
+  categoryLocked: boolean("category_locked").notNull().default(false),
   searchVector: tsvector("search_vector").generatedAlwaysAs(
     sql`setweight(to_tsvector('simple', coalesce(subject, '')), 'A') ||
         setweight(to_tsvector('simple', coalesce(from_name, '') || ' ' || coalesce(from_address::text, '')), 'B') ||
@@ -1725,7 +1727,8 @@ export const appFiles = pgTable("app_files", {
   blobKey: text("blob_key").notNull(),
   scanStatus: text("scan_status").notNull().default("unscanned"),
   createdAt: createdAt(),
-}, (t) => [index("app_files_owner_idx").on(t.ownerKind, t.ownerId)]);
+}, (t) => [index("app_files_owner_idx").on(t.ownerKind, t.ownerId),
+  index("app_files_chat_uploader_idx").on(t.uploadedBy).where(sql`${t.ownerKind} in ('chat', 'chat-draft')`)]); // 0105: chat file quota
 
 export const bookmarks = pgTable("bookmarks", {
   id: id(),
@@ -2062,7 +2065,8 @@ export const chatConversations = pgTable("chat_conversations", {
   createdBy: uuid("created_by").references(() => users.id, { onDelete: "set null" }),
   createdAt: createdAt(),
   lastMessageAt: ts("last_message_at").notNull().defaultNow(),
-}, (t) => [index("chat_conversations_org_idx").on(t.orgId, t.kind)]);
+}, (t) => [index("chat_conversations_org_idx").on(t.orgId, t.kind),
+  uniqueIndex("chat_conversations_channel_name_idx").on(t.orgId, sql`lower(${t.name})`).where(sql`${t.kind} = 'channel'`)]); // 0105
 
 export const chatMembers = pgTable("chat_members", {
   conversationId: uuid("conversation_id").notNull().references(() => chatConversations.id, { onDelete: "cascade" }),
@@ -2086,7 +2090,10 @@ export const chatMessages = pgTable("chat_messages", {
   createdAt: createdAt(),
   editedAt: ts("edited_at"),
   deletedAt: ts("deleted_at"),
-}, (t) => [index("chat_messages_conv_idx").on(t.conversationId, t.createdAt), index("chat_messages_parent_idx").on(t.parentId)]);
+}, (t) => [index("chat_messages_conv_idx").on(t.conversationId, t.createdAt), index("chat_messages_parent_idx").on(t.parentId),
+  // 0105: mentions, search, messages by sender
+  index("chat_messages_mentions_idx").using("gin", t.mentions), index("chat_messages_body_trgm_idx").using("gin", t.body.op("gin_trgm_ops")),
+  index("chat_messages_sender_idx").on(t.senderId, t.createdAt)]);
 
 export const chatMessagePins = pgTable("chat_message_pins", {
   userId: uuid("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
@@ -2147,7 +2154,8 @@ export const streamPollVotes = pgTable("stream_poll_votes", {
 
 /**
  * Smart views (mail/smart-views.ts): senders a mailbox said are not newsletters / notifications ("Not a newsletter"
- * in the reader). Their later mail is never categorized. category: which view it was taken out of; created_by: who did it.
+ * in the reader). Their later mail is never categorized, in either view. category: which view it was taken out of
+ * (shown in Settings); created_by: who did it. Primary key named smart_view_senders_mailbox_id_address_pk (0106).
  */
 export const smartViewSenders = pgTable("smart_view_senders", {
   mailboxId: uuid("mailbox_id").notNull().references(() => mailboxes.id, { onDelete: "cascade" }),
@@ -2156,3 +2164,10 @@ export const smartViewSenders = pgTable("smart_view_senders", {
   createdBy: uuid("created_by").references((): AnyPgColumn => users.id, { onDelete: "set null" }),
   createdAt: createdAt(),
 }, (t) => [primaryKey({ columns: [t.mailboxId, t.address] })]);
+
+/** Where the one-time smart views backfill of older mail stands (smart-views.ts backfillStep; migration 0106). One row, id 1. */
+export const smartViewBackfill = pgTable("smart_view_backfill", {
+  id: integer("id").primaryKey(),
+  after: uuid("after").notNull().default("00000000-0000-0000-0000-000000000000"),
+  doneAt: ts("done_at"),
+});

@@ -15,15 +15,18 @@ import { language } from "../i18n";
 
 const I = { size: 16, strokeWidth: 1.6 } as const;
 
+type Translation = { language: string; subject: string; text: string; cut?: boolean; incomplete?: boolean };
+
 /** onReply: none where the person can't send from this mailbox (no suggested replies then, only the summary). */
 export function AiReaderPanel({ mailboxId, messageId, onReply }: { mailboxId: string; messageId: string; onReply?: (text: string) => void }) {
   const [busy, setBusy] = useState<"summary" | "replies" | "translate" | null>(null);
   const [summary, setSummary] = useState<string | null>(null);
-  const [translation, setTranslation] = useState<{ language: string; subject: string; text: string } | null>(null);
+  /** cut: a very long message was only translated in part; incomplete: the answer stopped before the end. */
+  const [translation, setTranslation] = useState<Translation | null>(null);
   const myLanguage = LANGUAGES.find((l) => l.code === language())?.name ?? "English";
   const translateTo = async (to: string) => {
     setBusy("translate"); setError(null);
-    try { setTranslation(await api<{ language: string; subject: string; text: string }>(`mailboxes/${mailboxId}/messages/${messageId}/ai/translate`, { method: "POST", body: { to } })); }
+    try { setTranslation(await api<Translation>(`mailboxes/${mailboxId}/messages/${messageId}/ai/translate`, { method: "POST", body: { to } })); }
     catch (e) { setError(errText(e)); }
     finally { setBusy(null); }
   };
@@ -70,6 +73,8 @@ export function AiReaderPanel({ mailboxId, messageId, onReply }: { mailboxId: st
             <span className="muted">{tr("Written by AI. Check important details.")}</span>
             <button className="icon-btn" aria-label={tr("Close")} onClick={() => setTranslation(null)}><X size={14} /></button></div>
           <div className="ai-text"><strong>{translation.subject}</strong>{"\n\n"}{translation.text}</div>
+          {translation.incomplete && <div className="muted" role="note">{tr("The translation was cut short. Only the first part is shown.")}</div>}
+          {translation.cut && !translation.incomplete && <div className="muted" role="note">{tr("This message is long: only its first part was translated.")}</div>}
         </div>
       )}
       {replies && onReply && (

@@ -21,6 +21,8 @@ export interface ListItem {
   toList: Address[]; snippet: string; receivedAt: string; isRead: boolean; flag: "none" | "info" | "important" | "followup"; priority: string;
   hasAttachments: boolean; sizeBytes: number; isArchived: boolean; snoozedUntil: string | null; tagIds: string[];
   assignedUserId?: string | null; handled?: boolean;
+  /** Outbox: when it is due to go. */
+  scheduledSendAt?: string | null;
 }
 
 export interface Attachment { id: string; filename: string; contentType: string; sizeBytes: number; contentId: string | null; isInline: boolean; scanStatus?: "unscanned" | "clean" | "infected" | "too_large" }

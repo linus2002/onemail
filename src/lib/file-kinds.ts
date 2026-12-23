@@ -40,7 +40,8 @@ export function fileKind(filename: string, contentType: string): FileKind {
 /** The same decision as fileKind, as a SQL CASE over a file name and a content type column (trusted SQL text). */
 export function fileKindSql(filenameCol: string, contentTypeCol: string): string {
   const ext = `lower(substring(${filenameCol} from '\\.([A-Za-z0-9]{1,10})$'))`;
-  const ct = `lower(split_part(${contentTypeCol}, ';', 1))`;
+  // Trimmed like contentType.trim() in fileKind (spaces, tabs, line breaks).
+  const ct = `lower(btrim(split_part(${contentTypeCol}, ';', 1), E' \\t\\r\\n\\f'))`;
   const byExt = (Object.keys(EXT) as (keyof typeof EXT)[]).map((k) => `when ${ext} in (${EXT[k].map((e) => `'${e}'`).join(", ")}) then '${k}'`);
   // Postgres regular expressions: the same patterns as TYPE (they use nothing JavaScript-only).
   const byType = TYPE.map(([k, re]) => `when ${ct} ~ '${re.source.replace(/'/g, "''")}' then '${k}'`);

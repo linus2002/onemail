@@ -39,12 +39,41 @@ export async function loadReplySignature(mailboxId: string, from: string): Promi
   const [list, org, profile] = await Promise.all([api<SignatureItem[]>("signatures").catch(() => [] as SignatureItem[]), fetchOrgSig(mailboxId, from, true), loadSignatureProfile()]);
   return defaultSignature(list, org, profile, from, true);
 }
-/** After a send that goes out now: "Message sent", or the countdown with Undo while the undo-send delay runs. */
-export function announceSend(mailboxId: string, r: { messageId: string; sendAt: string }, toast: ReturnType<typeof useToast>) {
-  const seconds = Math.round((new Date(r.sendAt).getTime() - Date.now()) / 1000);
+export type SendResult = { messageId: string; sendAt: string; undoSeconds?: number };
+/** Seconds until a message just sent goes out, as the server counts them (this device's clock may be off). */
+export function secondsUntilSend(r: SendResult): number {
+  return r.undoSeconds ?? Math.max(0, Math.round((new Date(r.sendAt).getTime() - Date.now()) / 1000));
+}
+/**
+ * After a send that goes out now: the countdown with Undo while the undo-send delay runs, then "Sending…" until it has
+ * really left the Outbox ("Message sent"). Still there well after its time, the sender is told it hasn't gone.
+ */
+export function announceSend(mailboxId: string, r: SendResult, toast: ReturnType<typeof useToast>) {
+  const seconds = secondsUntilSend(r);
+  let undone = false;
   if (seconds > 0) {
-    toast({ text: tr("Sending… ({n}s)", { n: seconds }), ttl: seconds * 1000, action: { label: tr("Undo"), run: () => void api(`mailboxes/${mailboxId}/send/${r.messageId}/cancel`, { method: "POST" }).then(() => toast({ text: tr("Sending cancelled — message moved to Drafts") }), (e: unknown) => toast({ text: errText(e), kind: "error" })) } });
-  } else toast({ text: tr("Message sent") });
+    toast({ text: tr("Sending… ({n}s)", { n: seconds }), ttl: seconds * 1000, action: { label: tr("Undo"), run: () => {
+      undone = true;
+      void api(`mailboxes/${mailboxId}/send/${r.messageId}/cancel`, { method: "POST" }).then(() => toast({ text: tr("Sending cancelled — message moved to Drafts") }), (e: unknown) => { undone = false; toast({ text: errText(e), kind: "error" }); });
+    } } });
+  } else toast({ text: tr("Sending…"), ttl: 3000 });
+  window.setTimeout(() => { if (!undone) void followSend(mailboxId, r.messageId, toast); }, seconds * 1000);
+}
+type SendState = { state: "waiting" | "sent" | "draft" | "gone"; overdue: boolean };
+/** Watches a message after its send time until it leaves the Outbox (a few minutes at most). */
+async function followSend(mailboxId: string, messageId: string, toast: ReturnType<typeof useToast>) {
+  const started = Date.now();
+  let queued = false;
+  while (Date.now() - started < 4 * 60_000) {
+    let s: SendState;
+    try { s = await api<SendState>(`mailboxes/${mailboxId}/send/${messageId}/state`); } catch { return; }
+    if (s.state === "sent") { toast({ text: tr("Message sent") }); return; }
+    // Back in Drafts (cancelled, or it failed: a notification says why) or deleted: nothing more to say here.
+    if (s.state !== "waiting") return;
+    if (s.overdue) { toast({ text: tr("Not sent yet. The server's sending service may be stopped."), kind: "error" }); return; }
+    if (!queued && Date.now() - started > 4000) { queued = true; toast({ text: tr("Queued to send"), ttl: 8000 }); }
+    await new Promise((res) => setTimeout(res, Date.now() - started < 30_000 ? 1500 : 5000));
+  }
 }
 /** Images of an organization signature are referenced by cid; show them from the server while editing. */
 const showSigAssets = (html: string) => html.replace(/src="cid:(sigasset-([0-9a-f-]{36})@relaymail)"/gi, (_m, cid: string, id: string) => `src="/api/signature-assets/${id}" data-cid="${cid}"`);
@@ -78,7 +107,7 @@ interface Props {
    * Instead of closing at once and offering Undo in a toast: the pop-out window, which would close with its toast, shows
    * the Undo itself. Called for a message that goes out later (undo send delay or a scheduled time).
    */
-  onSent?: (r: { messageId: string; sendAt: string; scheduled: boolean }) => void;
+  onSent?: (r: { messageId: string; sendAt: string; scheduled: boolean; /** When it goes, on this device's clock (counted from the server's answer). */ deadline: number }) => void;
   /**
    * Access to its mailbox was taken away while it was being written: it stays open so the text can be copied, but it
    * can't be saved or sent any more (and isn't moved to another mailbox).
@@ -822,10 +851,10 @@ export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTit
         remindIfNoReplyAt: remindDays ? new Date((scheduledAt ? fromInput(scheduledAt)?.getTime() ?? Date.now() : Date.now()) + remindDays * 86400_000).toISOString() : undefined,
         repeat: scheduledAt && repeat.freq ? { freq: repeat.freq, ...(repeat.end === "on" && repeat.endsOn ? { endsOn: repeat.endsOn } : {}), ...(repeat.end === "after" ? { count: Math.min(500, Math.max(2, Math.round(Number(repeat.count) || 2))) } : {}) } : undefined,
       };
-      const r = await api<{ messageId: string; sendAt: string }>(`mailboxes/${mailboxId}/send`, { body: sendBody });
+      const r = await api<SendResult>(`mailboxes/${mailboxId}/send`, { body: sendBody });
       dirty.current = false;
-      const seconds = Math.round((new Date(r.sendAt).getTime() - Date.now()) / 1000);
-      if (onSent && (scheduledAt || seconds > 0)) { onSent({ messageId: r.messageId, sendAt: r.sendAt, scheduled: Boolean(scheduledAt) }); return; }
+      const seconds = secondsUntilSend(r);
+      if (onSent && (scheduledAt || seconds > 0)) { onSent({ messageId: r.messageId, sendAt: r.sendAt, scheduled: Boolean(scheduledAt), deadline: Date.now() + seconds * 1000 }); return; }
       onClose();
       if (scheduledAt) toast({ text: tr("Scheduled for {when}", { when: fmtDate(fromInput(scheduledAt)) }), action: { label: tr("Cancel"), run: () => void api(`mailboxes/${mailboxId}/send/${r.messageId}/cancel`, { method: "POST" }).then(() => toast({ text: tr("Schedule cancelled — message moved to Drafts") }), (e: unknown) => toast({ text: errText(e), kind: "error" })) } });
       else announceSend(mailboxId, r, toast);

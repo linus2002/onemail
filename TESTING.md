@@ -16,6 +16,7 @@
 
 **Running the database tests.**
 - `drainJobs()` in `tests/helpers.ts` stands in for the worker deterministically. Remote SMTP uses an injected `Transport`.
+- Testing by hand in the browser is different: sending only happens while `npm run worker` runs next to `npm run dev`. Without it, sent mail waits in the Outbox.
 - Start the database and leave it running: `npm run db:dev` (it creates `relaymail` and `relaymail_test` on port 54329).
 - Migrate the test database once, and again after new migrations:
   `DATABASE_URL=postgres://relaymail:relaymail@127.0.0.1:54329/relaymail_test npm run db:migrate`.

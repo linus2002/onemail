@@ -58,7 +58,7 @@ function Window() {
 
   const done = () => { window.close(); window.location.href = "/mail"; }; // close() is ignored for windows the browser didn't let us open
   // Sent with an undo delay or for later: this window stays open with the Undo (a toast would close with it).
-  const [sent, setSent] = useState<{ messageId: string; sendAt: string; scheduled: boolean } | null>(null);
+  const [sent, setSent] = useState<{ messageId: string; sendAt: string; scheduled: boolean; deadline: number } | null>(null);
   // Rendered on the server too: useT() starts in English so hydration matches.
   if (!state) return <div className="muted" style={{ padding: 24 }}>{tt("Opening the draft…")}</div>;
   if ("error" in state) return <div style={{ padding: 24 }}><p>{state.error}</p><a className="btn" href="/mail">{tt("Go to Mail")}</a></div>;
@@ -73,8 +73,8 @@ function Window() {
 }
 
 /** After Send in the pop-out: the message is on its way (or scheduled); Undo puts it back in Drafts and reopens it here. */
-function SentNotice({ sent, mailboxId, onDone }: { sent: { messageId: string; sendAt: string; scheduled: boolean }; mailboxId: string; onDone: () => void }) {
-  const [left, setLeft] = useState(() => Math.max(0, Math.round((new Date(sent.sendAt).getTime() - Date.now()) / 1000)));
+function SentNotice({ sent, mailboxId, onDone }: { sent: { messageId: string; sendAt: string; scheduled: boolean; deadline: number }; mailboxId: string; onDone: () => void }) {
+  const [left, setLeft] = useState(() => Math.max(0, Math.round((sent.deadline - Date.now()) / 1000)));
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   // An Undo still on its way when the time is up: the window waits for its answer instead of closing mid-request.
@@ -82,7 +82,7 @@ function SentNotice({ sent, mailboxId, onDone }: { sent: { messageId: string; se
   useEffect(() => {
     if (sent.scheduled) return;
     const tick = setInterval(() => {
-      const s = Math.max(0, Math.round((new Date(sent.sendAt).getTime() - Date.now()) / 1000));
+      const s = Math.max(0, Math.round((sent.deadline - Date.now()) / 1000));
       setLeft(s);
       if (s <= 0 && !busyRef.current) { clearInterval(tick); onDone(); }
     }, 500);

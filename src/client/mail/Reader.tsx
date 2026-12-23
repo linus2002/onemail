@@ -40,6 +40,8 @@ import { AiReaderPanel } from "./AiHelp";
 import { QuickReply } from "../ui/QuickReply";
 import { useContactCard, type ContactActions } from "../ui/ContactCard";
 import { notCategoryItems } from "./SmartViews";
+import { OutboxBanner } from "./OutboxBanner";
+import { translateServerMessage } from "../apps/server-messages";
 
 interface Props {
   mailboxId: string;
@@ -55,7 +57,8 @@ interface Props {
   prefs: Preferences;
   reloadKey: number;
   onAction: (ids: string[], action: Action, label: string) => void;
-  onReply: (messageId: string, mode: "reply" | "reply_all" | "forward", text?: string) => void;
+  /** Resolves false when the composer couldn't be opened (the quick reply then keeps its text). */
+  onReply: (messageId: string, mode: "reply" | "reply_all" | "forward", text?: string) => void | Promise<boolean>;
   /** AI help is available (server set up, organization allows it). */
   ai?: boolean;
   onForwardAsAttachment: (messageIds: string[]) => void;
@@ -73,6 +76,8 @@ interface Props {
   noCompose?: boolean;
   /** What a person's contact card (click a name in the header) can do here: write to them, search their mail, chat. */
   contactActions?: ContactActions;
+  /** The mailbox's own addresses (primary and aliases): not offered for blocking, not counted as others for Reply all. */
+  ownAddresses?: string[];
 }
 
 function buildSrcDoc(html: string, allowRemote: boolean): string {
@@ -288,7 +293,7 @@ export function Reader(p: Props) {
   const [sharing, setSharing] = useState(false);
   const [unsubscribing, setUnsubscribing] = useState<MessageDetail | null>(null);
   const [reminding, setReminding] = useState<MessageDetail | null>(null);
-  const contactCard = useContactCard({ mailboxId: p.mailboxId, canBlock: !p.readOnly, actions: p.contactActions ?? {} });
+  const contactCard = useContactCard({ mailboxId: p.mailboxId, canBlock: !p.readOnly, actions: p.contactActions ?? {}, ownAddresses: p.ownAddresses });
 
   // Only the Trash folder matters to loading (the folder list is a new array after every update).
   const trashId = p.folders.find((f) => f.kind === "trash")?.id;
@@ -532,12 +537,16 @@ export function Reader(p: Props) {
                 {m.deliveries.some((d) => d.state === "deferred") && (
                   <div className="banner" style={{ display: "block" }} role="status">
                     {m.deliveries.filter((d) => d.state === "deferred").map((d) => (
-                      <div key={d.recipient}><AlertTriangle size={14} strokeWidth={1.6} style={{ verticalAlign: "-2px", marginRight: 6 }} />{d.lastError ? tr("Delivery delayed for {recipient}: {error} — still retrying.", { recipient: d.recipient, error: d.lastError }) : tr("Delivery delayed for {recipient} — still retrying.", { recipient: d.recipient })}</div>
+                      <div key={d.recipient}><AlertTriangle size={14} strokeWidth={1.6} style={{ verticalAlign: "-2px", marginRight: 6 }} />{d.lastError ? tr("Delivery delayed for {recipient}: {error} — still retrying.", { recipient: d.recipient, error: translateServerMessage(d.lastError) }) : tr("Delivery delayed for {recipient} — still retrying.", { recipient: d.recipient })}</div>
                     ))}
                   </div>
                 )}
                 {m.deliveries.some((d) => d.state === "queued" || d.state === "sending") && <div className="banner">{tr("Sending to {recipients}…", { recipients: m.deliveries.filter((d) => d.state === "queued" || d.state === "sending").map((d) => d.recipient).join(", ") })}</div>}
-                {m.scheduledSendAt && <div className="banner">{tr("Scheduled to send {time}", { time: fmtDate(m.scheduledSendAt) })}{m.sendRepeat && <> · {tr(REPEAT_LABEL[m.sendRepeat.freq])}{m.sendRepeat.endsOn ? ` ${tr("until {date}", { date: m.sendRepeat.endsOn })}` : m.sendRepeat.remaining !== undefined ? ` ${tr("({n} more after this)", { n: m.sendRepeat.remaining })}` : ""}. {tr("Cancel sending to stop the series.")}</>}</div>}
+                {m.scheduledSendAt && (
+                  <OutboxBanner m={{ ...m, scheduledSendAt: m.scheduledSendAt }} mailboxId={p.mailboxId} canAct={!ro && !p.noCompose} onEdit={p.onEditDraft} onCancelled={p.onClose}>
+                    {tr("Scheduled to send {time}", { time: fmtDate(m.scheduledSendAt) })}{m.sendRepeat && <> · {tr(REPEAT_LABEL[m.sendRepeat.freq])}{m.sendRepeat.endsOn ? ` ${tr("until {date}", { date: m.sendRepeat.endsOn })}` : m.sendRepeat.remaining !== undefined ? ` ${tr("({n} more after this)", { n: m.sendRepeat.remaining })}` : ""}. {tr("Cancel sending to stop the series.")}</>}
+                  </OutboxBanner>
+                )}
                 {m.recalledAt && m.recallResult && <RecallBanner at={m.recalledAt} r={m.recallResult} />}
                 {m.replyReminder?.status === "pending" && <div className="banner"><BellRing {...I} />{tr("If nobody replies by {time}, you’ll be reminded.", { time: fmtDate(m.replyReminder.remindAt) })} <button className="btn" onClick={() => setReminding(m)}>{tr("Change")}</button></div>}
                 {m.replyReminder?.status === "reminded" && <div className="banner"><BellRing {...I} />{tr("Nobody had replied by {time}, so you were reminded.", { time: fmtDate(m.replyReminder.remindAt) })}</div>}
@@ -554,7 +563,8 @@ export function Reader(p: Props) {
         );
       })}
       {replyTarget && !ro && !p.noCompose && !inSpam && (
-        <QuickReply key={replyTarget.id} mailboxId={p.mailboxId} m={replyTarget} prefs={p.prefs} onOpenFull={(mode, text) => p.onReply(replyTarget.id, mode, text)} />
+        <QuickReply key={replyTarget.conversationId ?? replyTarget.id} draftKey={replyTarget.conversationId ?? replyTarget.id} mailboxId={p.mailboxId} m={replyTarget} prefs={p.prefs}
+          ownAddresses={p.ownAddresses} onOpenFull={async (mode, text) => (await p.onReply(replyTarget.id, mode, text)) !== false} />
       )}
       {contactCard.node}
       {unsubscribing && <UnsubscribeDialog mailboxId={p.mailboxId} m={unsubscribing} onClose={() => setUnsubscribing(null)}

@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { BarChart3, ChevronDown, Copy, Heart, LayoutList, Mail, MessageCircle, MoreHorizontal, Paperclip, Pin, Plus, Rows3, Send, Settings2, UserPlus, Users, X } from "lucide-react";
 import { api, ApiError } from "../api";
 import { Modal, useMenu, useToast } from "../mail/ui";
+import { formatSize } from "../mail/types";
 import { dayKey, fmt as fmtDate } from "../time";
 import { askConfirm, askPrompt, errText } from "./dialogs";
 import { t as tr } from "../i18n";
@@ -20,7 +21,6 @@ interface Post {
 }
 interface PostFile { id: string; filename: string; contentType: string; sizeBytes: number; scanStatus?: string }
 const MAX_FILE = 25 * 1024 * 1024;
-const fileSize = (n: number) => (n < 1024 ? `${n} B` : n < 1048576 ? `${Math.round(n / 1024)} KB` : `${(n / 1048576).toFixed(1)} MB`);
 const I = { size: 18, strokeWidth: 1.6 } as const;
 const initials = (n: string | null) => (n ?? "?").split(/\s+/).map((w) => w[0]).join("").slice(0, 2).toUpperCase();
 const ago = (iso: string) => {
@@ -183,18 +183,16 @@ export function StreamsApp({ tick, focusGroupId }: { tick: number; focusGroupId:
     if ((!draft.trim() && !pending.length && !pollDraft) || !target || posting || (pollDraft && !pollReady(pollDraft))) return;
     setPosting(true);
     try {
-      const post = await api<{ id: string }>("streams/posts", { body: { groupId: target, text: draft, mentions, withFiles: pending.length > 0, withPoll: !!pollDraft } });
-      let pollFailed = false;
-      if (pollDraft) await api(`streams/posts/${post.id}/poll`, { body: pollBody(pollDraft) }).catch((e: unknown) => { pollFailed = true; toast({ text: errText(e), kind: "error" }); });
+      // The poll goes with the post (one request): a refused poll leaves no post behind.
+      const post = await api<{ id: string }>("streams/posts", { body: { groupId: target, text: draft, mentions, withFiles: pending.length > 0, ...(pollDraft ? { poll: pollBody(pollDraft) } : {}) } });
       const failed: string[] = [];
       for (const f of pending) {
         const form = new FormData(); form.append("file", f);
         await api(`streams/posts/${post.id}/files`, { form }).catch((e: unknown) => { failed.push(`${f.name}: ${errText(e)}`); });
       }
       if (failed.length) toast({ text: tr("Not attached: {files}", { files: failed.join("; ") }) });
-      // Nothing to show: no text, no file and no poll made it (the poll stays in the box to try again).
-      if (!draft.trim() && failed.length === pending.length && (!pollDraft || pollFailed)) await api(`streams/posts/${post.id}`, { method: "DELETE" }).catch(() => undefined);
-      if (pollFailed && !draft.trim() && failed.length === pending.length) return;
+      // Nothing to show: no text, no poll and no file made it.
+      if (!draft.trim() && !pollDraft && failed.length === pending.length) await api(`streams/posts/${post.id}`, { method: "DELETE" }).catch(() => undefined);
       setDraft(""); setMentions([]); setPending([]); setPollDraft(null);
       await loadFeed("refresh");
     } catch (e) { toast({ text: errText(e), kind: "error" }); }
@@ -257,7 +255,7 @@ export function StreamsApp({ tick, focusGroupId }: { tick: number; focusGroupId:
                 )}
                 <MentionInput value={draft} onChange={setDraft} members={members} onMentions={setMentions} placeholder={tr("Share an update with your team — type @ to mention someone")} onSubmit={() => void publishPost()} />
                 {pending.length > 0 && <div className="row" style={{ flexWrap: "wrap", gap: 6 }}>{pending.map((f, i) => (
-                  <span key={`${f.name}-${i}`} className="tag-pill">{f.name} · {fileSize(f.size)} <button className="icon-btn sm" title={tr("Remove")} onClick={() => setPending((p) => p.filter((_, k) => k !== i))}><X size={12} /></button></span>
+                  <span key={`${f.name}-${i}`} className="tag-pill">{f.name} · {formatSize(f.size)} <button className="icon-btn sm" title={tr("Remove")} onClick={() => setPending((p) => p.filter((_, k) => k !== i))}><X size={12} /></button></span>
                 ))}</div>}
                 {pollDraft && <PollEditor value={pollDraft} onChange={setPollDraft} onRemove={() => setPollDraft(null)} />}
                 <div className="row" style={{ justifyContent: "space-between" }}>
@@ -361,7 +359,7 @@ function PostCard({ post, showGroup, compact, members: given, onChanged, onEdit,
           ? <span key={f.id} className="tag-pill" title={tr("A virus was found in this file")}>{f.filename} · {tr("virus detected")}</span>
           : image
             ? <a key={f.id} href={href} target="_blank" rel="noopener noreferrer" title={f.filename}><img src={href} alt={f.filename} className="post-image" /></a>
-            : <a key={f.id} className="tag-pill" href={`${href}?download=1`} title={tr("Download")}><Paperclip size={12} strokeWidth={1.6} /> {f.filename} · {fileSize(f.sizeBytes)}</a>;
+            : <a key={f.id} className="tag-pill" href={`${href}?download=1`} title={tr("Download")}><Paperclip size={12} strokeWidth={1.6} /> {f.filename} · {formatSize(f.sizeBytes)}</a>;
       })}</div>}
       <div className="row post-actions">
         <button className={`btn btn-ghost${post.likedByMe ? " liked" : ""}`} title={post.likes.join(", ") || tr("Like")} onClick={() => void api(`streams/posts/${post.id}/like`, { method: "POST" }).then(onChanged, fail)}>

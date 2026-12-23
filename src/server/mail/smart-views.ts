@@ -5,24 +5,34 @@
  *
  * The rules prefer precision over recall: a message is left alone unless its headers say plainly what it is.
  *
+ * Never categorized: calendar invitations and replies (a text/calendar part, a Content-Type with method=, or Outlook's
+ * Content-Class: urn:content-classes:calendarmessage). They are a person's mail even when sent automatically on their
+ * behalf (calendar-service.ts sends them with Auto-Submitted: auto-generated from the organizer's own address).
+ *
  * Notification (automated system mail), when any of these holds:
- *   1. Auto-Submitted (RFC 3834) is auto-generated / auto-notified (anything but "no" and "auto-replied":
- *      an out-of-office answer is a person's reply, not a notification).
+ *   1. Auto-Submitted (RFC 3834) is auto-generated or auto-notified. Not "no", not "auto-replied" (an out-of-office
+ *      answer is a person's reply) and not "auto-forwarded" (non-standard, set by forwarding rules: handlers.ts; the
+ *      forwarded message is still someone's mail).
  *   2. The sender's address is a no-reply or system address: no-reply, noreply, do-not-reply, donotreply,
  *      notification(s), notify, alert(s), mailer-daemon, postmaster (with or without a +tag / -suffix).
  *   3. A delivery report (Content-Type multipart/report: bounces, read receipts).
  *   4. Two weaker signals together: X-Auto-Response-Suppress (set by mailing systems that don't want
  *      auto-replies), a Feedback-ID naming a notification / transactional stream, or Precedence: auto_reply,
  *      while the message is not a reply in a conversation.
- * Newsletter (bulk mail), when it isn't a notification and:
- *   - it carries List-Unsubscribe or List-Id, or Precedence: bulk / list / junk, and
- *   - it is not a reply (no In-Reply-To or References): a person answering on a mailing list, or copying the
- *     list in a reply to you, is conversation, not a newsletter.
+ * Newsletter (bulk mail), when it isn't a notification, is not a reply (no In-Reply-To or References: a person
+ * answering on a mailing list, or copying the list in a reply to you, is conversation) and carries a bulk signal:
+ *   - List-Unsubscribe-Post (RFC 8058 one-click unsubscribe), Precedence: bulk / junk, or a Feedback-ID (sending
+ *     services set it for bulk streams), or
+ *   - List-Unsubscribe, unless the list is a discussion list (List-Post with a mailto: address) — then only the
+ *     signals above count. List-Id or Precedence: list alone are mailing-list traffic, not a newsletter.
+ *   A list whose List-Post address is in one of the organization's own domains (an internal mailing list) is never a
+ *   newsletter (categoryFor checks it, it needs the database).
  *
- * "Not a newsletter" / "Not a notification" in the reader clears the category of the sender's messages and
- * remembers the sender (smart_view_senders): later mail from them is never categorized. The memory is per
- * mailbox, the same as the category it governs: for a personal mailbox that is per person; a shared
- * mailbox's members share it.
+ * "Not a newsletter" / "Not a notification" in the reader clears the category of the sender's messages, locks every
+ * message of theirs already in the mailbox (messages.category_locked: neither ingest nor the backfill touches it
+ * again) and remembers the sender (smart_view_senders): later mail from them is never categorized, in either view.
+ * Without a sender address only that message is cleared and locked. The memory is per mailbox, the same as the
+ * category it governs: for a personal mailbox that is per person; a shared mailbox's members share it.
  */
 import { and, eq, sql } from "drizzle-orm";
 import { z } from "zod";
@@ -32,8 +42,7 @@ import { publish } from "../platform/realtime";
 import { notFound } from "../platform/errors";
 import type { MailboxContext } from "../auth/authz";
 
-export type MessageCategory = "newsletter" | "notification";
-export const MESSAGE_CATEGORIES = ["newsletter", "notification"] as const;
+type MessageCategory = "newsletter" | "notification";
 
 /** Headers as stored with a message ([name, full line]) or any [name, value] pairs; the value is taken after the colon. */
 export type HeaderPairs = Iterable<readonly [string, string]>;
@@ -60,15 +69,30 @@ export function isNoReplyAddress(address: string | null | undefined): boolean {
   return NO_REPLY_LOCAL.test(local);
 }
 
-/** The category of a received message, from its headers and sender (null: ordinary mail). */
-export function classifyMessage(headers: HeaderPairs, fromAddress: string | null | undefined): MessageCategory | null {
+const CALENDAR_TYPE = /^text\/calendar\b|^application\/ics\b|;\s*method\s*=/;
+
+/** The domain of a list's posting address (List-Post: <mailto:dev@lists.example>), lower-case; null for none / "NO". */
+export function listPostDomain(headers: HeaderPairs): string | null {
+  const v = headerValues(headers).get("list-post")?.[0] ?? "";
+  const m = /mailto:[^@<>\s]+@([^>?\s,]+)/i.exec(v);
+  return m ? m[1]!.toLowerCase().replace(/\.$/, "") : null;
+}
+
+/**
+ * The category of a received message, from its headers and sender (null: ordinary mail). `calendar`: the message
+ * has a calendar part (text/calendar or .ics), which the headers alone don't show for a multipart message.
+ */
+export function classifyMessage(headers: HeaderPairs, fromAddress: string | null | undefined, opts: { calendar?: boolean } = {}): MessageCategory | null {
   const h = headerValues(headers);
   const first = (n: string) => (h.get(n)?.[0] ?? "").toLowerCase();
   const has = (n: string) => (h.get(n) ?? []).some((v) => v !== "");
   const isReply = has("in-reply-to") || has("references");
 
+  // Calendar invitations and replies are a person's mail, however they were sent.
+  if (opts.calendar || CALENDAR_TYPE.test(first("content-type")) || first("content-class").includes("calendarmessage")) return null;
+
   const autoSubmitted = first("auto-submitted").split(";")[0]!.trim();
-  if (autoSubmitted && autoSubmitted !== "no" && autoSubmitted !== "auto-replied") return "notification";
+  if (autoSubmitted === "auto-generated" || autoSubmitted === "auto-notified") return "notification";
   if (isNoReplyAddress(fromAddress)) return "notification";
   if (/^multipart\/report\b/.test(first("content-type"))) return "notification";
   const precedence = first("precedence");
@@ -78,26 +102,42 @@ export function classifyMessage(headers: HeaderPairs, fromAddress: string | null
   }
 
   if (isReply) return null;
-  if (has("list-unsubscribe") || has("list-id") || ["bulk", "list", "junk"].includes(precedence)) return "newsletter";
+  if (has("list-unsubscribe-post") || precedence === "bulk" || precedence === "junk" || (has("feedback-id") && !NOTIFICATION_FEEDBACK.test(first("feedback-id")))) return "newsletter";
+  const discussion = /mailto:/i.test(first("list-post"));
+  if (has("list-unsubscribe") && !discussion) return "newsletter";
   return null;
 }
 
+/** Whether a list's posting domain is one of the mailbox's organization's domains (an internal mailing list). */
+async function internalList(tx: DBOrTx, mailboxId: string, listDomain: string): Promise<boolean> {
+  const r = await tx.execute(sql`select 1 from domains d join mailboxes mb on mb.org_id = d.org_id
+    where mb.id = ${mailboxId} and d.name = ${listDomain} limit 1`);
+  return r.rows.length > 0;
+}
+
 /** Whether the mailbox was told this sender's mail is ordinary ("Not a newsletter" / "Not a notification"). */
-export async function senderExcluded(tx: DBOrTx, mailboxId: string, fromAddress: string | null | undefined): Promise<boolean> {
+async function senderExcluded(tx: DBOrTx, mailboxId: string, fromAddress: string | null | undefined): Promise<boolean> {
   if (!fromAddress) return false;
   const r = await tx.execute(sql`select 1 from smart_view_senders where mailbox_id = ${mailboxId} and address = ${normalizeEmail(fromAddress)} limit 1`);
   return r.rows.length > 0;
 }
 
-/** The category to store with a message being delivered to a mailbox: received mail only, never for excluded senders. */
-export async function categoryFor(tx: DBOrTx, mailboxId: string, category: MessageCategory | null, fromAddress: string | null | undefined, direction: string): Promise<MessageCategory | null> {
+/**
+ * The category to store with a message being delivered to a mailbox: received mail only, never for excluded senders,
+ * and never a newsletter from one of the organization's own mailing lists (`listDomain`: listPostDomain()).
+ */
+export async function categoryFor(tx: DBOrTx, mailboxId: string, category: MessageCategory | null, fromAddress: string | null | undefined, direction: string, listDomain?: string | null): Promise<MessageCategory | null> {
   if (!category || direction !== "inbound") return null;
-  return (await senderExcluded(tx, mailboxId, fromAddress)) ? null : category;
+  if (await senderExcluded(tx, mailboxId, fromAddress)) return null;
+  if (category === "newsletter" && listDomain && await internalList(tx, mailboxId, listDomain)) return null;
+  return category;
 }
 
 /**
- * "Not a newsletter" / "Not a notification": the message, and the sender's other messages in that category, become
- * ordinary mail, and the sender is remembered so later mail from them isn't categorized.
+ * "Not a newsletter" / "Not a notification": the message, and the sender's other categorized messages, become ordinary
+ * mail; every message of the sender's already in the mailbox is locked (category_locked), so the backfill never
+ * categorizes it later; and the sender is remembered so later mail from them isn't categorized in either view.
+ * A message without a sender address: only that message is cleared and locked.
  */
 export async function notCategory(mb: MailboxContext, userId: string, messageId: string): Promise<{ cleared: number; address: string | null }> {
   const db = getDb();
@@ -108,12 +148,14 @@ export async function notCategory(mb: MailboxContext, userId: string, messageId:
   const ids = await db.transaction(async (tx) => {
     if (address) {
       await tx.insert(schema.smartViewSenders).values({ mailboxId: mb.mailboxId, address, category: msg.category ?? "newsletter", createdBy: userId }).onConflictDoNothing();
-      const r = await tx.update(m).set({ category: null })
-        .where(and(eq(m.mailboxId, mb.mailboxId), sql`${m.category} is not null`, sql`lower(${m.fromAddress}::text) = ${address}`)).returning({ id: m.id });
+      const fromSender = and(eq(m.mailboxId, mb.mailboxId), sql`lower(${m.fromAddress}::text) = ${address}`);
+      const r = await tx.update(m).set({ category: null, categoryLocked: true }).where(and(fromSender, sql`${m.category} is not null`)).returning({ id: m.id });
+      // Their mail not categorized yet (stored before smart views, waiting for the backfill) stays as it is too.
+      await tx.update(m).set({ categoryLocked: true }).where(and(fromSender, eq(m.categoryLocked, false)));
       return r.map((x) => x.id);
     }
-    const r = await tx.update(m).set({ category: null }).where(and(eq(m.id, msg.id), eq(m.mailboxId, mb.mailboxId))).returning({ id: m.id });
-    return r.map((x) => x.id);
+    const r = await tx.update(m).set({ category: null, categoryLocked: true }).where(and(eq(m.id, msg.id), eq(m.mailboxId, mb.mailboxId))).returning({ id: m.id });
+    return msg.category ? r.map((x) => x.id) : [];
   });
   if (ids.length) await publish({ type: "mail.changed", mailboxId: mb.mailboxId, messageIds: ids });
   return { cleared: ids.length, address };
@@ -125,42 +167,79 @@ export async function listExcludedSenders(mailboxId: string) {
     .from(schema.smartViewSenders).where(eq(schema.smartViewSenders.mailboxId, mailboxId)).orderBy(schema.smartViewSenders.address);
 }
 
-/** Forget a sender: their later mail is categorized again (mail already received stays as it is). */
+/**
+ * "Sort mail from X again": their later mail is categorized again. Mail already received stays as it is: what was
+ * there when they were taken out was locked then (notCategory), and what arrived since is locked now, so the
+ * backfill doesn't sort it either.
+ */
 export async function removeExcludedSender(mailboxId: string, address: string): Promise<void> {
-  await getDb().delete(schema.smartViewSenders).where(and(eq(schema.smartViewSenders.mailboxId, mailboxId), eq(schema.smartViewSenders.address, normalizeEmail(address))));
+  const a = normalizeEmail(address), m = schema.messages;
+  await getDb().transaction(async (tx) => {
+    const r = await tx.delete(schema.smartViewSenders).where(and(eq(schema.smartViewSenders.mailboxId, mailboxId), eq(schema.smartViewSenders.address, a))).returning({ address: schema.smartViewSenders.address });
+    if (r.length) await tx.update(m).set({ categoryLocked: true }).where(and(eq(m.mailboxId, mailboxId), sql`lower(${m.fromAddress}::text) = ${a}`, sql`${m.category} is null`, eq(m.categoryLocked, false)));
+  });
 }
 
 export const senderInput = z.object({ address: z.string().min(3).max(320) });
 
 /**
  * Classify mail stored before smart views (or re-check after changing the rules): received messages without a
- * category, by their stored headers, a batch at a time. Returns how many were looked at and categorized.
+ * category and not locked by the user, by their stored headers, a batch at a time, in id order from `after`.
+ * `maxBatches`: stop after that many (the hourly maintenance step); `done` says whether the end was reached.
  */
-export async function backfillCategories(opts: { batch?: number; log?: (s: string) => void } = {}): Promise<{ scanned: number; categorized: number }> {
+export async function backfillCategories(opts: { batch?: number; maxBatches?: number; after?: string; log?: (s: string) => void } = {}): Promise<{ scanned: number; categorized: number; after: string; done: boolean }> {
   const db = getDb();
   const batch = opts.batch ?? 1000;
-  let after = "00000000-0000-0000-0000-000000000000", scanned = 0, categorized = 0;
+  let after = opts.after ?? "00000000-0000-0000-0000-000000000000", scanned = 0, categorized = 0, batches = 0;
   for (;;) {
-    const { rows } = await db.execute<{ id: string; mailbox_id: string; from_address: string | null; headers: [string, string][] | null }>(sql`
-      select id, mailbox_id, from_address, headers from messages
-      where id > ${after}::uuid and direction = 'inbound' and category is null and headers is not null
+    if (opts.maxBatches !== undefined && batches >= opts.maxBatches) return { scanned, categorized, after, done: false };
+    batches++;
+    const { rows } = await db.execute<{ id: string; mailbox_id: string; from_address: string | null; headers: [string, string][] | null; calendar: boolean }>(sql`
+      select id, mailbox_id, from_address, headers,
+        exists (select 1 from attachments a where a.message_id = messages.id
+          and (a.content_type ilike 'text/calendar%' or a.content_type ilike 'application/ics%' or a.filename ilike '%.ics')) as calendar
+      from messages
+      where id > ${after}::uuid and direction = 'inbound' and category is null and not category_locked and headers is not null
       order by id limit ${batch}`);
     if (!rows.length) break;
     after = rows[rows.length - 1]!.id;
     scanned += rows.length;
     const byCategory = new Map<MessageCategory, string[]>();
     for (const r of rows) {
-      const c = classifyMessage(r.headers ?? [], r.from_address);
+      const headers = r.headers ?? [];
+      let c = classifyMessage(headers, r.from_address, { calendar: r.calendar });
+      const listDomain = c === "newsletter" ? listPostDomain(headers) : null;
+      if (listDomain && await internalList(db, r.mailbox_id, listDomain)) c = null;
       if (c) byCategory.set(c, [...(byCategory.get(c) ?? []), r.id]);
     }
     for (const [c, ids] of byCategory) {
-      // Senders a mailbox excluded stay ordinary.
+      // Senders a mailbox excluded stay ordinary; so do messages the user cleared.
       const r = await db.execute(sql`update messages set category = ${c}
-        where id in (${sql.join(ids.map((id) => sql`${id}::uuid`), sql`, `)}) and category is null
+        where id in (${sql.join(ids.map((id) => sql`${id}::uuid`), sql`, `)}) and category is null and not category_locked
           and not exists (select 1 from smart_view_senders s where s.mailbox_id = messages.mailbox_id and s.address = lower(messages.from_address::text))`);
       categorized += r.rowCount ?? 0;
     }
     opts.log?.(`scanned ${scanned}, categorized ${categorized}`);
   }
-  return { scanned, categorized };
+  return { scanned, categorized, after, done: true };
+}
+
+/**
+ * The hourly maintenance step (jobs/handlers.ts): continues the one-time backfill where it stopped, a few batches
+ * per run, until it has gone through all mail once (smart_view_backfill.done_at, migration 0106). Then a no-op.
+ */
+export async function backfillStep(opts: { batch?: number; maxBatches?: number } = {}): Promise<{ scanned: number; categorized: number; done: boolean }> {
+  const db = getDb();
+  const { rows } = await db.execute<{ after: string; done_at: string | null }>(sql`select after::text as after, done_at from smart_view_backfill where id = 1`);
+  const state = rows[0];
+  if (!state || state.done_at) return { scanned: 0, categorized: 0, done: true };
+  const r = await backfillCategories({ batch: opts.batch ?? 500, maxBatches: opts.maxBatches ?? 10, after: state.after });
+  await db.execute(sql`update smart_view_backfill set after = ${r.after}::uuid, done_at = ${r.done ? sql`now()` : sql`null`} where id = 1`);
+  if (r.categorized) console.log(`[smart views] backfill: ${r.categorized} of ${r.scanned} message(s) categorized${r.done ? ", done" : ""}`);
+  return { scanned: r.scanned, categorized: r.categorized, done: r.done };
+}
+
+/** Mark the one-time backfill finished (scripts/backfill-smart-views.ts ran it in full). */
+export async function markBackfillDone(): Promise<void> {
+  await getDb().execute(sql`update smart_view_backfill set done_at = now() where id = 1`);
 }

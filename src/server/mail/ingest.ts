@@ -7,7 +7,7 @@
  *   → thread → rules engine → persist message/attachments/tags → follow-up jobs → realtime event
  */
 import { journalReceived } from "./journal";
-import { categoryFor, classifyMessage } from "./smart-views";
+import { categoryFor, classifyMessage, listPostDomain } from "./smart-views";
 import { scoreFor, spamProbability, tokenize } from "./spam-learning";
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { groupSpamThreshold } from "./group-policy";
@@ -451,8 +451,8 @@ export function importGivenUp(f: { count?: number; tries?: number } | null | und
 /** Thrown inside a delivery's transaction when the mailbox turns out to be full: rolls it back. */
 class OverQuota extends Error {}
 
-/** Headers read later (automatic replies, forwarding loops) are always kept, however many come before them. */
-const KEPT_HEADERS = new Set(["return-path", "auto-submitted", "list-id", "list-unsubscribe", "precedence", "x-auto-response-suppress", LOOP_HEADER]);
+/** Headers read later (automatic replies, forwarding loops, smart views) are always kept, however many come before them. */
+const KEPT_HEADERS = new Set(["return-path", "auto-submitted", "list-id", "list-unsubscribe", "list-unsubscribe-post", "list-post", "feedback-id", "precedence", "x-auto-response-suppress", LOOP_HEADER]);
 const MAX_STORED_HEADERS = 200;
 
 /**
@@ -572,7 +572,9 @@ export async function ingestRaw(raw: Buffer, envelope: Envelope, opts: IngestOpt
   const headerPairs = storedHeaders(parsed.headerLines, opts.importToFolderId ? null : envelope.mailFrom ?? "");
   const headerMap = new Map(parsed.headerLines.map((h) => [h.key.toLowerCase(), h.line]));
   // Smart views (smart-views.ts): newsletter / notification, decided from the headers once per message.
-  const smartCategory = classifyMessage(headerPairs, from.address);
+  // Calendar invitations / replies (a text/calendar part) never are.
+  const smartCategory = classifyMessage(headerPairs, from.address, { calendar: storedAttachments.some((a) => /^(text\/calendar|application\/ics)/i.test(a.contentType) || /\.ics$/i.test(a.filename)) });
+  const smartListDomain = listPostDomain(headerPairs);
   const subject = (parsed.subject ?? "").slice(0, 998);
   // The message for side effects that must happen once (stream post, held copy, relay): by its Message-ID with its
   // sender when it has one (a copy through a backup MX differs in its trace headers), else by its content.
@@ -878,7 +880,7 @@ export async function ingestRaw(raw: Buffer, envelope: Envelope, opts: IngestOpt
         sizeBytes: raw.length, rawBlobKey: rawBlob.key, sentAt: parsed.date ?? null, receivedAt,
         isRead: muted || (importRules ? Boolean(meta?.isRead || plan.read) : meta?.isRead ?? (forward && forward.mode !== "keep" ? true : plan.read ?? false)), flag: meta?.flagged ? "important" : plan.flag ?? "none", isAnswered: meta?.answered ?? false, priority: priorityOf(parsed), hasAttachments: storedAttachments.some((a) => !a.isInline),
         isArchived: muted || (plan.archive ?? false), spamScore, authResults, headers: headerPairs,
-        category: await categoryFor(tx, mailboxId, smartCategory, from.address, meta?.direction ?? "inbound"),
+        category: await categoryFor(tx, mailboxId, smartCategory, from.address, meta?.direction ?? "inbound", smartListDomain),
         readReceiptRequested: headerMap.has("disposition-notification-to"),
         smime: smimeStatus ? { status: smimeStatus } : null,
         pgp: pgpStatus ? { status: pgpStatus } : null,

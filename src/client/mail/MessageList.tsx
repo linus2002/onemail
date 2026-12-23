@@ -58,6 +58,14 @@ function rowDate(iso: string, bucket: string, _time24h: boolean): string {
   return `${fmtDate(iso, "weekdayShort")}, ${fmtDate(iso, "dayMonth")} ${fmtDate(iso, "time")}`;
 }
 
+/** Outbox rows: still there this long after the send time means something is holding it up. */
+const OVERDUE_MS = 2 * 60_000;
+const sendOverdue = (iso: string) => Date.parse(iso) < Date.now() - OVERDUE_MS;
+function sendsLabel(iso: string, time24h: boolean): string {
+  if (sendOverdue(iso)) return t("Sending overdue");
+  return t("Sends {time}", { time: rowDate(iso, dayKey(new Date(iso)) === dayKey(new Date()) ? "Today" : "", time24h) });
+}
+
 type Entry = { kind: "group"; label: string; top: number; h: number } | { kind: "item"; item: ListItem; bucket: string; top: number; h: number };
 
 /** Windowed list: only rows near the viewport render, so large folders stay fast. */
@@ -237,7 +245,9 @@ export function MessageList(p: ListProps) {
                 {p.prefs.appearance.showSnippet && item.snippet && <span className="snip"> — {highlight(item.snippet, p.highlight?.body)}</span>}
               </div>
               <span className="c-size">{formatSize(item.sizeBytes)}</span>
-              <span className="c-date" title={fmtDate(item.receivedAt)}>{rowDate(item.receivedAt, e.bucket, p.prefs.reading.time24h)}</span>
+              {item.scheduledSendAt
+                ? <span className={`c-date${sendOverdue(item.scheduledSendAt) ? " error" : ""}`} title={t("Scheduled to send {time}", { time: fmtDate(item.scheduledSendAt) })}>{sendsLabel(item.scheduledSendAt, p.prefs.reading.time24h)}</span>
+                : <span className="c-date" title={fmtDate(item.receivedAt)}>{rowDate(item.receivedAt, e.bucket, p.prefs.reading.time24h)}</span>}
             </div>
           );
         })}

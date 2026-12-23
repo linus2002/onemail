@@ -21,12 +21,14 @@ cp .env.example .env    # then set APP_ENCRYPTION_KEY
 npm run db:dev          # embedded PostgreSQL on :54329 (leave running)
 npm run db:migrate
 npm run dev             # http://localhost:3000 → Create an account
-npm run worker          # sends mail, delivery retries, snooze, vacation, imports, backups
+npm run worker          # REQUIRED to send: delivers the Outbox, retries, snooze, vacation, imports, backups
 npm run smtp            # inbound SMTP on :2525
 npm run mail-access     # IMAP :143, POP3 :110, submission :587, ManageSieve :4190 (optional)
 npm run dav             # CalDAV / CardDAV on :5232 (optional)
 ```
-Mail between accounts on the same server works immediately. To test inbound SMTP locally, send to `<you>@<your domain>` via `127.0.0.1:2525`. Real external mail needs DNS and an outbound relay; see EMAIL_INFRASTRUCTURE.md.
+**Sending needs the worker.** `npm run dev` only serves the web app: without `npm run worker` in a second terminal, mail you send waits in the Outbox (the Outbox shows a notice, and Admin console → Status says the worker isn't running). Run both whenever you test sending.
+
+With the worker running, mail between accounts on the same server works immediately. To test inbound SMTP locally, send to `<you>@<your domain>` via `127.0.0.1:2525`. Real external mail needs DNS and an outbound relay; see EMAIL_INFRASTRUCTURE.md.
 
 `npm run check` runs lint, typecheck and the tests.
 

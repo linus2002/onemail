@@ -13,7 +13,8 @@ import { api } from "../api";
 import { errText } from "../apps/dialogs";
 import { t } from "../i18n";
 import { useToast } from "../mail/ui";
-import { fileSize, isPreviewable } from "./ChatExtras";
+import { formatSize } from "../mail/types";
+import { isPreviewable } from "./ChatExtras";
 import { Avatar } from "./parts";
 
 export type Mentionable = { id: string; name: string };
@@ -141,7 +142,7 @@ export function ChatComposer({ conversationId, members, placeholder, onSend, onT
               {u.preview ? <img src={u.preview} alt="" /> : <FileText size={18} aria-hidden="true" />}
               <span className="chat-upload-text">
                 <span className="chat-file-name">{u.name}</span>
-                <span className="muted">{u.error ?? (u.id ? fileSize(u.size) : t("Uploading… {n}%", { n: Math.round(u.progress * 100) }))}</span>
+                <span className="muted">{u.error ?? (u.id ? formatSize(u.size) : t("Uploading… {n}%", { n: Math.round(u.progress * 100) }))}</span>
               </span>
               {!u.id && !u.error && <progress max={1} value={u.progress} aria-label={t("Uploading {name}", { name: u.name })} />}
               <button type="button" className="tb" title={t("Remove {name}", { name: u.name })} aria-label={t("Remove {name}", { name: u.name })}

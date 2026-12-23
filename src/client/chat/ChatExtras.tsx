@@ -8,11 +8,11 @@ import { createPortal } from "react-dom";
 import { Download, FileText, Plus, SmilePlus } from "lucide-react";
 import { t } from "../i18n";
 import { EmojiPicker, popoverPosition } from "../ui/EmojiPicker";
+import { formatSize } from "../mail/types";
 import type { ChatFile, Reaction } from "./types";
 
-export const QUICK_REACTIONS = ["👍", "❤️", "😂", "🎉", "😮", "🙏"];
+const QUICK_REACTIONS = ["👍", "❤️", "😂", "🎉", "😮", "🙏"];
 
-export const fileSize = (n: number) => (n < 1024 ? `${n} B` : n < 1048576 ? `${Math.round(n / 1024)} KB` : `${(n / 1048576).toFixed(1)} MB`);
 export const isPreviewable = (type: string) => /^image\/(png|jpe?g|gif|webp)$/i.test(type);
 
 /** "Ann, Ben and 3 others", for who reacted. */
@@ -28,7 +28,7 @@ export function Reactions({ reactions, onToggle, onAdd }: { reactions: Reaction[
   return (
     <div className="chat-reactions">
       {reactions.map((r) => {
-        const label = t("{names} reacted with {emoji}", { names: whoReacted(r), emoji: r.emoji });
+        const label = r.count === 1 ? t("{name} reacted with {emoji}", { name: whoReacted(r), emoji: r.emoji }) : t("{names} reacted with {emoji}", { names: whoReacted(r), emoji: r.emoji });
         return (
           <button key={r.emoji} type="button" className={`chat-reaction${r.mine ? " mine" : ""}`} aria-pressed={r.mine} title={label} aria-label={label}
             onClick={() => onToggle(r.emoji)}>
@@ -49,6 +49,15 @@ export function ReactionPicker({ anchor, onPick, onClose }: { anchor: HTMLElemen
   const box = useRef<HTMLDivElement>(null);
   // Placed once, where the button was when clicked (the message's toolbar may hide when the pointer leaves).
   const [pos] = useState(() => (typeof window === "undefined" ? null : popoverPosition(anchor.getBoundingClientRect(), QUICK_W, QUICK_H, window.innerWidth, window.innerHeight)));
+  /**
+   * Focus back where it was: the button that opened the picker. One in a message's toolbar shows only while focus
+   * is in the message, so the message takes focus first.
+   */
+  const refocus = () => requestAnimationFrame(() => {
+    if (!anchor.isConnected) return;
+    anchor.closest<HTMLElement>(".chat-msg")?.focus({ preventScroll: true });
+    anchor.focus({ preventScroll: true });
+  });
   useEffect(() => {
     if (full) return;
     box.current?.querySelector<HTMLButtonElement>("button")?.focus();
@@ -56,20 +65,20 @@ export function ReactionPicker({ anchor, onPick, onClose }: { anchor: HTMLElemen
     document.addEventListener("mousedown", down);
     return () => document.removeEventListener("mousedown", down);
   }, [full, anchor, onClose]);
-  if (full) return <EmojiPicker anchor={anchor} onClose={onClose} onPick={(e) => { onPick(e); onClose(); }} />;
+  if (full) return <EmojiPicker anchor={anchor} onClose={() => { onClose(); refocus(); }} onPick={(e) => { onPick(e); onClose(); refocus(); }} />;
   if (!pos) return null;
   return createPortal(
     <div ref={box} className="chat-quick-react" role="toolbar" aria-label={t("Add reaction")} style={{ left: pos.left, top: pos.top }}
       onKeyDown={(e) => {
         e.stopPropagation();
-        if (e.key === "Escape") { e.preventDefault(); onClose(); anchor.focus(); }
+        if (e.key === "Escape") { e.preventDefault(); onClose(); refocus(); }
         if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
           const all = [...(box.current?.querySelectorAll<HTMLButtonElement>("button") ?? [])];
           const i = all.indexOf(document.activeElement as HTMLButtonElement);
           all[(i + (e.key === "ArrowRight" ? 1 : all.length - 1)) % all.length]?.focus();
         }
       }}>
-      {QUICK_REACTIONS.map((e) => <button key={e} type="button" aria-label={e} title={e} onClick={() => { onPick(e); onClose(); }}>{e}</button>)}
+      {QUICK_REACTIONS.map((e) => <button key={e} type="button" aria-label={e} title={e} onClick={() => { onPick(e); onClose(); refocus(); }}>{e}</button>)}
       <button type="button" className="more" title={t("More reactions")} aria-label={t("More reactions")} onClick={() => setFull(true)}><Plus size={16} /></button>
     </div>,
     document.body,
@@ -96,7 +105,7 @@ export function MessageFiles({ messageId, files }: { messageId: string; files: C
           <a key={f.id} className="chat-file" href={`${href}?download=1`} title={t("Download {name}", { name: f.filename })} aria-label={t("Download {name}", { name: f.filename })}>
             <FileText size={18} />
             <span className="chat-file-name">{f.filename}</span>
-            <span className="muted">{fileSize(f.sizeBytes)}</span>
+            <span className="muted">{formatSize(f.sizeBytes)}</span>
             <Download size={15} className="chat-file-dl" />
           </a>
         );
@@ -105,11 +114,11 @@ export function MessageFiles({ messageId, files }: { messageId: string; files: C
   );
 }
 
-/** "Ann is typing…", for the people typing in the conversation now. */
+/** "Ann is typing…", for the people typing in the conversation now. Not announced: it would repeat every few seconds. */
 export function TypingLine({ names }: { names: string[] }) {
   const unknown = t("Unknown person");
   const n = names.map((x) => x || unknown);
   const text = !n.length ? "" : n.length === 1 ? t("{name} is typing…", { name: n[0]! })
     : n.length === 2 ? t("{a} and {b} are typing…", { a: n[0]!, b: n[1]! }) : t("Several people are typing…");
-  return <div className="chat-typing" aria-live="polite">{text && <><span className="chat-typing-dots" aria-hidden="true"><i /><i /><i /></span>{text}</>}</div>;
+  return <div className="chat-typing">{text && <><span className="chat-typing-dots" aria-hidden="true"><i /><i /><i /></span>{text}</>}</div>;
 }

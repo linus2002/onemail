@@ -3,12 +3,17 @@
  * its author, the post's author or a moderator, or until its closing time. Members of the post's group vote and
  * can change their vote while it is open; everyone in the group sees the counts and who voted for what.
  * Non-members get "Post not found", like the rest of Streams. Changes publish "stream.changed".
+ *
+ * A new post brings its poll along (streams.ts createPost: one request, one transaction); "Add poll" adds one to
+ * a post later. Votes are taken under a lock on the poll's row, so two at once can't both count on a
+ * single-choice poll, nor slip in after it closed.
  */
 import { and, asc, eq, inArray } from "drizzle-orm";
 import { z } from "zod";
-import { getDb, schema } from "../db";
+import { getDb, schema, type DBOrTx } from "../db";
 import { AppError, notFound } from "../platform/errors";
 import { publish } from "../platform/realtime";
+import { SlidingWindow } from "../platform/rate-limit";
 import type { RouteRegistrar } from "../api/router";
 import { membership } from "./streams";
 
@@ -16,13 +21,15 @@ const P = schema.streamPolls, O = schema.streamPollOptions, V = schema.streamPol
 export const MIN_OPTIONS = 2, MAX_OPTIONS = 10;
 const uuid = z.string().uuid();
 
-export const pollInput = z.object({
+const pollInput = z.object({
   question: z.string().trim().min(1, "Write the poll's question").max(300, "A poll's question can be at most 300 characters"),
   options: z.array(z.string().trim().max(200, "A poll's option can be at most 200 characters")).max(MAX_OPTIONS, "A poll can have 2 to 10 options"),
   multiple: z.boolean().default(false),
   closesAt: z.string().datetime({ offset: true }).nullish(),
 });
 export type PollInput = z.input<typeof pollInput>;
+const votes = new SlidingWindow(60_000);
+const VOTES_PER_MINUTE = 30;
 
 const closed = (p: { closedAt: Date | null; closesAt: Date | null }, now = Date.now()) => !!p.closedAt || (!!p.closesAt && p.closesAt.getTime() <= now);
 const changed = (groupId: string) => publish({ type: "stream.changed", groupId });
@@ -41,36 +48,51 @@ async function pollFor(userId: string, pollId: string) {
   return { poll, ...(await postFor(userId, poll.postId)) };
 }
 
-/** The post's author or a group moderator adds a poll to the post (one per post). */
-export async function createPoll(userId: string, postId: string, raw: PollInput) {
+export type ParsedPoll = { question: string; options: string[]; multiple: boolean; closesAt: Date | null };
+
+/** Checks a poll as sent: a question, 2 to 10 different options (empty ones left out), a closing time ahead. */
+export function parsePoll(raw: PollInput): ParsedPoll {
   const parsed = pollInput.safeParse(raw);
   if (!parsed.success) throw new AppError("invalid_input", parsed.error.issues[0]?.message ?? "A poll can have 2 to 10 options");
   const input = parsed.data;
-  const { post, member } = await postFor(userId, postId);
-  if (post.authorId !== userId && member.role !== "moderator") throw new AppError("forbidden", "Only the post's author or a moderator can add a poll");
   const options = input.options.filter(Boolean);
   if (options.length < MIN_OPTIONS || options.length > MAX_OPTIONS) throw new AppError("invalid_input", "A poll can have 2 to 10 options");
   if (new Set(options.map((o) => o.toLowerCase())).size !== options.length) throw new AppError("invalid_input", "Each option of a poll must be different");
   const closesAt = input.closesAt ? new Date(input.closesAt) : null;
   if (closesAt && closesAt.getTime() <= Date.now()) throw new AppError("invalid_input", "The closing time must be in the future");
-  await getDb().transaction(async (tx) => {
-    const [poll] = await tx.insert(P).values({ postId, question: input.question, multiple: input.multiple, closesAt, createdBy: userId }).onConflictDoNothing().returning({ id: P.id });
-    if (!poll) throw new AppError("conflict", "This post has a poll already");
-    await tx.insert(O).values(options.map((label, position) => ({ pollId: poll.id, position, label })));
-  });
+  return { question: input.question, options, multiple: input.multiple, closesAt };
+}
+
+/** Stores a checked poll on the post, in the caller's transaction ("conflict" when the post has one). */
+export async function insertPoll(tx: DBOrTx, postId: string, userId: string, poll: ParsedPoll) {
+  const [row] = await tx.insert(P).values({ postId, question: poll.question, multiple: poll.multiple, closesAt: poll.closesAt, createdBy: userId }).onConflictDoNothing().returning({ id: P.id });
+  if (!row) throw new AppError("conflict", "This post has a poll already");
+  await tx.insert(O).values(poll.options.map((label, position) => ({ pollId: row.id, position, label })));
+}
+
+/** The post's author or a group moderator adds a poll to the post (one per post). */
+export async function createPoll(userId: string, postId: string, raw: PollInput) {
+  const poll = parsePoll(raw);
+  const { post, member } = await postFor(userId, postId);
+  if (post.authorId !== userId && member.role !== "moderator") throw new AppError("forbidden", "Only the post's author or a moderator can add a poll");
+  await getDb().transaction((tx) => insertPoll(tx, postId, userId, poll));
   await changed(post.groupId);
   return (await pollsOfPosts(userId, [postId])).get(postId)!;
 }
 
 /** The person's choice, replacing any earlier one; no options takes the vote back. */
 export async function vote(userId: string, pollId: string, optionIds: string[]) {
-  const { poll, post } = await pollFor(userId, pollId);
-  if (closed(poll)) throw new AppError("invalid_input", "This poll is closed");
+  if (!votes.take(userId, VOTES_PER_MINUTE)) throw new AppError("rate_limited", "You're doing that too often. Wait a moment and try again.");
+  const { post } = await pollFor(userId, pollId);
   const chosen = [...new Set(optionIds)];
-  if (!poll.multiple && chosen.length > 1) throw new AppError("invalid_input", "Choose one option");
   const valid = chosen.length ? await getDb().select({ id: O.id }).from(O).where(and(eq(O.pollId, pollId), inArray(O.id, chosen))) : [];
   if (valid.length !== chosen.length) throw new AppError("invalid_input", "Choose one of the poll's options");
   await getDb().transaction(async (tx) => {
+    // The poll's row, locked: votes on it go one at a time, each seeing it as it is now (closed, removed).
+    const [poll] = await tx.select().from(P).where(eq(P.id, pollId)).for("update");
+    if (!poll) throw notFound("Post");
+    if (closed(poll)) throw new AppError("invalid_input", "This poll is closed");
+    if (!poll.multiple && chosen.length > 1) throw new AppError("invalid_input", "Choose one option");
     await tx.delete(V).where(and(eq(V.pollId, pollId), eq(V.userId, userId)));
     if (chosen.length) await tx.insert(V).values(chosen.map((optionId) => ({ pollId, optionId, userId })));
   });

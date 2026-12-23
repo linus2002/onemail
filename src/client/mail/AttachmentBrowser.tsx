@@ -1,5 +1,5 @@
 "use client";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Download, File, FileArchive, FileImage, FileSpreadsheet, FileText, LayoutGrid, List, Mails, OctagonAlert, Presentation, Search } from "lucide-react";
 import { api } from "../api";
 import { errText } from "../apps/dialogs";
@@ -54,10 +54,12 @@ export function AttachmentBrowser({ mailboxId, onOpenMessage, onShowMessages }: 
   // Rendered in the browser only (the mail app shows once signed in), so the saved layout can be read straight away.
   const [layout, setLayout] = useState<"grid" | "list">(() => { try { return localStorage.getItem(LAYOUT_KEY) === "list" ? "list" : "grid"; } catch { return "grid"; } });
   const pickLayout = (l: "grid" | "list") => { setLayout(l); try { localStorage.setItem(LAYOUT_KEY, l); } catch { /* storage unavailable */ } };
-  const [viewing, setViewing] = useState<number | null>(null);
+  /** The file open in the viewer, by id (the list may change meanwhile: search, loading more). */
+  const [viewing, setViewing] = useState<string | null>(null);
   // The list shown, for the filters it was loaded with (key): while another filter's first page loads, the old
   // list stays with the loading bar over it.
-  type Page = { key: string; items: FileRow[]; cursor: string | null; error: string | null };
+  // moreError: the next page didn't load (the list so far stays, with the error and Retry at its end).
+  type Page = { key: string; items: FileRow[]; cursor: string | null; error: string | null; moreError?: string | null };
   const [page, setPage] = useState<Page | null>(null);
   const [more, setMore] = useState(false);
   const [retry, setRetry] = useState(0);
@@ -83,18 +85,23 @@ export function AttachmentBrowser({ mailboxId, onOpenMessage, onShowMessages }: 
     return () => { live = false; };
   }, [url, key]);
   const current = page?.key === key;
-  const items = page?.items ?? [];
+  const items = useMemo(() => page?.items ?? [], [page]);
   const cursor = current ? page.cursor : null;
   const error = current ? page.error : null;
+  const moreError = current ? page.moreError ?? null : null;
   const loading = !current || more;
   const loadMore = useCallback(async () => {
     if (!cursor || more) return;
     setMore(true);
     try {
       const r = await api<{ items: FileRow[]; nextCursor: string | null }>(url(cursor));
-      setPage((p) => (p && p.key === key ? { ...p, items: [...p.items, ...r.items.filter((i) => !p.items.some((c) => c.id === i.id))], cursor: r.nextCursor } : p));
+      setPage((p) => {
+        if (!p || p.key !== key) return p;
+        const have = new Set(p.items.map((c) => c.id));
+        return { ...p, items: [...p.items, ...r.items.filter((i) => !have.has(i.id))], cursor: r.nextCursor, moreError: null };
+      });
     } catch (e) {
-      setPage((p) => (p && p.key === key ? { ...p, cursor: null, error: errText(e) } : p));
+      setPage((p) => (p && p.key === key ? { ...p, moreError: errText(e) } : p));
     } finally { setMore(false); }
   }, [cursor, more, url, key]);
 
@@ -102,17 +109,18 @@ export function AttachmentBrowser({ mailboxId, onOpenMessage, onShowMessages }: 
   const sentinel = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const el = sentinel.current;
-    if (!el || !cursor || loading) return;
+    if (!el || !cursor || loading || moreError) return;
     const io = new IntersectionObserver((e) => { if (e.some((x) => x.isIntersecting)) void loadMore(); }, { rootMargin: "300px" });
     io.observe(el);
     return () => io.disconnect();
-  }, [cursor, loading, loadMore]);
+  }, [cursor, loading, loadMore, moreError]);
 
   const base = `/api/mailboxes/${mailboxId}/attachments`;
-  const previewable = items.filter((f) => canPreview(asAttachment(f)));
+  const previewable = useMemo(() => items.filter((f) => canPreview(asAttachment(f))), [items]);
+  const viewerFiles = useMemo(() => previewable.map(asAttachment), [previewable]);
+  const closeViewer = useCallback(() => setViewing(null), []);
   const open = (f: FileRow) => {
-    const i = previewable.findIndex((x) => x.id === f.id);
-    if (i >= 0) setViewing(i);
+    if (previewable.some((x) => x.id === f.id)) setViewing(f.id);
     else onOpenMessage(f.messageId);
   };
   const sender = (f: FileRow) => f.fromName || f.fromAddress || t("(unknown sender)");
@@ -207,10 +215,16 @@ export function AttachmentBrowser({ mailboxId, onOpenMessage, onShowMessages }: 
               </tbody>
             </table>
           )}
-        {cursor && <div ref={sentinel} className="files-more">{loading ? <span className="muted">{t("Loading…")}</span> : <button type="button" className="btn" onClick={() => void loadMore()}>{t("Load more")}</button>}</div>}
+        {cursor && items.length > 0 && (
+          <div ref={sentinel} className="files-more">
+            {loading ? <span className="muted">{t("Loading…")}</span>
+              : moreError ? <div className="banner error" role="alert">{t("More attachments couldn't be loaded: {error}", { error: moreError })} <button type="button" className="link-btn" onClick={() => void loadMore()}>{t("Retry")}</button></div>
+              : <button type="button" className="btn" onClick={() => void loadMore()}>{t("Load more")}</button>}
+          </div>
+        )}
       </div>
       {viewing !== null && previewable.length > 0 && (
-        <AttachmentViewer mailboxId={mailboxId} attachments={previewable.map(asAttachment)} start={viewing} onClose={() => setViewing(null)}
+        <AttachmentViewer mailboxId={mailboxId} attachments={viewerFiles} start={Math.max(0, previewable.findIndex((x) => x.id === viewing))} onClose={closeViewer}
           actions={(a) => {
             const f = previewable.find((x) => x.id === a.id);
             return f ? <button type="button" className="icon-btn" title={t("Open message")} aria-label={t("Open message")} onClick={() => { setViewing(null); onOpenMessage(f.messageId); }}><Mails size={18} strokeWidth={1.6} /></button> : null;

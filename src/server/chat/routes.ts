@@ -12,7 +12,8 @@ export function registerChatRoutes(route: RouteRegistrar) {
   route("GET", "chat/summary", ({ user }) => chat.summary(user.userId));
   route("GET", "chat/conversations", ({ user, query }) => {
     const kind = query.get("kind");
-    return chat.listConversations(user.userId, kind === "chats" || kind === "channels" ? kind : "all");
+    const limit = v.listLimit.parse(query.get("limit") ?? undefined);
+    return chat.listConversations(user.userId, kind === "chats" || kind === "channels" ? kind : "all", { limit });
   });
   route("POST", "chat/conversations", ({ user, body }) => chat.startChat(user.userId, v.startChatInput.parse(body)));
   route("GET", "chat/conversations/:id", ({ user, params }) => chat.getConversation(user.userId, id(params.id)));
@@ -23,17 +24,22 @@ export function registerChatRoutes(route: RouteRegistrar) {
   route("POST", "chat/conversations/:id/read", ({ user, params }) => chat.markRead(user.userId, id(params.id)));
   route("GET", "chat/conversations/:id/messages", ({ user, params, query }) => {
     const q = v.pageQuery.parse({ before: query.get("before") ?? undefined, limit: query.get("limit") ?? undefined });
-    return chat.listMessages(user.userId, id(params.id), { before: q.before ? new Date(q.before) : undefined, limit: q.limit });
+    return chat.listMessages(user.userId, id(params.id), { before: q.before, limit: q.limit });
   });
   route("POST", "chat/conversations/:id/messages", ({ user, params, body }) => chat.postMessage(user.userId, id(params.id), v.messageInput.parse(body)));
 
   route("PATCH", "chat/messages/:id", ({ user, params, body }) => chat.editMessage(user.userId, id(params.id), v.editInput.parse(body).body));
   route("DELETE", "chat/messages/:id", ({ user, params }) => chat.deleteMessage(user.userId, id(params.id)));
-  route("GET", "chat/messages/:id/thread", ({ user, params }) => chat.getThread(user.userId, id(params.id)));
+  route("GET", "chat/messages/:id/thread", ({ user, params, query }) => {
+    const q = v.pageQuery.parse({ before: query.get("before") ?? undefined, limit: query.get("limit") ?? undefined });
+    return chat.getThread(user.userId, id(params.id), { before: q.before, limit: q.limit });
+  });
   route("POST", "chat/messages/:id/thread/read", ({ user, params }) => chat.markThreadRead(user.userId, id(params.id)));
   route("POST", "chat/messages/:id/reactions", ({ user, params, body }) => chat.toggleReaction(user.userId, id(params.id), v.reactionInput.parse(body).emoji));
   route("GET", "chat/messages/:id/files/:fileId", ({ user, params, query }) => chat.downloadMessageFile(user.userId, id(params.id), id(params.fileId), query.get("download") === "1"), { raw: true });
   route("POST", "chat/conversations/:id/uploads", async ({ user, params, req }) => {
+    // Not a member: refused before the upload is read at all.
+    await chat.requireMember(user.userId, id(params.id));
     const limit = `Files are limited to ${MAX_APP_FILE_BYTES / 1024 / 1024} MB`;
     // Room for the multipart framing around the file itself.
     const file = (await readFormLimited(req, MAX_APP_FILE_BYTES + 64 * 1024, limit)).get("file");
@@ -42,7 +48,7 @@ export function registerChatRoutes(route: RouteRegistrar) {
     return chat.uploadDraftFile(user.userId, id(params.id), { name: file.name, type: file.type, data: Buffer.from(await file.arrayBuffer()) });
   });
   route("DELETE", "chat/conversations/:id/uploads/:fileId", ({ user, params }) => chat.discardDraftFile(user.userId, id(params.id), id(params.fileId)));
-  route("POST", "chat/conversations/:id/typing", ({ user, params }) => chat.typing(user.userId, id(params.id)));
+  route("POST", "chat/conversations/:id/typing", ({ user, params, body }) => chat.typing(user.userId, id(params.id), v.typingInput.parse(body ?? {}).parentId ?? null));
   route("POST", "chat/messages/:id/pin", ({ user, params }) => chat.pinMessage(user.userId, id(params.id), true));
   route("DELETE", "chat/messages/:id/pin", ({ user, params }) => chat.pinMessage(user.userId, id(params.id), false));
 

@@ -12,6 +12,8 @@ export interface ConversationItem {
 
 export interface ConversationDetail {
   id: string; kind: Kind; name: string | null; description: string; visibility: "public" | "private"; title: string; meId: string;
+  /** Active members; 1: the person is the last one. */
+  memberCount: number;
   role: "owner" | "member"; pinned: boolean; muted: boolean; lastReadAt: string;
   members: { id: string; name: string; email: string; role: "owner" | "member"; presence: Presence }[];
 }
@@ -28,8 +30,9 @@ export interface ChatMessage {
 export interface Reaction { emoji: string; count: number; mine: boolean; names: string[] }
 export interface ChatFile { id: string; filename: string; contentType: string; sizeBytes: number; scanStatus: string }
 
+/** nextBefore: the id of the oldest message (or reply) shown, to page back from; null when there are no older ones. */
 export interface MessagePage { messages: ChatMessage[]; nextBefore: string | null; lastReadAt: string }
-export interface ThreadView { root: ChatMessage; replies: ChatMessage[]; lastReadAt: string | null }
+export interface ThreadView { root: ChatMessage; replies: ChatMessage[]; lastReadAt: string | null; nextBefore: string | null }
 export interface ThreadItem { root: ChatMessage; replyCount: number; lastReplyAt: string; unread: boolean; conversationTitle: string; conversationKind: Kind }
 export interface Person { id: string; name: string; email: string; jobTitle: string | null; presence: Presence; group: "recent" | "frequent" | "other" }
 export interface ChannelItem { id: string; name: string; description: string; memberCount: number }

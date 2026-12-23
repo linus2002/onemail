@@ -223,6 +223,9 @@ export async function deleteUser(ctx: AdminCtx, targetId: string) {
     const owned = await tx.select({ id: schema.mailboxAccess.mailboxId }).from(schema.mailboxAccess).where(and(eq(schema.mailboxAccess.userId, targetId), eq(schema.mailboxAccess.permission, "owner")));
     if (owned.length) await tx.update(schema.mailboxes).set({ disabledAt: new Date() }).where(inArray(schema.mailboxes.id, owned.map((o) => o.id)));
     await tx.delete(schema.streamMembers).where(eq(schema.streamMembers.userId, targetId));
+    // Out of the organization's team chats (suspended people only drop out of view, so their place is kept).
+    await tx.delete(schema.chatMembers).where(and(eq(schema.chatMembers.userId, targetId),
+      inArray(schema.chatMembers.conversationId, tx.select({ id: schema.chatConversations.id }).from(schema.chatConversations).where(eq(schema.chatConversations.orgId, ctx.orgId)))));
     // Nothing keeps flowing to someone who left: shared-mailbox access, devices, webhooks, app passwords, tokens.
     const lost = await tx.delete(schema.mailboxAccess).where(and(eq(schema.mailboxAccess.userId, targetId), ne(schema.mailboxAccess.permission, "owner"))).returning({ id: schema.mailboxAccess.mailboxId });
     await dropDelegatedForwarding(tx, targetId, lost.map((l) => l.id));

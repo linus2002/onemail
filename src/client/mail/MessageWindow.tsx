@@ -75,20 +75,23 @@ function Window() {
    * Opens the composer window at once, inside the click (pop-up blockers allow that, not a window opened after
    * waiting for the server), and points it at the draft once it exists. Closed again if preparing fails.
    */
-  const withComposerWindow = async (mailboxId: string, make: () => Promise<string>, failText: string) => {
-    if (preparing.current) return;
+  /** Resolves true once the draft exists and the composer has it (or is offered to be opened). */
+  const withComposerWindow = async (mailboxId: string, make: () => Promise<string>, failText: string): Promise<boolean> => {
+    if (preparing.current) return false;
     preparing.current = true;
-    try { await openComposerWindow(mailboxId, make, failText); } finally { preparing.current = false; }
+    try { return await openComposerWindow(mailboxId, make, failText); } finally { preparing.current = false; }
   };
-  const openComposerWindow = async (mailboxId: string, make: () => Promise<string>, failText: string) => {
+  const openComposerWindow = async (mailboxId: string, make: () => Promise<string>, failText: string): Promise<boolean> => {
     const win = window.open("", "_blank", "popup,width=920,height=780");
     if (win) { try { win.document.title = t("Opening the draft…"); win.document.body.textContent = t("Opening the draft…"); } catch { /* not ours to write to */ } }
     try {
       const url = draftUrl(mailboxId, await make());
       if (win && !win.closed) win.location.href = url; else blocked(url);
+      return true;
     } catch (e) {
       win?.close();
       toast({ text: e instanceof ApiError ? errText(e) : failText, kind: "error" });
+      return false;
     }
   };
   const [snoozeFor, setSnoozeFor] = useState<string[] | null>(null);
@@ -165,7 +168,7 @@ function Window() {
       <Reader
         mailboxId={box.id} shared={box.kind === "shared"} messageId={msg.id} conversationId={msg.conversationId} conversationMode={conversationIn(st.prefs, msg.folderId)}
         folders={folders} tags={tags} prefs={st.prefs} reloadKey={reloadKey} onAction={(ids, a, l) => void onAction(ids, a, l)}
-        onReply={(id, mode, text) => void onReply(id, mode, text)} onForwardAsAttachment={(ids) => void onForwardAsAttachment(ids)} readOnly={!canOrganize} noCompose={!canSend}
+        onReply={(id, mode, text) => onReply(id, mode, text)} ownAddresses={[box.address, ...(box.aliases ?? []), ...(box.domainAliasAddresses ?? [])]} onForwardAsAttachment={(ids) => void onForwardAsAttachment(ids)} readOnly={!canOrganize} noCompose={!canSend}
         onEditDraft={(m) => openDraft(box.id, m.id)} openMenu={menu.openAt} onClose={leave} snoozeItems={snoozeItems}
       />
       <KeyShortcuts onKey={onKey} />

@@ -12,7 +12,7 @@ import { getDb, schema, type DBOrTx } from "../db";
 import { env } from "../env";
 import { blobStore } from "../platform/storage";
 import { decryptSecret } from "../security/crypto";
-import { enqueue, PermanentJobError } from "../platform/jobs";
+import { enqueue, PermanentJobError, RequeueJobError } from "../platform/jobs";
 import { publish } from "../platform/realtime";
 import { domainOf } from "./address";
 import { ingestRaw, resolveRecipient, type AuthResults } from "./ingest";
@@ -54,12 +54,25 @@ export interface SmtpSendResult {
 
 export interface Transport {
   send(raw: Buffer, envelope: { from: string; to: string[] }, dkim?: { domainName: string; keySelector: string; privateKey: string }): Promise<SmtpSendResult>;
+  /** Why this transport can't send anything right now (its settings), or null: deliveries wait without using attempts. */
+  paused?(): string | null;
 }
 
-function errInfo(err: unknown): { response: string; permanent: boolean } {
-  const e = err as { responseCode?: number; response?: string; message?: string; code?: string };
+/** Errors that end the whole SMTP transaction before any recipient was answered: about the connection, not the recipients. */
+const TRANSACTION_CODES = new Set(["EAUTH", "ECONNECTION", "ETIMEDOUT", "ESOCKET", "ETLS", "EDNS", "EPROTOCOL", "EREQUIRETLS"]);
+const TRANSACTION_COMMAND = /^(CONN|API|GREETING|EHLO|HELO|LHLO|STARTTLS|AUTH|MAIL|RSET)\b/i;
+
+/**
+ * An SMTP error as a recipient outcome. Only a 5xx answer to a recipient (RCPT TO) or to the message (DATA) is
+ * permanent; a 5xx while connecting, greeting, authenticating or at MAIL FROM (a relay refusing our login, "554 no
+ * service") says nothing about the recipients, so it is temporary: retried, never bounced at once.
+ */
+export function errInfo(err: unknown): { response: string; permanent: boolean } {
+  const e = err as { responseCode?: number; response?: string; message?: string; code?: string; command?: string };
   const code = e.responseCode ?? 0;
-  return { response: e.response ?? e.message ?? String(err), permanent: code >= 500 && code < 600 };
+  const response = e.response ?? e.message ?? String(err);
+  const wholeTransaction = (e.code !== undefined && TRANSACTION_CODES.has(e.code)) || (typeof e.command === "string" && TRANSACTION_COMMAND.test(e.command));
+  return { response, permanent: !wholeTransaction && code >= 500 && code < 600 };
 }
 
 /** Socket timeouts for outbound SMTP: below the job engine's stale-lock threshold (running jobs also refresh their lock). */
@@ -79,7 +92,13 @@ export function relayRequiresTls(e: { SMTP_RELAY_HOST?: string; SMTP_RELAY_SECUR
   return !isLoopbackHost(e.SMTP_RELAY_HOST ?? "");
 }
 
-/** The relay settings can't work: a message to show in the deliveries' status and the worker log. */
+/**
+ * What senders see on a delivery held back by the server's own settings (relayConfigProblem): the details are for
+ * Admin console → Status, not for them. A fixed message the interface translates.
+ */
+export const OUTGOING_PAUSED = "Outgoing mail is paused by the server; your administrator has been told.";
+
+/** The relay settings can't work: a message for Admin console → Status and the worker log. */
 export function relayConfigProblem(): string | null {
   const e = env();
   if (e.OUTBOUND_MODE === "relay" && !e.SMTP_RELAY_HOST) return "Outbound mail is set to go through a relay (OUTBOUND_MODE=relay) but SMTP_RELAY_HOST is not configured; it will be retried once an administrator sets it";
@@ -92,6 +111,10 @@ export function isNullMx(mx: { exchange: string }[]): boolean {
 }
 
 export class NodemailerTransport implements Transport {
+  paused(): string | null {
+    return relayConfigProblem();
+  }
+
   async send(raw: Buffer, envelope: { from: string; to: string[] }, dkim?: { domainName: string; keySelector: string; privateKey: string }): Promise<SmtpSendResult> {
     const e = env();
     if (e.OUTBOUND_MODE === "relay") {
@@ -303,8 +326,6 @@ export async function deliverRemote(payload: { messageId: string; deliveryIds: s
   const pending = await db.select().from(schema.deliveries)
     .where(and(inArray(schema.deliveries.id, payload.deliveryIds), inArray(schema.deliveries.state, ["queued", "deferred", "sending"])));
   if (!pending.length) return;
-  const raw = await blobStore().get(msg.rawBlobKey);
-  await db.update(schema.deliveries).set({ state: "sending", attempts: ctx.attempt, updatedAt: new Date() }).where(inArray(schema.deliveries.id, pending.map((p) => p.id)));
   // Send mail as: through the person's own SMTP server, or from us with the mailbox as envelope sender (and its DKIM key).
   const { sendAsFor, smtpConfigOf, getUserSmtp, noteSendAsError } = await import("./send-as");
   const sendAs = await sendAsFor(msg.mailboxId, msg.fromAddress);
@@ -312,6 +333,16 @@ export async function deliverRemote(payload: { messageId: string; deliveryIds: s
   const mailbox = sendAs && !smtp ? await db.query.mailboxes.findFirst({ where: eq(schema.mailboxes.id, msg.mailboxId) }) : null;
   const envFrom = mailbox?.address ?? msg.fromAddress;
   const to = pending.map((p) => p.recipient);
+  // The server can't send at all until an administrator fixes its settings: held without using up attempts (so the
+  // mail doesn't bounce after the retries run out), and the sender sees a plain note, not the setting names.
+  const configProblem = smtp ? null : transport.paused?.() ?? null;
+  if (configProblem) {
+    await db.update(schema.deliveries).set({ state: "deferred", lastError: OUTGOING_PAUSED, updatedAt: new Date() }).where(inArray(schema.deliveries.id, pending.map((p) => p.id)));
+    await publish({ type: "mail.changed", mailboxId: msg.mailboxId, messageIds: [msg.id] });
+    throw new RequeueJobError(configProblem);
+  }
+  const raw = await blobStore().get(msg.rawBlobKey);
+  await db.update(schema.deliveries).set({ state: "sending", attempts: ctx.attempt, updatedAt: new Date() }).where(inArray(schema.deliveries.id, pending.map((p) => p.id)));
   let result: SmtpSendResult;
   try {
     result = smtp ? await getUserSmtp().send(smtp, raw, { from: msg.fromAddress, to }) : await transport.send(raw, { from: envFrom, to }, await dkimFor(envFrom));

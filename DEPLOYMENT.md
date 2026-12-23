@@ -2,7 +2,7 @@
 
 ## Topology
 - **web.** `npm run build && npm run start`, one or more instances behind a TLS-terminating proxy. Each instance needs a long-lived DB connection for LISTEN, so use a Node server, not edge or serverless. Set `X-Accel-Buffering: no` (or the proxy equivalent) for `/api/events`.
-- **worker.** `npm run worker`, N ≥ 1 replicas. `WORKER_CONCURRENCY` defaults to 8.
+- **worker.** `npm run worker`, N ≥ 1 replicas. `WORKER_CONCURRENCY` defaults to 8. Required: it is what sends mail. With no worker running, sent mail waits in the Outbox (people see a notice there; Admin console → Status shows the worker as stopped), so supervise it like the web app.
 - **mail-access.** `npm run mail-access`: IMAP, POP3 and SMTP submission for mail apps. Open 993, 995, 587 and 465 (143 and 110 if you want STARTTLS on the plain ports). Set `MAIL_TLS_KEY`/`MAIL_TLS_CERT` and `MAIL_CLIENT_HOST` (the hostname people type in their mail app). Stateless, so run several replicas behind a TCP load balancer.
 - **dav.** `npm run dav`: CalDAV and CardDAV for calendar and contacts apps, on `DAV_PORT` (default 5232; `DAV_HOST` defaults to 0.0.0.0). Put it behind the HTTPS proxy and set `DAV_PUBLIC_URL` to its public address (for example `https://dav.example.com/dav/`), or give it `DAV_TLS_KEY`/`DAV_TLS_CERT` (falling back to `MAIL_TLS_KEY`/`MAIL_TLS_CERT`). Apps send the password with every request, so production needs one of the two. Stateless, so run several replicas.
 - **smtp-inbound.** `npm run smtp` on a host with public port 25 (map 25 → `SMTP_INBOUND_PORT` or run as 25 with `CAP_NET_BIND_SERVICE`). Needs TLS certificates for STARTTLS.
@@ -43,10 +43,18 @@
 | Variable | Default | What it does |
 |---|---|---|
 | `MIGRATION_ALLOW_PLAINTEXT` | `false` | `true` lets admin migrations and connected outside accounts sign in to an IMAP server on port 143 without STARTTLS. Leave it off: the password would cross the network unencrypted. |
+| `AI_BASE_URL`, `AI_MODEL`, `AI_API_KEY` | (none) | An OpenAI-compatible chat service (OpenAI, a gateway, or Ollama on your own machine). Summaries, suggested replies, writing help and Translate appear only when `AI_BASE_URL` and `AI_MODEL` are set; `AI_API_KEY` only if the service needs one. |
+| `AI_MAX_OUTPUT_TOKENS` | `8000` | Upper limit on the length of one AI answer. Long translations stop at this limit and say so; raise it if your model allows longer answers. |
 | `PUSH_ALLOWED_HOSTS` | (none) | Extra push-service host names (comma-separated) browsers may register for notifications, beyond the major browsers' services. |
 | `WEBHOOK_ALLOW_PRIVATE_HOSTS` | `false` | `true` lets webhooks call addresses on private networks (for an internal receiver). Off, they can only reach public addresses. |
 | `SMIME_EXTRA_CA_FILE` | (none) | PEM bundle of extra certificate authorities trusted for S/MIME signatures, besides the system's. |
 | `TLSRPT_FROM`, `TLSRPT_CONTACT`, `TLSRPT_ORG_NAME` | `noreply@`, `postmaster@` and `SMTP_HOSTNAME` | Sender, contact and organization name in the TLS reports (RFC 8460) sent to other mail servers. |
+
+## Upgrade notes
+- **Through migration 0104 (smart views, attachments browser).** It builds two indexes the ordinary way (not `CONCURRENTLY`): `messages_category_idx` on `messages` and `attachments_mailbox_files_idx` on `attachments`. While each builds, writes to that table wait (new mail is held, people can't move or flag messages), for seconds on a small install and up to minutes with tens of millions of messages. On a large install, run `npm run db:migrate` in a maintenance window, or create the two indexes yourself first with `CREATE INDEX CONCURRENTLY IF NOT EXISTS …` (same definitions as in `drizzle/0104_smart_views.sql`), then migrate: the migration skips indexes that exist.
+- **Smart views backfill.** Mail received before 0104 has no Newsletters / Notifications category. The worker's hourly maintenance job sorts it a few thousand messages per run, by the stored headers, until it has gone through everything once (`smart_view_backfill.done_at`, migration 0106). To do it in one go instead: `npm run backfill:smart-views` (uses `DATABASE_URL`; safe to run again and while the app runs). Mail people took out of the views ("Not a newsletter") is never re-sorted.
+- **Migration 0105 (chat).** Adds the `pg_trgm` extension (the database user needs permission to create it, or create it beforehand as a superuser), search and mention indexes on `chat_messages`, and an index for the chat upload quota. Channels with the same name in one organization are renamed ("Name (2)") before a unique index on channel names is added. The indexes are built the ordinary way, so writes to `chat_messages` wait while they build: seconds on a typical install.
+- **Migration 0106** only adds a column with a constant default, a one-row table and renames a constraint: no long locks.
 
 ## Operations
 - **Logs** go to stdout/stderr (`[worker]`, `[smtp]`, `[api]` prefixes); ship them with your log agent.

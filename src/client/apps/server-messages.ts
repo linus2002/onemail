@@ -36,6 +36,9 @@ export const FIXED = [
   "Changing a group's two-factor requirement needs the Security policies admin permission",
   "Changing a group's spam threshold needs the Spam control admin permission",
   "Your organization does not allow access from this network. Contact your administrator.",
+  "Outgoing mail is paused by the server; your administrator has been told.",
+  "Sending stopped before it finished. Try sending it again.",
+  "This message is already being sent or was sent",
 ] as const;
 
 /**
@@ -141,6 +144,14 @@ export const PATTERNS = [
   "You can have at most {n} webhooks",
   "\"{file}\" contains a virus and can't be opened or downloaded",
   "\"{file}\" contains a virus ({virus}) and can't be attached",
+  // Chat mentions (chat/service.ts mentionTitle), the most specific first.
+  "{name} mentioned you in a direct chat",
+  "{name} mentioned you in a group chat",
+  "{name} mentioned you in #{channel}",
+  "{name} mentioned you in {group}",
+  // A message that couldn't be sent (jobs/handlers.ts returnToDrafts): the notification's title and body.
+  "Couldn't send \"{subject}\"",
+  "It is back in Drafts. {message}",
 ] as const;
 
 const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");

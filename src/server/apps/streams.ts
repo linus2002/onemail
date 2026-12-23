@@ -7,7 +7,7 @@
 import { claimOnce } from "../mail/once";
 import { renderMarkdown } from "./markdown";
 import { deleteFilesOf, filesOfPosts } from "./app-files";
-import { pollsOfPosts, registerStreamPollRoutes, type PollView } from "./stream-polls";
+import { insertPoll, parsePoll, pollsOfPosts, registerStreamPollRoutes, type PollInput, type PollView } from "./stream-polls";
 import { and, desc, eq, inArray, lt, sql } from "drizzle-orm";
 import { z } from "zod";
 import { getDb, schema, type DBOrTx } from "../db";
@@ -114,8 +114,9 @@ export class AlreadyPosted extends Error {}
  * `onceKey` (mail to a posting address): claimed in the post's own transaction, so a resent message never posts
  * twice and a crash can't leave the claim without its post.
  */
-export async function createPost(userId: string, input: { groupId: string; text: string; mentions: string[]; share?: { mailboxId: string; messageId: string }; withFiles?: boolean; withPoll?: boolean }, opts?: { onceKey?: string }) {
+export async function createPost(userId: string, input: { groupId: string; text: string; mentions: string[]; share?: { mailboxId: string; messageId: string }; withFiles?: boolean; poll?: PollInput }, opts?: { onceKey?: string }) {
   await membership(userId, input.groupId);
+  const poll = input.poll ? parsePoll(input.poll) : null;
   let sharedEmail: typeof schema.streamPosts.$inferInsert["sharedEmail"] = null;
   if (input.share) {
     const mb = await requireMailbox(userId, input.share.mailboxId, "read");
@@ -124,12 +125,13 @@ export async function createPost(userId: string, input: { groupId: string; text:
     const html = msg.htmlBody ? sanitizeEmailHtml(msg.htmlBody, { allowRemoteImages: false }).html : textToHtml(msg.textBody ?? "");
     sharedEmail = { subject: msg.subject, from: msg.fromName ? `${msg.fromName} <${msg.fromAddress}>` : msg.fromAddress ?? "", date: (msg.sentAt ?? msg.receivedAt).toISOString(), html: html.slice(0, 500_000), snippet: msg.snippet };
   }
-  // A post may be only files or a poll: the client adds them right after creating it.
-  if (!input.text.trim() && !sharedEmail && !input.withFiles && !input.withPoll) throw new AppError("invalid_input", "Write something to post");
+  // A post may be only files (the client adds them right after creating it) or only a poll (sent with it).
+  if (!input.text.trim() && !sharedEmail && !input.withFiles && !poll) throw new AppError("invalid_input", "Write something to post");
   const mentioned = await validMentions(input.groupId, input.mentions);
   return getDb().transaction(async (tx) => {
     if (opts?.onceKey && !(await claimOnce(opts.onceKey, tx))) throw new AlreadyPosted();
     const [post] = await tx.insert(schema.streamPosts).values({ groupId: input.groupId, authorId: userId, text: input.text, html: renderPostHtml(input.text, mentioned), sharedEmail }).returning();
+    if (poll) await insertPoll(tx, post!.id, userId, poll);
     const me = await tx.query.users.findFirst({ where: eq(schema.users.id, userId) });
     const group = await tx.query.streamGroups.findFirst({ where: eq(schema.streamGroups.id, input.groupId) });
     await notify(tx, mentioned.map((m) => m.id).filter((id) => id !== userId), `${me?.displayName} mentioned you in "${group?.name}"`, input.text.slice(0, 140) || null, `streams:${input.groupId}`);
@@ -297,8 +299,8 @@ export function registerStreamRoutes(route: RouteRegistrar) {
     before: query.get("before") ? z.coerce.date().parse(query.get("before")) : undefined,
   }));
   route("POST", "streams/posts", async ({ user, body }) => {
-    const v = z.object({ groupId: uuid, text: textSchema.default(""), mentions: mentionsSchema, share: z.object({ mailboxId: uuid, messageId: uuid }).optional(), withFiles: z.boolean().default(false), withPoll: z.boolean().default(false) }).parse(body);
-    return createPost(user.userId, v);
+    const v = z.object({ groupId: uuid, text: textSchema.default(""), mentions: mentionsSchema, share: z.object({ mailboxId: uuid, messageId: uuid }).optional(), withFiles: z.boolean().default(false), poll: z.record(z.string(), z.unknown()).optional() }).parse(body);
+    return createPost(user.userId, { ...v, poll: v.poll as PollInput | undefined });
   });
   route("PATCH", "streams/posts/:id", async ({ user, params, body }) => {
     const post = await db().query.streamPosts.findFirst({ where: eq(schema.streamPosts.id, uuid.parse(params.id)) });

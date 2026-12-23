@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { EMOJI, EMOJI_CATEGORIES, moveInGrid, parseRecent, pushRecent, RECENT_MAX, searchEmoji } from "@/client/ui/emoji-data";
 import { popoverPosition } from "@/client/ui/EmojiPicker";
-import { firstName, getQuickDraft, hasQuickDrafts, initials, quickReplyHtml, quickReplyPlain, setQuickDraft, textToHtml } from "@/client/ui/quick-reply";
+import { firstName, getQuickDraft, hasQuickDrafts, initials, isProtectedMessage, quickReplyHtml, quickReplyPlain, replyAllUseful, setQuickDraft, takeQuickDraft, textToHtml } from "@/client/ui/quick-reply";
 import { fromQuery } from "@/client/ui/ContactCard";
 
 describe("emoji list", () => {
@@ -79,6 +79,44 @@ describe("quick reply", () => {
     setQuickDraft("mb", "m1", { text: "   ", all: false });
     expect(getQuickDraft("mb", "m1")).toBeUndefined();
     expect(hasQuickDrafts()).toBe(false);
+  });
+
+  it("keeps the text per conversation, taking over a draft kept under the message's own id", () => {
+    setQuickDraft("mb", "msg-1", { text: "half written", all: false });
+    expect(takeQuickDraft("mb", "conv-1", ["msg-1"])).toEqual({ text: "half written", all: false });
+    expect(getQuickDraft("mb", "msg-1")).toBeUndefined();
+    expect(getQuickDraft("mb", "conv-1")).toEqual({ text: "half written", all: false });
+    // A newer message in the same conversation finds the same text.
+    expect(takeQuickDraft("mb", "conv-1", ["msg-2"])).toEqual({ text: "half written", all: false });
+    expect(takeQuickDraft("mb", "conv-2", ["msg-3"])).toBeUndefined();
+    setQuickDraft("mb", "conv-1", null);
+    expect(hasQuickDrafts()).toBe(false);
+  });
+
+  it("offers Reply all only when it reaches someone besides the sender and my own addresses", () => {
+    const a = (address: string) => ({ address });
+    const base = { direction: "inbound", fromAddress: "bob@far.example", replyTo: [] as { address: string }[], ccList: [] as { address: string }[] };
+    const own = ["me@here.example", "alias@here.example"];
+    expect(replyAllUseful({ ...base, toList: [a("me@here.example")] }, own)).toBe(false);
+    // My alias and primary address both on the message: still only me.
+    expect(replyAllUseful({ ...base, toList: [a("Me@here.example")], ccList: [a("alias@here.example")] }, own)).toBe(false);
+    expect(replyAllUseful({ ...base, toList: [a("me@here.example")], ccList: [a("carol@far.example")] }, own)).toBe(true);
+    // Bcc'd: I'm on neither To nor Cc, but someone else is.
+    expect(replyAllUseful({ ...base, toList: [a("carol@far.example")] }, own)).toBe(true);
+    // The sender copying themselves isn't another person.
+    expect(replyAllUseful({ ...base, toList: [a("me@here.example")], ccList: [a("bob@far.example")] }, own)).toBe(false);
+    // My own sent message: the reply goes to its first recipient, so Reply all needs two.
+    expect(replyAllUseful({ ...base, direction: "outbound", fromAddress: "me@here.example", toList: [a("carol@far.example")] }, own)).toBe(false);
+    expect(replyAllUseful({ ...base, direction: "outbound", fromAddress: "me@here.example", toList: [a("carol@far.example"), a("dan@far.example")] }, own)).toBe(true);
+  });
+
+  it("sends signed or encrypted mail to the full composer", () => {
+    const m = { direction: "inbound", fromAddress: "a@x.example", replyTo: [], toList: [], ccList: [] };
+    expect(isProtectedMessage(m)).toBe(false);
+    expect(isProtectedMessage({ ...m, smime: { status: { encrypted: { decrypted: true } } } })).toBe(true);
+    expect(isProtectedMessage({ ...m, pgp: { status: { signed: { valid: true } } } })).toBe(true);
+    expect(isProtectedMessage({ ...m, direction: "outbound", smime: { request: { sign: false, encrypt: true } } })).toBe(true);
+    expect(isProtectedMessage({ ...m, pgp: null, smime: { request: { sign: false, encrypt: false } } })).toBe(false);
   });
 
   it("names people briefly", () => {

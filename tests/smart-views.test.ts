@@ -7,7 +7,7 @@ import { createSession, register } from "@/server/auth/service";
 import { listAccessibleMailboxes } from "@/server/auth/authz";
 import { ingestRaw } from "@/server/mail/ingest";
 import { listMessages, listQuerySchema } from "@/server/mail/mailbox-service";
-import { backfillCategories, classifyMessage, isNoReplyAddress } from "@/server/mail/smart-views";
+import { backfillCategories, backfillStep, classifyMessage, isNoReplyAddress, listPostDomain } from "@/server/mail/smart-views";
 import { dispatch } from "@/server/api/router";
 import { folderByKind } from "@/server/org/provisioning";
 import { getDb, getPool, schema } from "@/server/db";
@@ -24,9 +24,40 @@ describe("smart view classifier", () => {
       "List-Unsubscribe: <https://acme.example/u/abc>, <mailto:unsub@acme.example>", "List-Unsubscribe-Post: List-Unsubscribe=One-Click",
       "List-Id: Acme Weekly <weekly.acme.example>", "Feedback-ID: 123:campaign-42:mailchimp", "X-Mailer: MailChimp Mailer",
     ), "news@mail.acme.example")).toBe("newsletter");
-    // Precedence alone, or List-Id alone (a folded line), is enough.
-    expect(classifyMessage(H("Precedence: list"), "digest@club.example")).toBe("newsletter");
-    expect(classifyMessage([["List-Id", "List-Id: Weekly\r\n <weekly.example.com>"]], "editor@paper.example")).toBe("newsletter");
+    // One bulk signal is enough: one-click unsubscribe, Precedence: bulk, a sending service's Feedback-ID, or List-Unsubscribe.
+    expect(classifyMessage(H("List-Unsubscribe-Post: List-Unsubscribe=One-Click"), "digest@club.example")).toBe("newsletter");
+    expect(classifyMessage(H("Precedence: bulk"), "digest@club.example")).toBe("newsletter");
+    expect(classifyMessage(H("Feedback-ID: 9:campaign-7:esp"), "digest@club.example")).toBe("newsletter");
+    expect(classifyMessage([["List-Unsubscribe", "List-Unsubscribe:\r\n <mailto:u@paper.example>"], ["List-Id", "List-Id: Weekly\r\n <weekly.example.com>"]], "editor@paper.example")).toBe("newsletter");
+  });
+
+  it("doesn't take mailing-list discussions for newsletters", () => {
+    // List-Id or Precedence: list alone is mailing-list traffic.
+    expect(classifyMessage(H("Precedence: list"), "digest@club.example")).toBeNull();
+    expect(classifyMessage([["List-Id", "List-Id: Weekly\r\n <weekly.example.com>"]], "editor@paper.example")).toBeNull();
+    // A discussion list (List-Post with an address) that a person started a thread on: not even with List-Unsubscribe.
+    const discussion = ["From: Alice <alice@uni.example>", "Subject: Build idea", "List-Id: Developers <dev.lists.example>", "List-Post: <mailto:dev@lists.example>",
+      "List-Unsubscribe: <mailto:dev-leave@lists.example>", "Precedence: list"];
+    expect(classifyMessage(H(...discussion), "alice@uni.example")).toBeNull();
+    // An announcement list ("List-Post: NO") or a discussion list sending bulk mail is.
+    expect(classifyMessage(H(...discussion.slice(0, 3), "List-Post: NO", ...discussion.slice(4)), "alice@uni.example")).toBe("newsletter");
+    expect(classifyMessage(H(...discussion, "List-Unsubscribe-Post: List-Unsubscribe=One-Click"), "alice@uni.example")).toBe("newsletter");
+    expect(listPostDomain(H("List-Post: <mailto:Team@Corp.Example>"))).toBe("corp.example");
+    expect(listPostDomain(H("List-Post: NO"))).toBeNull();
+    // A transactional Feedback-ID alone is not bulk mail.
+    expect(classifyMessage(H("Feedback-ID: 77:order-receipt:shop"), "orders@shop.example")).toBeNull();
+  });
+
+  it("never sorts calendar invitations or forwarded mail as notifications", () => {
+    // The app's own invitations come from the organizer's address with Auto-Submitted: auto-generated (calendar-service.ts).
+    expect(classifyMessage(H("From: Sam <sam@corp.example>", "Auto-Submitted: auto-generated", "Content-Type: multipart/mixed; boundary=x"), "sam@corp.example", { calendar: true })).toBeNull();
+    expect(classifyMessage(H("Auto-Submitted: auto-generated", "Content-Type: text/calendar; method=REQUEST; charset=utf-8"), "sam@corp.example")).toBeNull();
+    expect(classifyMessage(H("Content-Type: multipart/alternative; boundary=y; method=REPLY"), "pat@corp.example")).toBeNull();
+    expect(classifyMessage(H("Content-Class: urn:content-classes:calendarmessage", "Auto-Submitted: auto-generated"), "pat@corp.example")).toBeNull();
+    // A filter forward (handlers.ts) is still someone's mail.
+    expect(classifyMessage(H("From: Pat <pat@corp.example>", "Auto-Submitted: auto-forwarded"), "pat@corp.example")).toBeNull();
+    // Unknown Auto-Submitted values are not taken for notifications either.
+    expect(classifyMessage(H("Auto-Submitted: auto-something"), "pat@corp.example")).toBeNull();
   });
 
   it("sorts automated mail as notifications", () => {
@@ -118,7 +149,7 @@ beforeAll(async () => {
 describe("smart views in the mailbox", () => {
   it("categorizes mail as it arrives and lists it in the Newsletters and Notifications views", async () => {
     await deliver(mime("Acme <news@acme.example>", "Weekly picks", ["List-Unsubscribe: <mailto:u@acme.example>", "Precedence: bulk"]), "bounce@acme.example");
-    await deliver(mime("Acme <news@acme.example>", "More picks", ["List-Id: <weekly.acme.example>"]), "bounce@acme.example");
+    await deliver(mime("Acme <news@acme.example>", "More picks", ["List-Id: <weekly.acme.example>", "List-Unsubscribe: <mailto:u@acme.example>"]), "bounce@acme.example");
     await deliver(mime("Bank <no-reply@bank.example>", "Your statement is ready"), "no-reply@bank.example");
     await deliver(mime("Alice <alice@uni.example>", "Re: build", ["In-Reply-To: <a@uni.example>", "List-Id: <dev.lists.example>"]), "alice@uni.example");
     await deliver(mime("Frank <frank@far.example>", "Lunch?"), "frank@far.example");
@@ -154,7 +185,7 @@ describe("smart views in the mailbox", () => {
     await deliver(mime("Acme <News@Acme.example>", "Even more picks", ["List-Unsubscribe: <mailto:u@acme.example>"]), "bounce@acme.example");
     expect((await list("newsletters")).items).toEqual([]);
     // Others' newsletters still are.
-    await deliver(mime("Club <digest@club.example>", "Club digest", ["Precedence: list"]), "digest@club.example");
+    await deliver(mime("Club <digest@club.example>", "Club digest", ["Precedence: bulk"]), "digest@club.example");
     expect((await list("newsletters")).items.map((i) => i.subject)).toEqual(["Club digest"]);
     // Listed in settings, and can be forgotten: then their next mail is a newsletter again.
     const senders = await call("sam", "GET", `mailboxes/${mailboxId}/smart-view-senders`);
@@ -166,15 +197,82 @@ describe("smart views in the mailbox", () => {
     expect((await list("newsletters")).items.map((i) => i.subject).sort()).toEqual(["Back again", "Club digest"]);
   });
 
-  it("backfills older mail from its stored headers, skipping excluded senders", async () => {
+  it("keeps a sender out of both views, whichever one they were taken out of", async () => {
+    await deliver(mime("Zed <zed@zed.example>", "Zed weekly", ["Precedence: bulk"]), "zed@zed.example");
+    const msg = (await list("newsletters")).items.find((i) => i.subject === "Zed weekly")!;
+    expect((await call("sam", "POST", `mailboxes/${mailboxId}/messages/${msg.id}/not-category`)).status).toBe(200);
+    // Their automatic mail isn't a notification either.
+    await deliver(mime("Zed <zed@zed.example>", "Zed alert", ["Auto-Submitted: auto-generated"]), "zed@zed.example");
+    expect((await list("notifications")).items.map((i) => i.subject)).toEqual(["Your statement is ready"]);
+    expect((await call("sam", "GET", `mailboxes/${mailboxId}/smart-view-senders`)).json).toEqual(expect.arrayContaining([expect.objectContaining({ address: "zed@zed.example", category: "newsletter" })]));
+  });
+
+  it("leaves calendar invitations, forwards and the organization's own lists alone at delivery", async () => {
+    const ics = "BEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nUID:1@sv.test\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+    await deliver(mime("Olga <olga@far.example>", "Invitation: planning", ["Auto-Submitted: auto-generated"], [{ filename: "invite.ics", type: "text/calendar", body: ics }]), "olga@far.example");
+    await deliver(mime("Olga <olga@far.example>", "Fwd by rule", ["Auto-Submitted: auto-forwarded"]), "olga@far.example");
+    await deliver(mime("Team <team@sv.test>", "Internal list post", ["List-Id: <team.sv.test>", "List-Post: <mailto:team@sv.test>", "Precedence: bulk"]), "team@sv.test");
+    await deliver(mime("Ext <ext@lists.example>", "External bulk list", ["List-Id: <x.lists.example>", "List-Post: <mailto:x@lists.example>", "Precedence: bulk"]), "ext@lists.example");
+    const subjects = async (view: string) => (await list(view)).items.map((i) => i.subject);
+    for (const s of ["Invitation: planning", "Fwd by rule", "Internal list post"]) {
+      expect(await subjects("notifications")).not.toContain(s);
+      expect(await subjects("newsletters")).not.toContain(s);
+    }
+    expect(await subjects("newsletters")).toContain("External bulk list");
+  });
+
+  it("“Not a newsletter” on a message without a sender clears and locks just that message", async () => {
+    await deliver(mime("Anon <anon@bulk.example>", "No sender", ["Precedence: bulk"]), "anon@bulk.example");
+    const msg = (await list("newsletters")).items.find((i) => i.subject === "No sender")!;
+    await getPool().query(`update messages set from_address = null where id = $1`, [msg.id]);
+    const r = await call("sam", "POST", `mailboxes/${mailboxId}/messages/${msg.id}/not-category`);
+    expect(r.json).toEqual({ cleared: 1, address: null });
+    const { rows } = await getPool().query(`select category, category_locked from messages where id = $1`, [msg.id]);
+    expect(rows[0]).toEqual({ category: null, category_locked: true });
+  });
+
+  it("backfills older mail from its stored headers, skipping excluded senders and mail the user cleared", async () => {
+    // As if stored before smart views: no category (what the user cleared stays locked).
     await getPool().query(`update messages set category = null where mailbox_id = $1`, [mailboxId]);
     await getPool().query(`insert into smart_view_senders (mailbox_id, address, category) values ($1, 'digest@club.example', 'newsletter')`, [mailboxId]);
     const r = await backfillCategories({ batch: 2 });
     expect(r.scanned).toBeGreaterThanOrEqual(8);
-    expect((await list("newsletters")).items.map((i) => i.subject).sort()).toEqual(["Back again", "Even more picks", "More picks", "Weekly picks"]);
+    expect(r.done).toBe(true);
+    // Acme's earlier mail was locked by “Not a newsletter” / “Sort mail from X again”; Club is excluded; the message
+    // without a sender was cleared by hand; Zed is excluded.
+    expect((await list("newsletters")).items.map((i) => i.subject).sort()).toEqual(["Back again", "External bulk list"]);
     expect((await list("notifications")).items.map((i) => i.subject)).toEqual(["Your statement is ready"]);
     // Running it again changes nothing.
     expect((await backfillCategories()).categorized).toBe(0);
+  });
+
+  it("“Sort mail from X again” doesn't let the backfill re-sort X's earlier mail", async () => {
+    expect((await call("sam", "DELETE", `mailboxes/${mailboxId}/smart-view-senders?address=digest%40club.example`)).status).toBe(200);
+    await backfillCategories();
+    expect((await list("newsletters")).items.map((i) => i.subject)).not.toContain("Club digest");
+    // Their new mail is sorted again.
+    await deliver(mime("Club <digest@club.example>", "Club digest 2", ["Precedence: bulk"]), "digest@club.example");
+    expect((await list("newsletters")).items.map((i) => i.subject)).toContain("Club digest 2");
+  });
+
+  it("the hourly maintenance step continues the backfill a few batches at a time, then stops", async () => {
+    await getPool().query(`update smart_view_backfill set after = '00000000-0000-0000-0000-000000000000', done_at = null where id = 1`);
+    await getPool().query(`update messages set category = null where mailbox_id = $1 and subject = 'Your statement is ready'`, [mailboxId]);
+    const first = await backfillStep({ batch: 1, maxBatches: 2 });
+    expect(first).toMatchObject({ scanned: 2, done: false });
+    let r = first;
+    for (let i = 0; i < 50 && !r.done; i++) r = await backfillStep({ batch: 5, maxBatches: 2 });
+    expect(r.done).toBe(true);
+    expect((await list("notifications")).items.map((i) => i.subject)).toEqual(["Your statement is ready"]);
+    // Done once: later runs do nothing.
+    expect(await backfillStep()).toEqual({ scanned: 0, categorized: 0, done: true });
+    // The invitation's .ics isn't one of the files the attachments browser tests below expect.
+    await getPool().query(`delete from messages where mailbox_id = $1 and subject = 'Invitation: planning'`, [mailboxId]);
+  });
+
+  it("names smart_view_senders' primary key as the schema does (migration 0106)", async () => {
+    const { rows } = await getPool().query(`select conname from pg_constraint where conrelid = 'smart_view_senders'::regclass and contype = 'p'`);
+    expect(rows.map((x) => x.conname)).toEqual(["smart_view_senders_mailbox_id_address_pk"]);
   });
 });
 

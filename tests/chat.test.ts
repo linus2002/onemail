@@ -156,7 +156,7 @@ describe("team chat", () => {
     const msg = await chat.postMessage(ann, g.id, { body: "@Ben Ito @Cat Roy look", mentions: [ben, cat, zed, ann] });
     expect(msg.mentions).toEqual([ben]);
     const notes = async (u: string) => getDb().select().from(schema.notifications).where(and(eq(schema.notifications.userId, u), eq(schema.notifications.kind, "chat")));
-    expect((await notes(ben)).map((n) => n.link)).toEqual([`chat:${g.id}`]);
+    expect((await notes(ben)).map((n) => n.link)).toEqual([`chat:${g.id}:${msg.id}`]);
     expect(await notes(cat)).toEqual([]);
     expect(await notes(zed)).toEqual([]);
     expect((await chat.listMentions(ben)).map((m) => m.id)).toEqual([msg.id]);
@@ -296,5 +296,165 @@ describe("chat reactions, files and typing", () => {
     } finally { stop(); }
     // Nothing is stored for it.
     expect((await chat.listMessages(cat, g.id)).messages).toEqual([]);
+  });
+});
+
+describe("chat: audit round 7", () => {
+  const notes = (u: string) => getDb().select().from(schema.notifications).where(and(eq(schema.notifications.userId, u), eq(schema.notifications.kind, "chat")));
+
+  it("keeps a public channel when its last member leaves, and deletes a group with a warning count", async () => {
+    const pub = await chat.createChannel(dan, { name: "lonely", description: "", visibility: "public", userIds: [] });
+    expect(pub.memberCount).toBe(1);
+    await chat.leaveConversation(dan, pub.id);
+    expect((await chat.browseChannels(cat)).map((c) => c.name)).toContain("lonely");
+    expect((await chat.joinChannel(cat, pub.id)).members.map((m) => m.name)).toEqual(["Cat Roy"]);
+
+    const g = await chat.startChat(ann, { userIds: [ben], name: "Short-lived" });
+    const msg = await chat.postMessage(ann, g.id, { body: "bye", fileIds: [(await chat.uploadDraftFile(ann, g.id, { name: "a.txt", type: "text/plain", data: Buffer.from("a") })).id] });
+    await chat.leaveConversation(ben, g.id);
+    expect((await chat.getConversation(ann, g.id)).memberCount).toBe(1);
+    await chat.leaveConversation(ann, g.id);
+    expect(await getDb().select().from(schema.chatConversations).where(eq(schema.chatConversations.id, g.id))).toEqual([]);
+    expect(await getDb().select().from(schema.appFiles).where(eq(schema.appFiles.ownerId, msg.id))).toEqual([]);
+  });
+
+  it("removes a deleted message's text from mention notifications, and an edit updates them and notifies only new people", async () => {
+    const g = await chat.startChat(ann, { userIds: [ben, cat], name: "Notify" });
+    const msg = await chat.postMessage(ann, g.id, { body: "@Ben Ito secret plan", mentions: [ben] });
+    const link = `chat:${g.id}:${msg.id}`;
+    expect((await notes(ben)).filter((n) => n.link === link).map((n) => n.body)).toEqual(["@Ben Ito secret plan"]);
+    // Edit: Ben stays mentioned (new text), Cat is added and told; Ben isn't told again.
+    await chat.editMessage(ann, msg.id, "@Ben Ito @Cat Roy new plan");
+    expect((await notes(ben)).filter((n) => n.link === link).map((n) => n.body)).toEqual(["@Ben Ito @Cat Roy new plan"]);
+    expect((await notes(cat)).filter((n) => n.link === link)).toHaveLength(1);
+    let page = await chat.listMessages(ann, g.id);
+    expect([...page.messages.find((m) => m.id === msg.id)!.mentions].sort()).toEqual([ben, cat].sort());
+    // Ben's name taken out: no longer mentioned, his notification goes.
+    await chat.editMessage(ann, msg.id, "@Cat Roy plan");
+    expect((await notes(ben)).filter((n) => n.link === link)).toEqual([]);
+    page = await chat.listMessages(ann, g.id);
+    expect(page.messages.find((m) => m.id === msg.id)!.mentions).toEqual([cat]);
+    expect((await chat.listMentions(ben)).map((m) => m.id)).not.toContain(msg.id);
+    // Deleted: nothing of it stays in notifications.
+    await chat.deleteMessage(ann, msg.id);
+    expect((await notes(cat)).filter((n) => n.link === link)).toEqual([]);
+    // A reply's notification links to its thread.
+    const top = await chat.postMessage(ann, g.id, { body: "question" });
+    const reply = await chat.postMessage(ben, g.id, { body: "@Ann Lee ok", parentId: top.id, mentions: [ann] });
+    expect((await notes(ann)).map((n) => n.link)).toContain(`chat:${g.id}:${reply.id}:${top.id}`);
+  });
+
+  it("refuses a channel name already used in the organization, whatever the case, also when renaming", async () => {
+    const a = await chat.createChannel(ann, { name: "Sales", description: "", visibility: "public", userIds: [] });
+    const b = await chat.createChannel(ann, { name: "Support", description: "", visibility: "public", userIds: [] });
+    expect(await err(chat.updateConversation(ann, b.id, { name: "sales" }))).toBe("conflict");
+    expect(await err(chat.createChannel(ben, { name: "SUPPORT", description: "", visibility: "private", userIds: [] }))).toBe("conflict");
+    // Its own name in another case is fine.
+    expect((await chat.updateConversation(ann, a.id, { name: "SALES" })).name).toBe("SALES");
+    // The database refuses it too (two at once).
+    await expect(getDb().insert(schema.chatConversations).values({ orgId: (await getDb().query.chatConversations.findFirst({ where: eq(schema.chatConversations.id, a.id) }))!.orgId, kind: "channel", name: "support" })).rejects.toThrow();
+  });
+
+  it("pages messages by (time, id): messages of the same instant are neither skipped nor repeated", async () => {
+    const g = await chat.startChat(ann, { userIds: [ben], name: "Same time" });
+    const at = new Date();
+    await getDb().insert(schema.chatMessages).values(Array.from({ length: 7 }, (_, i) => ({ conversationId: g.id, senderId: ann, body: `m${i}`, createdAt: at })));
+    const seen: string[] = [];
+    let before: string | undefined;
+    for (let i = 0; i < 10; i++) {
+      const p = await chat.listMessages(ben, g.id, { before, limit: 2 });
+      seen.push(...p.messages.map((m) => m.body));
+      if (!p.nextBefore) break;
+      before = p.nextBefore;
+    }
+    expect(seen.sort()).toEqual(["m0", "m1", "m2", "m3", "m4", "m5", "m6"]);
+  });
+
+  it("shows a long thread's newest replies first, with older ones on request", async () => {
+    const g = await chat.startChat(ann, { userIds: [ben], name: "Long thread" });
+    const root = await chat.postMessage(ann, g.id, { body: "root" });
+    const base = Date.now() - 60_000;
+    await getDb().insert(schema.chatMessages).values(Array.from({ length: 5 }, (_, i) => ({ conversationId: g.id, senderId: ben, parentId: root.id, body: `r${i}`, createdAt: new Date(base + i * 1000) })));
+    const latest = await chat.getThread(ann, root.id, { limit: 2 });
+    expect(latest.replies.map((r) => r.body)).toEqual(["r3", "r4"]);
+    const older = await chat.getThread(ann, root.id, { limit: 2, before: latest.nextBefore! });
+    expect(older.replies.map((r) => r.body)).toEqual(["r1", "r2"]);
+    expect(older.root.body).toBe("root");
+  });
+
+  it("checks membership before reading an upload, and keeps each person within the chat file quota", async () => {
+    const { registerChatRoutes } = await import("@/server/chat/routes");
+    const handlers = new Map<string, (ctx: unknown) => Promise<unknown>>();
+    registerChatRoutes(((method: string, pattern: string, handler: (ctx: unknown) => Promise<unknown>) => { handlers.set(`${method} ${pattern}`, handler); }) as never);
+    const upload = handlers.get("POST chat/conversations/:id/uploads")!;
+    const dm = await chat.openDirect(ann, ben);
+    let read = false;
+    const req = new Proxy({}, { get: () => { read = true; throw new Error("the body was read"); } });
+    expect(await err(upload({ user: { userId: cat }, params: { id: dm.id }, req, query: new URLSearchParams(), body: null }))).toBe("not_found");
+    expect(read).toBe(false);
+
+    // Near the quota: a file that doesn't fit is refused.
+    const [big] = await getDb().insert(schema.appFiles).values({ ownerKind: "chat-draft", ownerId: dm.id, uploadedBy: ben, filename: "huge.bin", contentType: "application/octet-stream", sizeBytes: chat.CHAT_FILE_QUOTA_BYTES - 2, blobKey: "none", scanStatus: "clean" }).returning();
+    expect(await err(chat.uploadDraftFile(ben, dm.id, { name: "b.txt", type: "text/plain", data: Buffer.from("abc") }))).toBe("quota_exceeded");
+    await getDb().delete(schema.appFiles).where(eq(schema.appFiles.id, big!.id));
+    expect((await chat.uploadDraftFile(ben, dm.id, { name: "b.txt", type: "text/plain", data: Buffer.from("abc") })).sizeBytes).toBe(3);
+    // Drafts left for over a day are swept.
+    await getDb().update(schema.appFiles).set({ createdAt: new Date(Date.now() - 25 * 3600_000) }).where(and(eq(schema.appFiles.uploadedBy, ben), eq(schema.appFiles.ownerKind, "chat-draft")));
+    await chat.sweepChatFiles();
+    expect(await getDb().select().from(schema.appFiles).where(and(eq(schema.appFiles.uploadedBy, ben), eq(schema.appFiles.ownerKind, "chat-draft")))).toEqual([]);
+  });
+
+  it("starts a group in the organization everyone chosen shares", async () => {
+    const other = await register({ orgName: "Second", domain: "chat-second.test", localPart: "sam", displayName: "Sam Fox", password: PW }, client);
+    const ctx2 = await adminContext(other.user.id);
+    const domainId = (await getDb().query.domains.findFirst({ where: eq(schema.domains.orgId, other.org.id) }))!.id;
+    // Ben joins the second organization too (oldest membership first: his first is Team).
+    const inv = await createInvitation(ctx2, { displayName: "Ben Two", localPart: "ben2", domainId, role: "user" });
+    const ben2 = (await acceptInvitation(inv.url.split("/").pop()!, { password: PW })).user.id;
+    await getDb().insert(schema.orgMembers).values({ orgId: other.org.id, userId: ben, role: "user", status: "active" }).onConflictDoNothing();
+    const g = await chat.startChat(ben, { userIds: [other.user.id, ben2], name: "Second org" });
+    const row = await getDb().query.chatConversations.findFirst({ where: eq(schema.chatConversations.id, g.id) });
+    expect(row!.orgId).toBe(other.org.id);
+    expect(await err(chat.startChat(ben, { userIds: [other.user.id, ann], name: "Mixed" }))).toBe("not_found");
+    const ch = await chat.createChannel(ben, { name: "second-only", description: "", visibility: "private", userIds: [ben2] });
+    expect((await getDb().query.chatConversations.findFirst({ where: eq(schema.chatConversations.id, ch.id) }))!.orgId).toBe(other.org.id);
+  });
+
+  it("leaves people who are no longer active members out, and removes a deleted user from the organization's chats", async () => {
+    const g = await chat.startChat(ann, { userIds: [ben, dan], name: "Leavers" });
+    const team = (await getDb().query.chatConversations.findFirst({ where: eq(schema.chatConversations.id, g.id) }))!.orgId;
+    await getDb().update(schema.orgMembers).set({ status: "suspended" }).where(and(eq(schema.orgMembers.userId, dan), eq(schema.orgMembers.orgId, team)));
+    try {
+      const d = await chat.getConversation(ann, g.id);
+      expect(d.members.map((m) => m.name)).toEqual(["Ann Lee", "Ben Ito"]);
+      expect(d.memberCount).toBe(2);
+      const msg = await chat.postMessage(ann, g.id, { body: "@Dan Moe hi", mentions: [dan, ben] });
+      expect(msg.mentions).toEqual([ben]);
+      expect((await chat.listConversations(ann, "chats")).find((c) => c.id === g.id)!.members!.map((m) => m.name)).toEqual(["Ben Ito"]);
+    } finally {
+      await getDb().update(schema.orgMembers).set({ status: "active" }).where(and(eq(schema.orgMembers.userId, dan), eq(schema.orgMembers.orgId, team)));
+    }
+    const { deleteUser } = await import("@/server/admin/admin");
+    await deleteUser(await adminContext(ann), dan);
+    expect(await getDb().select().from(schema.chatMembers).where(eq(schema.chatMembers.userId, dan))).toEqual([]);
+  });
+
+  it("names the thread in typing events and the organization in change events", async () => {
+    const { subscribe } = await import("@/server/platform/realtime");
+    const g = await chat.startChat(ann, { userIds: [ben], name: "Typing in threads" });
+    const root = await chat.postMessage(ann, g.id, { body: "root" });
+    const seen: { type: string; parentId?: string | null; orgId?: string }[] = [];
+    const stop = await subscribe((ev) => { if ((ev.type === "chat.typing" || ev.type === "chat.changed") && ev.conversationId === g.id) seen.push(ev); });
+    try {
+      await chat.typing(ben, g.id, root.id);
+      await chat.markRead(ben, g.id);
+      await chat.postMessage(ben, g.id, { body: "x" });
+      for (let i = 0; i < 40 && seen.length < 2; i++) await new Promise((r) => setTimeout(r, 50));
+      expect(seen.find((e) => e.type === "chat.typing")!.parentId).toBe(root.id);
+      const row = await getDb().query.chatConversations.findFirst({ where: eq(schema.chatConversations.id, g.id) });
+      expect(seen.filter((e) => e.type === "chat.changed").some((e) => e.orgId === row!.orgId)).toBe(true);
+    } finally { stop(); }
+    expect((await chat.chatScope(ben)).conversations).toContain(g.id);
+    expect((await chat.chatScope(zed)).conversations).not.toContain(g.id);
   });
 });

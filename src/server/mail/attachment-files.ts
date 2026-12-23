@@ -2,7 +2,7 @@
  * The attachments browser: every file in a mailbox (not messages), with its message's sender, date and subject.
  * Filter by kind of file (src/lib/file-kinds.ts), search by file name or sender, sort by date, size or name,
  * paged with a keyset cursor. Inline images (pictures in a message's body) aren't files and are left out, and so
- * are Drafts, Outbox and templates; Spam and Trash are left out unless asked for. The caller has checked access
+ * are Drafts, Outbox and templates; Spam and Trash are left out unless asked for (each with its subfolders). The caller has checked access
  * (requireMailbox read).
  */
 import { sql, type SQL } from "drizzle-orm";
@@ -10,7 +10,7 @@ import { z } from "zod";
 import { getDb } from "../db";
 import { FILE_KINDS, fileKindSql, type FileKind } from "../../lib/file-kinds";
 import { queryBool } from "./mailbox-service";
-import { templateFolderIds } from "../org/provisioning";
+import { AppError } from "../platform/errors";
 
 export const attachmentFilesQuery = z.object({
   kind: z.enum(FILE_KINDS).optional(),
@@ -43,19 +43,38 @@ export interface AttachmentFile {
 const KIND_SQL = sql.raw(fileKindSql("a.filename", "a.content_type"));
 
 function encodeCursor(v: string | number, id: string) { return Buffer.from(JSON.stringify([v, id])).toString("base64url"); }
-function decodeCursor(c: string): [string | number, string] | null {
-  try {
-    const v = JSON.parse(Buffer.from(c, "base64url").toString()) as unknown;
-    if (Array.isArray(v) && v.length === 2 && (typeof v[0] === "string" || typeof v[0] === "number") && typeof v[1] === "string" && /^[0-9a-f-]{36}$/i.test(v[1])) return [v[0], v[1]];
-  } catch { /* fallthrough */ }
-  return null;
+/** The cursor's sort value and id, checked against the sort it was made for (a bad cursor is the caller's mistake, not a 500). */
+function decodeCursor(c: string, by: "date" | "size" | "name"): [string | number, string] {
+  let v: unknown = null;
+  try { v = JSON.parse(Buffer.from(c, "base64url").toString()); } catch { /* checked below */ }
+  if (Array.isArray(v) && v.length === 2 && typeof v[1] === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v[1])) {
+    const [key, id] = v as [unknown, string];
+    if (by === "size" && typeof key === "number" && Number.isSafeInteger(key) && key >= 0) return [key, id];
+    if (by === "name" && typeof key === "string" && key.length <= 1000) return [key, id];
+    // Postgres' text form of a timestamptz ("2026-12-01 10:00:00.123+00") or ISO 8601.
+    if (by === "date" && typeof key === "string" && /^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(:\d{2}(\.\d{1,6})?)?(Z|[+-]\d{2}(:?\d{2})?)?$/.test(key) && !Number.isNaN(Date.parse(key.replace(" ", "T").replace(/([+-]\d{2})$/, "$1:00")))) return [key, id];
+  }
+  throw new AppError("invalid_input", "This list's position marker isn't valid. Load the list again.");
+}
+
+/** Folders whose files aren't listed: Drafts, Outbox, templates, and Spam and Trash unless asked for, with their subfolders. */
+function hiddenFolders(folders: { id: string; kind: string; parent_id: string | null }[], all: boolean): string[] {
+  const byId = new Map(folders.map((f) => [f.id, f]));
+  const hiddenKinds = all ? ["drafts", "outbox", "templates"] : ["drafts", "outbox", "templates", "spam", "trash"];
+  return folders.filter((f) => {
+    let cur: typeof f | undefined = f;
+    for (let depth = 0; cur && depth < 50; depth++) {
+      if (hiddenKinds.includes(cur.kind)) return true;
+      cur = cur.parent_id ? byId.get(cur.parent_id) : undefined;
+    }
+    return false;
+  }).map((f) => f.id);
 }
 
 export async function listAttachmentFiles(mailboxId: string, q: AttachmentFilesQuery): Promise<{ items: AttachmentFile[]; nextCursor: string | null }> {
   const db = getDb();
   const folderRows = (await db.execute<{ id: string; kind: string; parent_id: string | null }>(sql`select id, kind, parent_id from folders where mailbox_id = ${mailboxId}`)).rows;
-  const templates = templateFolderIds(folderRows.map((f) => ({ id: f.id, kind: f.kind, parentId: f.parent_id })));
-  const hidden = folderRows.filter((f) => ["drafts", "outbox"].includes(f.kind) || (!q.all && ["spam", "trash"].includes(f.kind)) || templates.has(f.id)).map((f) => f.id);
+  const hidden = hiddenFolders(folderRows, q.all);
 
   const where: SQL[] = [sql`a.mailbox_id = ${mailboxId}`, sql`a.is_inline = false`, sql`m.mailbox_id = ${mailboxId}`];
   if (hidden.length) where.push(sql`m.folder_id not in (${sql.join(hidden.map((id) => sql`${id}::uuid`), sql`, `)})`);
@@ -69,7 +88,7 @@ export async function listAttachmentFiles(mailboxId: string, q: AttachmentFilesQ
 
   const [by, dir] = q.sort.split("_") as ["date" | "size" | "name", "asc" | "desc"];
   const col = by === "size" ? sql`a.size_bytes` : by === "name" ? sql`lower(a.filename)` : sql`m.received_at`;
-  const cursor = q.cursor ? decodeCursor(q.cursor) : null;
+  const cursor = q.cursor ? decodeCursor(q.cursor, by) : null;
   if (cursor) {
     const v = by === "size" ? sql`${Number(cursor[0])}::int` : by === "name" ? sql`${String(cursor[0])}::text` : sql`${String(cursor[0])}::timestamptz`;
     where.push(dir === "asc" ? sql`(${col}, a.id) > (${v}, ${cursor[1]}::uuid)` : sql`(${col}, a.id) < (${v}, ${cursor[1]}::uuid)`);

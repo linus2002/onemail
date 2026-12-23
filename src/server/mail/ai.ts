@@ -177,22 +177,70 @@ export async function summarize(userId: string, mailboxId: string, messageId: st
   return { summary: summary.trim() };
 }
 
-/** The message (not the quoted history) in another language: the reader's own language unless one is chosen. */
+/** The whole message as text for a translation: forwarded and quoted parts included, cut only when very long. */
+function fullText(m: MessageRow, max: number): { text: string; cut: boolean } {
+  const text = (m.textBody?.trim() ? m.textBody : m.htmlBody ? htmlToText(m.htmlBody) : "").replace(/\r\n?/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
+  if (text.length <= max) return { text, cut: false };
+  // Cut at a line (or word) break near the limit rather than mid-word.
+  const head = text.slice(0, max);
+  const at = Math.max(head.lastIndexOf("\n"), head.lastIndexOf(" "));
+  return { text: `${at > max * 0.8 ? head.slice(0, at) : head}\n[…]`, cut: true };
+}
+
+/** The most output tokens asked of the provider (some models refuse more than they can write): AI_MAX_OUTPUT_TOKENS, else 8000. */
+const maxOutputTokens = () => Math.max(500, Number(process.env.AI_MAX_OUTPUT_TOKENS) || 8000);
+
+/**
+ * The value of `"key": "…"` in a JSON answer that was cut off before its end (the provider stopped at its token
+ * limit): what was written of the string, or null when the key isn't there.
+ */
+export function partialJsonString(s: string, key: string): string | null {
+  const m = new RegExp(`"${key}"\\s*:\\s*"`).exec(s);
+  if (!m) return null;
+  let raw = "";
+  for (let i = m.index + m[0].length; i < s.length; i++) {
+    const c = s[i]!;
+    if (c === '"') break;
+    if (c === "\\") { raw += s.slice(i, i + 2); i++; continue; }
+    // A raw line break or tab (not valid inside a JSON string) is escaped so the text still parses.
+    raw += c.charCodeAt(0) < 0x20 ? `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}` : c;
+  }
+  // An escape cut in half (a lone "\" or a short "\u12") is dropped.
+  raw = raw.replace(/\\(?:u[0-9a-fA-F]{0,3})?$/, "");
+  try { return JSON.parse(`"${raw}"`) as string; }
+  catch { return raw.replace(/\\n/g, "\n").replace(/\\"/g, '"').replace(/\\\\/g, "\\"); }
+}
+
+/**
+ * The message in another language: the reader's own language unless one is chosen. The whole text goes, quoted and
+ * forwarded parts too; `cut` says a very long message was only translated in part, `incomplete` that the answer
+ * stopped before the end.
+ */
 export async function translate(userId: string, mailboxId: string, messageId: string, target?: string) {
   await requireAi(userId);
   const lang = target ? TRANSLATE_LANGUAGES.find((l) => l === target) : await languageName(userId);
   if (!lang) throw new AppError("invalid_input", "This language isn't available for translation");
   const msg = await loadMessage(mailboxId, messageId);
-  const body = bodyText(msg, 12_000);
+  const { text: body, cut } = fullText(msg, 12_000);
   if (!body && !msg.subject.trim()) return { language: lang, subject: msg.subject, text: "" };
+  const input = `Subject: ${msg.subject}\n\n${body}`;
+  // Room for the whole translation: about a token per 2 characters (more for some scripts), plus the JSON around it.
+  const maxTokens = Math.min(maxOutputTokens(), Math.max(1000, Math.ceil(input.length / 2) + 300));
   const answer = await ask([
-    { role: "system", content: `You translate email into ${lang}. ${DATA_RULE} Translate the subject and the text faithfully, keeping names, addresses, numbers, dates, links and line breaks; add nothing and leave nothing out. If a part is already in ${lang}, keep it as it is. Answer only with JSON: {"subject": "...", "text": "..."}` },
-    { role: "user", content: wrap(`Subject: ${msg.subject}\n\n${body}`) },
-  ], { maxTokens: 4000, temperature: 0.1 });
+    { role: "system", content: `You translate email into ${lang}. ${DATA_RULE} Translate the subject and the whole text faithfully, quoted and forwarded parts included, keeping names, addresses, numbers, dates, links, line breaks and "> " quote marks; add nothing and leave nothing out. If a part is already in ${lang}, keep it as it is. Answer only with JSON: {"subject": "...", "text": "..."}` },
+    { role: "user", content: wrap(input) },
+  ], { maxTokens, temperature: 0.1 });
   const json = looseJson(answer) as { subject?: unknown; text?: unknown } | null;
-  const text = typeof json?.text === "string" ? json.text : answer.replace(/^\s*Subject:.*\n+/i, "");
-  const subject = typeof json?.subject === "string" && json.subject.trim() ? json.subject.trim() : msg.subject;
-  return { language: lang, subject: subject.slice(0, 1000), text: text.trim().slice(0, 40_000) };
+  let text: string, incomplete = false;
+  if (typeof json?.text === "string") text = json.text;
+  else if (/^\s*(?:```(?:json)?\s*)?\{/i.test(answer)) {
+    // JSON that doesn't parse: the answer was cut short. What was translated is shown, never the raw JSON.
+    text = partialJsonString(answer, "text") ?? "";
+    incomplete = true;
+  } else text = answer.replace(/^\s*Subject:.*\n+/i, "");
+  const subjectRaw = typeof json?.subject === "string" ? json.subject : incomplete ? partialJsonString(answer, "subject") : null;
+  const subject = subjectRaw?.trim() ? subjectRaw.trim() : msg.subject;
+  return { language: lang, subject: subject.slice(0, 1000), text: text.trim().slice(0, 40_000), ...(cut ? { cut: true } : {}), ...(incomplete ? { incomplete: true } : {}) };
 }
 
 /** Pulls a JSON value out of an answer that may wrap it in prose or a code block. */

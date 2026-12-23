@@ -3,7 +3,7 @@
  * Polls on Streams posts (server: apps/stream-polls.ts): the editor used in the post box and in "Add poll", and
  * the poll on a post with its results (counts, percentages and who voted), voting and closing.
  */
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { BarChart3, Check, Lock, Plus, X } from "lucide-react";
 import { api } from "../api";
 import { Modal, useToast } from "../mail/ui";
@@ -11,14 +11,14 @@ import { fmt } from "../time";
 import { askConfirm, errText } from "./dialogs";
 import { t as tr } from "../i18n";
 
-export interface PollOption { id: string; label: string; votes: number; mine: boolean; names: string[] }
+interface PollOption { id: string; label: string; votes: number; mine: boolean; names: string[] }
 export interface Poll {
   id: string; question: string; multiple: boolean; closesAt: string | null; closedAt: string | null; closed: boolean; mineToClose: boolean;
   voters: number; options: PollOption[];
 }
 export interface PollDraft { question: string; options: string[]; multiple: boolean; closesAt: string }
 
-export const MAX_POLL_OPTIONS = 10;
+const MAX_POLL_OPTIONS = 10;
 export const emptyPoll = (): PollDraft => ({ question: "", options: ["", ""], multiple: false, closesAt: "" });
 /** Ready to add: a question and at least two different options. */
 export function pollReady(d: PollDraft) {
@@ -87,8 +87,23 @@ export function AddPollDialog({ postId, onClose, onAdded }: { postId: string; on
   );
 }
 
+/** Whether the poll is closed, also once its closing time passes while it is on screen. */
+function useClosed(poll: Poll) {
+  const due = poll.closesAt ? new Date(poll.closesAt).getTime() : null;
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (due === null || poll.closed || due <= now) return;
+    // Looked at again when it is due, or within a minute (a computer that slept catches up).
+    const timer = setTimeout(() => setNow(Date.now()), Math.min(due - now + 50, 60_000));
+    return () => clearTimeout(timer);
+  }, [due, poll.closed, now]);
+  return poll.closed || (due !== null && due <= now);
+}
+
 /** The poll on a post: pick and vote (or change the vote) while open; results with who voted for each option. */
-export function PollCard({ poll, canClose, onChanged }: { poll: Poll; canClose: boolean; onChanged: () => Promise<void> }) {
+export function PollCard({ poll: given, canClose, onChanged }: { poll: Poll; canClose: boolean; onChanged: () => Promise<void> }) {
+  const isClosed = useClosed(given);
+  const poll = isClosed === given.closed ? given : { ...given, closed: isClosed };
   const toast = useToast();
   const mine = poll.options.filter((o) => o.mine).map((o) => o.id);
   const [picked, setPicked] = useState<string[] | null>(null); // null: as voted
@@ -124,9 +139,9 @@ export function PollCard({ poll, canClose, onChanged }: { poll: Poll; canClose: 
             <label key={o.id} className={`poll-option${on ? " on" : ""}${poll.closed ? " readonly" : ""}`} title={o.names.join(", ") || undefined}>
               <span className="poll-bar" style={{ width: `${pct}%` }} aria-hidden="true" />
               {!poll.closed && <input type={poll.multiple ? "checkbox" : "radio"} name={name} checked={on} disabled={busy} onChange={() => toggle(o.id)} />}
-              {poll.closed && o.mine && <Check size={14} strokeWidth={2} aria-label={tr("Your vote")} />}
+              {poll.closed && o.mine && <><Check size={14} strokeWidth={2} aria-hidden="true" /><span className="sr-only">{tr("Your vote")}</span></>}
               <span className="poll-label">{o.label}</span>
-              <span className="poll-count">{tr("{n} votes · {pct}%", { n: o.votes, pct })}</span>
+              <span className="poll-count">{o.votes === 1 ? tr("1 vote · {pct}%", { pct }) : tr("{n} votes · {pct}%", { n: o.votes, pct })}</span>
               {showVoters && o.names.length > 0 && <span className="poll-voters muted">{o.names.join(", ")}</span>}
             </label>
           );

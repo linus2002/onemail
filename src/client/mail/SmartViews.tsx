@@ -13,7 +13,7 @@ export const smartViewOn = (prefs: Pick<Preferences, "views">, kind: string) =>
 
 /**
  * The reader's "Not a newsletter" / "Not a notification": the message (and the sender's other categorized mail)
- * becomes ordinary mail, and later mail from the sender isn't categorized.
+ * becomes ordinary mail, and later mail from the sender isn't sorted into either view.
  */
 export function notCategoryItems(mailboxId: string, m: MessageDetail, toast: (x: { text: string; kind?: "info" | "error" }) => void, onCleared: (id: string) => void): MenuItem[] {
   if (!m.category || m.direction !== "inbound") return [];
@@ -22,7 +22,7 @@ export function notCategoryItems(mailboxId: string, m: MessageDetail, toast: (x:
       await api(`mailboxes/${mailboxId}/messages/${m.id}/not-category`, { method: "POST" });
       onCleared(m.id);
       toast({ text: m.fromAddress
-        ? t(m.category === "newsletter" ? "Mail from {address} won't be sorted into Newsletters" : "Mail from {address} won't be sorted into Notifications", { address: m.fromAddress })
+        ? t("Mail from {address} won't be sorted into Newsletters or Notifications", { address: m.fromAddress })
         : t("Done") });
     } catch (e) { toast({ text: errText(e), kind: "error" }); }
   };
@@ -60,6 +60,7 @@ export function SmartViewSettings({ mailboxId, prefs, update, canWrite }: { mail
         {t("Show Notifications in the folder pane")}
       </label>
       <h4>{t("Senders kept out of these views")}</h4>
+      <p className="muted" style={{ marginTop: 0 }}>{t("Mail from these senders isn't sorted into either view. Removing a sender sorts their new mail again; mail already received stays as it is.")}</p>
       {error && <p className="muted" role="alert">{error}</p>}
       {senders === null && !error ? <p className="muted">{t("Loading…")}</p>
         : senders && senders.length === 0 ? <p className="muted">{t("None yet. Use “Not a newsletter” or “Not a notification” in a message's More menu.")}</p>
@@ -68,7 +69,7 @@ export function SmartViewSettings({ mailboxId, prefs, update, canWrite }: { mail
             {senders.map((s) => (
               <li key={s.address}>
                 <span className="addr">{s.address}</span>
-                <span className="muted">{t(s.category === "notification" ? "Notifications" : "Newsletters")}</span>
+                <span className="muted">{t(s.category === "notification" ? "Both views (taken out of Notifications)" : "Both views (taken out of Newsletters)")}</span>
                 {canWrite && <button type="button" className="icon-btn sm" title={t("Sort mail from {address} again", { address: s.address })} aria-label={t("Sort mail from {address} again", { address: s.address })} onClick={() => void forget(s.address)}><X size={14} /></button>}
               </li>
             ))}

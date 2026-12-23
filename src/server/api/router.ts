@@ -951,7 +951,7 @@ route("POST", "mailboxes/:mb/attachments/vcard", async (c) => {
 /** Sends a stored attachment: preview, inline image, or download. Never serves active content inline. */
 async function serveAttachment(att: typeof schema.attachments.$inferSelect, query: URLSearchParams) {
   assertDownloadable(att);
-  if (query.get("preview") === "1") return attachmentPreview(att);
+  if (query.get("preview") === "1") return attachmentPreview(att, { lang: query.get("lang") });
   const data = await blobStore().get(att.blobKey);
   // Only images may render inline (needed for cid: images); everything else downloads.
   const safeInline = /^image\/(png|jpe?g|gif|webp)$/i.test(att.contentType) && query.get("download") !== "1";
@@ -999,6 +999,9 @@ route("DELETE", "mailboxes/:mb/messages/:id/reply-reminder", async (c) => { awai
 route("POST", "mailboxes/:mb/messages/:id/unsubscribe", async (c) => unsubscribe(await mb(c, "write"), c.user.userId, uuid.parse(c.params.id), { block: z.object({ block: z.boolean().default(false) }).parse(c.body ?? {}).block }));
 route("POST", "mailboxes/:mb/conversations/:id/mute", async (c) => setMuted(await mb(c, "write"), uuid.parse(c.params.id), z.object({ muted: z.boolean() }).parse(c.body).muted));
 route("POST", "mailboxes/:mb/send/:id/cancel", async (c) => { await compose.cancelSend(await mb(c, "send"), uuid.parse(c.params.id)); return { ok: true }; });
+route("GET", "mailboxes/:mb/send/:id/state", async (c) => compose.sendState(await mb(c, "read"), uuid.parse(c.params.id)));
+/** For everyone signed in: whether mail can leave right now (Outbox notices); the details are in Admin console → Status. */
+route("GET", "sending-status", async () => compose.sendingStatus());
 route("POST", "mailboxes/:mb/messages/:id/recall", async (c) => recallMessage(await mb(c, "send"), uuid.parse(c.params.id), c.user.userId, z.object({ notify: z.boolean().default(false) }).parse(c.body ?? {})));
 route("POST", "mailboxes/:mb/prepare/forward-as-attachment", async (c) => {
   const { ids } = z.object({ ids: z.array(uuid).min(1).max(compose.MAX_FORWARD_AS_ATTACHMENT) }).parse(c.body);

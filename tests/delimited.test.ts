@@ -43,4 +43,18 @@ describe("delimited files for the attachment table view", () => {
     for (const v of ["3400", "3,400", "-1.5", "4.5%", "$1,200.00", "(300)", "₱ 500"]) expect(looksNumeric(v), v).toBe(true);
     for (const v of ["Week 1", "", "abc", "1-2"]) expect(looksNumeric(v), v).toBe(false);
   });
+
+  it("picks the separator that splits the lines consistently (semicolons with decimal commas)", () => {
+    expect(detectDelimiter("a;b;c\n1,5;2,5;3,5\n4,0;5,1;6,2\n")).toBe(";");
+    expect(detectDelimiter("Name,Size\nBox 2\" wide,3\nLid,1\n")).toBe(",");
+    expect(detectDelimiter("note\nhello, world\n")).toBe(",");
+    expect(detectDelimiter("a|b\n1|2\n")).toBe("|");
+  });
+
+  it("treats a stray quote inside a cell as a character, and a quote never closed too", () => {
+    expect(parseDelimited('Box 2" wide,3\nLid,1\n', ",")).toEqual([['Box 2" wide', "3"], ["Lid", "1"]]);
+    expect(parseDelimited('a,b\n"open,1\nc,d\n', ",")).toEqual([["a", "b"], ['"open', "1"], ["c", "d"]]);
+    // Cut inside a quoted cell: the partial row goes, the rows before stay.
+    expect(parseDelimited('a,b\n"cut,1\nc,d\n', ",", true)).toEqual([["a", "b"]]);
+  });
 });

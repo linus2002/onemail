@@ -1,6 +1,6 @@
 "use client";
 /** A small card about a person named in a message header: who they are, and what can be done with their address. */
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Ban, BookUser, Copy, Mail, MessageSquare, Search, UserPlus } from "lucide-react";
 import { api } from "../api";
@@ -9,11 +9,10 @@ import { openChat } from "../chat/store";
 import type { Person } from "../chat/types";
 import { t as tr } from "../i18n";
 import { useToast } from "../mail/ui";
-import { popoverPosition } from "./EmojiPicker";
+import { popoverPosition, usePopoverRelayout } from "./EmojiPicker";
 import { initials } from "./quick-reply";
 
 const WIDTH = 300;
-const HEIGHT = 300;
 const I = { size: 16, strokeWidth: 1.6 } as const;
 
 /** What the card can offer besides looking things up (the pop-out message window has no composer or search). */
@@ -34,14 +33,16 @@ type CardState = Target & { anchor: HTMLElement; hover: boolean };
 /** A search for mail from an address, in the search box's syntax. */
 export const fromQuery = (address: string) => `from:${/[\s"]/.test(address) ? `"${address.replace(/"/g, "")}"` : address}`;
 
-function Card({ target, mailboxId, canBlock, actions, onClose, onPin, hoverHandlers }: {
-  target: CardState; mailboxId: string; canBlock: boolean; actions: ContactActions;
+function Card({ target, mailboxId, canBlock, actions, ownAddresses, onClose, onPin, hoverHandlers }: {
+  target: CardState; mailboxId: string; canBlock: boolean; actions: ContactActions; ownAddresses: string[];
   onClose: (refocus: boolean) => void; onPin: () => void;
   hoverHandlers: { onMouseEnter: () => void; onMouseLeave: () => void };
 }) {
   const toast = useToast();
   const box = useRef<HTMLDivElement>(null);
   const address = target.address.toLowerCase();
+  /** One of the mailbox's own addresses (primary or alias): nothing to block. */
+  const self = target.self || ownAddresses.some((a) => a.toLowerCase() === address);
   const [colleague, setColleague] = useState<Person | null>(null);
   const [contact, setContact] = useState<Contact | null | undefined>(undefined);
   const [editing, setEditing] = useState<{ name: string; company: string; jobTitle: string } | null>(null);
@@ -68,6 +69,28 @@ function Card({ target, mailboxId, canBlock, actions, onClose, onPin, hoverHandl
     document.addEventListener("mousedown", down);
     return () => document.removeEventListener("mousedown", down);
   }, [target.anchor, onClose]);
+
+  // Escape closes the card even when it was opened by hovering (focus is still on the page then), before the
+  // page's own shortcuts see the key. With focus in the card, its own handler below deals with it.
+  useEffect(() => {
+    const key = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.defaultPrevented || box.current?.contains(document.activeElement) || document.querySelector(".modal-back")) return;
+      e.preventDefault(); e.stopPropagation();
+      onClose(false);
+    };
+    window.addEventListener("keydown", key, true);
+    return () => window.removeEventListener("keydown", key, true);
+  }, [onClose]);
+
+  // Placed next to its name, and again when the page scrolls or the window is resized; never wider or taller than the window.
+  usePopoverRelayout();
+  useLayoutEffect(() => {
+    const el = box.current;
+    if (!el) return;
+    const w = Math.min(WIDTH, window.innerWidth - 16);
+    const pos = popoverPosition(target.anchor.getBoundingClientRect(), w, Math.min(el.offsetHeight, window.innerHeight - 16), window.innerWidth, window.innerHeight);
+    el.style.width = `${w}px`; el.style.left = `${pos.left}px`; el.style.top = `${pos.top}px`;
+  });
 
   const name = contact?.displayName || colleague?.name || target.name || target.address;
   const org = colleague ? [colleague.jobTitle, tr("Colleague")].filter(Boolean).join(" · ") : [contact?.jobTitle, contact?.company].filter(Boolean).join(" · ");
@@ -103,10 +126,14 @@ function Card({ target, mailboxId, canBlock, actions, onClose, onPin, hoverHandl
     finally { setBusy(false); }
   };
 
-  const pos = popoverPosition(target.anchor.getBoundingClientRect(), WIDTH, HEIGHT, window.innerWidth, window.innerHeight);
   return createPortal(
-    <div ref={box} className="contact-card" role="dialog" aria-label={tr("Contact card for {name}", { name })} style={{ left: pos.left, top: pos.top, width: WIDTH }}
+    <div ref={box} className="contact-card" role="dialog" aria-label={tr("Contact card for {name}", { name })} style={{ left: -9999, top: -9999, width: WIDTH }}
       {...hoverHandlers} onMouseDown={onPin}
+      onBlur={(e) => {
+        // Focus moved somewhere else on the page (Tab past the last action): the card goes. Not for its own confirmations.
+        const to = e.relatedTarget as HTMLElement | null;
+        if (to && !box.current?.contains(to) && !target.anchor.contains(to) && !to.closest(".modal-back")) onClose(false);
+      }}
       onKeyDown={(e) => { e.stopPropagation(); if (e.key === "Escape") { e.preventDefault(); if (editing) setEditing(null); else onClose(true); } }}>
       <div className="contact-card-head">
         <div className="avatar" aria-hidden style={{ width: 44, height: 44, fontSize: 16 }}>{initials(name === target.address ? null : name, target.address)}</div>
@@ -137,7 +164,7 @@ function Card({ target, mailboxId, canBlock, actions, onClose, onPin, hoverHandl
           )}
           {actions.search && <button type="button" onClick={() => { onClose(false); actions.search!(fromQuery(target.address)); }}><Search {...I} />{tr("Search mail from this person")}</button>}
           <button type="button" onClick={() => void copy()}><Copy {...I} />{tr("Copy address")}</button>
-          {canBlock && !target.self && !colleague && <button type="button" className="danger" onClick={() => void block()}><Ban {...I} />{tr("Block sender")}</button>}
+          {canBlock && !self && !colleague && <button type="button" className="danger" onClick={() => void block()}><Ban {...I} />{tr("Block sender")}</button>}
         </div>
       )}
     </div>,
@@ -149,7 +176,7 @@ function Card({ target, mailboxId, canBlock, actions, onClose, onPin, hoverHandl
  * Names in a message header that open a contact card: on click or Enter (focus goes into the card, Escape brings
  * it back), or after hovering for 400 ms (the card closes again when the pointer leaves both).
  */
-export function useContactCard({ mailboxId, canBlock, actions }: { mailboxId: string; canBlock: boolean; actions: ContactActions }) {
+export function useContactCard({ mailboxId, canBlock, actions, ownAddresses }: { mailboxId: string; canBlock: boolean; actions: ContactActions; ownAddresses?: string[] }) {
   const [card, setCard] = useState<CardState | null>(null);
   const timer = useRef<number | undefined>(undefined);
   const clear = () => window.clearTimeout(timer.current);
@@ -164,7 +191,7 @@ export function useContactCard({ mailboxId, canBlock, actions }: { mailboxId: st
   });
   const close = (refocus: boolean) => { const anchor = card?.anchor; setCard(null); if (refocus) anchor?.focus(); };
   const node = card && typeof document !== "undefined" ? (
-    <Card key={card.address} target={card} mailboxId={mailboxId} canBlock={canBlock} actions={actions} onClose={close}
+    <Card key={card.address} target={card} mailboxId={mailboxId} canBlock={canBlock} actions={actions} ownAddresses={ownAddresses ?? []} onClose={close}
       onPin={() => setCard((c) => (c?.hover ? { ...c, hover: false } : c))} hoverHandlers={{ onMouseEnter: clear, onMouseLeave: () => { if (card.hover) leave(); } }} />
   ) : null;
   return { trigger, node };

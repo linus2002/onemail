@@ -729,6 +729,20 @@
       "when": 1797552386055,
       "tag": "0104_smart_views",
       "breakpoints": true
+    },
+    {
+      "idx": 105,
+      "version": "7",
+      "when": 1797552387055,
+      "tag": "0105_r7_chat",
+      "breakpoints": true
+    },
+    {
+      "idx": 106,
+      "version": "7",
+      "when": 1797552388055,
+      "tag": "0106_r7_views",
+      "breakpoints": true
     }
   ]
 }
