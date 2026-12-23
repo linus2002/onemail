@@ -8,7 +8,7 @@ import { applyAppearance } from "../appearance";
 import { api } from "../api";
 import { configureRegion } from "../time";
 import { setOfflineUser } from "../pwa";
-import { Composer, type ComposeInit } from "./Composer";
+import { Composer, followSend, type ComposeInit, type SendOutcome } from "./Composer";
 import { ToastProvider } from "./ui";
 import type { Mailbox, MessageDetail, Preferences } from "./types";
 import { t, useT } from "../i18n";
@@ -72,11 +72,18 @@ function Window() {
   );
 }
 
-/** After Send in the pop-out: the message is on its way (or scheduled); Undo puts it back in Drafts and reopens it here. */
+/**
+ * After Send in the pop-out: the message is on its way (or scheduled); Undo puts it back in Drafts and reopens it here.
+ * Once the undo time is up the window follows the send like the main window does: it closes on "Message sent", and
+ * stays open to say so when it is late, held, or back in Drafts.
+ */
 function SentNotice({ sent, mailboxId, onDone }: { sent: { messageId: string; sendAt: string; scheduled: boolean; deadline: number }; mailboxId: string; onDone: () => void }) {
   const [left, setLeft] = useState(() => Math.max(0, Math.round((sent.deadline - Date.now()) / 1000)));
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  /** After the countdown: what following the send found (null while still checking). */
+  const [outcome, setOutcome] = useState<SendOutcome | null>(null);
+  const [following, setFollowing] = useState(false);
   // An Undo still on its way when the time is up: the window waits for its answer instead of closing mid-request.
   const busyRef = useRef(false);
   useEffect(() => {
@@ -84,10 +91,32 @@ function SentNotice({ sent, mailboxId, onDone }: { sent: { messageId: string; se
     const tick = setInterval(() => {
       const s = Math.max(0, Math.round((sent.deadline - Date.now()) / 1000));
       setLeft(s);
-      if (s <= 0 && !busyRef.current) { clearInterval(tick); onDone(); }
+      if (s <= 0 && !busyRef.current) { clearInterval(tick); setFollowing(true); }
     }, 500);
     return () => clearInterval(tick);
-  }, [sent, onDone]);
+  }, [sent]);
+  useEffect(() => {
+    if (!following) return;
+    const ctl = new AbortController();
+    let closeTimer: ReturnType<typeof setTimeout> | undefined;
+    void followSend(mailboxId, sent.messageId, (o) => {
+      setOutcome(o);
+      if (o.kind === "sent") closeTimer = setTimeout(onDone, 1500);
+    }, ctl.signal);
+    return () => { ctl.abort(); clearTimeout(closeTimer); };
+  }, [following, mailboxId, sent.messageId, onDone]);
+  if (following) {
+    const text = outcome && outcome.kind !== "queued" ? outcome.text : t("Sending…");
+    return (
+      <div style={{ padding: 24, display: "grid", gap: 12, maxWidth: 480 }}>
+        <p className={outcome?.error ? "error" : undefined} role="status" style={{ margin: 0 }}>{text}</p>
+        <div className="row">
+          {outcome?.kind === "draft" && <a className="btn btn-primary" href={`/mail/compose?mb=${encodeURIComponent(mailboxId)}&draft=${encodeURIComponent(sent.messageId)}`}>{t("Open draft")}</a>}
+          <button className="btn" onClick={onDone}>{t("Close")}</button>
+        </div>
+      </div>
+    );
+  }
   const undo = async () => {
     busyRef.current = true;
     setBusy(true);

@@ -10,7 +10,7 @@ import { announceSend, htmlToPlain, loadReplySignature } from "../mail/Composer"
 import type { MessageDetail, Preferences } from "../mail/types";
 import { useToast } from "../mail/ui";
 import { EmojiPicker } from "./EmojiPicker";
-import { firstName, hasQuickDrafts, isProtectedMessage, quickReplyHtml, quickReplyPlain, replyAllUseful, setQuickDraft, takeQuickDraft } from "./quick-reply";
+import { firstName, hasQuickDrafts, isProtectedMessage, QUICK_REPLY_HANDOFF, quickReplyHtml, quickReplyPlain, quickReplyTarget, replyAllUseful, setQuickDraft, takeQuickDraft } from "./quick-reply";
 
 type Mode = "reply" | "reply_all";
 type Prepared = { from: string; to: string; cc: string; subject: string; html: string; inReplyToMessageId?: string };
@@ -24,18 +24,21 @@ function guardUnsent() {
   window.addEventListener("beforeunload", (e) => { if (hasQuickDrafts()) { e.preventDefault(); e.returnValue = ""; } });
 }
 
+/** A message's time (ms), as the reader orders them. */
+const timeOf = (m: MessageDetail) => Date.parse(m.sentAt ?? m.receivedAt);
+
 /** Who the reply goes to, as shown: names (or addresses) from a To/Cc field. */
 const shownRecipients = (field: string) => (field.match(/(?:"[^"]*"|[^,;])+/g) ?? []).map((s) => s.trim()).filter(Boolean)
   .map((s) => (/^"?([^"<]+?)"?\s*</.exec(s)?.[1] ?? s.replace(/[<>]/g, "")).trim());
 
 export function QuickReply({ mailboxId, m, prefs, draftKey, ownAddresses = [], onOpenFull }: {
   mailboxId: string; m: MessageDetail; prefs: Preferences;
-  /** What the unsent text is kept under: the conversation (a message on its own: the message), so a newer message arriving keeps it. */
+  /** What the unsent text is kept under: the conversation in conversation view (so a newer message arriving keeps it), else the message. */
   draftKey: string;
   /** The mailbox's own addresses (primary and aliases): never counted as other people for Reply all. */
   ownAddresses?: string[];
-  /** Moves the text into the normal composer as a reply; false when the composer couldn't be opened. */
-  onOpenFull: (mode: Mode, text: string) => Promise<boolean> | boolean | void;
+  /** Moves the text into the normal composer as a reply to `messageId`; false when the composer couldn't be opened. */
+  onOpenFull: (mode: Mode, text: string, messageId: string) => Promise<boolean> | boolean | void;
 }) {
   const toast = useToast();
   const [saved] = useState(() => takeQuickDraft(mailboxId, draftKey, [m.id]));
@@ -44,39 +47,61 @@ export function QuickReply({ mailboxId, m, prefs, draftKey, ownAddresses = [], o
   const [focusOnOpen, setFocusOnOpen] = useState(false);
   const [text, setText] = useState(saved?.text ?? "");
   const [all, setAll] = useState(saved?.all ?? false);
-  /** The message the text was started as an answer to (a newer one may have arrived since). */
-  const [startedOn, setStartedOn] = useState(saved?.messageId ?? m.id);
+  /** The message the text was started as an answer to, and its time (a newer one may have arrived since). */
+  const [startedOn, setStartedOn] = useState<{ id: string; at?: number }>(() => saved?.messageId && saved.messageId !== m.id ? { id: saved.messageId, at: saved.messageAt } : { id: m.id, at: timeOf(m) });
+  /** The message the reply answers: a newer one than the text was begun on takes over; otherwise the one it was begun on. */
+  const target = quickReplyTarget(startedOn, { id: m.id, at: timeOf(m) }, Boolean(text.trim()));
   const [prepared, setPrepared] = useState<Record<string, Prepared>>({});
   const [busy, setBusy] = useState(false);
   const [opening, setOpening] = useState(false);
   const [emoji, setEmoji] = useState<{ anchor: HTMLElement; start: number; end: number } | null>(null);
   const box = useRef<HTMLTextAreaElement>(null);
+  const startBtn = useRef<HTMLButtonElement>(null);
+  /** Closing the box (Escape, Discard, sent, moved to the composer) puts focus back on "Reply to …", not on the page, where keys are shortcuts. */
+  const refocus = useRef(false);
   /** Reply all only means something when it reaches someone besides the sender and me. */
   const many = replyAllUseful(m, ownAddresses);
   const mode: Mode = all && many ? "reply_all" : "reply";
   // Prepared per message and mode: when a newer message arrives the reply answers that one.
-  const prep = prepared[`${m.id}:${mode}`];
+  const prep = prepared[`${target.id}:${mode}`];
   const protectedMsg = isProtectedMessage(m);
 
   // Kept per conversation while the app is open: opening another message and coming back finds it again.
-  useEffect(() => { setQuickDraft(mailboxId, draftKey, { text, all, messageId: startedOn }); if (text.trim()) guardUnsent(); }, [mailboxId, draftKey, text, all, startedOn]);
+  useEffect(() => { setQuickDraft(mailboxId, draftKey, { text, all, messageId: startedOn.id, messageAt: startedOn.at }); if (text.trim()) guardUnsent(); }, [mailboxId, draftKey, text, all, startedOn]);
 
   // The recipients, subject and quoted message, as the server prepares a reply (once per message and mode).
   useEffect(() => {
     if (!open || prep || protectedMsg) return;
     let live = true;
-    const k = `${m.id}:${mode}`;
-    api<Prepared>(`mailboxes/${mailboxId}/prepare/${m.id}?mode=${mode}`).then(
+    const id = target.id, k = `${id}:${mode}`;
+    api<Prepared>(`mailboxes/${mailboxId}/prepare/${id}?mode=${mode}`).then(
       (r) => { if (live) setPrepared((p) => ({ ...p, [k]: r })); },
-      (e: unknown) => { if (live) toast({ text: errText(e), kind: "error" }); },
+      (e: unknown) => {
+        if (!live) return;
+        // The message the text was begun on is gone (deleted, moved): the reply answers the one shown instead.
+        if (id !== m.id) setStartedOn({ id: m.id, at: timeOf(m) });
+        else toast({ text: errText(e), kind: "error" });
+      },
     );
     return () => { live = false; };
-  }, [open, prep, protectedMsg, mailboxId, m.id, mode, toast]);
+  }, [open, prep, protectedMsg, mailboxId, m, target.id, mode, toast]);
+
+  useEffect(() => {
+    if (open || !refocus.current) return;
+    refocus.current = false;
+    const id = requestAnimationFrame(() => {
+      // Only when focus went nowhere (the box it was in is gone); the composer it moved to keeps it.
+      const act = document.activeElement;
+      if (!act || act === document.body || !act.isConnected) startBtn.current?.focus({ preventScroll: true });
+    });
+    return () => cancelAnimationFrame(id);
+  }, [open]);
 
   const who = m.direction === "inbound" ? (m.replyTo[0] ?? { name: m.fromName ?? undefined, address: m.fromAddress ?? "" }) : (m.toList[0] ?? { address: m.fromAddress ?? "" });
-  const newer = Boolean(text.trim()) && startedOn !== m.id;
+  const newer = target.newer;
 
-  const clear = () => { setText(""); setOpen(false); setStartedOn(m.id); setQuickDraft(mailboxId, draftKey, null); };
+  const close = () => { refocus.current = true; setOpen(false); };
+  const clear = () => { setText(""); close(); setStartedOn({ id: m.id, at: timeOf(m) }); setQuickDraft(mailboxId, draftKey, null); };
 
   const discard = async () => {
     if (text.trim() && !(await askConfirm(tr("Discard this reply?"), { ok: "Discard", danger: true }))) return;
@@ -89,7 +114,7 @@ export function QuickReply({ mailboxId, m, prefs, draftKey, ownAddresses = [], o
     setOpening(true);
     const tx = text;
     let ok = false;
-    try { ok = (await onOpenFull(md, tx)) !== false; } catch { ok = false; }
+    try { ok = (await onOpenFull(md, tx, target.id)) !== false; } catch { ok = false; }
     finally { setOpening(false); }
     if (ok) clear();
   };
@@ -107,7 +132,7 @@ export function QuickReply({ mailboxId, m, prefs, draftKey, ownAddresses = [], o
       const html = plain
         ? quickReplyPlain({ text, quote: htmlToPlain(prep.html), signature: sig ? htmlToPlain(sig.html).trim() : null, signatureBelowQuote: below })
         : quickReplyHtml({ text, quote: prep.html, signature: sig?.html, signatureBelowQuote: below });
-      sendBody = { message: { from: prep.from, to: prep.to, cc: prep.cc, bcc: "", subject: prep.subject, html, plainText: plain, inReplyToMessageId: prep.inReplyToMessageId ?? m.id, replyMode: mode } };
+      sendBody = { message: { from: prep.from, to: prep.to, cc: prep.cc, bcc: "", subject: prep.subject, html, plainText: plain, inReplyToMessageId: prep.inReplyToMessageId ?? target.id, replyMode: mode }, sendKey: crypto.randomUUID() };
       const r = await api<{ messageId: string; sendAt: string }>(`mailboxes/${mailboxId}/send`, { body: sendBody });
       clear();
       announceSend(mailboxId, r, toast);
@@ -148,11 +173,20 @@ export function QuickReply({ mailboxId, m, prefs, draftKey, ownAddresses = [], o
     });
   };
 
+  // r / a pressed in the mail app while this box has text: the text goes to the full composer (one reply, not two).
+  const handOff = useRef<(md: Mode) => boolean>(() => false);
+  useEffect(() => { handOff.current = (md) => { if (!text.trim() || protectedMsg) return false; void openFull(md); return true; }; });
+  useEffect(() => {
+    const on = (e: Event) => { if (handOff.current((e as CustomEvent<{ mode: Mode }>).detail.mode)) e.preventDefault(); };
+    window.addEventListener(QUICK_REPLY_HANDOFF, on);
+    return () => window.removeEventListener(QUICK_REPLY_HANDOFF, on);
+  }, []);
+
   if (protectedMsg) {
     // Signed or encrypted: written in the full composer, which can sign and encrypt the reply too.
     return (
       <div className="quick-reply">
-        <button type="button" className="quick-reply-start" disabled={opening} onClick={() => void openFull("reply")}>
+        <button ref={startBtn} type="button" className="quick-reply-start" disabled={opening} onClick={() => void openFull("reply")}>
           {tr("Reply in full editor")}
         </button>
       </div>
@@ -161,7 +195,7 @@ export function QuickReply({ mailboxId, m, prefs, draftKey, ownAddresses = [], o
   if (!open) {
     return (
       <div className="quick-reply">
-        <button type="button" className="quick-reply-start" onClick={() => { setFocusOnOpen(true); setOpen(true); }}>
+        <button ref={startBtn} type="button" className="quick-reply-start" onClick={() => { setFocusOnOpen(true); setOpen(true); }}>
           {tr("Reply to {name}…", { name: firstName(who.name, who.address) })}
         </button>
       </div>
@@ -175,10 +209,10 @@ export function QuickReply({ mailboxId, m, prefs, draftKey, ownAddresses = [], o
       </div>
       {newer && <div className="quick-reply-note muted" role="status">{tr("A newer message arrived; your reply will answer it.")}</div>}
       <textarea ref={box} className="quick-reply-text" value={text} autoFocus={focusOnOpen} rows={4} aria-label={tr("Reply")}
-        placeholder={tr("Write your reply…")} onChange={(e) => { if (!text.trim()) setStartedOn(m.id); setText(e.target.value); }}
+        placeholder={tr("Write your reply…")} onChange={(e) => { if (!text.trim()) setStartedOn({ id: m.id, at: timeOf(m) }); setText(e.target.value); }}
         onKeyDown={(e) => {
           if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); void send(); }
-          else if (e.key === "Escape" && !text.trim()) { e.preventDefault(); setOpen(false); }
+          else if (e.key === "Escape" && !text.trim()) { e.preventDefault(); close(); }
         }} />
       <div className="quick-reply-bar">
         <button type="button" className="btn btn-primary" disabled={busy || !text.trim() || !prep} onClick={() => void send()} title={tr("Send (Ctrl+Enter)")}>

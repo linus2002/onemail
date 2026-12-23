@@ -6,9 +6,9 @@
  */
 import "../load-env";
 import { startHeartbeat } from "../../src/server/platform/heartbeat";
-import { readFileSync } from "node:fs";
 import { SMTPServer, type SMTPServerDataStream, type SMTPServerSession } from "smtp-server";
 import { env } from "../../src/server/env";
+import { loadTlsFiles } from "../../src/server/access/tls-files";
 import { eq } from "drizzle-orm";
 import { getDb, schema } from "../../src/server/db";
 import { ingestRaw, resolveRecipient } from "../../src/server/mail/ingest";
@@ -19,20 +19,20 @@ import { INBOUND_DSN_QUEUE } from "../../src/server/mail/delivery";
 const e = env();
 const MAX_RCPT = 100;
 const RATE_WINDOW_MS = 60_000;
-const RATE_MAX = Number(process.env.SMTP_RATE_PER_MINUTE ?? 120);
-const MAX_CLIENTS = Number(process.env.SMTP_MAX_CLIENTS ?? 300);
+const RATE_MAX = Number(process.env.SMTP_RATE_PER_MINUTE || 120);
+const MAX_CLIENTS = Number(process.env.SMTP_MAX_CLIENTS || 300);
 const hits = new Map<string, number[]>();
 /**
  * Memory for messages being received, all sessions together (SMTP_MAX_BUFFER_BYTES, 512 MB by default): each DATA
  * is held in memory until it is processed, so hundreds of large messages at once could use up the server's memory.
  * Past it a message is read and dropped and answered "try again later" (452). Processing runs a few at a time.
  */
-const MAX_BUFFERED = Number(process.env.SMTP_MAX_BUFFER_BYTES ?? 512 * 1024 * 1024);
+const MAX_BUFFERED = Number(process.env.SMTP_MAX_BUFFER_BYTES || 512 * 1024 * 1024);
 /**
  * Messages processed at once (SMTP_MAX_PROCESSING). Each holds a database connection while it is delivered, so the
  * default leaves the pool (DB_POOL_MAX, 10) room for everything else: half the pool, at most 16.
  */
-const MAX_PROCESSING = Math.max(1, Number(process.env.SMTP_MAX_PROCESSING ?? Math.min(16, Math.floor(Number(process.env.DB_POOL_MAX ?? 10) / 2))));
+const MAX_PROCESSING = Math.max(1, Number(process.env.SMTP_MAX_PROCESSING || Math.min(16, Math.floor(Number(process.env.DB_POOL_MAX || 10) / 2))));
 let buffered = 0;
 let processing = 0;
 const waiting: (() => void)[] = [];
@@ -74,8 +74,9 @@ function rateLimited(ip: string): boolean {
   return list.length > RATE_MAX;
 }
 
-const tls = e.SMTP_TLS_KEY && e.SMTP_TLS_CERT ? { key: readFileSync(e.SMTP_TLS_KEY), cert: readFileSync(e.SMTP_TLS_CERT) } : null;
-if (!tls && e.NODE_ENV === "production") console.warn("[smtp] WARNING: STARTTLS disabled (SMTP_TLS_KEY/SMTP_TLS_CERT not set)");
+// An unreadable certificate logs an error and runs without STARTTLS rather than crash-looping (inbound mail keeps arriving).
+const tls = loadTlsFiles("smtp", e.SMTP_TLS_KEY, e.SMTP_TLS_CERT);
+if (!tls && e.NODE_ENV === "production") console.warn("[smtp] WARNING: STARTTLS disabled (no readable SMTP_TLS_KEY / SMTP_TLS_CERT)");
 if (e.NODE_ENV === "production" && (!process.env.SMTP_HOSTNAME || /(^|\.)localhost$/i.test(e.SMTP_HOSTNAME))) {
   console.warn(`[smtp] WARNING: SMTP_HOSTNAME is "${e.SMTP_HOSTNAME}"; set it to this server's public host name (its MX / reverse-DNS name)`);
 }

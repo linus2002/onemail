@@ -11,24 +11,27 @@ import { errText } from "../apps/dialogs";
 import { t as tr } from "../i18n";
 import { useToast } from "./ui";
 import type { MessageDetail } from "./types";
+import { noteServerTime, onServerClock, serverNow } from "./server-clock";
 
 /** Still in the Outbox this long after its send time: late (the server says the same: compose-service OVERDUE_MS). */
 export const OVERDUE_MS = 2 * 60_000;
 
 const I = { size: 16, strokeWidth: 1.6 } as const;
 
-const hasPassed = (ms: number) => Date.now() >= ms;
+/** By the server's clock (server-clock.ts), not this device's. */
+const hasPassed = (ms: number) => serverNow() >= ms;
 
-/** Re-renders once `at` + OVERDUE_MS has passed, so a message turns "late" without a reload. */
+/** Re-renders once `at` + OVERDUE_MS has passed (by the server's clock), so a message turns "late" without a reload. */
 function useOverdue(at: string): boolean {
   const due = Date.parse(at) + OVERDUE_MS;
-  const [, tick] = useState(0);
+  const [clock, tick] = useState(0);
+  useEffect(() => onServerClock(() => tick((x) => x + 1)), []);
   useEffect(() => {
-    const ms = due - Date.now();
+    const ms = due - serverNow();
     if (ms <= 0) return;
     const timer = setTimeout(() => tick((x) => x + 1), ms + 500);
     return () => clearTimeout(timer);
-  }, [due]);
+  }, [due, clock]);
   return hasPassed(due);
 }
 
@@ -75,14 +78,20 @@ export function OutboxBanner({ m, mailboxId, canAct, onEdit, onCancelled, childr
   );
 }
 
-type SendingStatus = { workerRunning: boolean; outgoingPaused: boolean };
+type SendingStatus = { workerRunning: boolean; outgoingPaused: boolean; serverTime?: string };
 
-/** Over the Outbox folder: mail can't leave right now. Checked when shown and every minute while it is. */
+/**
+ * Over the Outbox and Sent folders: mail can't leave right now (no worker running, or outgoing mail held by the
+ * server's settings; the organization's administrators are told). Checked when shown and every minute while it is.
+ */
 export function OutboxNotice() {
   const [status, setStatus] = useState<SendingStatus | null>(null);
   useEffect(() => {
     let live = true;
-    const load = () => void api<SendingStatus>("sending-status").then((s) => { if (live) setStatus(s); }, () => undefined);
+    const load = () => void api<SendingStatus>("sending-status").then((s) => {
+      if (s.serverTime) noteServerTime(s.serverTime);
+      if (live) setStatus(s);
+    }, () => undefined);
     load();
     const timer = setInterval(load, 60_000);
     return () => { live = false; clearInterval(timer); };

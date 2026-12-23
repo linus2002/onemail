@@ -8,6 +8,10 @@ Base path `/api`, JSON in and out. Routes are defined in `src/server/api/router.
 - **Mailbox routes** (`/mailboxes/:mb/…`) need access to `:mb`. Capability levels: read < write < send (owner/delegate).
 - **Errors** look like `{ "error": { "code", "message", "details?" } }`. Codes: `unauthenticated` 401, `forbidden` 403, `not_found` 404, `invalid_input` 400, `conflict` 409, `rate_limited` 429, `quota_exceeded` 413, `internal` 500.
 
+**Breaking change (chat paging).** `before` on `chat/conversations/:id/messages` and `chat/messages/:id/thread` is now a message id (the `nextBefore` of the previous page), no longer an ISO time; an ISO time is refused with 400 `invalid_input`.
+
+**Health.** GET `/api/health` (*public*, no session): `{ok: true}` with 200 when the web app and its database answer, `{ok: false, error: "database unavailable"}` with 503 otherwise. For container health checks and load balancers; it reveals nothing else.
+
 ## Auth
 | Method & path | Body | Result |
 |---|---|---|
@@ -90,7 +94,9 @@ Returns `{items[], nextCursor, errors?, highlight?}` with keyset pagination. Wit
 |---|---|
 | POST `mailboxes/:mb/drafts` | ComposeInput `{draftId?, from, to, cc, bcc, subject, html, plainText, priority, requestReadReceipt, attachmentIds[], inReplyToMessageId?, forwardOfMessageId?, replyMode?, saveAsTemplate?}` → `{id}` |
 | DELETE `…/drafts/:id` | Discard |
-| POST `…/send` `{message: ComposeInput, scheduledAt?}` | → `{messageId, sendAt}`. The undo window comes from preferences |
+| POST `…/send` `{message: ComposeInput, scheduledAt?, repeat?, remindIfNoReplyAt?, sendKey?}` | → `{messageId, sendAt, undoSeconds}`. The undo window comes from preferences; `undoSeconds` is what is left of it, counted by the server (0 for scheduled mail). `sendKey` (a UUID) stops a retried request from sending twice: the repeat gets 409 `conflict` |
+| GET `…/send/:id/state` | Read access. Where a just-sent message stands: `{state: waiting\|held\|sent\|draft\|gone, overdue, paused?, deferred?, serverTime}` (waiting: in the Outbox; held: left the Outbox, some deliveries pending, `paused` when outgoing mail is paused, `deferred` when a receiving server put it off) |
+| GET `sending-status` | Anyone signed in: `{workerRunning, outgoingPaused, serverTime}`, whether mail can leave right now (the Outbox notices); details are in Admin console → Status |
 | POST `…/send/:id/cancel` | Undo send / stop schedule → message back to Drafts (409 if already dispatched) |
 | POST `…/messages/:id/recall` | Recall a sent message (send permission; within 24 h; once, 409 after). Removes unread copies in the sender's organization and returns `{ recalled, alreadyRead, kept, outside }` (mailbox / recipient addresses); also stored as `recallResult` on the Sent copy |
 | GET `…/prepare/:id?mode=reply\|reply_all\|forward` | Prefilled `{from, to, cc, subject, html, inReplyToMessageId?, forwardOfMessageId?, forwardAttachmentIds[], forwardAttachments[{id, filename, sizeBytes, contentType}]}` |
@@ -135,9 +141,9 @@ Returns `{items[], nextCursor, errors?, highlight?}` with keyset pagination. Wit
 | POST `chat/conversations` | `{userIds[1–50], name?≤80}` | Starts (or reopens) a direct or group chat |
 | GET · PATCH `chat/conversations/:id` | PATCH `{name?, description?≤500, muted?, pinned?}` | Conversation · update it |
 | POST `chat/conversations/:id/join` · `…/leave` · `…/read` · `…/members` `{userIds[1–500]}` | | Join a public channel · leave · mark read · add people |
-| GET `chat/conversations/:id/messages?before=&limit=` · POST `{body≤4000, parentId?, mentions[≤50], fileIds[≤20]}` | | Messages, newest page first · post (a reply when `parentId`) |
+| GET `chat/conversations/:id/messages?before=&limit=` (`before`: a message id, the oldest already shown; `limit` 1–100, default 50; → `{messages, nextBefore, lastReadAt}`) · POST `{body≤4000, parentId?, mentions[≤50], fileIds[≤20]}` | | Messages, newest page first · post (a reply when `parentId`) |
 | PATCH `chat/messages/:id` `{body}` · DELETE `chat/messages/:id` | | Edit · delete your own message |
-| GET `chat/messages/:id/thread` · POST `chat/messages/:id/thread/read` | | Replies · mark the thread read |
+| GET `chat/messages/:id/thread?before=&limit=` · POST `chat/messages/:id/thread/read` | | `{root, replies, lastReadAt, nextBefore}`, the newest `limit` replies (1–100, default 50) older than reply id `before`; pass `nextBefore` back for the previous page · mark the thread read |
 | POST `chat/messages/:id/reactions` | `{emoji}` | Adds the reaction, or takes it away if you had it (`chat_reactions`) |
 | POST `chat/conversations/:id/uploads` (multipart `file`) · DELETE `…/uploads/:fileId` | | Uploads a file for the next message (size limit as for app files) · discards it |
 | GET `chat/messages/:id/files/:fileId[?download=1]` | | A message's file (members only) |

@@ -132,4 +132,22 @@ describe("Streams polls", () => {
     expect(await err(createPost(ann, { groupId, text: "", mentions: [], poll: { question: "Bad", options: ["Same", "same"] } }))).toBe("invalid_input");
     expect((await feed(ann, { groupId })).posts.length).toBe(before + 1);
   });
+
+  it("still takes an older client's empty post with withPoll, then its poll (audit round 8)", async () => {
+    const { NextRequest } = await import("next/server");
+    const { dispatch } = await import("@/server/api/router");
+    const { createSession } = await import("@/server/auth/service");
+    const token = (await createSession(ann, { ip: "127.0.0.1", userAgent: "vitest" }, false)).token;
+    const call = async (url: string, body: unknown) => {
+      const req = new NextRequest(`http://localhost:3000/api/${url}`, { method: "POST", headers: { cookie: `rm_session=${token}`, origin: "http://localhost:3000", "content-type": "application/json" }, body: JSON.stringify(body) });
+      const res = await dispatch(req, url.split("/"));
+      return { status: res.status, json: await res.json().catch(() => null) as { id?: string } | null };
+    };
+    const made = await call("streams/posts", { groupId, text: "", mentions: [], withPoll: true });
+    expect(made.status).toBe(200);
+    expect((await call(`streams/posts/${made.json!.id}/poll`, { question: "Legacy?", options: ["A", "B"] })).status).toBe(200);
+    expect((await feed(ann, { groupId })).posts.find((x) => x.id === made.json!.id)!.poll!.question).toBe("Legacy?");
+    // Without anything to post it's still refused.
+    expect((await call("streams/posts", { groupId, text: "", mentions: [] })).status).toBe(400);
+  });
 });

@@ -17,11 +17,11 @@ import { abandonedRuns, claimJobs, isLongQueue, recoverStaleJobs, releaseJobs, r
 import { ensurePeriodicJobs, handlers } from "../../src/server/jobs/handlers";
 import { getPool } from "../../src/server/db";
 import { env } from "../../src/server/env";
-import { relayConfigProblem } from "../../src/server/mail/delivery";
+import { relayConfigProblem, resumePausedDeliveries } from "../../src/server/mail/delivery";
 
 const workerId = `${hostname()}:${process.pid}`;
 const queues = Object.keys(handlers);
-const CONCURRENCY = Math.max(1, Number(process.env.WORKER_CONCURRENCY ?? 8));
+const CONCURRENCY = Math.max(1, Number(process.env.WORKER_CONCURRENCY || 8));
 // Long jobs (imports, syncs, exports, migrations, maintenance) get at most WORKER_LONG_SLOTS (half by default) and never
 // every slot, so sending and delivery always find a free one however many accounts are syncing; and they are claimed
 // before quick jobs, into their own slots, so a steady stream of quick jobs (a big mail merge) can't starve them.
@@ -29,9 +29,9 @@ const CONCURRENCY = Math.max(1, Number(process.env.WORKER_CONCURRENCY ?? 8));
 // job is waiting (it then holds the one slot until it finishes; run 2 or more for sending to stay responsive).
 const quickQueues = queues.filter((q) => !isLongQueue(q));
 const longQueues = queues.filter((q) => isLongQueue(q));
-const LONG_SLOTS = CONCURRENCY === 1 ? 1 : Math.min(CONCURRENCY - 1, Math.max(1, Number(process.env.WORKER_LONG_SLOTS ?? Math.floor(CONCURRENCY / 2))));
+const LONG_SLOTS = CONCURRENCY === 1 ? 1 : Math.min(CONCURRENCY - 1, Math.max(1, Number(process.env.WORKER_LONG_SLOTS || Math.floor(CONCURRENCY / 2))));
 const longRunning = new Set<string>();
-const SHUTDOWN_MS = Number(process.env.WORKER_SHUTDOWN_SECONDS ?? 30) * 1000;
+const SHUTDOWN_MS = Number(process.env.WORKER_SHUTDOWN_SECONDS || 30) * 1000;
 const HEARTBEAT_MS = 60_000;
 let stopping = false;
 let wake: (() => void) | null = null;
@@ -114,6 +114,9 @@ async function loop() {
 async function main() {
   startupChecks();
   await ensurePeriodicJobs();
+  // Mail held by relay settings that are fixed now goes out at once, not at its next 5-minute check.
+  await resumePausedDeliveries().then((n) => { if (n) console.log(`[worker] resuming ${n} delivery job(s) held by the relay settings`); })
+    .catch((e: unknown) => console.error("[worker] could not resume held deliveries", e));
   // Wake immediately when a job is enqueued (trigger defined in migration 0001).
   // It is only a speed-up (the loop also polls every 2 s), so a dropped connection is logged and re-opened.
   let listener: pg.Client | null = null;
@@ -173,4 +176,5 @@ main().catch((e: unknown) => {
 });
 
 // Admin console → Status sees this process (src/server/platform/heartbeat.ts).
-startHeartbeat("worker");
+// It also reports whether its relay settings hold outgoing mail: the web app tells senders what the worker sees.
+startHeartbeat("worker", () => ({ outgoingPaused: Boolean(relayConfigProblem()) }));

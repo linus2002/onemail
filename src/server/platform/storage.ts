@@ -131,7 +131,7 @@ export function projectRoot(): string {
 
 /** STORAGE_LOCAL_DIR (default ./storage), resolved against the project root; `sub` names a folder inside it. */
 export function storageDir(...sub: string[]): string {
-  return path.resolve(/*turbopackIgnore: true*/ projectRoot(), process.env.STORAGE_LOCAL_DIR ?? "./storage", ...sub);
+  return path.resolve(/*turbopackIgnore: true*/ projectRoot(), process.env.STORAGE_LOCAL_DIR || "./storage", ...sub);
 }
 
 let store: BlobStore | undefined;

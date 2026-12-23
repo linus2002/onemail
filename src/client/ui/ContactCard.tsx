@@ -47,6 +47,9 @@ function Card({ target, mailboxId, canBlock, actions, ownAddresses, onClose, onP
   const [contact, setContact] = useState<Contact | null | undefined>(undefined);
   const [editing, setEditing] = useState<{ name: string; company: string; jobTitle: string } | null>(null);
   const [busy, setBusy] = useState(false);
+  /** The latest onClose, so the page listeners below are added once, not again on every render (scrolling re-renders the card). */
+  const closeRef = useRef(onClose);
+  useLayoutEffect(() => { closeRef.current = onClose; });
 
   useEffect(() => {
     let live = true;
@@ -64,23 +67,26 @@ function Card({ target, mailboxId, canBlock, actions, ownAddresses, onClose, onP
       if (box.current?.contains(n) || target.anchor.contains(n)) return;
       // A confirmation asked from the card is above it: clicks there don't close it.
       if ((n as HTMLElement).closest?.(".modal-back")) return;
-      onClose(false);
+      closeRef.current(false);
     };
     document.addEventListener("mousedown", down);
     return () => document.removeEventListener("mousedown", down);
-  }, [target.anchor, onClose]);
+  }, [target.anchor]);
 
   // Escape closes the card even when it was opened by hovering (focus is still on the page then), before the
-  // page's own shortcuts see the key. With focus in the card, its own handler below deals with it.
+  // page's own shortcuts see the key. With focus in the card, its own handler below deals with it; with focus in a
+  // text field elsewhere (the quick reply), Escape belongs to that field.
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
       if (e.key !== "Escape" || e.defaultPrevented || box.current?.contains(document.activeElement) || document.querySelector(".modal-back")) return;
+      const act = document.activeElement as HTMLElement | null;
+      if (act && (act.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(act.tagName))) return;
       e.preventDefault(); e.stopPropagation();
-      onClose(false);
+      closeRef.current(false);
     };
     window.addEventListener("keydown", key, true);
     return () => window.removeEventListener("keydown", key, true);
-  }, [onClose]);
+  }, []);
 
   // Placed next to its name, and again when the page scrolls or the window is resized; never wider or taller than the window.
   usePopoverRelayout();

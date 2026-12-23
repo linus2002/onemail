@@ -6,7 +6,7 @@
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Download, FileText, Plus, SmilePlus } from "lucide-react";
-import { t } from "../i18n";
+import { language, t } from "../i18n";
 import { EmojiPicker, popoverPosition } from "../ui/EmojiPicker";
 import { formatSize } from "../mail/types";
 import type { ChatFile, Reaction } from "./types";
@@ -15,11 +15,15 @@ const QUICK_REACTIONS = ["👍", "❤️", "😂", "🎉", "😮", "🙏"];
 
 export const isPreviewable = (type: string) => /^image\/(png|jpe?g|gif|webp)$/i.test(type);
 
-/** "Ann, Ben and 3 others", for who reacted. */
+/** "Ann, Ben and 3 others", for who reacted, as a list in the app's language. */
 function whoReacted(r: Reaction) {
   const more = r.count - r.names.length;
   const names = more > 0 ? [...r.names, more === 1 ? t("1 other") : t("{n} others", { n: more })] : r.names;
-  return names.length > 1 ? t("{names} and {last}", { names: names.slice(0, -1).join(", "), last: names[names.length - 1]! }) : names[0] ?? "";
+  try {
+    return new Intl.ListFormat(language(), { style: "long", type: "conjunction" }).format(names);
+  } catch {
+    return names.length > 1 ? t("{names} and {last}", { names: names.slice(0, -1).join(", "), last: names[names.length - 1]! }) : names[0] ?? "";
+  }
 }
 
 /** The chips under a message: emoji and count, pressed when it's yours; a click adds or takes back yours. */

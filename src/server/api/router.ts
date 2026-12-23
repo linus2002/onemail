@@ -985,11 +985,11 @@ route("POST", "mailboxes/:mb/templates/:id/use", async (c) => compose.useTemplat
 route("DELETE", "mailboxes/:mb/drafts/:id", async (c) => { await compose.discardDraft(await mb(c, "write"), uuid.parse(c.params.id)); return { ok: true }; });
 route("POST", "mailboxes/:mb/send", async (c) => {
   const x = await mb(c, "send");
-  const body = z.object({ message: compose.composeSchema, scheduledAt: z.coerce.date().optional(), repeat: repeatInputSchema.optional(), remindIfNoReplyAt: z.coerce.date().optional() }).parse(c.body);
+  const body = z.object({ message: compose.composeSchema, scheduledAt: z.coerce.date().optional(), repeat: repeatInputSchema.optional(), remindIfNoReplyAt: z.coerce.date().optional(), sendKey: z.string().uuid().optional() }).parse(c.body);
   const prefs = await getPreferences(c.user.userId);
   const repeat = body.repeat && body.scheduledAt ? repeatRule(body.repeat, body.scheduledAt, (await regionFor(c.user.userId)).timeZone) : undefined;
   if (body.remindIfNoReplyAt && body.remindIfNoReplyAt.getTime() < (body.scheduledAt ?? new Date()).getTime() + 60_000) throw new AppError("invalid_input", "The reply reminder must be after the message is sent");
-  const sent = await compose.sendMessage(x, body.message, { undoSeconds: body.scheduledAt ? 0 : prefs.compose.undoSendSeconds, scheduledAt: body.scheduledAt, repeat, actorUserId: c.user.userId });
+  const sent = await compose.sendMessage(x, body.message, { undoSeconds: body.scheduledAt ? 0 : prefs.compose.undoSendSeconds, scheduledAt: body.scheduledAt, repeat, actorUserId: c.user.userId, sendKey: body.sendKey });
   if (body.remindIfNoReplyAt) await replyReminders.setReplyReminder(x, c.user.userId, sent.messageId, body.remindIfNoReplyAt);
   return sent;
 });
@@ -1001,7 +1001,7 @@ route("POST", "mailboxes/:mb/conversations/:id/mute", async (c) => setMuted(awai
 route("POST", "mailboxes/:mb/send/:id/cancel", async (c) => { await compose.cancelSend(await mb(c, "send"), uuid.parse(c.params.id)); return { ok: true }; });
 route("GET", "mailboxes/:mb/send/:id/state", async (c) => compose.sendState(await mb(c, "read"), uuid.parse(c.params.id)));
 /** For everyone signed in: whether mail can leave right now (Outbox notices); the details are in Admin console → Status. */
-route("GET", "sending-status", async () => compose.sendingStatus());
+route("GET", "sending-status", async (c) => compose.sendingStatus(c.user.orgId));
 route("POST", "mailboxes/:mb/messages/:id/recall", async (c) => recallMessage(await mb(c, "send"), uuid.parse(c.params.id), c.user.userId, z.object({ notify: z.boolean().default(false) }).parse(c.body ?? {})));
 route("POST", "mailboxes/:mb/prepare/forward-as-attachment", async (c) => {
   const { ids } = z.object({ ids: z.array(uuid).min(1).max(compose.MAX_FORWARD_AS_ATTACHMENT) }).parse(c.body);

@@ -34,8 +34,8 @@ export function isLongQueue(queue: string): boolean {
 }
 export function jobTimeoutMs(queue: string): number {
   return LONG_QUEUES.has(queue)
-    ? Number(process.env.LONG_JOB_TIMEOUT_HOURS ?? 6) * 3600_000
-    : Number(process.env.JOB_TIMEOUT_MINUTES ?? 30) * 60_000;
+    ? Number(process.env.LONG_JOB_TIMEOUT_HOURS || 6) * 3600_000
+    : Number(process.env.JOB_TIMEOUT_MINUTES || 30) * 60_000;
 }
 export class JobTimeoutError extends Error {}
 export type JobHandler = (payload: Record<string, unknown>, ctx: JobContext) => Promise<JobResult>;
@@ -66,18 +66,20 @@ async function finalFailure(queue: string, payload: Record<string, unknown>, job
   await hook(payload, { jobId, error }).catch((e: unknown) => console.error(`[jobs] final-failure handling of ${queue} ${jobId} failed:`, e));
 }
 
+/** Queues a job. False when a job with the same dedupe key is already waiting or running (nothing was queued). */
 export async function enqueue(
   queue: string,
   payload: Record<string, unknown>,
   opts: { runAt?: Date; maxAttempts?: number; dedupeKey?: string; tx?: DBOrTx } = {},
-): Promise<void> {
-  await (opts.tx ?? getDb()).insert(schema.jobs).values({
+): Promise<boolean> {
+  const rows = await (opts.tx ?? getDb()).insert(schema.jobs).values({
     queue,
     payload,
     runAt: opts.runAt ?? new Date(),
     maxAttempts: opts.maxAttempts ?? 8,
     dedupeKey: opts.dedupeKey,
-  }).onConflictDoNothing();
+  }).onConflictDoNothing().returning({ id: schema.jobs.id });
+  return rows.length > 0;
 }
 
 export function backoffMs(attempt: number, random = Math.random): number {
@@ -224,10 +226,20 @@ export async function touchJobs(ids: string[], workerId: string): Promise<void> 
     .where(and(inArray(schema.jobs.id, ids), eq(schema.jobs.status, "running"), eq(schema.jobs.lockedBy, workerId)));
 }
 
-/** Shutdown: give jobs this worker could not finish back to the queue right away, with the attempt their claim counted. */
+/** Times a job may be handed back at shutdown without the attempt counting: one that always outlasts a shutdown still ends. */
+export const MAX_FREE_RELEASES = 3;
+
+/**
+ * Shutdown: give jobs this worker could not finish back to the queue right away, with the attempt their claim counted
+ * (the first MAX_FREE_RELEASES times; after that the attempt counts, so a job that never finishes in time still runs out).
+ */
 export async function releaseJobs(ids: string[], workerId: string): Promise<void> {
   if (!ids.length) return;
-  await getDb().update(schema.jobs).set({ status: "pending", lockedAt: null, lockedBy: null, runAt: new Date(), attempts: sql`greatest(0, ${schema.jobs.attempts} - 1)` })
+  const j = schema.jobs;
+  await getDb().update(j).set({
+    status: "pending", lockedAt: null, lockedBy: null, runAt: new Date(), releases: sql`${j.releases} + 1`,
+    attempts: sql`case when ${j.releases} < ${MAX_FREE_RELEASES} then greatest(0, ${j.attempts} - 1) else ${j.attempts} end`,
+  })
     .where(and(inArray(schema.jobs.id, ids), eq(schema.jobs.status, "running"), eq(schema.jobs.lockedBy, workerId)));
 }
 

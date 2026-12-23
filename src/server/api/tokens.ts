@@ -87,7 +87,7 @@ export const tokenAllowedRoute = (pattern: string, method = "GET") =>
   && (method === "GET" || method === "DELETE" || !TOKEN_DENIED_WRITES.some((re) => re.test(pattern)));
 
 const hits = new SlidingWindow(60_000);
-const RATE_PER_MINUTE = Number(process.env.API_TOKEN_RATE_PER_MINUTE ?? 600);
+const RATE_PER_MINUTE = Number(process.env.API_TOKEN_RATE_PER_MINUTE || 600);
 
 /** The person behind a bearer token, or an error explaining why it can't be used for this request. */
 export async function tokenUser(authorization: string, ip: string | null, route: { pattern: string; method: string }): Promise<TokenUser> {

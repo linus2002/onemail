@@ -299,8 +299,12 @@ export function registerStreamRoutes(route: RouteRegistrar) {
     before: query.get("before") ? z.coerce.date().parse(query.get("before")) : undefined,
   }));
   route("POST", "streams/posts", async ({ user, body }) => {
-    const v = z.object({ groupId: uuid, text: textSchema.default(""), mentions: mentionsSchema, share: z.object({ mailboxId: uuid, messageId: uuid }).optional(), withFiles: z.boolean().default(false), poll: z.record(z.string(), z.unknown()).optional() }).parse(body);
-    return createPost(user.userId, { ...v, poll: v.poll as PollInput | undefined });
+    const v = z.object({ groupId: uuid, text: textSchema.default(""), mentions: mentionsSchema, share: z.object({ mailboxId: uuid, messageId: uuid }).optional(), withFiles: z.boolean().default(false), poll: z.record(z.string(), z.unknown()).optional(),
+      // Clients from before polls were sent with the post create an empty post with withPoll and add the poll
+      // right after (streams/posts/:id/poll), as with files: still accepted.
+      withPoll: z.boolean().default(false) }).parse(body);
+    const { withPoll, ...rest } = v;
+    return createPost(user.userId, { ...rest, withFiles: rest.withFiles || (withPoll && !rest.poll), poll: rest.poll as PollInput | undefined });
   });
   route("PATCH", "streams/posts/:id", async ({ user, params, body }) => {
     const post = await db().query.streamPosts.findFirst({ where: eq(schema.streamPosts.id, uuid.parse(params.id)) });

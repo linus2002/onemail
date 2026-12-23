@@ -15,6 +15,7 @@ import { askConfirm, askPrompt, errText } from "../apps/dialogs";
 import { formatSize, type Folder, type Preferences } from "./types";
 import { useToast } from "./ui";
 import { fmt as fmtDate, fromInput, toInput, zone } from "../time";
+import { noteServerTime } from "./server-clock";
 import { templateFolderIds } from "./folders";
 import { AiWriteButton } from "./AiHelp";
 import { plainQuoteOf, plainSignatureAt, plainSignatureBlock, withPlainSignature } from "./plain-signature";
@@ -44,36 +45,81 @@ export type SendResult = { messageId: string; sendAt: string; undoSeconds?: numb
 export function secondsUntilSend(r: SendResult): number {
   return r.undoSeconds ?? Math.max(0, Math.round((new Date(r.sendAt).getTime() - Date.now()) / 1000));
 }
+/** Follow-ups still watching a send: stopped when the mail app goes away (stopFollowingSends). */
+const followers = new Set<AbortController>();
+export function stopFollowingSends() {
+  for (const c of followers) c.abort();
+  followers.clear();
+}
 /**
  * After a send that goes out now: the countdown with Undo while the undo-send delay runs, then "Sending…" until it has
- * really left the Outbox ("Message sent"). Still there well after its time, the sender is told it hasn't gone.
+ * really gone ("Message sent"). Still in the Outbox well after its time, or held after it (outgoing mail paused, a
+ * receiving server putting it off), the sender is told it hasn't gone. Returns a function that stops following it.
  */
-export function announceSend(mailboxId: string, r: SendResult, toast: ReturnType<typeof useToast>) {
+export function announceSend(mailboxId: string, r: SendResult, toast: ReturnType<typeof useToast>): () => void {
   const seconds = secondsUntilSend(r);
-  let undone = false;
+  const ctl = new AbortController();
+  followers.add(ctl);
+  ctl.signal.addEventListener("abort", () => { window.clearTimeout(timer); followers.delete(ctl); });
   if (seconds > 0) {
     toast({ text: tr("Sending… ({n}s)", { n: seconds }), ttl: seconds * 1000, action: { label: tr("Undo"), run: () => {
-      undone = true;
-      void api(`mailboxes/${mailboxId}/send/${r.messageId}/cancel`, { method: "POST" }).then(() => toast({ text: tr("Sending cancelled — message moved to Drafts") }), (e: unknown) => { undone = false; toast({ text: errText(e), kind: "error" }); });
+      window.clearTimeout(timer);
+      void api(`mailboxes/${mailboxId}/send/${r.messageId}/cancel`, { method: "POST" }).then(() => { ctl.abort(); toast({ text: tr("Sending cancelled — message moved to Drafts") }); }, (e: unknown) => {
+        toast({ text: errText(e), kind: "error" });
+        if (!ctl.signal.aborted) void followSend(mailboxId, r.messageId, toastReport(toast), ctl.signal).finally(() => followers.delete(ctl));
+      });
     } } });
   } else toast({ text: tr("Sending…"), ttl: 3000 });
-  window.setTimeout(() => { if (!undone) void followSend(mailboxId, r.messageId, toast); }, seconds * 1000);
+  const timer = window.setTimeout(() => { void followSend(mailboxId, r.messageId, toastReport(toast), ctl.signal).finally(() => followers.delete(ctl)); }, seconds * 1000);
+  return () => ctl.abort();
 }
-type SendState = { state: "waiting" | "sent" | "draft" | "gone"; overdue: boolean };
-/** Watches a message after its send time until it leaves the Outbox (a few minutes at most). */
-async function followSend(mailboxId: string, messageId: string, toast: ReturnType<typeof useToast>) {
+export type SendState = { state: "waiting" | "held" | "sent" | "draft" | "gone"; overdue: boolean; paused?: boolean; deferred?: boolean; serverTime?: string };
+/**
+ * What followSend found. queued: a passing note (still going); sent, late, held, draft, unknown: where it ended up.
+ * draft: back in Drafts (cancelled, or it failed: a notification says why); gone: deleted; unknown: it couldn't be checked.
+ */
+export type SendOutcome = { kind: "queued" | "sent" | "late" | "held" | "draft" | "gone" | "unknown"; text: string; error?: boolean };
+/** The main window's report: toasts, and nothing for "back in Drafts" (the notification says why) or deleted. */
+const toastReport = (toast: ReturnType<typeof useToast>) => (o: SendOutcome) => {
+  if (o.kind === "draft" || o.kind === "gone") return;
+  toast({ text: o.text, kind: o.error ? "error" : undefined, ttl: o.kind === "queued" ? 8000 : undefined });
+};
+const transient = (e: unknown) => !(e instanceof ApiError) || e.code === "offline" || e.status === 0 || e.status === 429 || e.status >= 500;
+const pause = (ms: number, signal?: AbortSignal) => new Promise<void>((res) => {
+  const t = setTimeout(res, ms);
+  signal?.addEventListener("abort", () => { clearTimeout(t); res(); }, { once: true });
+});
+/**
+ * Watches a message after its send time until it has gone or is known to be held (a few minutes at most). A failed
+ * check (network, server busy) is tried again a few times before giving up. Stops when `signal` is aborted.
+ */
+export async function followSend(mailboxId: string, messageId: string, report: (o: SendOutcome) => void, signal?: AbortSignal): Promise<void> {
   const started = Date.now();
-  let queued = false;
+  let queued = false, failures = 0;
   while (Date.now() - started < 4 * 60_000) {
+    if (signal?.aborted) return;
     let s: SendState;
-    try { s = await api<SendState>(`mailboxes/${mailboxId}/send/${messageId}/state`); } catch { return; }
-    if (s.state === "sent") { toast({ text: tr("Message sent") }); return; }
-    // Back in Drafts (cancelled, or it failed: a notification says why) or deleted: nothing more to say here.
-    if (s.state !== "waiting") return;
-    if (s.overdue) { toast({ text: tr("Not sent yet. The server's sending service may be stopped."), kind: "error" }); return; }
-    if (!queued && Date.now() - started > 4000) { queued = true; toast({ text: tr("Queued to send"), ttl: 8000 }); }
-    await new Promise((res) => setTimeout(res, Date.now() - started < 30_000 ? 1500 : 5000));
+    try {
+      s = await api<SendState>(`mailboxes/${mailboxId}/send/${messageId}/state`);
+      failures = 0;
+    } catch (e) {
+      if (signal?.aborted) return;
+      if (!transient(e) || ++failures > 3) { report({ kind: "unknown", text: tr("Couldn't check whether it was sent. Look in Sent or the Outbox.") }); return; }
+      await pause(2000 * failures, signal);
+      continue;
+    }
+    if (signal?.aborted) return;
+    if (s.serverTime) noteServerTime(s.serverTime);
+    if (s.state === "sent") { report({ kind: "sent", text: tr("Message sent") }); return; }
+    if (s.state === "draft") { report({ kind: "draft", text: tr("Couldn't send it. It is back in Drafts."), error: true }); return; }
+    if (s.state === "gone") { report({ kind: "gone", text: tr("This message is no longer in the Outbox.") }); return; }
+    if (s.state === "held" && s.paused) { report({ kind: "held", text: tr("Waiting to be sent: outgoing mail is paused by the server."), error: true }); return; }
+    if (s.state === "held" && s.deferred) { report({ kind: "held", text: tr("Not delivered yet: the receiving server put it off. It is retried automatically.") }); return; }
+    if (s.overdue) { report({ kind: "late", text: tr("Not sent yet. The server's sending service may be stopped."), error: true }); return; }
+    if (!queued && Date.now() - started > 4000) { queued = true; report({ kind: "queued", text: tr("Queued to send") }); }
+    await pause(Date.now() - started < 30_000 ? 1500 : 5000, signal);
   }
+  if (!signal?.aborted) report({ kind: "held", text: tr("Waiting to be sent…") });
 }
 /** Images of an organization signature are referenced by cid; show them from the server while editing. */
 const showSigAssets = (html: string) => html.replace(/src="cid:(sigasset-([0-9a-f-]{36})@relaymail)"/gi, (_m, cid: string, id: string) => `src="/api/signature-assets/${id}" data-cid="${cid}"`);
@@ -847,6 +893,8 @@ export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTit
       if (saving.current) await saving.current.catch(() => undefined); // its draft id is the one to send
       dirty.current = false;
       sendBody = {
+        // One press of Send: if this request reaches the server twice (an answer lost, then the offline queue), it is sent once.
+        sendKey: crypto.randomUUID(),
         message: payload(), scheduledAt: scheduledAt ? fromInput(scheduledAt)?.toISOString() : undefined,
         remindIfNoReplyAt: remindDays ? new Date((scheduledAt ? fromInput(scheduledAt)?.getTime() ?? Date.now() : Date.now()) + remindDays * 86400_000).toISOString() : undefined,
         repeat: scheduledAt && repeat.freq ? { freq: repeat.freq, ...(repeat.end === "on" && repeat.endsOn ? { endsOn: repeat.endsOn } : {}), ...(repeat.end === "after" ? { count: Math.min(500, Math.max(2, Math.round(Number(repeat.count) || 2))) } : {}) } : undefined,

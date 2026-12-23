@@ -125,6 +125,6 @@ export async function resourceAvailability(orgId: string, from: Date, to: Date, 
   return resources.map((r) => ({
     ...r,
     busy: rows.filter((x) => x.resourceId === r.id).flatMap((x) => occupiedTimes(x.e, from))
-      .filter(([s, e]) => s < to.getTime() && e > from.getTime()).map(([s, e]) => ({ startsAt: new Date(s).toISOString(), endsAt: new Date(e).toISOString() })),
+      .filter(([s, e]) => s < to.getTime() && e > from.getTime()).sort((a, b) => a[0] - b[0]).map(([s, e]) => ({ startsAt: new Date(s).toISOString(), endsAt: new Date(e).toISOString() })),
   }));
 }

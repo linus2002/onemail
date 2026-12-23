@@ -1,5 +1,5 @@
 "use client";
-import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Search, X } from "lucide-react";
 import { useT } from "@/client/i18n";
@@ -67,18 +67,21 @@ export function EmojiPicker({ onPick, onClose, anchor }: { onPick: (emoji: strin
 
   useEffect(() => { search.current?.focus(); }, []);
 
+  /** The latest onClose: the page listener below is added once, not again on every render (scrolling re-renders the picker). */
+  const closeRef = useRef(onClose);
+  useLayoutEffect(() => { closeRef.current = onClose; });
   useEffect(() => {
     const down = (e: MouseEvent) => {
       const target = e.target as Node;
       if (box.current?.contains(target) || anchor?.contains(target)) return;
       const hadFocus = box.current?.contains(document.activeElement);
-      onClose();
+      closeRef.current();
       // Clicked somewhere that takes no focus: back to the button that opened the picker, not to the page (where keys are shortcuts).
       if (hadFocus) requestAnimationFrame(() => { if (document.activeElement === document.body || !document.activeElement) anchor?.focus({ preventScroll: true }); });
     };
     document.addEventListener("mousedown", down);
     return () => document.removeEventListener("mousedown", down);
-  }, [anchor, onClose]);
+  }, [anchor]);
 
   useEffect(() => {
     grid.current?.querySelector<HTMLElement>(`[data-i="${active}"]`)?.scrollIntoView({ block: "nearest" });

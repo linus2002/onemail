@@ -135,8 +135,11 @@ export function ChatConversation({ id, initialThread, onBack, announce }: {
       stoppedTyping(fresh.map((m) => m.senderId ?? ""));
       setPage((old) => {
         if (!old || !p.messages.length) return p;
-        const first = p.messages[0]!.createdAt;
         const ids = new Set(p.messages.map((m) => m.id));
+        // More arrived than a page holds: what lies between the shown messages and the fresh page would be skipped
+        // (and "Load older" couldn't reach it), so the fresh page replaces them, paging back from its own oldest.
+        if (p.nextBefore && !old.messages.some((m) => ids.has(m.id))) return p;
+        const first = p.messages[0]!.createdAt;
         const older = old.messages.filter((m) => !ids.has(m.id) && m.createdAt <= first);
         return { ...p, nextBefore: older.length ? old.nextBefore : p.nextBefore, messages: [...older, ...p.messages] };
       });
@@ -370,8 +373,10 @@ function ChatThread({ rootId, refresh, render }: { rootId: string; refresh: numb
       // Older replies already shown stay (as they were) above the newest ones.
       setView((old) => {
         if (!old || !v.replies.length) return v;
-        const first = v.replies[0]!.createdAt;
         const ids = new Set(v.replies.map((r) => r.id));
+        // More replies than a page arrived since: the fresh page replaces the shown ones (no gap between them).
+        if (v.nextBefore && !old.replies.some((r) => ids.has(r.id))) return v;
+        const first = v.replies[0]!.createdAt;
         const older = old.replies.filter((r) => !ids.has(r.id) && r.createdAt <= first);
         return { ...v, nextBefore: older.length ? old.nextBefore : v.nextBefore, replies: [...older, ...v.replies] };
       });

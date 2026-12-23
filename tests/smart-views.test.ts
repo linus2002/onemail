@@ -24,10 +24,10 @@ describe("smart view classifier", () => {
       "List-Unsubscribe: <https://acme.example/u/abc>, <mailto:unsub@acme.example>", "List-Unsubscribe-Post: List-Unsubscribe=One-Click",
       "List-Id: Acme Weekly <weekly.acme.example>", "Feedback-ID: 123:campaign-42:mailchimp", "X-Mailer: MailChimp Mailer",
     ), "news@mail.acme.example")).toBe("newsletter");
-    // One bulk signal is enough: one-click unsubscribe, Precedence: bulk, a sending service's Feedback-ID, or List-Unsubscribe.
+    // One bulk signal is enough: one-click unsubscribe, Precedence: bulk, or List-Unsubscribe (a Feedback-ID only with it).
     expect(classifyMessage(H("List-Unsubscribe-Post: List-Unsubscribe=One-Click"), "digest@club.example")).toBe("newsletter");
     expect(classifyMessage(H("Precedence: bulk"), "digest@club.example")).toBe("newsletter");
-    expect(classifyMessage(H("Feedback-ID: 9:campaign-7:esp"), "digest@club.example")).toBe("newsletter");
+    expect(classifyMessage(H("Feedback-ID: 9:campaign-7:esp"), "digest@club.example")).toBeNull();
     expect(classifyMessage([["List-Unsubscribe", "List-Unsubscribe:\r\n <mailto:u@paper.example>"], ["List-Id", "List-Id: Weekly\r\n <weekly.example.com>"]], "editor@paper.example")).toBe("newsletter");
   });
 
@@ -87,6 +87,27 @@ describe("smart view classifier", () => {
     expect(classifyMessage(H("In-Reply-To: <a@b>", "X-Auto-Response-Suppress: All", "Feedback-ID: 1:security-alert:x"), "eve@corp.example")).toBeNull();
     expect(classifyMessage(H("From: Frank <frank@corp.example>", "Subject: Lunch?"), "frank@corp.example")).toBeNull();
     expect(classifyMessage([], null)).toBeNull();
+  });
+
+  it("doesn't take a Feedback-ID alone (Amazon SES stamps every message) or security mail for newsletters (audit round 8)", () => {
+    const ses = "Feedback-ID: 1.us-east-1.abc=:AmazonSES";
+    // A password reset sent through SES from an ordinary address: not a newsletter.
+    expect(classifyMessage(H("From: Shop <support@shop.example>", "Subject: Reset your password", ses), "support@shop.example")).not.toBe("newsletter");
+    expect(classifyMessage(H("From: Shop <support@shop.example>", "Subject: Your sign-in code is 123456", ses), "support@shop.example")).toBeNull();
+    // A real newsletter through SES carries List-Unsubscribe.
+    expect(classifyMessage(H("From: Shop <news@shop.example>", "Subject: December deals", ses, "List-Unsubscribe: <https://shop.example/u/1>"), "news@shop.example")).toBe("newsletter");
+    // Feedback-ID with List-Unsubscribe counts even on a discussion list.
+    expect(classifyMessage(H("Subject: Weekly", "List-Post: <mailto:dev@lists.example>", "List-Unsubscribe: <mailto:leave@lists.example>", "Feedback-ID: 9:campaign-7:esp"), "editor@lists.example")).toBe("newsletter");
+    // Big senders put List-Unsubscribe (even one-click) on security mail: a security subject makes it a notification.
+    for (const subject of ["Security alert", "New sign-in to your account", "Your verification code", "Password changed", "Confirm your email address", "Unusual activity on your account"]) {
+      expect(classifyMessage(H(`Subject: ${subject}`, "List-Unsubscribe: <https://big.example/u>", "List-Unsubscribe-Post: List-Unsubscribe=One-Click", ses), "account@big.example"), subject).toBe("notification");
+    }
+    // A newsletter that only mentions a word in passing stays one (whole words, security phrases only).
+    expect(classifyMessage(H("Subject: Passwords are dead: our new podcast", "List-Unsubscribe: <https://big.example/u>"), "news@big.example")).toBe("newsletter");
+    expect(classifyMessage(H("Subject: Password managers compared", "List-Unsubscribe: <https://big.example/u>"), "news@big.example")).toBe("newsletter");
+    // No-reply as one part of a longer address.
+    expect(isNoReplyAddress("account-security-noreply@accountprotection.example")).toBe(true);
+    expect(isNoReplyAddress("billing.no-reply@x.example")).toBe(true);
   });
 
   it("recognizes no-reply senders without catching look-alike names", () => {
@@ -258,6 +279,8 @@ describe("smart views in the mailbox", () => {
   it("the hourly maintenance step continues the backfill a few batches at a time, then stops", async () => {
     await getPool().query(`update smart_view_backfill set after = '00000000-0000-0000-0000-000000000000', done_at = null where id = 1`);
     await getPool().query(`update messages set category = null where mailbox_id = $1 and subject = 'Your statement is ready'`, [mailboxId]);
+    // Out of time: one batch, then it stops until the next run.
+    expect(await backfillStep({ batch: 1, maxBatches: 100, budgetMs: 0 })).toMatchObject({ scanned: 1, done: false });
     const first = await backfillStep({ batch: 1, maxBatches: 2 });
     expect(first).toMatchObject({ scanned: 2, done: false });
     let r = first;

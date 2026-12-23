@@ -993,6 +993,7 @@ export const messages = pgTable("messages", {
   index("messages_unread_idx").on(t.mailboxId, t.folderId).where(sql`${t.isRead} = false`),
   index("messages_msgid_idx").on(t.mailboxId, t.messageIdHeader),
   index("messages_snooze_idx").on(t.snoozedUntil).where(sql`${t.snoozedUntil} is not null`),
+  index("messages_scheduled_send_idx").on(t.scheduledSendAt).where(sql`${t.scheduledSendAt} is not null`),
   index("messages_search_idx").using("gin", t.searchVector),
   index("messages_imap_idx").on(t.folderId, t.imapUid),
   index("messages_folder_modseq_idx").on(t.folderId, t.imapModseq),
@@ -1295,6 +1296,8 @@ export const jobs = pgTable("jobs", {
   dedupeKey: text("dedupe_key"),
   createdAt: createdAt(),
   finishedAt: ts("finished_at"),
+  /** Times a worker shutting down handed it back (platform/jobs.ts releaseJobs). */
+  releases: integer("releases").notNull().default(0),
 }, (t) => [
   index("jobs_ready_idx").on(t.status, t.runAt).where(sql`${t.status} = 'pending'`),
   uniqueIndex("jobs_dedupe_idx").on(t.queue, t.dedupeKey).where(sql`${t.dedupeKey} is not null and ${t.status} in ('pending','running')`),
@@ -1465,6 +1468,8 @@ export const serviceHeartbeats = pgTable("service_heartbeats", {
   host: text("host").notNull(),
   startedAt: ts("started_at").notNull(),
   lastSeenAt: ts("last_seen_at").notNull(),
+  /** Worker only: outgoing mail is held by its relay settings (null: not known). */
+  outgoingPaused: boolean("outgoing_paused"),
 });
 
 /**

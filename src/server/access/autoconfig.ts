@@ -26,7 +26,7 @@ export function clientServers() {
     smtp: { host, port: port(process.env.SUBMISSION_PORT, 587), security: "STARTTLS" } as Server,
     sieve: { host, port: port(process.env.MANAGESIEVE_PORT, 4190), security: "STARTTLS" } as Server,
     /** Exchange ActiveSync (access/eas); EAS_PUBLIC_URL when it's served somewhere else. */
-    eas: process.env.EAS_PUBLIC_URL || `${(process.env.APP_ORIGIN ?? "http://localhost:3000").replace(/\/+$/, "")}/Microsoft-Server-ActiveSync`,
+    eas: process.env.EAS_PUBLIC_URL || `${(process.env.APP_ORIGIN || "http://localhost:3000").replace(/\/+$/, "")}/Microsoft-Server-ActiveSync`,
   };
 }
 

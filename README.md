@@ -40,6 +40,8 @@ With the worker running, mail between accounts on the same server works immediat
 ## Documentation
 ARCHITECTURE · DATABASE_SCHEMA · API_DOCUMENTATION · EMAIL_INFRASTRUCTURE · SECURITY · DEPLOYMENT · TESTING · IMPLEMENTATION_PLAN · FEATURE_PARITY_MATRIX · PROGRESS
 
+To run it with Docker or on Coolify (one image, `docker-compose.yml` with every service and PostgreSQL), see DEPLOYMENT.md → "Docker and Coolify".
+
 ## Layout
 ```
 src/app/              Next.js routes: pages, /api catch-all, /api/events (SSE), JMAP, ActiveSync

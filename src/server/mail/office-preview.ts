@@ -25,6 +25,11 @@ const MAX_ROWS = 1000, MAX_COLS = 60, MAX_SHEETS = 20, MAX_HTML = 3 * 1024 * 102
 const MAX_CELL = 32 * 1024;
 /** Characters taken from a workbook's shared strings in all. */
 const MAX_SHARED = 8 * 1024 * 1024;
+/**
+ * Uncompressed XML read from the file: per part, and in all. Conversion is synchronous (it holds the server's event
+ * loop), and the parsed DOM takes many times the XML's size, so this is kept well below the text extractor's limits.
+ */
+const MAX_PART = 6 * 1024 * 1024, MAX_PARTS = 16 * 1024 * 1024;
 
 const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 const naturalOrder = (a: string, b: string) => a.localeCompare(b, "en", { numeric: true });
@@ -91,7 +96,9 @@ const text = (s: string) => spend(esc(s.length > MAX_CELL ? `${s.slice(0, MAX_CE
 type Kind = "word" | "sheet" | "slides";
 const FONT = `Calibri,Carlito,"Segoe UI",system-ui,-apple-system,Arial,sans-serif`;
 
-const page = (title: string, kind: Kind, body: string) => `<!doctype html><html><head><meta charset="utf-8"><title>${esc(title)}</title><style>
+const TITLE = "<title></title>";
+/** The page, with an empty <title> (filled in per request by withTitle: the converted page is shared by everyone who has the same file). */
+const page = (kind: Kind, body: string) => `<!doctype html><html><head><meta charset="utf-8">${TITLE}<style>
 *{box-sizing:border-box}html{background:#e9ebee}body{margin:0;padding:24px 16px;color:#1f2328;font:15px/1.45 ${FONT}}
 .note{color:#57606a;font-size:12px}
 /* Word: pages */
@@ -323,7 +330,9 @@ function colIndex(ref: string): number {
 }
 const colName = (i: number) => { let s = ""; for (let n = i + 1; n > 0; n = Math.floor((n - 1) / 26)) s = String.fromCharCode(65 + ((n - 1) % 26)) + s; return s; };
 
-type NumberFormat = { kind: "date" | "time" | "datetime" } | { kind: "percent"; decimals: number } | null;
+type NumberFormat = { kind: "date" | "time" | "datetime" } | { kind: "percent"; decimals: number }
+  /** A duration ([h]:mm, [mm]:ss, [s]): the first unit counts past 24 hours / 60 minutes. */
+  | { kind: "elapsed"; unit: "h" | "m" | "s"; seconds: boolean } | null;
 /** The number format of each cell style (the c element's s="…"), from xl/styles.xml: dates, times and percentages. */
 function excelFormats(parts: Map<string, Buffer>): (style: string | null) => NumberFormat {
   const doc = parsePart(parts, "xl/styles.xml");
@@ -334,15 +343,25 @@ function excelFormats(parts: Map<string, Buffer>): (style: string | null) => Num
   const known = new Map<string, NumberFormat>();
   const classify = (id: string): NumberFormat => {
     const n = Number(id);
-    if (n >= 14 && n <= 17) return { kind: "date" };
-    if ((n >= 18 && n <= 21) || (n >= 45 && n <= 47)) return { kind: "time" };
-    if (n === 22) return { kind: "datetime" };
-    if (n === 9) return { kind: "percent", decimals: 0 };
-    if (n === 10) return { kind: "percent", decimals: 2 };
+    // A format the file writes out itself decides (East Asian workbooks spell out their built-in date formats).
     const code = custom.get(id);
-    if (!code) return null;
+    if (!code) {
+      if (n === 46) return { kind: "elapsed", unit: "h", seconds: true }; // [h]:mm:ss
+      if (n >= 14 && n <= 17) return { kind: "date" };
+      if ((n >= 18 && n <= 21) || n === 45 || n === 47) return { kind: "time" };
+      if (n === 22) return { kind: "datetime" };
+      if (n === 9) return { kind: "percent", decimals: 0 };
+      if (n === 10) return { kind: "percent", decimals: 2 };
+      // The East Asian built-in formats (their exact form depends on the language): 32 and 33 are times, the rest dates.
+      if (n === 32 || n === 33) return { kind: "time" };
+      if ((n >= 27 && n <= 36) || (n >= 50 && n <= 58)) return { kind: "date" };
+      return null;
+    }
+    const section = code.split(";")[0]!.replace(/"[^"]*"|\\.|_.|\*./g, "");
+    const elapsed = /\[(h+|m+|s+)\]/i.exec(section);
     // Quoted text, escaped characters and [colour]/[$-locale] parts say nothing about the kind of number.
-    const c = code.split(";")[0]!.replace(/"[^"]*"|\\.|_.|\*.|\[[^\]]*\]/g, "");
+    const c = section.replace(/\[[^\]]*\]/g, "");
+    if (elapsed) { const unit = elapsed[1]![0]!.toLowerCase() as "h" | "m" | "s"; return { kind: "elapsed", unit, seconds: unit !== "s" && /s/i.test(c) }; }
     if (c.includes("%")) return { kind: "percent", decimals: /\.(0+)/.exec(c)?.[1]?.length ?? 0 };
     const date = /[yd]/i.test(c), time = /[hs]/i.test(c);
     return date && time ? { kind: "datetime" } : date ? { kind: "date" } : time ? { kind: "time" } : null;
@@ -354,9 +373,14 @@ function excelFormats(parts: Map<string, Buffer>): (style: string | null) => Num
   };
 }
 
-/** An Excel serial date (days since 1900, with its leap-year quirk, or since 1904) as YYYY-MM-DD, HH:MM or both. */
+/**
+ * An Excel serial date (days since 1900, with its leap-year quirk, or since 1904) as YYYY-MM-DD, HH:MM or both.
+ * Below 1 in the 1900 system there's no real date (Excel shows the made-up "1900-01-00"): a date and time then
+ * shows only its time, and a plain date its number.
+ */
 function excelDate(v: number, date1904: boolean, kind: "date" | "time" | "datetime"): string | null {
   if (!Number.isFinite(v) || v < 0 || v > 2958466) return null;
+  if (!date1904 && v < 1 && kind !== "time") { if (kind === "date") return null; kind = "time"; }
   const DAY = 86_400_000;
   const ms = Math.round(((date1904 ? Date.UTC(1904, 0, 1) : Date.UTC(1899, 11, 30)) + (!date1904 && v < 60 ? v + 1 : v) * DAY) / 1000) * 1000;
   const iso = new Date(ms).toISOString();
@@ -364,11 +388,23 @@ function excelDate(v: number, date1904: boolean, kind: "date" | "time" | "dateti
   return kind === "date" ? iso.slice(0, 10) : kind === "time" ? time : `${iso.slice(0, 10)} ${time}`;
 }
 
+/** A duration in days as [h]:mm(:ss), [m]:ss or [s]. */
+function excelElapsed(days: number, unit: "h" | "m" | "s", seconds: boolean): string {
+  if (Math.abs(days) > 1e7) return String(days);
+  const total = Math.round(Math.abs(days) * 86_400), sign = days < 0 && total ? "-" : "";
+  const two = (x: number) => String(x).padStart(2, "0");
+  const ss = seconds ? `:${two(total % 60)}` : "";
+  if (unit === "s") return `${sign}${total}`;
+  if (unit === "m") return `${sign}${Math.floor(total / 60)}${ss}`;
+  return `${sign}${Math.floor(total / 3600)}:${two(Math.floor(total / 60) % 60)}${ss}`;
+}
+
 /** A number cell as shown: its date, time or percentage format, else at most 15 significant digits (0.1 + 0.2 shows 0.3). */
 function excelNumber(v: string, format: NumberFormat, date1904: boolean): string {
   const n = Number(v);
   if (!v.trim() || !Number.isFinite(n)) return v;
   if (format?.kind === "percent") return `${(n * 100).toFixed(clamp(format.decimals, 0, 10))}%`;
+  if (format?.kind === "elapsed") return excelElapsed(n, format.unit, format.seconds);
   if (format) return excelDate(n, date1904, format.kind) ?? v;
   return String(Number(n.toPrecision(15)));
 }
@@ -633,30 +669,53 @@ function odfInline(n: Node): string {
       const name = local(c as Element);
       if (name === "tab") out += "\t";
       else if (name === "line-break") out += "<br>";
-      else if (name === "s") out += " ".repeat(clamp(Math.trunc(num(attr(c as Element, "text:c"), 1)), 1, 50));
+      else if (name === "s") out += spend(" ".repeat(clamp(Math.trunc(num(attr(c as Element, "text:c"), 1)), 1, 50)));
       else if (name !== "annotation" && name !== "note") out += odfInline(c);
     }
   }
   return out;
 }
 
-/** Rows of an OpenDocument table, with repeated rows and cells written out (up to MAX_ROWS × MAX_COLS); empty rows left out. */
+/** A table's own rows: its children and those of its row groups (header rows, row groups), not nested tables' rows. */
+const ROW_GROUPS = new Set(["table-header-rows", "table-row-group", "table-rows"]);
+function odfRows(e: Element): Element[] {
+  const out: Element[] = [];
+  for (const c of kids(e)) {
+    const n = local(c);
+    if (n === "table-row") out.push(c);
+    else if (ROW_GROUPS.has(n)) out.push(...odfRows(c));
+  }
+  return out;
+}
+
+/**
+ * Rows of an OpenDocument table, with repeated rows and cells written out (up to MAX_ROWS × MAX_COLS); empty rows
+ * left out. Every copy of a repeated cell or row counts against the page's size, so a short file that repeats one
+ * long cell can't build a huge page: writing out stops as soon as the page is full.
+ */
 function odfTable(table: Element): string {
   const rows: string[] = [];
-  for (const r of find(table, "table-row")) {
+  for (const r of odfRows(table)) {
     if (rows.length >= MAX_ROWS || full()) break;
     const cells: string[] = [];
     for (const cell of kids(r).filter((x) => local(x) === "table-cell" || local(x) === "covered-table-cell")) {
-      if (cells.length >= MAX_COLS) break;
-      const inner = odfBlocks(cell);
+      if (cells.length >= MAX_COLS || full()) break;
+      const inner = odfBlocks(cell); // counted once as it was built
       const repeat = clamp(Math.trunc(num(attr(cell, "table:number-columns-repeated"), 1)), 1, MAX_COLS - cells.length);
-      for (let k = 0; k < repeat; k++) cells.push(inner);
+      for (let k = 0; k < repeat; k++) {
+        if (k && full()) break;
+        cells.push(k ? spend(inner) : inner);
+      }
     }
     while (cells.length && !cells[cells.length - 1]) cells.pop(); // trailing empty cells (often thousands of repeats)
     if (!cells.length) continue;
+    ctx.spent += 9 * (cells.length + 1); // the row's own markup
     const row = `<tr>${cells.map((c) => `<td>${c}</td>`).join("")}</tr>`;
     const repeat = clamp(Math.trunc(num(attr(r, "table:number-rows-repeated"), 1)), 1, MAX_ROWS - rows.length);
-    for (let k = 0; k < repeat; k++) rows.push(k ? spend(row) : row);
+    for (let k = 0; k < repeat; k++) {
+      if (k && full()) break;
+      rows.push(k ? spend(row) : row);
+    }
   }
   return `<table>${rows.join("")}</table>`;
 }
@@ -701,8 +760,23 @@ const WANTED = (n: string) =>
  * lang: the reader's language, for the few labels the preview adds ("Slide 2 of 5", "Picture", …).
  */
 export function officePreviewHtml(content: Buffer, filename: string, lang = "en"): string | null {
+  const html = officePreviewPage(content, lang);
+  return html === null ? null : withTitle(html, filename);
+}
+
+/** A page from officePreviewPage with the file's name as its <title>, escaped. */
+export function withTitle(html: string, filename: string): string {
+  const at = html.indexOf(TITLE);
+  return at < 0 ? html : `${html.slice(0, at)}<title>${esc(filename)}</title>${html.slice(at + TITLE.length)}`;
+}
+
+/**
+ * The document as a self-contained HTML page with an empty <title> (see withTitle), or null when it can't be read.
+ * Nothing in it depends on who asks or what the file is called, so it can be cached by the stored file and language.
+ */
+export function officePreviewPage(content: Buffer, lang = "en"): string | null {
   if (content.length < 4 || content.length > MAX_INPUT || content.readUInt32LE(0) !== 0x04034b50) return null;
-  const parts = readZip(content, WANTED);
+  const parts = readZip(content, WANTED, { maxEntry: MAX_PART, maxTotal: MAX_PARTS });
   ctx = { lang: isLang(lang) ? lang : "en", spent: 0 };
   let result: { html: string; kind: Kind } | null = null;
   const as = (kind: Kind) => (html: string | null) => (html === null ? null : { html, kind });
@@ -720,5 +794,5 @@ export function officePreviewHtml(content: Buffer, filename: string, lang = "en"
   const stop = `<p class="note">${L("The preview stops here. Download the file to see all of it.")}</p>`;
   if (body.length > MAX_HTML * 1.5) body = `${body.slice(0, MAX_HTML).replace(/<[^>]*$/, "")}${stop}`; // a last guard; building already stopped near MAX_HTML
   else if (full()) body += stop;
-  return page(filename, result.kind, body);
+  return page(result.kind, body);
 }

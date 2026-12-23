@@ -6,7 +6,8 @@
  * Live changes arrive through the app's one events stream (MailApp): it re-sends "chat.changed" events to the
  * window as CHAT_EVENT, so chat doesn't open a second connection. In a busy organization these come often, so they
  * are gathered: one refetch for a burst of changes, none while the page is hidden (one when it shows again), and
- * the badge's counts at most every few seconds.
+ * the badge's counts at most every few seconds (every half minute while the page is hidden, so the badge and the
+ * tab's unread count keep up without much traffic).
  */
 import { useSyncExternalStore } from "react";
 import { api } from "../api";
@@ -44,8 +45,9 @@ export function openChat(link: string) {
 }
 export function clearTarget() { set({ target: null }); }
 
-/** The badge's counts are fetched at most this often. */
+/** The badge's counts are fetched at most this often (while the page is hidden: HIDDEN_SUMMARY_EVERY_MS). */
 const SUMMARY_EVERY_MS = 3000;
+const HIDDEN_SUMMARY_EVERY_MS = 30_000;
 let loading: Promise<void> | null = null;
 let lastSummary = 0;
 let summaryTimer: ReturnType<typeof setTimeout> | undefined;
@@ -55,9 +57,13 @@ export function refreshSummary(): Promise<void> {
   return loading;
 }
 /** Recounts the badge soon: right away when it hasn't been for a while, else once the few seconds are up. */
-function summarySoon() {
-  if (summaryTimer) return;
-  const wait = Math.max(300, SUMMARY_EVERY_MS - (Date.now() - lastSummary));
+let summaryDue = 0;
+function summarySoon(every = SUMMARY_EVERY_MS) {
+  const wait = Math.max(300, every - (Date.now() - lastSummary));
+  // One already planned as soon (or sooner) stays; a slow one planned while hidden gives way to a sooner one.
+  if (summaryTimer && summaryDue <= Date.now() + wait) return;
+  clearTimeout(summaryTimer);
+  summaryDue = Date.now() + wait;
   summaryTimer = setTimeout(() => { summaryTimer = undefined; void refreshSummary(); }, wait);
 }
 
@@ -75,7 +81,8 @@ function flush() {
   pendingTimer = undefined;
   if (!pending) return;
   if (hidden()) {
-    // Nothing on screen to refresh: once, when the page shows again.
+    // Nothing on screen to refresh: once, when the page shows again. The badge keeps counting, slowly.
+    summarySoon(HIDDEN_SUMMARY_EVERY_MS);
     if (!waitingForVisible) {
       waitingForVisible = true;
       const onVisible = () => {
@@ -95,5 +102,6 @@ function flush() {
 /** A live change from the events stream: changes within a short time are refetched together. */
 export function liveChatChanged(conversationId: string | null) {
   (pending ??= new Set()).add(conversationId);
-  if (!pendingTimer && !waitingForVisible) pendingTimer = setTimeout(flush, 400);
+  if (waitingForVisible) summarySoon(HIDDEN_SUMMARY_EVERY_MS);
+  else if (!pendingTimer) pendingTimer = setTimeout(flush, 400);
 }

@@ -54,7 +54,8 @@ export function parseDelimited(input: string, delimiter: Delimiter, truncated = 
   const text = input.replace(/^\uFEFF/, "");
   const rows: string[][] = [];
   let row: string[] = [], cell = "", q = false;
-  // Where the open quoted cell started, and the row so far then: a quote never closed is read again as a character.
+  // Where the open quoted cell started, and the row then (not a copy: nothing is added to the row while a quote is
+  // open): a quote never closed is read again as a character.
   let qStart = -1, qRow: string[] = [], literalFrom = Infinity;
   for (let i = 0; i <= text.length; i++) {
     if (i === text.length) {
@@ -66,7 +67,7 @@ export function parseDelimited(input: string, delimiter: Delimiter, truncated = 
     const ch = text[i]!;
     if (q) {
       if (ch === '"' && text[i + 1] === '"') { cell += '"'; i++; } else if (ch === '"') q = false; else cell += ch;
-    } else if (ch === '"' && cell === "" && i < literalFrom) { q = true; qStart = i; qRow = [...row]; }
+    } else if (ch === '"' && cell === "" && i < literalFrom) { q = true; qStart = i; qRow = row; }
     else if (ch === delimiter) { row.push(cell); cell = ""; }
     else if (ch === "\n" || ch === "\r") { if (ch === "\r" && text[i + 1] === "\n") i++; row.push(cell); rows.push(row); row = []; cell = ""; }
     else cell += ch;

@@ -23,7 +23,7 @@ export const MERGE_QUEUE = "merge.send";
 export const MAX_MERGE_ROWS = 2000;
 export const MAX_MERGE_COLUMNS = 200;
 const MAX_MERGE_CSV_CHARS = 5 * 1024 * 1024;
-const GAP_MS = Number(process.env.MERGE_SEND_GAP_MS ?? 2000);
+const GAP_MS = Number(process.env.MERGE_SEND_GAP_MS || 2000);
 const BATCH = 25;
 
 /** Reads a CSV: the header row names the fields; one column must hold the email address. */

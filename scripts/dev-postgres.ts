@@ -8,7 +8,7 @@ import { existsSync } from "node:fs";
 import path from "node:path";
 
 const dataDir = path.resolve(".data/postgres");
-const port = Number(process.env.DEV_PG_PORT ?? 54329);
+const port = Number(process.env.DEV_PG_PORT || 54329);
 
 const pg = new EmbeddedPostgres({
   databaseDir: dataDir,

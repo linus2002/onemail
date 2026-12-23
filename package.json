@@ -23,7 +23,8 @@
     "lint": "eslint .",
     "check": "npm run lint && npm run typecheck && npm test",
     "db:seed": "tsx --env-file-if-exists=.env scripts/seed-demo-mail/index.ts",
-    "backfill:smart-views": "tsx --env-file-if-exists=.env scripts/backfill-smart-views.ts"
+    "backfill:smart-views": "tsx --env-file-if-exists=.env scripts/backfill-smart-views.ts",
+    "create-org": "tsx --env-file-if-exists=.env scripts/create-org.ts"
   },
   "dependencies": {
     "@node-saml/node-saml": "5.2.0",

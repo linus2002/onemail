@@ -6,6 +6,7 @@ import { register } from "@/server/auth/service";
 import { acceptInvitation, adminContext, createInvitation } from "@/server/admin/admin";
 import { getDb, schema } from "@/server/db";
 import * as chat from "@/server/chat/service";
+import { chatEventFilter, MISS_TTL_MS, SCOPE_TTL_MS } from "@/server/chat/event-filter";
 
 const client = { ip: "127.0.0.1", userAgent: "vitest" };
 const PW = "a-very-strong-password";
@@ -458,3 +459,187 @@ describe("chat: audit round 7", () => {
     expect((await chat.chatScope(zed)).conversations).not.toContain(g.id);
   });
 });
+
+describe("chat: audit round 8", () => {
+  const settle = () => new Promise((r) => setTimeout(r, 300));
+  /** Events published while `run` runs (NOTIFY is delivered on commit, a moment later). */
+  async function events(run: () => Promise<unknown>) {
+    const { subscribe } = await import("@/server/platform/realtime");
+    const seen: import("@/server/platform/realtime").StampedEvent[] = [];
+    const stop = await subscribe((ev) => { seen.push(ev); });
+    try { await run(); await settle(); } finally { stop(); }
+    return seen;
+  }
+  async function newColleague(local: string, name: string) {
+    const ctx = await adminContext(ann);
+    const domainId = (await getDb().query.domains.findFirst({ where: eq(schema.domains.orgId, ctx.orgId) }))!.id;
+    const inv = await createInvitation(ctx, { displayName: name, localPart: local, domainId, role: "user" });
+    return (await acceptInvitation(inv.url.split("/").pop()!, { password: PW })).user.id;
+  }
+  const roleOf = async (conversationId: string, userId: string) => (await getDb().query.chatMembers.findFirst({ where: and(eq(schema.chatMembers.conversationId, conversationId), eq(schema.chatMembers.userId, userId)) }))?.role;
+  const exists = async (id: string) => !!(await getDb().query.chatConversations.findFirst({ where: eq(schema.chatConversations.id, id) }));
+  const setOrgStatus = async (userId: string, status: "active" | "suspended") => {
+    const ctx = await adminContext(ann);
+    await getDb().update(schema.orgMembers).set({ status }).where(and(eq(schema.orgMembers.userId, userId), eq(schema.orgMembers.orgId, ctx.orgId)));
+  };
+
+  it("passes ownership only to an active member, and deletes a group left with only suspended members", async () => {
+    const g = await chat.startChat(ann, { userIds: [ben, cat], name: "Owners" });
+    await setOrgStatus(ben, "suspended");
+    try {
+      await chat.leaveConversation(ann, g.id);
+      expect(await roleOf(g.id, cat)).toBe("owner");
+      expect(await roleOf(g.id, ben)).toBe("member");
+      // Only a suspended member left: the group goes, like when the last one leaves.
+      await chat.leaveConversation(cat, g.id);
+      expect(await exists(g.id)).toBe(false);
+    } finally { await setOrgStatus(ben, "active"); }
+  });
+
+  it("deletes a group when its last two members leave at the same moment", async () => {
+    for (let i = 0; i < 3; i++) {
+      const g = await chat.startChat(ann, { userIds: [ben], name: `Race ${i}` });
+      await Promise.all([chat.leaveConversation(ann, g.id), chat.leaveConversation(ben, g.id)]);
+      expect(await exists(g.id)).toBe(false);
+    }
+  });
+
+  it("makes only one of two people joining an empty public channel at once its owner", async () => {
+    const ch = await chat.createChannel(ann, { name: `empty-${Date.now()}`, description: "", visibility: "public", userIds: [] });
+    await chat.leaveConversation(ann, ch.id);
+    await Promise.all([chat.joinChannel(ben, ch.id), chat.joinChannel(cat, ch.id)]);
+    const owners = (await getDb().select().from(schema.chatMembers).where(eq(schema.chatMembers.conversationId, ch.id))).filter((m) => m.role === "owner");
+    expect(owners).toHaveLength(1);
+  });
+
+  it("keeps the cap on different reactions when people add them at the same moment", async () => {
+    const g = await chat.startChat(ann, { userIds: [ben, cat], name: "Reactions cap" });
+    const msg = await chat.postMessage(ann, g.id, { body: "react" });
+    const emojis = ["😀", "😁", "😂", "🤣", "😃", "😄", "😅", "😆", "😉", "😊", "😋", "😎", "😍", "😘", "🥰", "😗", "😙", "😚", "🙂", "🤗", "🤩", "🤔"];
+    for (const e of emojis.slice(0, 19)) await chat.toggleReaction(ann, msg.id, e);
+    await Promise.all([chat.toggleReaction(ben, msg.id, emojis[19]!).catch(() => null), chat.toggleReaction(cat, msg.id, emojis[20]!).catch(() => null)]);
+    const kinds = new Set((await getDb().select().from(schema.chatReactions).where(eq(schema.chatReactions.messageId, msg.id))).map((r) => r.emoji));
+    expect(kinds.size).toBe(20);
+  });
+
+  it("ignores typing in a thread of another conversation", async () => {
+    const a = await chat.startChat(ann, { userIds: [ben], name: "Typing A" });
+    const b = await chat.startChat(ann, { userIds: [cat], name: "Typing B" });
+    const elsewhere = await chat.postMessage(ann, b.id, { body: "root in B" });
+    const seen = await events(() => chat.typing(ben, a.id, elsewhere.id));
+    expect(seen.filter((e) => e.type === "chat.typing" && e.conversationId === a.id)).toEqual([]);
+  });
+
+  it("searches messages from 3 characters (shorter can't use the index)", async () => {
+    const g = await chat.startChat(ann, { userIds: [ben], name: "Search short" });
+    await chat.postMessage(ann, g.id, { body: "qz marks the spot" });
+    expect((await chat.search(ann, "qz")).messages).toEqual([]);
+    expect((await chat.search(ann, "qz ")).messages).toEqual([]);
+    expect((await chat.search(ann, "qz m")).messages.map((m) => m.body)).toContain("qz marks the spot");
+  });
+
+  it("marks member-list events, not personal ones, and tells people whose access changed", async () => {
+    const g = await chat.startChat(ann, { userIds: [ben], name: "Event kinds" });
+    const seen = await events(async () => {
+      await chat.markRead(ben, g.id);
+      await chat.addMembers(ann, g.id, [cat]);
+      await chat.leaveConversation(cat, g.id);
+    });
+    const changes = seen.filter((e): e is Extract<typeof e, { type: "chat.changed" }> => e.type === "chat.changed" && e.conversationId === g.id);
+    expect(changes.find((e) => e.userIds?.length === 1 && e.userIds[0] === ben && !e.members)).toBeTruthy();
+    expect(changes.find((e) => e.members && e.userIds?.includes(cat) && !e.left)).toBeTruthy();
+    expect(changes.find((e) => e.members && e.left?.includes(cat))).toBeTruthy();
+    const access = seen.filter((e): e is Extract<typeof e, { type: "chat.access" }> => e.type === "chat.access");
+    expect(access.filter((e) => e.userIds.includes(cat))).toHaveLength(2); // added, then left
+  });
+
+  it("deleting a user hands their groups on and deletes the ones they leave empty; suspension tells their streams", async () => {
+    const eve = await newColleague("eve8", "Eve Fox");
+    const owned = await chat.startChat(eve, { userIds: [ben], name: "Eve's group" });
+    const alone = await chat.createChannel(eve, { name: `eve-private-${Date.now()}`, description: "", visibility: "private", userIds: [] });
+    const pub = await chat.createChannel(eve, { name: `eve-public-${Date.now()}`, description: "", visibility: "public", userIds: [] });
+    const { deleteUser, updateUser } = await import("@/server/admin/admin");
+    const ctx = await adminContext(ann);
+    const suspended = await events(() => updateUser(ctx, eve, { status: "suspended" }));
+    expect(suspended.some((e) => e.type === "chat.access" && e.userIds.includes(eve))).toBe(true);
+    await updateUser(ctx, eve, { status: "active" });
+    const seen = await events(() => deleteUser(ctx, eve));
+    expect(await roleOf(owned.id, ben)).toBe("owner");
+    expect(await exists(alone.id)).toBe(false);
+    expect(await exists(pub.id)).toBe(true);
+    expect(await getDb().select().from(schema.chatMembers).where(eq(schema.chatMembers.userId, eve))).toEqual([]);
+    expect(seen.some((e) => e.type === "chat.access" && e.userIds.includes(eve))).toBe(true);
+  });
+});
+
+describe("events stream: the chat filter", () => {
+  type Ev = import("@/server/platform/realtime").StampedEvent;
+  const stamp = (ev: Record<string, unknown>) => ({ ...ev, eventId: crypto.randomUUID(), at: 0 }) as unknown as Ev & { type: "chat.changed" | "chat.typing" | "chat.access" };
+  function setup(scope: { orgs: string[]; conversations: string[] }) {
+    let clock = 1_000_000, loads = 0;
+    const f = chatEventFilter("me", async () => { loads++; return { orgs: [...scope.orgs], conversations: [...scope.conversations] }; }, () => clock);
+    return { f, scope, tick: (ms: number) => { clock += ms; }, loads: () => loads };
+  }
+  const changedIn = (conversationId: string, extra: Record<string, unknown> = {}) => stamp({ type: "chat.changed", conversationId, orgId: "org", ...extra });
+
+  it("passes on big conversations' events to members of the organization's conversation only", async () => {
+    const s = setup({ orgs: ["org"], conversations: ["c1"] });
+    expect(await s.f.handle(changedIn("c1"))).toContain("event: chat.changed");
+    expect(await s.f.handle(changedIn("c1", { orgId: "other-org" }))).toBeNull();
+    expect(await s.f.handle(stamp({ type: "chat.typing", conversationId: "c1", orgId: "org", userId: "you", name: "You" }))).toContain('"name":"You"');
+    // Its own typing doesn't come back; the member list is never passed on.
+    expect(await s.f.handle(stamp({ type: "chat.typing", conversationId: "c1", orgId: "org", userId: "me", name: "Me" }))).toBeNull();
+    expect(await s.f.handle(changedIn("c1", { userIds: ["me", "you"], members: true }))).not.toContain("you");
+    expect(s.loads()).toBe(1);
+  });
+
+  it("isn't changed by someone else's personal event (it keeps the conversation cached)", async () => {
+    const s = setup({ orgs: ["org"], conversations: ["c1"] });
+    await s.f.isMember("c1");
+    expect(await s.f.handle(changedIn("c1", { userIds: ["you"] }))).toBeNull(); // you read it: only your tabs
+    expect(await s.f.handle(changedIn("c1"))).not.toBeNull(); // a big conversation's change still reaches me
+    expect(s.loads()).toBe(1);
+  });
+
+  it("follows member-list events: added, left", async () => {
+    const s = setup({ orgs: ["org"], conversations: [] });
+    await s.f.isMember("x");
+    expect(await s.f.handle(changedIn("c2", { userIds: ["me", "you"], members: true }))).not.toBeNull();
+    expect(await s.f.isMember("c2", "org")).toBe(true);
+    // Leaving: still told (other tabs refresh), but no longer a member.
+    expect(await s.f.handle(changedIn("c2", { userIds: ["you", "me"], members: true, left: ["me"] }))).not.toBeNull();
+    s.tick(10_000);
+    expect(await s.f.handle(changedIn("c2"))).toBeNull();
+  });
+
+  it("looks a conversation that isn't the person's up at most once a minute (a big public channel)", async () => {
+    const s = setup({ orgs: ["org"], conversations: ["c1"] });
+    await s.f.isMember("c1");
+    s.tick(6_000);
+    for (let i = 0; i < 20; i++) { expect(await s.f.handle(changedIn("public"))).toBeNull(); s.tick(6_000); }
+    // 120 s of events: the scope went stale twice (a minute each), and the miss doesn't add reloads of its own.
+    expect(s.loads()).toBeLessThanOrEqual(4);
+    expect(MISS_TTL_MS).toBeGreaterThanOrEqual(30_000);
+  });
+
+  it("reloads at once on chat.access: someone removed stops receiving, someone added starts", async () => {
+    const s = setup({ orgs: ["org"], conversations: ["big"] });
+    expect(await s.f.handle(changedIn("big"))).not.toBeNull();
+    s.scope.conversations = [];
+    expect(await s.f.handle(stamp({ type: "chat.access", userIds: ["someone-else"] }))).toBeNull();
+    expect(await s.f.handle(changedIn("big"))).not.toBeNull(); // not mine: no reload yet
+    await s.f.handle(stamp({ type: "chat.access", userIds: ["me"] }));
+    expect(await s.f.handle(changedIn("big"))).toBeNull();
+    expect(await s.f.handle(stamp({ type: "chat.typing", conversationId: "big", orgId: "org", userId: "you", name: "You" }))).toBeNull();
+    // Added again: no waiting for the miss to expire.
+    s.scope.conversations = ["big"];
+    await s.f.handle(stamp({ type: "chat.access", userIds: ["me"] }));
+    expect(await s.f.handle(changedIn("big"))).not.toBeNull();
+    // Suspended: the organization is gone from the scope.
+    s.scope.orgs = [];
+    await s.f.handle(stamp({ type: "chat.access", userIds: ["me"] }));
+    expect(await s.f.handle(changedIn("big"))).toBeNull();
+    s.tick(SCOPE_TTL_MS + 1);
+  });
+});
+

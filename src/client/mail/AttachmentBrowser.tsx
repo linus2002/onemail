@@ -119,6 +119,9 @@ export function AttachmentBrowser({ mailboxId, onOpenMessage, onShowMessages }: 
   const previewable = useMemo(() => items.filter((f) => canPreview(asAttachment(f))), [items]);
   const viewerFiles = useMemo(() => previewable.map(asAttachment), [previewable]);
   const closeViewer = useCallback(() => setViewing(null), []);
+  // A search or filter that leaves nothing to preview takes the viewer away without it closing itself: forget the file
+  // too, or it would open again when the list comes back.
+  if (viewing !== null && previewable.length === 0) setViewing(null);
   const open = (f: FileRow) => {
     if (previewable.some((x) => x.id === f.id)) setViewing(f.id);
     else onOpenMessage(f.messageId);

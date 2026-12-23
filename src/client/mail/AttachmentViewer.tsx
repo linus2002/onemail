@@ -4,22 +4,12 @@ import { useDialogFocus } from "./ui";
 import { ChevronLeft, ChevronRight, Download, ExternalLink, FileText, Table2, X } from "lucide-react";
 import { previewOf } from "../../lib/attachment-preview";
 import { looksNumeric, parseDelimited, tableDelimiter } from "../../lib/delimited";
+import { withCsp } from "../../lib/html-csp";
 import { formatSize, type Attachment } from "./types";
 import { t, useLanguage } from "../i18n";
 import { errText } from "../apps/dialogs";
 
 const I = { size: 18, strokeWidth: 1.6 } as const;
-
-/** Put in front of a previewed HTML attachment: nothing remote may load (no tracking pixels, no scripts). */
-const HTML_CSP = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:">`;
-/**
- * The page with HTML_CSP first: right after a leading <!doctype> (so the page keeps standards mode; the meta then
- * opens the head before anything else), else at the very start. Never later, where it could come after content.
- */
-function withCsp(html: string): string {
-  const doctype = /^\uFEFF?(?:\s*<!--[\s\S]*?-->)*\s*<!doctype[^>]*>/i.exec(html);
-  return doctype ? `${doctype[0]}${HTML_CSP}${html.slice(doctype[0].length)}` : HTML_CSP + html;
-}
 
 export const canPreview = (a: Attachment) => a.scanStatus !== "infected" && previewOf(a.contentType, a.filename) !== null;
 

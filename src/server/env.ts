@@ -118,7 +118,7 @@ export function allowPublicSignup(): boolean {
  * X-Forwarded-For. 0 (default): the header is ignored, because anyone can send it.
  */
 export function trustProxyHops(): number {
-  const n = Number(process.env.TRUST_PROXY ?? "0");
+  const n = Number(process.env.TRUST_PROXY || "0");
   return Number.isInteger(n) && n > 0 ? Math.min(n, 10) : 0;
 }
 
@@ -133,7 +133,7 @@ export function allowUnverifiedSending(): boolean {
 
 /** Outbound delivery has nowhere to go: relay mode without a relay host. */
 export function outboundUnconfigured(): boolean {
-  return (process.env.OUTBOUND_MODE ?? "relay") === "relay" && !process.env.SMTP_RELAY_HOST;
+  return (process.env.OUTBOUND_MODE || "relay") === "relay" && !process.env.SMTP_RELAY_HOST;
 }
 
 /**

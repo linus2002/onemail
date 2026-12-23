@@ -49,6 +49,7 @@ import { registerDirectoryRoutes } from "../directory/routes";
 import { bimiLogoUrl } from "../mail/bimi";
 import { registerSsoRoutes } from "../sso/routes";
 import { dropDelegatedForwarding, dropDelegatedForwardingForUser } from "../auth/authz";
+import { chatAccessChanged, removeFromOrgChats } from "../chat/service";
 
 const uuid = z.string().uuid();
 const INVITE_TTL_MS = 7 * 86400_000;
@@ -197,6 +198,8 @@ export async function updateUser(ctx: AdminCtx, targetId: string, patch: { role?
         // No more mail leaving shared mailboxes on their behalf while suspended.
         await dropDelegatedForwardingForUser(tx, targetId);
       }
+      // Their open events streams reload what chats they may follow (suspended: none of this organization's).
+      await chatAccessChanged([targetId], tx);
     }
     if (patch.displayName) await tx.update(schema.users).set({ displayName: patch.displayName }).where(eq(schema.users.id, targetId));
     const profile = profileValues(patch);
@@ -223,9 +226,9 @@ export async function deleteUser(ctx: AdminCtx, targetId: string) {
     const owned = await tx.select({ id: schema.mailboxAccess.mailboxId }).from(schema.mailboxAccess).where(and(eq(schema.mailboxAccess.userId, targetId), eq(schema.mailboxAccess.permission, "owner")));
     if (owned.length) await tx.update(schema.mailboxes).set({ disabledAt: new Date() }).where(inArray(schema.mailboxes.id, owned.map((o) => o.id)));
     await tx.delete(schema.streamMembers).where(eq(schema.streamMembers.userId, targetId));
-    // Out of the organization's team chats (suspended people only drop out of view, so their place is kept).
-    await tx.delete(schema.chatMembers).where(and(eq(schema.chatMembers.userId, targetId),
-      inArray(schema.chatMembers.conversationId, tx.select({ id: schema.chatConversations.id }).from(schema.chatConversations).where(eq(schema.chatConversations.orgId, ctx.orgId)))));
+    // Out of the organization's team chats (suspended people only drop out of view, so their place is kept); groups
+    // and channels get a new owner where needed, and those left empty go as when the last member leaves.
+    await removeFromOrgChats(tx, targetId, ctx.orgId);
     // Nothing keeps flowing to someone who left: shared-mailbox access, devices, webhooks, app passwords, tokens.
     const lost = await tx.delete(schema.mailboxAccess).where(and(eq(schema.mailboxAccess.userId, targetId), ne(schema.mailboxAccess.permission, "owner"))).returning({ id: schema.mailboxAccess.mailboxId });
     await dropDelegatedForwarding(tx, targetId, lost.map((l) => l.id));

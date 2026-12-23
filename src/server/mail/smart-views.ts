@@ -14,17 +14,21 @@
  *      answer is a person's reply) and not "auto-forwarded" (non-standard, set by forwarding rules: handlers.ts; the
  *      forwarded message is still someone's mail).
  *   2. The sender's address is a no-reply or system address: no-reply, noreply, do-not-reply, donotreply,
- *      notification(s), notify, alert(s), mailer-daemon, postmaster (with or without a +tag / -suffix).
+ *      notification(s), notify, alert(s), mailer-daemon, postmaster (with or without a +tag / -suffix), or a
+ *      no-reply word anywhere in it (account-security-noreply@, billing.no-reply@).
  *   3. A delivery report (Content-Type multipart/report: bounces, read receipts).
  *   4. Two weaker signals together: X-Auto-Response-Suppress (set by mailing systems that don't want
  *      auto-replies), a Feedback-ID naming a notification / transactional stream, or Precedence: auto_reply,
  *      while the message is not a reply in a conversation.
  * Newsletter (bulk mail), when it isn't a notification, is not a reply (no In-Reply-To or References: a person
  * answering on a mailing list, or copying the list in a reply to you, is conversation) and carries a bulk signal:
- *   - List-Unsubscribe-Post (RFC 8058 one-click unsubscribe), Precedence: bulk / junk, or a Feedback-ID (sending
- *     services set it for bulk streams), or
+ *   - List-Unsubscribe-Post (RFC 8058 one-click unsubscribe), Precedence: bulk / junk, or a Feedback-ID together
+ *     with List-Unsubscribe, or
  *   - List-Unsubscribe, unless the list is a discussion list (List-Post with a mailto: address) — then only the
  *     signals above count. List-Id or Precedence: list alone are mailing-list traffic, not a newsletter.
+ *   A Feedback-ID alone says nothing: Amazon SES stamps one on every message, password resets included.
+ *   Mail that would be a newsletter but whose subject is plainly about security or an account (a password reset,
+ *   a sign-in alert, a verification code: big senders put List-Unsubscribe on those too) is a notification.
  *   A list whose List-Post address is in one of the organization's own domains (an internal mailing list) is never a
  *   newsletter (categoryFor checks it, it needs the database).
  *
@@ -61,12 +65,16 @@ function headerValues(headers: HeaderPairs): Map<string, string[]> {
 }
 
 const NO_REPLY_LOCAL = /^(no[-_.]?reply|do[-_.]?not[-_.]?reply|notifications?|notify|alerts?|mailer[-_.]?daemon|postmaster)([+\-_.][^@]*)?$/i;
+/** A no-reply word as one part of a longer address (account-security-noreply, billing.no-reply). */
+const NO_REPLY_PART = /(^|[-_.+])(no[-_.]?reply|do[-_.]?not[-_.]?reply)([-_.+]|$)/i;
+/** Subjects of security and account mail (English: what big senders' transactional mail says). */
+const SECURITY_SUBJECT = /\b((reset|change|changed|update|updated|forgot|new|your) password|password (reset|changed|change|updated|expir\w*)|passcode|verification code|verify your|security (alert|code|notice|notification)|sign[- ]?in (attempt|alert|code|activity)|new sign[- ]?in|log[- ]?in (attempt|alert|code)|one[- ]time (code|password|passcode)|2fa|two[- ]factor|two[- ]step|otp|confirm your (email|account|address)|unusual activity|suspicious activity)\b/i;
 const NOTIFICATION_FEEDBACK = /notif|alert|transact|security|account|receipt|order|billing|password|verif/i;
 
 /** Whether an address is a no-reply or system sender (rule 2 above). */
 export function isNoReplyAddress(address: string | null | undefined): boolean {
   const local = (address ?? "").split("@")[0] ?? "";
-  return NO_REPLY_LOCAL.test(local);
+  return NO_REPLY_LOCAL.test(local) || NO_REPLY_PART.test(local);
 }
 
 const CALENDAR_TYPE = /^text\/calendar\b|^application\/ics\b|;\s*method\s*=/;
@@ -102,10 +110,12 @@ export function classifyMessage(headers: HeaderPairs, fromAddress: string | null
   }
 
   if (isReply) return null;
-  if (has("list-unsubscribe-post") || precedence === "bulk" || precedence === "junk" || (has("feedback-id") && !NOTIFICATION_FEEDBACK.test(first("feedback-id")))) return "newsletter";
   const discussion = /mailto:/i.test(first("list-post"));
-  if (has("list-unsubscribe") && !discussion) return "newsletter";
-  return null;
+  const bulk = has("list-unsubscribe-post") || precedence === "bulk" || precedence === "junk"
+    || (has("feedback-id") && has("list-unsubscribe") && !NOTIFICATION_FEEDBACK.test(first("feedback-id")))
+    || (has("list-unsubscribe") && !discussion);
+  if (!bulk) return null;
+  return SECURITY_SUBJECT.test(first("subject")) ? "notification" : "newsletter";
 }
 
 /** Whether a list's posting domain is one of the mailbox's organization's domains (an internal mailing list). */
@@ -113,6 +123,17 @@ async function internalList(tx: DBOrTx, mailboxId: string, listDomain: string): 
   const r = await tx.execute(sql`select 1 from domains d join mailboxes mb on mb.org_id = d.org_id
     where mb.id = ${mailboxId} and d.name = ${listDomain} limit 1`);
   return r.rows.length > 0;
+}
+
+/** Of (mailbox, list domain) pairs, those where the domain is one of the mailbox's organization's ("mailbox|domain"). */
+async function internalLists(tx: DBOrTx, pairs: (readonly [string, string])[]): Promise<Set<string>> {
+  const keys = [...new Set(pairs.map(([m, d]) => `${m}|${d}`))];
+  if (!keys.length) return new Set();
+  const list = JSON.stringify(keys.map((k) => ({ mb: k.slice(0, k.indexOf("|")), dom: k.slice(k.indexOf("|") + 1) })));
+  const r = await tx.execute<{ k: string }>(sql`select p.mb::text || '|' || p.dom as k
+    from jsonb_to_recordset(${list}::jsonb) as p(mb uuid, dom text)
+    where exists (select 1 from domains d join mailboxes mb on mb.org_id = d.org_id where mb.id = p.mb and d.name = p.dom)`);
+  return new Set(r.rows.map((x) => x.k));
 }
 
 /** Whether the mailbox was told this sender's mail is ordinary ("Not a newsletter" / "Not a notification"). */
@@ -187,12 +208,14 @@ export const senderInput = z.object({ address: z.string().min(3).max(320) });
  * category and not locked by the user, by their stored headers, a batch at a time, in id order from `after`.
  * `maxBatches`: stop after that many (the hourly maintenance step); `done` says whether the end was reached.
  */
-export async function backfillCategories(opts: { batch?: number; maxBatches?: number; after?: string; log?: (s: string) => void } = {}): Promise<{ scanned: number; categorized: number; after: string; done: boolean }> {
+export async function backfillCategories(opts: { batch?: number; maxBatches?: number; untilMs?: number; after?: string; log?: (s: string) => void } = {}): Promise<{ scanned: number; categorized: number; after: string; done: boolean }> {
   const db = getDb();
   const batch = opts.batch ?? 1000;
   let after = opts.after ?? "00000000-0000-0000-0000-000000000000", scanned = 0, categorized = 0, batches = 0;
   for (;;) {
     if (opts.maxBatches !== undefined && batches >= opts.maxBatches) return { scanned, categorized, after, done: false };
+    // Time-bounded runs (the hourly step) stop between batches once their time is up.
+    if (opts.untilMs !== undefined && batches > 0 && Date.now() >= opts.untilMs) return { scanned, categorized, after, done: false };
     batches++;
     const { rows } = await db.execute<{ id: string; mailbox_id: string; from_address: string | null; headers: [string, string][] | null; calendar: boolean }>(sql`
       select id, mailbox_id, from_address, headers,
@@ -205,12 +228,16 @@ export async function backfillCategories(opts: { batch?: number; maxBatches?: nu
     after = rows[rows.length - 1]!.id;
     scanned += rows.length;
     const byCategory = new Map<MessageCategory, string[]>();
-    for (const r of rows) {
+    const sorted = rows.map((r) => {
       const headers = r.headers ?? [];
-      let c = classifyMessage(headers, r.from_address, { calendar: r.calendar });
-      const listDomain = c === "newsletter" ? listPostDomain(headers) : null;
-      if (listDomain && await internalList(db, r.mailbox_id, listDomain)) c = null;
-      if (c) byCategory.set(c, [...(byCategory.get(c) ?? []), r.id]);
+      const c = classifyMessage(headers, r.from_address, { calendar: r.calendar });
+      return { r, c, listDomain: c === "newsletter" ? listPostDomain(headers) : null };
+    });
+    // Internal mailing lists: one lookup for the whole batch, not one per newsletter.
+    const internal = await internalLists(db, sorted.filter((x) => x.listDomain).map((x) => [x.r.mailbox_id, x.listDomain!] as const));
+    for (const { r, c, listDomain } of sorted) {
+      if (!c || (listDomain && internal.has(`${r.mailbox_id}|${listDomain}`))) continue;
+      byCategory.set(c, [...(byCategory.get(c) ?? []), r.id]);
     }
     for (const [c, ids] of byCategory) {
       // Senders a mailbox excluded stay ordinary; so do messages the user cleared.
@@ -225,15 +252,16 @@ export async function backfillCategories(opts: { batch?: number; maxBatches?: nu
 }
 
 /**
- * The hourly maintenance step (jobs/handlers.ts): continues the one-time backfill where it stopped, a few batches
- * per run, until it has gone through all mail once (smart_view_backfill.done_at, migration 0106). Then a no-op.
+ * The hourly maintenance step (jobs/handlers.ts): continues the one-time backfill where it stopped, as many batches
+ * as fit in its time budget (budgetMs) per run, until it has gone through all mail once (smart_view_backfill.done_at, migration 0106). Then a no-op.
  */
-export async function backfillStep(opts: { batch?: number; maxBatches?: number } = {}): Promise<{ scanned: number; categorized: number; done: boolean }> {
+export async function backfillStep(opts: { batch?: number; maxBatches?: number; budgetMs?: number } = {}): Promise<{ scanned: number; categorized: number; done: boolean }> {
   const db = getDb();
   const { rows } = await db.execute<{ after: string; done_at: string | null }>(sql`select after::text as after, done_at from smart_view_backfill where id = 1`);
   const state = rows[0];
   if (!state || state.done_at) return { scanned: 0, categorized: 0, done: true };
-  const r = await backfillCategories({ batch: opts.batch ?? 500, maxBatches: opts.maxBatches ?? 10, after: state.after });
+  // Up to 100 000 messages per run, but no longer than about two minutes of the hourly job.
+  const r = await backfillCategories({ batch: opts.batch ?? 2000, maxBatches: opts.maxBatches ?? 50, untilMs: Date.now() + (opts.budgetMs ?? 120_000), after: state.after });
   await db.execute(sql`update smart_view_backfill set after = ${r.after}::uuid, done_at = ${r.done ? sql`now()` : sql`null`} where id = 1`);
   if (r.categorized) console.log(`[smart views] backfill: ${r.categorized} of ${r.scanned} message(s) categorized${r.done ? ", done" : ""}`);
   return { scanned: r.scanned, categorized: r.categorized, done: r.done };

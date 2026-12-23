@@ -38,6 +38,7 @@ import { muteConversation, ReplyReminderDialog, UnsubscribeDialog } from "./Mail
 import { TeamNotes } from "./TeamNotes";
 import { AiReaderPanel } from "./AiHelp";
 import { QuickReply } from "../ui/QuickReply";
+import { isProtectedMessage } from "../ui/quick-reply";
 import { useContactCard, type ContactActions } from "../ui/ContactCard";
 import { notCategoryItems } from "./SmartViews";
 import { OutboxBanner } from "./OutboxBanner";
@@ -451,6 +452,8 @@ export function Reader(p: Props) {
   /** The quick reply answers the newest message shown (not a draft). */
   const replyTarget = isDraft ? null : [...messages].filter((x) => p.folders.find((f) => f.id === x.folderId)?.kind !== "drafts")
     .sort((a, b) => Date.parse(b.sentAt ?? b.receivedAt) - Date.parse(a.sentAt ?? a.receivedAt))[0] ?? null;
+  /** Suggested replies answer the same message as the quick reply (never signed or encrypted mail, which stays away from AI). */
+  const aiReplyTo = replyTarget && !isProtectedMessage(replyTarget) ? replyTarget : null;
 
   return (
     <div className="reader">
@@ -485,7 +488,8 @@ export function Reader(p: Props) {
       <div className="msg" style={{ borderBottom: 0, paddingBottom: 0 }}>
         <h2>{primary.subject ? highlight(primary.subject, p.highlight?.subject) : tr("(no subject)")} {primary.tagIds.map((t) => tagById.get(t)).filter(Boolean).map((t) => <span key={t!.id} className="chip" style={{ background: t!.color }}>{t!.name}</span>)}</h2>
       </div>
-      {p.ai && !isDraft && <AiReaderPanel key={primary.id} mailboxId={p.mailboxId} messageId={primary.id} onReply={p.noCompose ? undefined : (text) => p.onReply(primary.id, "reply", text)} />}
+      {p.ai && !isDraft && !isProtectedMessage(primary) && <AiReaderPanel key={`${primary.id}:${aiReplyTo?.id ?? ""}`} mailboxId={p.mailboxId} messageId={primary.id} replyToId={aiReplyTo?.id}
+        onReply={p.noCompose || !aiReplyTo ? undefined : (text) => p.onReply(aiReplyTo.id, "reply", text)} />}
       {messages.map((m) => {
         const open = expanded.has(m.id) || messages.length === 1;
         const toggle = (id: string) => { if (messages.length > 1) setExpanded((s) => { const n = new Set(s); if (n.has(id)) n.delete(id); else n.add(id); return n; }); };
@@ -563,8 +567,10 @@ export function Reader(p: Props) {
         );
       })}
       {replyTarget && !ro && !p.noCompose && !inSpam && (
-        <QuickReply key={replyTarget.conversationId ?? replyTarget.id} draftKey={replyTarget.conversationId ?? replyTarget.id} mailboxId={p.mailboxId} m={replyTarget} prefs={p.prefs}
-          ownAddresses={p.ownAddresses} onOpenFull={async (mode, text) => (await p.onReply(replyTarget.id, mode, text)) !== false} />
+        // Kept per conversation only when the conversation is shown as one; otherwise per message, so another message
+        // of the same thread opened on its own starts its own reply.
+        <QuickReply key={quickKey(p.conversationMode, replyTarget)} draftKey={quickKey(p.conversationMode, replyTarget)} mailboxId={p.mailboxId} m={replyTarget} prefs={p.prefs}
+          ownAddresses={p.ownAddresses} onOpenFull={async (mode, text, id) => (await p.onReply(id, mode, text)) !== false} />
       )}
       {contactCard.node}
       {unsubscribing && <UnsubscribeDialog mailboxId={p.mailboxId} m={unsubscribing} onClose={() => setUnsubscribing(null)}
@@ -574,6 +580,9 @@ export function Reader(p: Props) {
     </div>
   );
 }
+
+/** What a quick reply's unsent text is kept under: the conversation in conversation view, else the message. */
+const quickKey = (conversationMode: boolean, m: MessageDetail) => (conversationMode && m.conversationId) || m.id;
 
 /** Shown after "Scheduled to send …"; translated where used. */
 const REPEAT_LABEL = { daily: "repeats every day", weekdays: "repeats every weekday", weekly: "repeats every week", monthly: "repeats every month" } as const;

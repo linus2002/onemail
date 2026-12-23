@@ -17,8 +17,11 @@ const I = { size: 16, strokeWidth: 1.6 } as const;
 
 type Translation = { language: string; subject: string; text: string; cut?: boolean; incomplete?: boolean };
 
-/** onReply: none where the person can't send from this mailbox (no suggested replies then, only the summary). */
-export function AiReaderPanel({ mailboxId, messageId, onReply }: { mailboxId: string; messageId: string; onReply?: (text: string) => void }) {
+/**
+ * onReply: none where the person can't send from this mailbox (no suggested replies then, only the summary).
+ * replyToId: the message the suggested replies answer (and onReply replies to), the open one when not given.
+ */
+export function AiReaderPanel({ mailboxId, messageId, replyToId, onReply }: { mailboxId: string; messageId: string; replyToId?: string; onReply?: (text: string) => void }) {
   const [busy, setBusy] = useState<"summary" | "replies" | "translate" | null>(null);
   const [summary, setSummary] = useState<string | null>(null);
   /** cut: a very long message was only translated in part; incomplete: the answer stopped before the end. */
@@ -37,7 +40,7 @@ export function AiReaderPanel({ mailboxId, messageId, onReply }: { mailboxId: st
     setBusy(what); setError(null);
     try {
       if (what === "summary") setSummary((await api<{ summary: string }>(`mailboxes/${mailboxId}/messages/${messageId}/ai/summary`, { method: "POST" })).summary);
-      else setReplies((await api<{ replies: string[] }>(`mailboxes/${mailboxId}/messages/${messageId}/ai/replies`, { method: "POST" })).replies);
+      else setReplies((await api<{ replies: string[] }>(`mailboxes/${mailboxId}/messages/${replyToId ?? messageId}/ai/replies`, { method: "POST" })).replies);
     } catch (e) { setError(errText(e)); }
     finally { setBusy(null); }
   };

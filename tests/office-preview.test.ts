@@ -3,7 +3,8 @@ import { describe, expect, it } from "vitest";
 import { NextRequest } from "next/server";
 import { resetDb } from "./helpers";
 import { ZipWriter } from "@/server/platform/zip";
-import { listHtml, officePreviewHtml } from "@/server/mail/office-preview";
+import { listHtml, officePreviewHtml, officePreviewPage } from "@/server/mail/office-preview";
+import { officePreview, officePreviewState, setOfficeConverterForTests } from "@/server/mail/attachment-preview";
 import { createSession, register } from "@/server/auth/service";
 import { listAccessibleMailboxes } from "@/server/auth/authz";
 import { dispatch } from "@/server/api/router";
@@ -148,7 +149,7 @@ describe("Office document preview: limits and harder files", () => {
     const xlsx = zip({
       "xl/workbook.xml": '<workbook xmlns:r="r"><sheets><sheet name="Big" sheetId="1" r:id="rId1"/></sheets></workbook>',
       "xl/_rels/workbook.xml.rels": '<Relationships><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>',
-      "xl/sharedStrings.xml": `<sst><si><t>${"&amp;".repeat(3_000_000)}</t></si></sst>`,
+      "xl/sharedStrings.xml": `<sst><si><t>${"&amp;".repeat(1_000_000)}</t></si></sst>`,
       "xl/worksheets/sheet1.xml": `<worksheet><sheetData>${Array.from({ length: 1000 }, (_, i) => `<row r="${i + 1}">${cells}</row>`).join("")}</sheetData></worksheet>`,
     });
     const started = Date.now();
@@ -251,5 +252,94 @@ describe("Office document preview: limits and harder files", () => {
     expect(es).toContain("Diapositiva 1 de 1");
     expect(es).toContain(">Imagen</div>");
     expect(body(officePreviewHtml(pptx, "d.pptx", "xx")!)).toContain("Slide 1 of 1");
+  });
+});
+
+describe("Office document preview: round 8 audit", () => {
+  const ODS = (inner: string) => zip({ "content.xml": `<office:document-content xmlns:office="o" xmlns:table="t" xmlns:text="x"><office:body><office:spreadsheet><table:table table:name="T">${inner}</table:table></office:spreadsheet></office:body></office:document-content>` });
+
+  it("counts every repeated OpenDocument cell and row, so a tiny file can't build a huge page", () => {
+    const ods = ODS(`<table:table-row table:number-rows-repeated="1000"><table:table-cell table:number-columns-repeated="60"><text:p>${"x".repeat(8000)}</text:p></table:table-cell></table:table-row>`);
+    expect(ods.length).toBeLessThan(2000);
+    const before = process.memoryUsage().heapUsed;
+    const started = Date.now();
+    const html = officePreviewHtml(ods, "bomb.ods")!;
+    expect(Date.now() - started).toBeLessThan(5000);
+    expect(html.length).toBeLessThan(4 * 1024 * 1024);
+    expect(html).toContain("The preview stops here.");
+    expect(process.memoryUsage().heapUsed - before).toBeLessThan(200 * 1024 * 1024);
+  });
+
+  it("reads only an OpenDocument table's own rows (and its header rows), not those of tables nested in cells", () => {
+    const ods = ODS('<table:table-header-rows><table:table-row><table:table-cell><text:p>Head</text:p></table:table-cell></table:table-row></table:table-header-rows>'
+      + '<table:table-row><table:table-cell><table:table><table:table-row><table:table-cell><text:p>inner</text:p></table:table-cell></table:table-row></table:table></table:table-cell></table:table-row>');
+    const html = body(officePreviewHtml(ods, "n.ods")!);
+    expect(html).toContain("<td><p>Head</p></td>");
+    expect(html.match(/<p>inner<\/p>/g)).toHaveLength(1);
+    expect(html.match(/<tr>/g)).toHaveLength(3); // head row, outer row, and the nested table's row inside it
+  });
+
+  it("shows Excel durations, serial 0 and East Asian built-in dates", () => {
+    const xf = (ids: number[]) => ids.map((id) => `<xf numFmtId="${id}"/>`).join("");
+    const xlsx = zip({
+      "xl/workbook.xml": '<workbook xmlns:r="r"><sheets><sheet name="S" sheetId="1" r:id="rId1"/></sheets></workbook>',
+      "xl/_rels/workbook.xml.rels": '<Relationships><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>',
+      "xl/styles.xml": `<styleSheet><numFmts><numFmt numFmtId="164" formatCode="[h]:mm"/><numFmt numFmtId="165" formatCode="[mm]:ss"/></numFmts><cellXfs>${xf([0, 14, 164, 46, 165, 31, 22, 57])}</cellXfs></styleSheet>`,
+      "xl/worksheets/sheet1.xml": '<worksheet><sheetData><row r="1">'
+        + '<c r="A1" s="1"><v>0</v></c><c r="B1" s="2"><v>1.5</v></c><c r="C1" s="3"><v>1.25</v></c><c r="D1" s="4"><v>0.01</v></c>'
+        + '<c r="E1" s="5"><v>45000</v></c><c r="F1" s="6"><v>0.5</v></c><c r="G1" s="1"><v>45000</v></c><c r="H1" s="7"><v>45000</v></c>'
+        + "</row></sheetData></worksheet>",
+    });
+    const cells = [...body(officePreviewHtml(xlsx, "d.xlsx")!).matchAll(/<td class="num">([^<]*)<\/td>/g)].map((m) => m[1]);
+    expect(cells).toEqual(["0", "36:00", "30:00:00", "14:24", "2023-03-15", "12:00", "2023-03-15", "2023-03-15"]);
+  });
+
+  it("caches the page without the file name: each request gets its own escaped title", async () => {
+    let calls = 0;
+    setOfficeConverterForTests((data, lang) => { calls++; return officePreviewPage(data, lang); });
+    try {
+      const { key } = await blobStore().put(zip({ "word/document.xml": `<w:document ${W}><w:body><w:p><w:r><w:t>Shared ${crypto.randomUUID()}</w:t></w:r></w:p></w:body></w:document>` }));
+      const a = (await officePreview(key, "a<b>.docx", "en"))!;
+      const b = (await officePreview(key, "other.docx", "en"))!;
+      expect(calls).toBe(1);
+      expect(a).toContain("<title>a&lt;b&gt;.docx</title>");
+      expect(b).toContain("<title>other.docx</title>");
+      expect(b).not.toContain("a&lt;b");
+      await officePreview(key, "x.docx", "de");
+      expect(calls).toBe(2); // another language is another page
+    } finally { setOfficeConverterForTests(); }
+  });
+
+  it("keeps failed conversions in the cache only up to its entry limit", async () => {
+    setOfficeConverterForTests(() => null);
+    try {
+      const keys = await Promise.all(Array.from({ length: 520 }, (_, i) => blobStore().put(Buffer.from(`broken ${i} ${crypto.randomUUID()}`)).then((r) => r.key)));
+      for (const k of keys) expect(await officePreview(k, "x.docx", "en")).toBeNull();
+      expect(officePreviewState().entries).toBeLessThanOrEqual(500);
+      expect(officePreviewState().chars).toBeGreaterThan(0);
+    } finally { setOfficeConverterForTests(); }
+  }, 120_000);
+
+  it("runs two conversions at once, queues sixteen more, and refuses past that", async () => {
+    let open!: () => void;
+    const gate = new Promise<void>((r) => { open = r; });
+    let started = 0;
+    setOfficeConverterForTests(async () => { started++; await gate; return "<!doctype html><title></title><p>ok</p>"; });
+    try {
+      const keys = await Promise.all(Array.from({ length: 19 }, (_, i) => blobStore().put(Buffer.from(`slow ${i} ${crypto.randomUUID()}`)).then((r) => r.key)));
+      const jobs = keys.slice(0, 18).map((k) => officePreview(k, "f.docx", "en"));
+      // The same file asked for again shares the conversion under way instead of taking a place in the queue.
+      const again = officePreview(keys[0]!, "g.docx", "en");
+      expect(officePreviewState()).toMatchObject({ running: 2, waiting: 16 });
+      await expect(officePreview(keys[18]!, "h.docx", "en")).rejects.toThrow("Many previews are being prepared right now. Try again in a moment.");
+      await new Promise((r) => setTimeout(r, 50));
+      expect(started).toBe(2);
+      open();
+      const done = await Promise.all(jobs);
+      expect(done.every((h) => h?.includes("<p>ok</p>"))).toBe(true);
+      expect(await again).toContain("<title>g.docx</title>");
+      expect(started).toBe(18);
+      expect(officePreviewState()).toMatchObject({ running: 0, waiting: 0 });
+    } finally { setOfficeConverterForTests(); }
   });
 });

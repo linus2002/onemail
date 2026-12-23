@@ -121,7 +121,8 @@ describe("a send job that fails for good outside its handler", () => {
 
 describe("relay failures that aren't about the recipients", () => {
   it("only a 5xx answer to RCPT TO or DATA is permanent", () => {
-    expect(errInfo({ code: "EAUTH", responseCode: 535, response: "535 5.7.8 Authentication failed", command: "AUTH PLAIN" }).permanent).toBe(false);
+    // Not bounced at once; given up after a few attempts instead (tests/r8-send.test.ts).
+    expect(errInfo({ code: "EAUTH", responseCode: 535, response: "535 5.7.8 Authentication failed", command: "AUTH PLAIN" })).toMatchObject({ permanent: false, giveUpEarly: true });
     expect(errInfo({ code: "ECONNECTION", responseCode: 554, response: "554 No SMTP service here", command: "CONN" }).permanent).toBe(false);
     expect(errInfo({ code: "EPROTOCOL", responseCode: 530, response: "530 Must issue STARTTLS first", command: "MAIL FROM" }).permanent).toBe(false);
     expect(errInfo({ code: "EENVELOPE", responseCode: 553, response: "553 Sender not allowed", command: "MAIL FROM" }).permanent).toBe(false);
@@ -189,11 +190,11 @@ describe("what the sender is shown", () => {
     const r = await sendMessage(alice.ctx, compose({ to: "x@remote.example", subject: "Undo" }), { undoSeconds: 10 });
     expect(r.undoSeconds).toBeGreaterThanOrEqual(9);
     expect(r.undoSeconds).toBeLessThanOrEqual(10);
-    expect(await sendState(alice.ctx, r.messageId)).toEqual({ state: "waiting", overdue: false });
+    expect(await sendState(alice.ctx, r.messageId)).toMatchObject({ state: "waiting", overdue: false });
     await getDb().update(m).set({ scheduledSendAt: new Date(Date.now() - 5 * 60_000) }).where(eq(m.id, r.messageId));
-    expect(await sendState(alice.ctx, r.messageId)).toEqual({ state: "waiting", overdue: true });
+    expect(await sendState(alice.ctx, r.messageId)).toMatchObject({ state: "waiting", overdue: true });
     await drainJobs();
-    expect(await sendState(alice.ctx, r.messageId)).toEqual({ state: "sent", overdue: false });
+    expect(await sendState(alice.ctx, r.messageId)).toMatchObject({ state: "sent", overdue: false });
   });
 
   it("whether a worker is running comes from the service heartbeats", async () => {

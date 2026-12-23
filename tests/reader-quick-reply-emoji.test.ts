@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { EMOJI, EMOJI_CATEGORIES, moveInGrid, parseRecent, pushRecent, RECENT_MAX, searchEmoji } from "@/client/ui/emoji-data";
 import { popoverPosition } from "@/client/ui/EmojiPicker";
-import { firstName, getQuickDraft, hasQuickDrafts, initials, isProtectedMessage, quickReplyHtml, quickReplyPlain, replyAllUseful, setQuickDraft, takeQuickDraft, textToHtml } from "@/client/ui/quick-reply";
+import { firstName, getQuickDraft, handOffToQuickReply, hasQuickDrafts, initials, isProtectedMessage, quickReplyHtml, quickReplyPlain, quickReplyTarget, replyAllUseful, setQuickDraft, takeQuickDraft, textToHtml } from "@/client/ui/quick-reply";
 import { fromQuery } from "@/client/ui/ContactCard";
 
 describe("emoji list", () => {
@@ -126,6 +126,27 @@ describe("quick reply", () => {
     expect(initials("Ana Maria Lima", "a@x.com")).toBe("AL");
     expect(initials("Ana", "a@x.com")).toBe("A");
     expect(initials(null, "zed@x.com")).toBe("Z");
+  });
+
+  it("answers the message the text was begun on unless a newer one has really arrived", () => {
+    // No text yet, or still the same message: the message shown.
+    expect(quickReplyTarget({ id: "a", at: 100 }, { id: "b", at: 200 }, false)).toEqual({ id: "b", newer: false });
+    expect(quickReplyTarget({ id: "a", at: 100 }, { id: "a", at: 100 }, true)).toEqual({ id: "a", newer: false });
+    // A newer message arrived after the text was begun: it takes over, and the reply says so.
+    expect(quickReplyTarget({ id: "a", at: 100 }, { id: "b", at: 200 }, true)).toEqual({ id: "b", newer: true });
+    // An older message of the thread is shown (the newer one left the view): the reply still answers "a", no note.
+    expect(quickReplyTarget({ id: "a", at: 200 }, { id: "b", at: 100 }, true)).toEqual({ id: "a", newer: false });
+    // A draft from before times were kept: treated as newer, as before.
+    expect(quickReplyTarget({ id: "a" }, { id: "b", at: 100 }, true)).toEqual({ id: "b", newer: true });
+  });
+
+  it("r / a hand the quick reply's text to the composer only when a quick reply takes it", () => {
+    if (typeof window === "undefined") { expect(handOffToQuickReply("reply")).toBe(false); return; }
+    expect(handOffToQuickReply("reply")).toBe(false);
+    const take = (e: Event) => e.preventDefault();
+    window.addEventListener("relaymail:quick-reply-handoff", take);
+    expect(handOffToQuickReply("reply_all")).toBe(true);
+    window.removeEventListener("relaymail:quick-reply-handoff", take);
   });
 
   it("searches a person's mail with the search box's from: syntax", () => {

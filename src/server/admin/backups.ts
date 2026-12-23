@@ -38,9 +38,9 @@ import type { AdminCtx } from "./admin";
 export const BACKUP_QUEUE = "backup.run";
 export const RESTORE_QUEUE = "backup.restore";
 const PURPOSE = "backup";
-const dir = () => path.resolve(process.env.BACKUP_DIR ?? "./backups");
-export const backupsEnabled = () => (process.env.BACKUP ?? "on") !== "off";
-const keepDays = () => Math.max(1, Number(process.env.BACKUP_KEEP_DAYS ?? 30) || 30);
+const dir = () => path.resolve(process.env.BACKUP_DIR || "./backups");
+export const backupsEnabled = () => (process.env.BACKUP || "on") !== "off";
+const keepDays = () => Math.max(1, Number(process.env.BACKUP_KEEP_DAYS || 30) || 30);
 
 type SnapFolder = { id: string; parentId: string | null; name: string; kind: string };
 type SnapMessage = { folderId: string; blob: string; messageId: string | null; subject: string; isRead: boolean; flagged: boolean; answered: boolean; receivedAt: string; direction: string };

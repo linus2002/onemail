@@ -56,9 +56,9 @@ export type ReportTransport = { mail: (to: string, raw: Buffer, from: string) =>
 export function buildReport(domain: string, d: string, rows: (typeof schema.tlsRptSessions.$inferSelect)[]) {
   const host = env().SMTP_HOSTNAME;
   return {
-    "organization-name": process.env.TLSRPT_ORG_NAME ?? host,
+    "organization-name": process.env.TLSRPT_ORG_NAME || host,
     "date-range": { "start-datetime": `${d}T00:00:00Z`, "end-datetime": `${d}T23:59:59Z` },
-    "contact-info": process.env.TLSRPT_CONTACT ?? `postmaster@${host}`,
+    "contact-info": process.env.TLSRPT_CONTACT || `postmaster@${host}`,
     "report-id": `${d}_${domain}@${host}`,
     policies: rows.map((r) => ({
       policy: { "policy-type": r.policyType, "policy-string": r.policyStrings, "policy-domain": domain, "mx-host": r.mxHosts },
@@ -94,7 +94,7 @@ export async function sendTlsReports(transport: ReportTransport) {
       const host = env().SMTP_HOSTNAME;
       const start = Date.parse(`${d}T00:00:00Z`) / 1000, end = start + 86399;
       const filename = `${host}!${domain}!${start}!${end}!${report["report-id"].replace(/[^A-Za-z0-9._@-]/g, "_")}.json.gz`;
-      const from = process.env.TLSRPT_FROM ?? `noreply@${host}`;
+      const from = process.env.TLSRPT_FROM || `noreply@${host}`;
       for (const dest of dests) {
         try {
           if (dest.toLowerCase().startsWith("mailto:")) {

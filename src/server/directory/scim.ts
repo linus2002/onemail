@@ -25,6 +25,7 @@ import { hashToken, randomToken } from "../security/crypto";
 import { createMailbox } from "../org/provisioning";
 import { accessFor } from "../admin/roles";
 import { dropDelegatedForwardingForUser } from "../auth/authz";
+import { chatAccessChanged } from "../chat/service";
 
 export const SCIM_PASSWORD_HASH = "!scim"; // never matches a password
 const MAX_TOKENS = 10;
@@ -191,6 +192,8 @@ async function setActive(orgId: string, x: Member, active: boolean) {
       await tx.update(schema.sessions).set({ revokedAt: new Date() }).where(and(eq(schema.sessions.userId, x.u.id), isNull(schema.sessions.revokedAt)));
       await dropDelegatedForwardingForUser(tx, x.u.id);
     }
+    // Their open event streams reload chat access now (stop or resume chat events), not on the next refresh.
+    await chatAccessChanged([x.u.id], tx);
   });
   await audit({ orgId, action: active ? "scim.user_restore" : "scim.user_suspend", targetType: "user", targetId: x.u.id, meta: { email: x.u.email } });
 }

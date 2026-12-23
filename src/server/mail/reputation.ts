@@ -105,7 +105,7 @@ export async function checkListing(target: string, list: List, lookup: Lookup = 
 /** Daily: every sending IP and verified domain against every list; admins hear about new listings. */
 export async function runReputationChecks(lookup: Lookup = systemLookup, now = new Date()) {
   const db = getDb();
-  const ips = (process.env.OUTBOUND_IPS ?? "").split(",").map((s) => s.trim()).filter((s) => /^\d{1,3}(\.\d{1,3}){3}$/.test(s));
+  const ips = (process.env.OUTBOUND_IPS || "").split(",").map((s) => s.trim()).filter((s) => /^\d{1,3}(\.\d{1,3}){3}$/.test(s));
   const domains = await db.select({ name: schema.domains.name, orgId: schema.domains.orgId }).from(schema.domains).where(isNotNull(schema.domains.verifiedAt));
   const targets: { target: string; kind: "ip" | "domain"; orgIds: string[] }[] = [
     ...ips.map((ip) => ({ target: ip, kind: "ip" as const, orgIds: [] })),

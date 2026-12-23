@@ -6,8 +6,8 @@
 import type net from "node:net";
 
 export function limitConnections<S extends net.Server>(server: S, opts: { max?: number; perIp?: number } = {}): S {
-  const max = opts.max ?? Number(process.env.MAIL_MAX_CONNECTIONS ?? 1000);
-  const perIp = opts.perIp ?? Number(process.env.MAIL_MAX_CONNECTIONS_PER_IP ?? 30);
+  const max = opts.max ?? Number(process.env.MAIL_MAX_CONNECTIONS || 1000);
+  const perIp = opts.perIp ?? Number(process.env.MAIL_MAX_CONNECTIONS_PER_IP || 30);
   server.maxConnections = max;
   const open = new Map<string, number>();
   // "connection" fires for the plain socket, before any TLS handshake; first, so a refused socket never gets a greeting.

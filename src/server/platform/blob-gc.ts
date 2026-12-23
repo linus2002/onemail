@@ -119,7 +119,7 @@ export async function sweepBlobs(opts: { graceMs?: number } = {}): Promise<{ sca
   if (process.env.BLOB_GC === "off") return { scanned: 0, deleted: 0 };
   const store = blobStore();
   if (!store.list) return { scanned: 0, deleted: 0 };
-  const graceMs = opts.graceMs ?? Number(process.env.BLOB_GC_GRACE_HOURS ?? 24) * 3600_000;
+  const graceMs = opts.graceMs ?? Number(process.env.BLOB_GC_GRACE_HOURS || 24) * 3600_000;
   const startedAt = Date.now();
   // References are read first: a blob written after this point is younger than the grace period anyway.
   const used = await allReferencedKeys();

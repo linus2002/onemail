@@ -837,5 +837,5 @@ export async function handleDav(req: DavRequest): Promise<DavResponse> {
 
 /** For Settings → Mail apps: the address devices use. */
 export function davUrl(): string {
-  return (process.env.DAV_PUBLIC_URL || `http://localhost:${process.env.DAV_PORT ?? 5232}${BASE}/`).replace(/\/?$/, "/");
+  return (process.env.DAV_PUBLIC_URL || `http://localhost:${process.env.DAV_PORT || 5232}${BASE}/`).replace(/\/?$/, "/");
 }

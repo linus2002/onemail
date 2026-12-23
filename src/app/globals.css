@@ -310,6 +310,8 @@ mark.hit { background: var(--hit-bg); color: inherit; border-radius: 2px; }
 .mrow .c-subj .snip { color: var(--fg-muted); }
 .mrow .c-size { grid-row: 2; grid-column: 4; color: var(--fg-muted); font-size: 11px; padding-left: 16px; align-self: center; white-space: nowrap; }
 .mrow .c-date { grid-row: 2; grid-column: 5; color: var(--fg-muted); font-size: 11px; text-align: right; min-width: 120px; align-self: center; white-space: nowrap; text-transform: none; }
+/* An Outbox row past its send time ("Sending overdue"): red, over the muted date colour above. */
+.mrow .c-date.error { color: var(--danger); }
 .mrow .c-hover { grid-row: 1; grid-column: 5; justify-self: end; display: none; gap: 2px; }
 .mrow:hover .c-hover, .mrow:focus-within .c-hover, .list:focus-visible .mrow.kbd .c-hover { display: flex; }
 /* Touch screens have no hover: the row's quick actions stay visible. */

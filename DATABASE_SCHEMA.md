@@ -16,7 +16,7 @@ Users reach mailboxes only through `mailbox_access(mailbox_id, user_id, permissi
 | Mail | `folders`, `tags`, `conversations`, `messages`, `message_tags`, `attachments`, `deliveries` | See below |
 | Automation | `filters`, `filter_runs`, `sender_lists`, `vacation_responders`, `vacation_log`, `signatures`, `saved_searches`, `external_accounts` | Filter conditions/actions are JSON validated by `filterInputSchema` |
 | Contacts | `contacts`, `recipient_stats` | `owner_user_id` null means an organization contact |
-| Platform | `jobs`, `audit_logs`, `notifications` | |
+| Platform | `jobs`, `audit_logs`, `notifications`, `service_heartbeats` | `jobs.releases` counts hand-backs at worker shutdown (only the first few return the attempt); `service_heartbeats.outgoing_paused` is what each worker reports about its relay settings (0107) |
 | Smart views | `smart_view_senders`, `smart_view_backfill` | See below (migrations 0104, 0106) |
 | Chat | `chat_conversations`, `chat_members`, `chat_messages`, `chat_message_pins`, `chat_thread_reads`, `chat_presence`, `chat_reactions` | `chat_reactions(message_id, user_id, emoji)` is the primary key: one of each emoji per person per message (0103). Channel names are unique per organization, ignoring case (`chat_conversations_channel_name_idx`); message text has a trigram index for search and `mentions` a GIN index (0105) |
 | Streams polls | `stream_polls`, `stream_poll_options`, `stream_poll_votes` | One poll per post (unique `post_id`); `closed_at` set when closed early, `closes_at` optional deadline; options ordered by `position`; votes keyed `(option_id, user_id)`, indexed by `(poll_id, user_id)` (0103) |

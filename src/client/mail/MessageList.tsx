@@ -6,6 +6,7 @@ import { EmptyState, LoadingList } from "./ui";
 import { displayFrom, formatSize, type ListItem, type Preferences, type Tag } from "./types";
 import { highlight, type Matchers } from "./highlight";
 import { dayDiff, dayKey, fmt as fmtDate } from "../time";
+import { serverNow } from "./server-clock";
 
 const ROW_H = { classic: 74, compact: 58, super_compact: 40 } as const;
 const GROUP_H = 34;
@@ -60,10 +61,13 @@ function rowDate(iso: string, bucket: string, _time24h: boolean): string {
 
 /** Outbox rows: still there this long after the send time means something is holding it up. */
 const OVERDUE_MS = 2 * 60_000;
-const sendOverdue = (iso: string) => Date.parse(iso) < Date.now() - OVERDUE_MS;
-function sendsLabel(iso: string, time24h: boolean): string {
+/** By the server's clock (server-clock.ts): this device's may be off. */
+const sendOverdue = (iso: string) => Date.parse(iso) < serverNow() - OVERDUE_MS;
+function sendsLabel(iso: string): string {
   if (sendOverdue(iso)) return t("Sending overdue");
-  return t("Sends {time}", { time: rowDate(iso, dayKey(new Date(iso)) === dayKey(new Date()) ? "Today" : "", time24h) });
+  // Separate texts for a time today and a day and time, so each language can word them ("um 14:30", "am Mo., 23. Dez. um 14:30").
+  if (dayKey(new Date(iso)) === dayKey(new Date())) return t("Sends at {time}", { time: fmtDate(iso, "time") });
+  return t("Sends {date} at {time}", { date: `${fmtDate(iso, "weekdayShort")}, ${fmtDate(iso, "dayMonth")}`, time: fmtDate(iso, "time") });
 }
 
 type Entry = { kind: "group"; label: string; top: number; h: number } | { kind: "item"; item: ListItem; bucket: string; top: number; h: number };
@@ -246,7 +250,7 @@ export function MessageList(p: ListProps) {
               </div>
               <span className="c-size">{formatSize(item.sizeBytes)}</span>
               {item.scheduledSendAt
-                ? <span className={`c-date${sendOverdue(item.scheduledSendAt) ? " error" : ""}`} title={t("Scheduled to send {time}", { time: fmtDate(item.scheduledSendAt) })}>{sendsLabel(item.scheduledSendAt, p.prefs.reading.time24h)}</span>
+                ? <span className={`c-date${sendOverdue(item.scheduledSendAt) ? " error" : ""}`} title={t("Scheduled to send {time}", { time: fmtDate(item.scheduledSendAt) })}>{sendsLabel(item.scheduledSendAt)}</span>
                 : <span className="c-date" title={fmtDate(item.receivedAt)}>{rowDate(item.receivedAt, e.bucket, p.prefs.reading.time24h)}</span>}
             </div>
           );

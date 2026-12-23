@@ -57,6 +57,9 @@ export type ComposeInput = z.infer<typeof composeSchema>;
 
 export const MAX_RECIPIENTS = 500;
 
+/** The message couldn't be signed or encrypted when it was built (certificate or key gone, expired): not retried. */
+export class SendCryptoError extends PermanentJobError {}
+
 function recipients(input: ComposeInput) {
   const to = parseAddressList(input.to), cc = parseAddressList(input.cc), bcc = parseAddressList(input.bcc);
   return { to, cc, bcc };
@@ -155,6 +158,11 @@ export interface SendOptions {
   repeat?: SendRepeat;
   /** The person sending (shared mailboxes set to "on behalf of" name them in a Sender: header). */
   actorUserId?: string;
+  /**
+   * Chosen by the composer for one press of Send: the same request arriving twice (a retry after the answer was lost,
+   * the offline queue sending it again) sends the message once. Given back when the send fails, so it can be retried.
+   */
+  sendKey?: string;
 }
 
 /**
@@ -162,6 +170,19 @@ export interface SendOptions {
  * send job at now+undo or the scheduled time. Returns the outbox message id.
  */
 export async function sendMessage(ctx: MailboxContext, raw: ComposeInput, opts: SendOptions) {
+  if (!opts.sendKey) return sendOnce(ctx, raw, opts);
+  const { claimOnce, releaseOnce } = await import("./once");
+  const key = `web-send:${ctx.mailboxId}:${opts.sendKey}`;
+  if (!(await claimOnce(key))) throw new AppError("conflict", "This message is already being sent or was sent");
+  try {
+    return await sendOnce(ctx, raw, opts);
+  } catch (e) {
+    await releaseOnce(key).catch(() => undefined);
+    throw e;
+  }
+}
+
+async function sendOnce(ctx: MailboxContext, raw: ComposeInput, opts: SendOptions) {
   if (ctx.permission !== "owner" && ctx.permission !== "delegate") throw new AppError("forbidden", "You cannot send from this mailbox");
   const input = composeSchema.parse(raw);
   const { to, cc, bcc } = recipients(input);
@@ -268,10 +289,13 @@ export async function sendMessage(ctx: MailboxContext, raw: ComposeInput, opts: 
       priority: plan.priority ?? input.priority, readReceiptRequested: input.requestReadReceipt || Boolean(plan.askReceipt),
       flag: plan.flag ?? "none",
     }).where(eq(m.id, id));
-    await enqueue("mail.send", {
+    const queued = await enqueue("mail.send", {
       mailboxId: ctx.mailboxId, messageId: id, sentFolderId: plan.moveToFolderId ?? null, tagIds: plan.tagIds, archive: Boolean(plan.archive),
       replyMode: input.replyMode ?? null, parentId: input.inReplyToMessageId ?? input.forwardOfMessageId ?? null,
     }, { tx, runAt, dedupeKey: id, maxAttempts: 3 });
+    // The previous send of this message is still finishing (it failed and is settling): nothing could be queued, and
+    // the message would sit in the Outbox with no job. Everything here is rolled back; it stays in Drafts.
+    if (!queued) throw new AppError("conflict", SEND_STILL_SETTLING);
     for (const f of plan.matched) await tx.update(schema.filters).set({ matchCount: sql`${schema.filters.matchCount} + 1` }).where(eq(schema.filters.id, f.filterId));
     await publish({ type: "mail.changed", mailboxId: ctx.mailboxId, messageIds: [id] }, tx);
   });
@@ -279,30 +303,63 @@ export async function sendMessage(ctx: MailboxContext, raw: ComposeInput, opts: 
   return { messageId: id, sendAt: runAt.toISOString(), undoSeconds: Math.max(0, Math.round((runAt.getTime() - Date.now()) / 1000)) };
 }
 
+/** Sending refused because the previous send of the same message hasn't finished settling (its job is still running). */
+export const SEND_STILL_SETTLING = "This message is still being processed. Try sending it again in a moment.";
+
+export type SendStateResult = {
+  /**
+   * waiting: in the Outbox; held: it left the Outbox but some recipients' deliveries haven't gone yet; sent: every
+   * delivery is done (accepted, or refused and the sender told by a bounce); draft: back in Drafts; gone: deleted.
+   */
+  state: "waiting" | "held" | "sent" | "draft" | "gone";
+  overdue: boolean;
+  /** held: outgoing mail is paused by the server's settings. */
+  paused?: boolean;
+  /** held: a receiving server put it off; it is retried. */
+  deferred?: boolean;
+  /** The server's clock, so the sender's device can tell "late" without trusting its own clock. */
+  serverTime: string;
+};
+
 /**
  * Where a message just sent stands, for the sender's "Sending… / Message sent" notice: still waiting in the Outbox
- * (and whether it is overdue), gone out, back in Drafts (cancelled or failed), or gone.
+ * (and whether it is overdue), out of the Outbox but held (paused or put off), gone out, back in Drafts, or gone.
  */
-export async function sendState(ctx: MailboxContext, messageId: string): Promise<{ state: "waiting" | "sent" | "draft" | "gone"; overdue: boolean }> {
+export async function sendState(ctx: MailboxContext, messageId: string): Promise<SendStateResult> {
   const db = getDb();
+  const serverTime = new Date().toISOString();
   const msg = await db.query.messages.findFirst({ where: and(eq(m.id, messageId), eq(m.mailboxId, ctx.mailboxId)), columns: { folderId: true, scheduledSendAt: true, sentAt: true } });
-  if (!msg) return { state: "gone", overdue: false };
+  if (!msg) return { state: "gone", overdue: false, serverTime };
   const folder = await db.query.folders.findFirst({ where: eq(schema.folders.id, msg.folderId), columns: { kind: true } });
   if (folder?.kind === "outbox") {
-    return { state: "waiting", overdue: Boolean(msg.scheduledSendAt && msg.scheduledSendAt.getTime() < Date.now() - OVERDUE_MS) };
+    return { state: "waiting", overdue: Boolean(msg.scheduledSendAt && msg.scheduledSendAt.getTime() < Date.now() - OVERDUE_MS), serverTime };
   }
-  if (folder?.kind === "drafts") return { state: "draft", overdue: false };
-  return { state: msg.sentAt ? "sent" : "gone", overdue: false };
+  if (folder?.kind === "drafts") return { state: "draft", overdue: false, serverTime };
+  if (!msg.sentAt) return { state: "gone", overdue: false, serverTime };
+  const open = await db.select({ state: schema.deliveries.state, lastError: schema.deliveries.lastError }).from(schema.deliveries)
+    .where(and(eq(schema.deliveries.messageId, messageId), inArray(schema.deliveries.state, ["queued", "deferred", "sending"])));
+  if (!open.length) return { state: "sent", overdue: false, serverTime };
+  const { OUTGOING_PAUSED } = await import("./delivery");
+  const paused = open.some((d) => d.lastError === OUTGOING_PAUSED);
+  return { state: "held", overdue: false, paused, deferred: !paused && open.some((d) => d.state === "deferred"), serverTime };
 }
 
 /**
  * Whether mail can leave right now, for every signed-in person: a worker is running (it sends the Outbox), and
- * outgoing delivery isn't held by the server's settings. No details: those are for Admin console → Status.
+ * outgoing delivery isn't held by the settings (as the running worker reports them; this process's own settings when
+ * it doesn't). No details: those are for Admin console → Status. With orgId, the organization's administrators are
+ * told (once a day) when no worker is running.
  */
-export async function sendingStatus(): Promise<{ workerRunning: boolean; outgoingPaused: boolean }> {
-  const { serviceRunning } = await import("../platform/heartbeat");
+export async function sendingStatus(orgId?: string | null): Promise<{ workerRunning: boolean; outgoingPaused: boolean; serverTime: string }> {
+  const { serviceRunning, workerOutgoingPaused } = await import("../platform/heartbeat");
   const { relayConfigProblem } = await import("./delivery");
-  return { workerRunning: await serviceRunning("worker"), outgoingPaused: Boolean(relayConfigProblem()) };
+  const workerRunning = await serviceRunning("worker");
+  const reported = workerRunning ? await workerOutgoingPaused() : null;
+  if (!workerRunning && orgId) {
+    const { alertAdminsOnce } = await import("./sending-alerts");
+    await alertAdminsOnce(orgId, "worker").catch((e: unknown) => console.error("[sending-status] could not tell administrators", e));
+  }
+  return { workerRunning, outgoingPaused: reported ?? Boolean(relayConfigProblem()), serverTime: new Date().toISOString() };
 }
 
 /** A message still in the Outbox this long after its send time is late: something is keeping it from going out. */
@@ -481,7 +538,7 @@ export async function buildMime(messageId: string): Promise<{ raw: Buffer; messa
       const protectedRaw = await pgpMod.protectOutgoingPgp(raw, pgpReq, { userIds: signers, orgId: mb!.orgId, from, recipients: envelopeTo, bcc: msg.bccList.map((a) => a.address) });
       return { raw: protectedRaw, messageIdHeader, envelope: { from: viaUs ?? from, to: [...new Set(envelopeTo)] } };
     } catch (e) {
-      throw new PermanentJobError(e instanceof Error ? e.message : String(e));
+      throw new SendCryptoError(e instanceof Error ? e.message : String(e));
     }
   }
   const req = msg.smime?.request;
@@ -493,7 +550,7 @@ export async function buildMime(messageId: string): Promise<{ raw: Buffer; messa
       return { raw: protectedRaw, messageIdHeader, envelope: { from: viaUs ?? from, to: [...new Set(envelopeTo)] } };
     } catch (e) {
       // Can't be fixed by retrying (certificate gone or expired): back to Drafts with the reason.
-      throw new PermanentJobError(e instanceof Error ? e.message : String(e));
+      throw new SendCryptoError(e instanceof Error ? e.message : String(e));
     }
   }
   return { raw, messageIdHeader, envelope: { from: viaUs ?? from, to: [...new Set(envelopeTo)] } };

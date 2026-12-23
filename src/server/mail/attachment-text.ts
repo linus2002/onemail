@@ -43,8 +43,9 @@ function plainText(content: Buffer, contentType: string, filename: string): stri
 
 // ---------------------------------------------------------------- zip (Office / OpenDocument)
 
-/** Reads named parts of a zip archive (stored or deflated), within the size limits. */
-export function readZip(buf: Buffer, want: (name: string) => boolean): Map<string, Buffer> {
+/** Reads named parts of a zip archive (stored or deflated), within the size limits (lower ones may be given). */
+export function readZip(buf: Buffer, want: (name: string) => boolean, limits: { maxEntry?: number; maxTotal?: number } = {}): Map<string, Buffer> {
+  const MAX_ENTRY = Math.min(limits.maxEntry ?? MAX_ZIP_ENTRY, MAX_ZIP_ENTRY), MAX_TOTAL = Math.min(limits.maxTotal ?? MAX_ZIP_TOTAL, MAX_ZIP_TOTAL);
   const out = new Map<string, Buffer>();
   let eocd = -1;
   for (let i = buf.length - 22; i >= Math.max(0, buf.length - 22 - 65535); i--) if (buf.readUInt32LE(i) === 0x06054b50) { eocd = i; break; }
@@ -59,13 +60,13 @@ export function readZip(buf: Buffer, want: (name: string) => boolean): Map<strin
     const local = buf.readUInt32LE(p + 42);
     const name = buf.subarray(p + 46, p + 46 + nameLen).toString("utf8");
     p += 46 + nameLen + extraLen + commentLen;
-    if (!want(name) || flags & 1 /* encrypted */ || usize > MAX_ZIP_ENTRY || total + usize > MAX_ZIP_TOTAL) continue;
+    if (!want(name) || flags & 1 /* encrypted */ || usize > MAX_ENTRY || total + usize > MAX_TOTAL) continue;
     if (local + 30 > buf.length || buf.readUInt32LE(local) !== 0x04034b50) continue;
     const start = local + 30 + buf.readUInt16LE(local + 26) + buf.readUInt16LE(local + 28);
     const data = buf.subarray(start, start + csize);
     try {
-      const body = method === 0 ? data : method === 8 ? inflateRawSync(data, { maxOutputLength: MAX_ZIP_ENTRY }) : null;
-      if (body) { out.set(name, body); total += body.length; }
+      const body = method === 0 ? data : method === 8 ? inflateRawSync(data, { maxOutputLength: MAX_ENTRY }) : null;
+      if (body && body.length <= MAX_ENTRY && total + body.length <= MAX_TOTAL) { out.set(name, body); total += body.length; }
     } catch { /* a damaged part is skipped */ }
   }
   return out;

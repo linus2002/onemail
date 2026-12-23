@@ -4,7 +4,7 @@ import { api, ApiError, cancelLeave, confirmLeave, hasUnsavedWork, isOffline, on
 import { LoadError } from "../admin/LoadError";
 import { askConfirm, errText } from "../apps/dialogs";
 import { toggleSideDrawer, useSideDrawerOpen } from "../SideDrawer";
-import { Composer, type ComposeInit } from "./Composer";
+import { Composer, stopFollowingSends, type ComposeInit } from "./Composer";
 import { MessageList } from "./MessageList";
 import { OutboxNotice } from "./OutboxBanner";
 import { translateServerMessage } from "../apps/server-messages";
@@ -46,6 +46,7 @@ import { applyAppearance } from "../appearance";
 import { ShareFolderDialog, SharedFolderView, type SharedFolder } from "./SharedFolders";
 import { AttachmentBrowser } from "./AttachmentBrowser";
 import { smartViewOn } from "./SmartViews";
+import { handOffToQuickReply } from "../ui/quick-reply";
 
 const VIEWS: [View, string, boolean?][] = [
   [{ kind: "unread" }, "Unread", true], [{ kind: "all" }, "All messages"], [{ kind: "flagged" }, "Flagged"],
@@ -149,6 +150,8 @@ export default function MailApp() {
       () => setGate("ok"),
     );
   }, []);
+  // Sends still being watched ("Message sent" toasts) stop with the app: their toasts would have nowhere to go.
+  useEffect(() => () => stopFollowingSends(), []);
   if (gate === "loading") return <div style={{ display: "grid", height: "100vh" }}><LoadingMail text={tt("Opening your mailbox…")} /></div>;
   if (gate !== "ok") return <SecureAccount actions={gate.requiredActions} passwordRules={gate.passwordRules} />;
   return <ToastProvider><Workspace firstMe={firstMe} /></ToastProvider>;
@@ -1127,8 +1130,9 @@ function Workspace({ firstMe }: { firstMe: unknown }) {
         // Only j / k here: the arrow keys scroll the reader, and move within the message list when it has focus.
         case "j": if (items[idx + 1]) { setSelected(new Set([items[idx + 1]!.id])); openItem(items[idx + 1]!); } break;
         case "k": if (idx > 0) { setSelected(new Set([items[idx - 1]!.id])); openItem(items[idx - 1]!); } break;
-        case "r": if (open && canSend) void reply(open.id, "reply"); break;
-        case "a": if (open && canSend) void reply(open.id, "reply_all"); break;
+        // With text in the reader's quick reply, that text goes to the composer (one reply, not a second, empty one).
+        case "r": if (open && canSend && !handOffToQuickReply("reply")) void reply(open.id, "reply"); break;
+        case "a": if (open && canSend && !handOffToQuickReply("reply_all")) void reply(open.id, "reply_all"); break;
         case "f": if (open && canSend) void reply(open.id, "forward"); break;
         case "#": case "Delete":
           // Only from the list, the reader or nowhere in particular: Delete on a tab, a folder's "…" or the
@@ -1899,7 +1903,7 @@ function Workspace({ firstMe }: { firstMe: unknown }) {
                   ))}
                 </div>
               )}
-              {currentFolder?.kind === "outbox" && <OutboxNotice />}
+              {(currentFolder?.kind === "outbox" || currentFolder?.kind === "sent") && <OutboxNotice />}
               <LoadingBar active={loading && items.length > 0} />
               {listError !== null && !loading && items.length === 0 ? <div className="list" style={{ padding: "0 24px" }}><LoadError error={listError} what="the messages" onRetry={() => void loadList(false)} /></div> : <MessageList grouped={sort.startsWith("date")} items={items} loading={loading} hasMore={Boolean(cursor)} loadMore={() => void loadList(true)} selected={selected} openId={open?.id ?? null} tags={tags} prefs={prefs}
                 highlight={activeQuery ? hl : null}

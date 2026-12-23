@@ -36,7 +36,12 @@ import r7Send from "./r7-send";
 import r7Reader from "./r7-reader";
 import r7Chat from "./r7-chat";
 import r7Views from "./r7-views";
+import r8Send from "./r8-send";
+import r8Reader from "./r8-reader";
+import r8Chat from "./r8-chat";
+import r8Previews from "./r8-previews";
+import r8Server from "./r8-server";
 
 export type AreaCatalog = { es: Record<string, string>; fr: Record<string, string>; de: Record<string, string>; pt: Record<string, string>; fil: Record<string, string> };
 
-export const AREAS: AreaCatalog[] = [calendarStreams, appsSmall, adminShell, adminMigrationReports, adminPoliciesSecurity, adminDirectory, features, fixesCalendar, fixesSync, fixesMail, fixesUi, toolbar, signatures, auditDec2026, uxMail, uxAdmin, uxCompose, r4Mail, r4Apps, r4Server, r5Mail, r5Apps, r5Server, folderSettings, mentions, r6Mail, r6Folders, r6Sig, chat, zReader, zChat, zViews, r7Previews, r7Send, r7Reader, r7Chat, r7Views];
+export const AREAS: AreaCatalog[] = [calendarStreams, appsSmall, adminShell, adminMigrationReports, adminPoliciesSecurity, adminDirectory, features, fixesCalendar, fixesSync, fixesMail, fixesUi, toolbar, signatures, auditDec2026, uxMail, uxAdmin, uxCompose, r4Mail, r4Apps, r4Server, r5Mail, r5Apps, r5Server, folderSettings, mentions, r6Mail, r6Folders, r6Sig, chat, zReader, zChat, zViews, r7Previews, r7Send, r7Reader, r7Chat, r7Views, r8Send, r8Reader, r8Chat, r8Previews, r8Server];

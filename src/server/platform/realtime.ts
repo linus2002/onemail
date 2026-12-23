@@ -18,7 +18,11 @@ export type RealtimeEvent =
   | { type: "access.changed"; userId: string }
   | { type: "stream.changed"; groupId: string }
   /** Team chat (server/chat): something in a conversation changed. userIds: its members (left out for big ones); orgId: its organization. */
-  | { type: "chat.changed"; conversationId: string; orgId?: string; userIds?: string[] }
+  | { type: "chat.changed"; conversationId: string; orgId?: string; userIds?: string[];
+    /** userIds is the full list of the conversation's members (plus `left`, people who just left): streams keep their cached membership in step. Without it the event is only addressed to userIds (one person's own view). */
+    members?: true; left?: string[] }
+  /** These people's chat access changed (joined, added, left, removed, suspended, deleted): streams reload their chat membership. Never sent on to clients. */
+  | { type: "chat.access"; userIds: string[] }
   /** Someone is typing in a conversation (never stored), in its thread of parentId when set. Sent on like chat.changed, minus the typist themselves. */
   | { type: "chat.typing"; conversationId: string; orgId?: string; parentId?: string | null; userId: string; name: string; userIds?: string[] };
 

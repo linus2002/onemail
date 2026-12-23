@@ -10,22 +10,22 @@ import "../load-env";
 import { startHeartbeat } from "../../src/server/platform/heartbeat";
 import http from "node:http";
 import https from "node:https";
-import { readFileSync } from "node:fs";
 import { env } from "../../src/server/env";
 import { getPool } from "../../src/server/db";
 import { clientIp } from "../../src/server/api/http";
 import { handleDav } from "../../src/server/dav/server";
 import { guardProcess } from "../../src/server/access/process-guard";
+import { loadTlsFiles } from "../../src/server/access/tls-files";
 import { isIP } from "node:net";
 
 guardProcess("dav");
 
 const e = env();
-const port = Number(process.env.DAV_PORT ?? 5232);
-const host = process.env.DAV_HOST ?? "0.0.0.0";
-const keyPath = process.env.DAV_TLS_KEY ?? process.env.MAIL_TLS_KEY;
-const certPath = process.env.DAV_TLS_CERT ?? process.env.MAIL_TLS_CERT;
-const tls = keyPath && certPath ? { key: readFileSync(keyPath), cert: readFileSync(certPath) } : null;
+const port = Number(process.env.DAV_PORT || 5232);
+const host = process.env.DAV_HOST || "0.0.0.0";
+const keyPath = process.env.DAV_TLS_KEY || process.env.MAIL_TLS_KEY;
+const certPath = process.env.DAV_TLS_CERT || process.env.MAIL_TLS_CERT;
+const tls = loadTlsFiles("dav", keyPath, certPath);
 if (!tls && e.NODE_ENV === "production" && !process.env.DAV_PUBLIC_URL?.startsWith("https://")) {
   console.warn("[dav] WARNING: no TLS certificate and DAV_PUBLIC_URL isn't https://; apps would send passwords unencrypted");
 }

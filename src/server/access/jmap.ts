@@ -92,7 +92,7 @@ type Account = Awaited<ReturnType<typeof listAccessibleMailboxes>>[number];
 const canWrite = (a: Account) => a.permission !== "read";
 const canSend = (a: Account) => a.permission === "owner" || a.permission === "delegate";
 
-const origin = () => (process.env.APP_ORIGIN ?? "http://localhost:3000").replace(/\/+$/, "");
+const origin = () => (process.env.APP_ORIGIN || "http://localhost:3000").replace(/\/+$/, "");
 const hash = (v: unknown) => createHash("sha1").update(JSON.stringify(v)).digest("hex").slice(0, 12);
 
 export async function session(user: JmapUser) {

@@ -1,10 +1,11 @@
 #!/bin/sh
-# Starts one Bishnoi process. Usage: bishnoi-entrypoint <web|worker|smtp|mail-access|dav|migrate>
+# Starts one Bishnoi process. Usage: bishnoi-entrypoint <web|worker|smtp|mail-access|dav|migrate|create-org>
 set -e
 
 role="${1:-web}"
 export BISHNOI_ROLE="$role"
-echo "$role" > /tmp/bishnoi-role
+# Read by the HEALTHCHECK. A one-off create-org run inside a running web container must not overwrite it.
+if [ "$role" != create-org ]; then echo "$role" > /tmp/bishnoi-role; fi
 
 if [ -z "$DATABASE_URL" ]; then
   echo "[bishnoi] DATABASE_URL is not set" >&2
@@ -26,6 +27,12 @@ case "$role" in
     ;;
   migrate)
     migrate
+    ;;
+  create-org)
+    # One-off: the first organization and its administrator from ORG_NAME, ORG_DOMAIN, ADMIN_PASSWORD
+    # (optional ADMIN_LOCAL_PART, ADMIN_NAME). Extra arguments pass through, e.g. --allow-more.
+    shift
+    exec node_modules/.bin/tsx scripts/create-org.ts "$@"
     ;;
   worker)
     exec node_modules/.bin/tsx services/worker/index.ts

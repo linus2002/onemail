@@ -17,8 +17,8 @@ export function getPool(): pg.Pool {
     // connectionTimeoutMillis: when every connection is busy, a request waits at most this long for one and
     // then fails, instead of hanging forever (and taking the app down with it).
     const pool = new pg.Pool({
-      connectionString: env().DATABASE_URL, max: Number(process.env.DB_POOL_MAX ?? 10),
-      connectionTimeoutMillis: Number(process.env.DB_CONNECT_TIMEOUT_MS ?? 15_000),
+      connectionString: env().DATABASE_URL, max: Number(process.env.DB_POOL_MAX || 10),
+      connectionTimeoutMillis: Number(process.env.DB_CONNECT_TIMEOUT_MS || 15_000),
     });
     // An idle connection dropped by the server (restart, network reset) emits 'error' on the pool.
     // Without a listener Node treats it as fatal and the process exits; pg already discards the

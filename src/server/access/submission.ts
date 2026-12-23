@@ -175,7 +175,7 @@ export function createSubmissionServer(opts: SubmissionOptions) {
     name: opts.hostname, banner: "Bishnoi submission", secure: Boolean(opts.implicitTls), ...(opts.tls ?? {}),
     authMethods: ["PLAIN", "LOGIN"], authOptional: false, allowInsecureAuth: Boolean(opts.allowPlaintext), disabledCommands: opts.tls ? [] : ["STARTTLS"],
     size: opts.maxMessageBytes, logger: false,
-    maxClients: opts.maxClients ?? Number(process.env.SUBMISSION_MAX_CLIENTS ?? 200),
+    maxClients: opts.maxClients ?? Number(process.env.SUBMISSION_MAX_CLIENTS || 200),
     onAuth(auth, session, cb) {
       authenticateClient(auth.username ?? "", auth.password ?? "", "smtp", session.remoteAddress).then(
         (u) => { users.set(session, u); cb(null, { user: u.userId }); },

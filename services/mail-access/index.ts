@@ -11,7 +11,6 @@
  */
 import "../load-env";
 import { startHeartbeat } from "../../src/server/platform/heartbeat";
-import { readFileSync } from "node:fs";
 import type net from "node:net";
 import { assertProductionMailSafety, env } from "../../src/server/env";
 import { createImapServer } from "../../src/server/access/imap";
@@ -20,6 +19,7 @@ import { createSubmissionServer } from "../../src/server/access/submission";
 import { createManageSieveServer } from "../../src/server/access/managesieve";
 import { getPool } from "../../src/server/db";
 import { guardProcess } from "../../src/server/access/process-guard";
+import { loadTlsFiles } from "../../src/server/access/tls-files";
 
 // One client's failed TLS handshake or reset socket must not end the service for everyone.
 guardProcess("mail-access");
@@ -29,13 +29,19 @@ const e = env();
 assertProductionMailSafety();
 const keyPath = process.env.MAIL_TLS_KEY || e.SMTP_TLS_KEY;
 const certPath = process.env.MAIL_TLS_CERT || e.SMTP_TLS_CERT;
-const tls = keyPath && certPath ? { key: readFileSync(keyPath), cert: readFileSync(certPath) } : undefined;
+const tls = loadTlsFiles("mail-access", keyPath, certPath) ?? undefined;
 const allowPlaintext = process.env.MAIL_ALLOW_PLAINTEXT === "true";
-if (!tls && e.NODE_ENV === "production") console.warn("[mail-access] WARNING: no TLS certificate; mail apps can't sign in safely");
+if (!tls && e.NODE_ENV === "production") {
+  // Production refuses passwords without TLS, and the secure ports (993, 995, 465) only open with a certificate,
+  // while automatic setup (autoconfig) still points mail apps at them: say so plainly.
+  console.error("[mail-access] ERROR: no readable TLS certificate (MAIL_TLS_KEY / MAIL_TLS_CERT, or SMTP_TLS_KEY / SMTP_TLS_CERT). "
+    + "IMAPS 993, POP3S 995 and SMTPS 465 are NOT listening, STARTTLS is off, and sign-ins are refused: mail apps can't connect "
+    + "until a certificate is mounted (DEPLOYMENT.md → Docker and Coolify → TLS certificates).");
+}
 if (allowPlaintext && e.NODE_ENV === "production") console.warn("[mail-access] WARNING: MAIL_ALLOW_PLAINTEXT=true sends passwords unencrypted");
 
-const port = (name: string, fallback: number) => Number(process.env[name] ?? fallback);
-const host = process.env.MAIL_ACCESS_HOST ?? "0.0.0.0";
+const port = (name: string, fallback: number) => Number(process.env[name] || fallback);
+const host = process.env.MAIL_ACCESS_HOST || "0.0.0.0";
 const hostname = e.SMTP_HOSTNAME;
 const servers: { name: string; server: net.Server | ReturnType<typeof createSubmissionServer>; port: number }[] = [
   { name: "IMAP", server: createImapServer({ tls, allowPlaintext, hostname, maxMessageBytes: e.SMTP_MAX_MESSAGE_BYTES }), port: port("IMAP_PORT", 143) },

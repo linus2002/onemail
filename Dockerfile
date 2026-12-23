@@ -1,5 +1,5 @@
 # One image for every Bishnoi process. The first argument picks the role:
-#   web | worker | smtp | mail-access | dav | migrate
+#   web | worker | smtp | mail-access | dav | migrate | create-org
 # See docker-compose.yml (ready for Coolify) and DEPLOYMENT.md → "Docker and Coolify".
 
 ARG NODE_VERSION=22
@@ -56,7 +56,8 @@ RUN sed -i 's/\r$//' /usr/local/bin/bishnoi-entrypoint \
 
 # Runs without root. Mail ports below 1024 are mapped by the host (25 → 2525, 993 → 1993, ...).
 USER node
-VOLUME ["/app/storage", "/app/backups"]
+# No VOLUME line: it would give every role anonymous volumes it never uses. docker-compose.yml mounts named
+# volumes (storage, backups) where they are needed and the TLS directory (CERTS_DIR) read-only.
 EXPOSE 3000 5232 2525 1143 1110 1587 1465 1993 1995 4190
 
 # The web role answers /api/health (200 when the database answers). The other roles have no HTTP port and

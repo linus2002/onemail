@@ -5,7 +5,8 @@
  * pop-out composer; moving to Trash, archiving and the like close the window.
  */
 import { useCallback, useEffect, useRef, useState } from "react";
-import { textToHtml } from "../ui/quick-reply";
+import { handOffToQuickReply, textToHtml } from "../ui/quick-reply";
+import { htmlToPlain } from "./Composer";
 import { applyAppearance } from "../appearance";
 import { api, ApiError } from "../api";
 import { configureRegion, fmt as fmtDate, fromInput, toInput, zone } from "../time";
@@ -124,10 +125,14 @@ function Window() {
   };
   const onReply = (id: string, mode: "reply" | "reply_all" | "forward", text?: string) => withComposerWindow(box.id, async () => {
     const r = await api<Prefill>(`mailboxes/${box.id}/prepare/${id}?mode=${mode}`);
-    // Text already written (the quick reply's "Open full editor") goes in above the quoted message.
-    const start = text ? textToHtml(text) : "";
+    // Text already written (the quick reply's "Open full editor") goes in above the quoted message; in plain text
+    // when the person writes in the plain-text editor.
+    const plain = st.prefs.compose.editor === "plain";
+    const html = plain
+      ? `${text?.trim() ? `${text.replace(/\s+$/, "")}\n\n` : ""}${htmlToPlain(r.html).replace(/^\n+/, "")}`
+      : (text ? textToHtml(text) : "") + r.html;
     const draft = await api<{ id: string }>(`mailboxes/${box.id}/drafts`, { body: {
-      from: r.from, to: r.to, cc: r.cc, bcc: "", subject: r.subject, html: start + r.html, plainText: false, priority: "normal", requestReadReceipt: false,
+      from: r.from, to: r.to, cc: r.cc, bcc: "", subject: r.subject, html, plainText: plain, priority: "normal", requestReadReceipt: false,
       attachmentIds: (r.forwardAttachments ?? []).map((a) => a.id), saveAsTemplate: false, replyMode: mode, inReplyToMessageId: r.inReplyToMessageId, forwardOfMessageId: r.forwardOfMessageId,
     } });
     return draft.id;
@@ -136,7 +141,7 @@ function Window() {
   const onForwardAsAttachment = (ids: string[]) => withComposerWindow(box.id, async () => {
     const r = await api<Prefill>(`mailboxes/${box.id}/prepare/forward-as-attachment`, { body: { ids } });
     const draft = await api<{ id: string }>(`mailboxes/${box.id}/drafts`, { body: {
-      from: r.from, to: r.to, cc: r.cc, bcc: "", subject: r.subject, html: r.html, plainText: false, priority: "normal", requestReadReceipt: false,
+      from: r.from, to: r.to, cc: r.cc, bcc: "", subject: r.subject, ...(st.prefs.compose.editor === "plain" ? { html: htmlToPlain(r.html), plainText: true } : { html: r.html, plainText: false }), priority: "normal", requestReadReceipt: false,
       attachmentIds: (r.forwardAttachments ?? []).map((a) => a.id), saveAsTemplate: false, replyMode: "forward", forwardOfMessageId: r.forwardOfMessageId,
     } });
     return draft.id;
@@ -154,6 +159,7 @@ function Window() {
     if (e.ctrlKey || e.metaKey || e.altKey || e.repeat) return;
     const ids = [msg.id];
     if (e.key === "Escape") leave();
+    else if (canSend && (e.key === "r" || e.key === "a") && handOffToQuickReply(e.key === "r" ? "reply" : "reply_all")) return; // the quick reply's text goes to the composer
     else if (canSend && (e.key === "r" || e.key === "a" || e.key === "f")) void onReply(msg.id, e.key === "r" ? "reply" : e.key === "a" ? "reply_all" : "forward");
     else if (canOrganize && (e.key === "#" || e.key === "Delete") && folderKind !== "trash" && folderKind !== "spam") void onAction(ids, { op: "trash" }, t("Moved to Trash"));
     else if (canOrganize && e.key === "e") void onAction(ids, { op: "archive" }, t("Archived"));

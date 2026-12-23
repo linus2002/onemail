@@ -17,7 +17,7 @@ import { publish } from "../platform/realtime";
 import { folderByKind } from "../org/provisioning";
 import { domainOf } from "../mail/address";
 import { normalizeSubject } from "../mail/threading";
-import { buildMime, bumpRecipientStats, withoutSendInserts } from "../mail/compose-service";
+import { buildMime, bumpRecipientStats, SendCryptoError, withoutSendInserts } from "../mail/compose-service";
 import { composeMime, sendSystemMessage } from "../mail/system-send";
 import { inviteJob, itipJob, reminderJob } from "../apps/calendar-service";
 import { taskReminderJob, noteReminderJob } from "../apps/task-service";
@@ -81,7 +81,7 @@ const send: JobHandler = async (p, ctx) => {
     await sendFromOutbox(p, mailboxId, messageId);
   } catch (err) {
     if (err instanceof PermanentJobError || ctx.final) {
-      await returnToDrafts(mailboxId, messageId, err instanceof Error ? err.message : String(err))
+      await returnToDrafts(mailboxId, messageId, sendFailureReason(err))
         .catch((e: unknown) => console.error("[mail.send] could not return the message to Drafts", e));
     }
     throw err;
@@ -90,22 +90,47 @@ const send: JobHandler = async (p, ctx) => {
 
 /** Why a message went back to Drafts when its sending stopped without an error of its own (worker stopped, time limit). */
 export const SEND_STOPPED = "Sending stopped before it finished. Try sending it again.";
-// A send job that failed for good where the handler above couldn't run its own last-attempt handling.
-onFinalFailure("mail.send", async (p) => returnToDrafts(str(p.mailboxId), str(p.messageId), SEND_STOPPED));
+/** A message that couldn't be signed or encrypted (S/MIME, OpenPGP). */
+export const SEND_CRYPTO_FAILED = "It couldn't be signed or encrypted. Check your certificates and keys in Settings, then send it again.";
+/** Anything else: the details (often a technical English text) follow after "Details:". */
+export const SEND_FAILED = "Something went wrong while sending it. Try sending it again.";
+
+/**
+ * The notification text after "It is back in Drafts.": a fixed text the interface translates (client/apps/server-messages.ts),
+ * with the error's own words, when they add anything, after "Details:" (the frame still translates).
+ */
+export function sendFailureReason(err: unknown): string {
+  const detail = (err instanceof Error ? err.message : String(err)).replace(/\s+/g, " ").trim().slice(0, 600);
+  if (detail === SEND_STOPPED) return SEND_STOPPED;
+  const fixed = err instanceof SendCryptoError ? SEND_CRYPTO_FAILED : SEND_FAILED;
+  return detail ? `${fixed} Details: ${detail}` : fixed;
+}
+
+// A send job that failed for good where the handler above couldn't run its own last-attempt handling. The job is no
+// longer waiting or running, so only a message no new send has picked up since is moved.
+onFinalFailure("mail.send", async (p) => { await returnToDrafts(str(p.mailboxId), str(p.messageId), SEND_STOPPED, { requireNoJob: true }); });
 
 /**
  * Maintenance: messages still in an Outbox well after their send time with no send job waiting or running (it failed
- * for good, or was lost) go back to Drafts, and the sender is told, instead of staying there forever.
+ * for good, or was lost) go back to Drafts, and the sender is told, instead of staying there forever. Oldest first;
+ * one that can't be moved doesn't stop the others. Returns how many were moved.
  */
 export async function returnStuckOutbox(olderThanMinutes = 15): Promise<number> {
-  const { rows } = await getDb().execute<{ id: string; mailbox_id: string }>(sql`
-    select msg.id, msg.mailbox_id from messages msg join folders f on f.id = msg.folder_id
+  const { rows } = await getDb().execute<{ id: string; mailbox_id: string; scheduled_send_at: string | Date }>(sql`
+    select msg.id, msg.mailbox_id, msg.scheduled_send_at from messages msg join folders f on f.id = msg.folder_id
     where f.kind = 'outbox' and msg.scheduled_send_at is not null
       and msg.scheduled_send_at < now() - make_interval(mins => ${olderThanMinutes})
       and not exists (select 1 from jobs j where j.queue = 'mail.send' and j.dedupe_key = msg.id::text and j.status in ('pending', 'running'))
+    order by msg.scheduled_send_at
     limit 500`);
-  for (const r of rows) await returnToDrafts(r.mailbox_id, r.id, SEND_STOPPED).catch((e: unknown) => console.error("[maintenance] could not return a stuck message to Drafts", e));
-  return rows.length;
+  let moved = 0;
+  for (const r of rows) {
+    // Checked again under the message's lock: re-sent (a new send time, a new job) since the query above, it stays.
+    const ok = await returnToDrafts(r.mailbox_id, r.id, SEND_STOPPED, { requireNoJob: true, scheduledSendAt: new Date(r.scheduled_send_at) })
+      .catch((e: unknown) => { console.error("[maintenance] could not return a stuck message to Drafts", e); return false; });
+    if (ok) moved++;
+  }
+  return moved;
 }
 
 async function sendFromOutbox(p: Record<string, unknown>, mailboxId: string, messageId: string) {
@@ -123,6 +148,10 @@ async function sendFromOutbox(p: Record<string, unknown>, mailboxId: string, mes
   if (!msg.confidential) for (const rcpt of envelope.to) ((await resolveRecipient(rcpt, { senderOrgId: sender?.orgId ?? null })) ? local : remote).push(rcpt);
 
   const localJob = await db.transaction(async (tx) => {
+    // Locked, and still in the Outbox: it may have gone back to Drafts meanwhile (cancelled, or a time-limit hook while
+    // this run was slow). Then nothing is sent; and while this holds the lock, nothing can move it away.
+    const [still] = await tx.select({ id: m.id }).from(m).where(and(eq(m.id, messageId), eq(m.mailboxId, mailboxId), eq(m.folderId, outbox.id))).for("update");
+    if (!still) return ABORTED;
     if (msg.confidential) await sendNotices(tx, msg, envelope.to, sender?.orgId ?? null);
     let target = (await folderByKind(tx, mailboxId, "sent")).id;
     const filterFolder = str(p.sentFolderId);
@@ -144,7 +173,7 @@ async function sendFromOutbox(p: Record<string, unknown>, mailboxId: string, mes
     await tx.update(m).set({
       folderId: target, messageIdHeader, rawBlobKey: key, sentAt: now, receivedAt: now, sizeBytes: raw.length, scheduledSendAt: null, sendRepeat: null,
       isArchived: Boolean(p.archive), conversationId,
-    }).where(eq(m.id, messageId));
+    }).where(and(eq(m.id, messageId), eq(m.folderId, outbox.id)));
     // The draft was already counted (at its own size); the sent message replaces it.
     await tx.update(schema.mailboxes).set({ usedBytes: sql`greatest(0, ${schema.mailboxes.usedBytes} + ${raw.length - (msg.sizeBytes ?? 0)})` }).where(eq(schema.mailboxes.id, mailboxId));
     const tagIds = Array.isArray(p.tagIds) ? (p.tagIds as string[]) : [];
@@ -182,6 +211,7 @@ async function sendFromOutbox(p: Record<string, unknown>, mailboxId: string, mes
     }
     return job;
   });
+  if (localJob === ABORTED) return;
   // From here on the message is sent: nothing below may fail the job (a retry would find it out of the Outbox anyway).
   await recordStat(sender?.orgId, mailboxId, "sent").catch(() => undefined);
   await recordStat(sender?.orgId, mailboxId, "external_recipients", remote.length).catch(() => undefined);
@@ -191,29 +221,49 @@ async function sendFromOutbox(p: Record<string, unknown>, mailboxId: string, mes
   await publish({ type: "mail.changed", mailboxId, messageIds: [messageId] }).catch(() => undefined);
 }
 
-/** A message that can't be sent: back to Drafts (if still in the Outbox), and tell the person who sent it. */
-async function returnToDrafts(mailboxId: string, messageId: string, reason: string) {
+const ABORTED = Symbol("aborted");
+
+/** The failed-send notification's title: fixed English templates the notification centre translates (server-messages.ts). */
+export function sendFailedTitle(subject: string): string {
+  return subject.trim() ? `Couldn't send "${subject.slice(0, 150)}"` : "Couldn't send a message with no subject";
+}
+
+/**
+ * A message that can't be sent: back to Drafts (if still in the Outbox), and tell the person who sent it. Locked, and
+ * moved only if it still is where the caller saw it: requireNoJob (sweep, final-failure hook) leaves it when a send
+ * job is waiting or running for it again; scheduledSendAt leaves it when it was re-sent for another time. True when
+ * it was moved (and only then is anyone told, so the sweep and the hook can't both notify).
+ */
+async function returnToDrafts(mailboxId: string, messageId: string, reason: string, opts: { requireNoJob?: boolean; scheduledSendAt?: Date } = {}): Promise<boolean> {
   const db = getDb();
   const moved = await db.transaction(async (tx) => {
     const outbox = await folderByKind(tx, mailboxId, "outbox");
-    const msg = await tx.query.messages.findFirst({ where: and(eq(m.id, messageId), eq(m.mailboxId, mailboxId), eq(m.folderId, outbox.id)) });
+    const [msg] = await tx.select().from(m).where(and(eq(m.id, messageId), eq(m.mailboxId, mailboxId), eq(m.folderId, outbox.id))).for("update");
     if (!msg) return null;
+    if (opts.scheduledSendAt && msg.scheduledSendAt?.getTime() !== opts.scheduledSendAt.getTime()) return null;
+    if (opts.requireNoJob) {
+      const job = await tx.query.jobs.findFirst({ where: and(eq(schema.jobs.queue, "mail.send"), eq(schema.jobs.dedupeKey, messageId), inArray(schema.jobs.status, ["pending", "running"])), columns: { id: true } });
+      if (job) return null;
+    }
     const drafts = await folderByKind(tx, mailboxId, "drafts");
     // Without the signature / disclaimer added at send time, so sending it again doesn't add them twice.
-    await tx.update(m).set({ folderId: drafts.id, direction: "local", scheduledSendAt: null, sendRepeat: null, ...withoutSendInserts(msg.htmlBody, msg.textBody, msg.sendAppendedText) }).where(eq(m.id, messageId));
+    const done = await tx.update(m).set({ folderId: drafts.id, direction: "local", scheduledSendAt: null, sendRepeat: null, ...withoutSendInserts(msg.htmlBody, msg.textBody, msg.sendAppendedText) })
+      .where(and(eq(m.id, messageId), eq(m.folderId, outbox.id))).returning({ id: m.id });
+    if (!done.length) return null;
     await tx.delete(schema.replyReminders).where(eq(schema.replyReminders.messageId, messageId));
     const owner = msg.sentByUserId ? { userId: msg.sentByUserId }
       : await tx.query.mailboxAccess.findFirst({ where: and(eq(schema.mailboxAccess.mailboxId, mailboxId), eq(schema.mailboxAccess.permission, "owner")) });
     // Fixed English templates (client/apps/server-messages.ts PATTERNS): the notification centre shows them translated.
-    const title = `Couldn't send "${(msg.subject || "(no subject)").slice(0, 150)}"`;
+    const title = sendFailedTitle(msg.subject);
     if (owner) {
       await tx.insert(schema.notifications).values({ userId: owner.userId, kind: "mail.send_failed", title, body: `It is back in Drafts. ${reason.slice(0, 900)}`, link: `message:${mailboxId}:${messageId}` });
     }
     return owner ? { userId: owner.userId, title } : { userId: null, title };
   });
-  if (!moved) return;
+  if (!moved) return false;
   await publish({ type: "mail.changed", mailboxId, messageIds: [messageId] });
   if (moved.userId) await publish({ type: "notification", userId: moved.userId, title: moved.title });
+  return true;
 }
 
 const deliver: JobHandler = async (p, ctx) => {

@@ -33,6 +33,8 @@ const PEOPLE_POLL_MS = 60_000;
 const SLOW_MS = 30_000;
 /** Conversations per "Show more" (the server's page), and at most. */
 const LIST_PAGE = 100, LIST_MAX = 1000;
+/** Messages are searched from this many characters (the server's MIN_MESSAGE_SEARCH). */
+const MIN_MESSAGE_SEARCH = 3;
 
 /**
  * Loads `path` now and again whenever `refresh` changes; null while loading the first time. keep: while another
@@ -444,10 +446,13 @@ function SearchView({ q, onPerson, onConversation, onJoin, onMessage }: {
   const { data, error } = useLoad<SearchResult>(`chat/search?q=${encodeURIComponent(q)}`, 0);
   const now = useNow();
   if (!data) return <Loading error={error} />;
+  const short = [...q].length < MIN_MESSAGE_SEARCH;
+  const shortNote = short ? <p className="muted chat-pad">{t("Type at least 3 characters to search messages too.")}</p> : null;
   const nothing = !data.people.length && !data.conversations.length && !data.channels.length && !data.messages.length;
-  if (nothing) return <Empty title={t("Nothing found for \"{q}\"", { q })} />;
+  if (nothing) return <><Empty title={t("Nothing found for \"{q}\"", { q })} />{shortNote}</>;
   return (
     <div className="chat-tabpanel" aria-label={t("Search results")}>
+      {shortNote}
       {data.people.length > 0 && <><h4 className="chat-section">{t("People")}</h4><ul className="chat-list">{data.people.map((p) => <PersonRow key={p.id} p={p} onOpen={onPerson} />)}</ul></>}
       {data.conversations.length > 0 && <><h4 className="chat-section">{t("Chats and channels")}</h4><ul className="chat-list">{data.conversations.map((c) => <ConversationRow key={c.id} c={c} now={now} onOpen={onConversation} />)}</ul></>}
       {data.channels.length > 0 && (

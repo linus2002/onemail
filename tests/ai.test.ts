@@ -5,7 +5,7 @@ import { resetDb } from "./helpers";
 import { register } from "@/server/auth/service";
 import { listAccessibleMailboxes } from "@/server/auth/authz";
 import { ingestRaw } from "@/server/mail/ingest";
-import { aiAdminStatus, aiAvailable, assistWriting, setAiClient, setAiSettings, smartSearch, suggestReplies, summarize, translate, type ChatMessage } from "@/server/mail/ai";
+import { aiAdminStatus, aiAvailable, assistWriting, partialJsonString, setAiClient, setAiSettings, smartSearch, suggestReplies, summarize, translate, translationTokens, type ChatMessage } from "@/server/mail/ai";
 import { getDb, schema } from "@/server/db";
 
 let userId: string, orgId: string, mailboxId: string, messageId: string;
@@ -92,6 +92,56 @@ describe("AI help", () => {
     expect(await translate(userId, mailboxId, longId, "Español")).toEqual({ language: "Español", subject: "Informe", text: "Todo.", cut: true });
     expect(opts.at(-1)!.maxTokens).toBe(3000);
     delete process.env.AI_MAX_OUTPUT_TOKENS;
+  });
+
+  it("reads a cut-off JSON string without leaving a stray backslash", () => {
+    expect(partialJsonString('{"text": "a\\', "text")).toBe("a");
+    // An escaped backslash at the cut is kept whole.
+    expect(partialJsonString('{"text": "C:\\\\', "text")).toBe("C:\\");
+    expect(partialJsonString('{"text": "C:\\\\\\', "text")).toBe("C:\\");
+    expect(partialJsonString('{"text": "caf\\u00e', "text")).toBe("caf");
+    expect(partialJsonString('{"text": "caf\\u00e9 ok', "text")).toBe("café ok");
+    // "\\u12" is an escaped backslash followed by the letters "u12", not an escape cut in half.
+    expect(partialJsonString('{"text": "x\\\\u12', "text")).toBe("x\\u12");
+    expect(partialJsonString('{"text": "line\\nnext \\"q\\"', "text")).toBe('line\nnext "q"');
+    expect(partialJsonString('{"other": "x"}', "text")).toBeNull();
+  });
+
+  it("asks for more output room for dense scripts", () => {
+    const latin = "word ".repeat(2000); // 10,000 characters
+    expect(translationTokens(latin, "Español")).toBe(4300);
+    expect(translationTokens(latin, "日本語")).toBe(12_300);
+    expect(translationTokens("短".repeat(1000), "English")).toBe(1800);
+    expect(translationTokens("hi", "English")).toBe(1000);
+  });
+
+  it("never sends signed or encrypted mail to the AI service", async () => {
+    await ingestRaw(Buffer.from("From: Bob <bob@far.example>\r\nTo: ann@ai.test\r\nSubject: Secret plan\r\nMessage-ID: <sec1@far.example>\r\n\r\nThe secret plan.\r\n"),
+      { mailFrom: "bob@far.example", rcptTo: ["ann@ai.test"] }, { authenticator: async () => ({ spf: "pass", dkim: "pass", dmarc: "pass" }) });
+    const secret = (await getDb().query.messages.findFirst({ where: and(eq(schema.messages.mailboxId, mailboxId), eq(schema.messages.subject, "Secret plan")) }))!;
+    await getDb().update(schema.messages).set({ smime: { status: { encrypted: { decrypted: true } } } }).where(eq(schema.messages.id, secret.id));
+    const before = calls.length;
+    await expect(summarize(userId, mailboxId, secret.id)).rejects.toThrow(/Signed or encrypted/);
+    await expect(translate(userId, mailboxId, secret.id)).rejects.toThrow(/Signed or encrypted/);
+    await expect(suggestReplies(userId, mailboxId, secret.id)).rejects.toThrow(/Signed or encrypted/);
+    await getDb().update(schema.messages).set({ smime: null, pgp: { status: { signed: { valid: true, fingerprint: null, fromMatches: true, known: true } } } }).where(eq(schema.messages.id, secret.id));
+    await expect(summarize(userId, mailboxId, secret.id)).rejects.toThrow(/Signed or encrypted/);
+    expect(calls.length).toBe(before);
+    // Writing help on a reply to it still helps with the person's own text, without the protected mail.
+    answer = "Thanks, noted.";
+    expect((await assistWriting(userId, { action: "improve", text: "thx noted", mailboxId, replyToMessageId: secret.id })).text).toBe("Thanks, noted.");
+    expect(calls.at(-1)![1]!.content).not.toMatch(/secret plan/i);
+  });
+
+  it("suggests replies to the chosen message, with the conversation up to it", async () => {
+    await ingestRaw(Buffer.from("From: Bob <bob@far.example>\r\nTo: ann@ai.test\r\nSubject: Re: Offsite on Friday\r\nMessage-ID: <off2@far.example>\r\nIn-Reply-To: <off1@far.example>\r\nReferences: <off1@far.example>\r\n\r\nActually, make it Monday.\r\n"),
+      { mailFrom: "bob@far.example", rcptTo: ["ann@ai.test"] }, { authenticator: async () => ({ spf: "pass", dkim: "pass", dmarc: "pass" }) });
+    answer = '{"replies": ["OK."]}';
+    await suggestReplies(userId, mailboxId, messageId);
+    expect(calls.at(-1)![1]!.content).not.toMatch(/make it Monday/);
+    const later = (await getDb().query.messages.findFirst({ where: and(eq(schema.messages.mailboxId, mailboxId), eq(schema.messages.subject, "Re: Offsite on Friday")) }))!.id;
+    await suggestReplies(userId, mailboxId, later);
+    expect(calls.at(-1)![1]!.content).toMatch(/Can you book the room[\s\S]*make it Monday/);
   });
 
   it("suggests replies from JSON, a list, or prose", async () => {

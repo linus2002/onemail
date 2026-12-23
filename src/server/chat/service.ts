@@ -137,15 +137,31 @@ export async function chatScope(userId: string): Promise<{ orgs: string[]; conve
   return { orgs, conversations: rows.map((r) => r.id) };
 }
 
-/** Tells the conversation's (active) members, and `extra` people, that it changed. */
+/**
+ * Tells the conversation's (active) members, and `extra` people (who just left it), that it changed. Small
+ * conversations' events carry the member list (`members`), so the events stream keeps its cached membership in step.
+ */
 async function changed(conversationId: string, tx?: DBOrTx, extra: string[] = []) {
   const db = tx ?? getDb();
   const rows = await db.select({ u: M.userId, orgId: C.orgId }).from(M).innerJoin(C, eq(C.id, M.conversationId))
     .where(and(eq(M.conversationId, conversationId), activeIn(C.orgId))).limit(MAX_EVENT_USERS + 1);
   const orgId = rows[0]?.orgId ?? (await db.select({ orgId: C.orgId }).from(C).where(eq(C.id, conversationId)))[0]?.orgId;
   const all = [...new Set([...rows.map((r) => r.u), ...extra])];
-  await publish(rows.length <= MAX_EVENT_USERS ? { type: "chat.changed", conversationId, orgId, userIds: all } : { type: "chat.changed", conversationId, orgId }, tx);
+  await publish(rows.length <= MAX_EVENT_USERS
+    ? { type: "chat.changed", conversationId, orgId, userIds: all, members: true, ...(extra.length ? { left: extra } : {}) }
+    : { type: "chat.changed", conversationId, orgId }, tx);
 }
+/**
+ * These people joined, were added to, left or were taken out of conversations (or their organization access
+ * changed): their events streams reload their chat membership at once. Exported for the admin console.
+ */
+export async function chatAccessChanged(userIds: string[], tx?: DBOrTx) {
+  const ids = [...new Set(userIds)];
+  // 100 ids per event keeps the NOTIFY payload well under its 8000 byte limit.
+  for (let i = 0; i < ids.length; i += 100) await publish({ type: "chat.access", userIds: ids.slice(i, i + 100) }, tx);
+}
+/** Locks the conversation's row for the rest of the transaction (joins and leaves of one conversation take turns). */
+const lockConversation = (tx: DBOrTx, conversationId: string) => tx.execute(sql`select 1 from chat_conversations where id = ${conversationId} for update`);
 /** Only the person's own view changed (read, pinned, muted): their other tabs refresh. */
 const changedForMe = (userId: string, conversationId: string) => publish({ type: "chat.changed", conversationId, userIds: [userId] });
 
@@ -312,6 +328,7 @@ export async function startChat(userId: string, input: { userIds: string[]; name
     const [c] = await tx.insert(C).values({ orgId, kind: "group", name: input.name || null, createdBy: userId }).returning({ id: C.id });
     await tx.insert(M).values([{ conversationId: c!.id, userId, role: "owner" as const }, ...others.map((u) => ({ conversationId: c!.id, userId: u }))]);
     await changed(c!.id, tx);
+    await chatAccessChanged([userId, ...others], tx);
     return c!.id;
   });
   return getConversation(userId, id);
@@ -338,6 +355,7 @@ export async function createChannel(userId: string, input: { name: string; descr
     const [c] = await tx.insert(C).values({ orgId, kind: "channel", name: input.name, description: input.description, visibility: input.visibility, createdBy: userId }).returning({ id: C.id });
     await tx.insert(M).values([{ conversationId: c!.id, userId, role: "owner" as const }, ...others.map((u) => ({ conversationId: c!.id, userId: u }))]);
     await changed(c!.id, tx);
+    await chatAccessChanged([userId, ...others], tx);
     return c!.id;
   }).catch((e: unknown) => { throw isUniqueViolation(e) ? new AppError("conflict", CHANNEL_TAKEN) : e; });
   return getConversation(userId, id);
@@ -364,10 +382,14 @@ export async function joinChannel(userId: string, conversationId: string) {
   // Private channels (and chats) can't be joined, nor told apart from ones that don't exist.
   if (!c || c.kind !== "channel" || c.visibility !== "public" || !(await activeOrgIds(userId)).includes(c.orgId)) throw notFound("Conversation");
   await getDb().transaction(async (tx) => {
-    // A channel everyone had left has no owner: the first to join again looks after it.
-    const owned = await tx.select({ u: M.userId }).from(M).where(and(eq(M.conversationId, conversationId), eq(M.role, "owner"))).limit(1);
-    await tx.insert(M).values({ conversationId, userId, role: owned.length ? "member" : "owner" }).onConflictDoNothing();
+    // Two people joining an empty channel at once take turns, so only the first becomes its owner.
+    await lockConversation(tx, conversationId);
+    // A channel everyone had left has no (active) owner: the first to join again looks after it.
+    const owned = await tx.select({ u: M.userId }).from(M).where(and(eq(M.conversationId, conversationId), eq(M.role, "owner"), activeIn(c.orgId))).limit(1);
+    const [added] = await tx.insert(M).values({ conversationId, userId, role: owned.length ? "member" : "owner" }).onConflictDoNothing().returning({ u: M.userId });
+    if (!added) return;
     await changed(conversationId, tx);
+    await chatAccessChanged([userId], tx);
   });
   return getConversation(userId, conversationId);
 }
@@ -389,18 +411,50 @@ export async function leaveConversation(userId: string, conversationId: string) 
   const { c } = await requireMember(userId, conversationId);
   if (c.kind === "dm") throw new AppError("invalid_input", "You can't leave a direct chat");
   await getDb().transaction(async (tx) => {
-    await tx.delete(M).where(and(eq(M.conversationId, conversationId), eq(M.userId, userId)));
-    const rest = await tx.select({ userId: M.userId, role: M.role }).from(M).where(eq(M.conversationId, conversationId)).orderBy(asc(M.joinedAt));
-    if (!rest.length) {
-      if (c.kind === "channel" && c.visibility === "public") { await changed(conversationId, tx, [userId]); return; }
-      await deleteConversation(tx, conversationId);
-      return;
-    }
-    // Someone stays in charge: the longest-standing member becomes an owner.
-    if (!rest.some((r) => r.role === "owner")) await tx.update(M).set({ role: "owner" }).where(and(eq(M.conversationId, conversationId), eq(M.userId, rest[0]!.userId)));
-    await changed(conversationId, tx, [userId]);
+    // The last two leaving at once take turns, so the second sees the conversation empty (and deletes it).
+    await lockConversation(tx, conversationId);
+    const gone = await tx.delete(M).where(and(eq(M.conversationId, conversationId), eq(M.userId, userId))).returning({ u: M.userId });
+    if (!gone.length) return;
+    await settleMembers(tx, c, [userId]);
+    await chatAccessChanged([userId], tx);
   });
   return { ok: true };
+}
+
+/**
+ * After people left a group or channel (or were taken out): with no active member left, a group or private channel
+ * is deleted with its history (suspended members' rows don't keep it), a public channel stays for others to join;
+ * else, without an active owner, the longest-standing active member becomes one. Tells the rest and `left`.
+ * Called with the conversation's row locked.
+ */
+async function settleMembers(tx: DBOrTx, c: Pick<ConvRow, "id" | "kind" | "visibility" | "orgId">, left: string[]) {
+  if (c.kind === "dm") { await changed(c.id, tx, left); return; }
+  const rest = await tx.select({ userId: M.userId, role: M.role }).from(M).where(and(eq(M.conversationId, c.id), activeIn(c.orgId))).orderBy(asc(M.joinedAt));
+  if (!rest.length) {
+    if (c.kind === "channel" && c.visibility === "public") { await changed(c.id, tx, left); return; }
+    const all = await tx.select({ u: M.userId }).from(M).where(eq(M.conversationId, c.id));
+    await deleteConversation(tx, c.id);
+    if (all.length) await chatAccessChanged(all.map((x) => x.u), tx);
+    return;
+  }
+  // Someone stays in charge: the longest-standing member becomes an owner.
+  if (!rest.some((r) => r.role === "owner")) await tx.update(M).set({ role: "owner" }).where(and(eq(M.conversationId, c.id), eq(M.userId, rest[0]!.userId)));
+  await changed(c.id, tx, left);
+}
+
+/**
+ * A person deleted from an organization (admin console) leaves all its team chats (a direct chat stays, with its
+ * history, for the other person); each group and channel is settled as when someone leaves (settleMembers).
+ */
+export async function removeFromOrgChats(tx: DBOrTx, userId: string, orgId: string) {
+  const convs = await tx.select({ id: C.id, kind: C.kind, visibility: C.visibility, orgId: C.orgId }).from(M).innerJoin(C, eq(C.id, M.conversationId))
+    .where(and(eq(M.userId, userId), eq(C.orgId, orgId))).orderBy(asc(C.id));
+  for (const c of convs) {
+    await lockConversation(tx, c.id);
+    await tx.delete(M).where(and(eq(M.conversationId, c.id), eq(M.userId, userId)));
+    await settleMembers(tx, c, []);
+  }
+  await chatAccessChanged([userId], tx);
 }
 
 export async function addMembers(userId: string, conversationId: string, userIds: string[]) {
@@ -414,6 +468,7 @@ export async function addMembers(userId: string, conversationId: string, userIds
   await getDb().transaction(async (tx) => {
     await tx.insert(M).values(ids.map((u) => ({ conversationId, userId: u }))).onConflictDoNothing();
     await changed(conversationId, tx);
+    await chatAccessChanged(ids, tx);
   });
   return getConversation(userId, conversationId);
 }
@@ -691,6 +746,8 @@ export async function toggleReaction(userId: string, messageId: string, emoji: s
   const { msg } = await messageFor(userId, messageId);
   if (msg.deletedAt) throw notFound("Message");
   const reacted = await getDb().transaction(async (tx) => {
+    // Reactions to one message take turns, so adds at the same moment can't pass the cap on different emojis together.
+    await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`chat-reactions:${messageId}`}))`);
     const gone = await tx.delete(R).where(and(eq(R.messageId, messageId), eq(R.userId, userId), eq(R.emoji, e))).returning({ emoji: R.emoji });
     if (gone.length) { await changed(msg.conversationId, tx); return false; }
     const kinds = await tx.selectDistinct({ emoji: R.emoji }).from(R).where(eq(R.messageId, messageId));
@@ -789,6 +846,11 @@ export async function typing(userId: string, conversationId: string, parentId: s
   const { c } = await requireMember(userId, conversationId);
   if (!typings.take(userId, 40)) return { ok: true };
   const db = getDb();
+  // Only a thread of this conversation (a top-level message in it); anything else isn't passed on.
+  if (parentId) {
+    const [parent] = await db.select({ id: MSG.id }).from(MSG).where(and(eq(MSG.id, parentId), eq(MSG.conversationId, conversationId), isNull(MSG.parentId))).limit(1);
+    if (!parent) return { ok: true };
+  }
   const [ids, me] = await Promise.all([
     db.select({ u: M.userId }).from(M).where(and(eq(M.conversationId, conversationId), activeIn(c.orgId))).limit(MAX_EVENT_USERS + 1),
     db.query.users.findFirst({ where: eq(U.id, userId), columns: { displayName: true } }),
@@ -926,6 +988,9 @@ export async function summary(userId: string) {
   return { unread: chats + channels + threadCount, chats, channels, threads: threadCount };
 }
 
+/** Messages are searched by substring from this many characters (shorter can't use the trigram index). */
+export const MIN_MESSAGE_SEARCH = 3;
+
 export async function search(userId: string, q: string) {
   const text = q.trim();
   if (!text) return { people: [], conversations: [], channels: [], messages: [] };
@@ -934,7 +999,7 @@ export async function search(userId: string, q: string) {
     listPeople(userId, text, 8),
     listConversations(userId, "all", { limit: MAX_LIST }),
     browseChannels(userId, text),
-    messageList(userId, ilike(MSG.body, escapeLike(text)), 20),
+    [...text].length >= MIN_MESSAGE_SEARCH ? messageList(userId, ilike(MSG.body, escapeLike(text)), 20) : Promise.resolve([]),
   ]);
   return {
     people,

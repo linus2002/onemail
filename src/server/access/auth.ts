@@ -112,7 +112,7 @@ export async function clientCredentialStamp(userId: string, cred: string | { app
 }
 
 const requestWindows = new Map<string, { start: number; n: number }>();
-export const CLIENT_REQUESTS_PER_MINUTE = Number(process.env.API_TOKEN_RATE_PER_MINUTE ?? 600);
+export const CLIENT_REQUESTS_PER_MINUTE = Number(process.env.API_TOKEN_RATE_PER_MINUTE || 600);
 /** A per-minute request budget for a signed-in mail app (JMAP, ActiveSync), checked on every request. */
 export function clientRequestAllowed(key: string, perMinute = CLIENT_REQUESTS_PER_MINUTE): boolean {
   const now = Date.now();
@@ -147,7 +147,7 @@ export async function clientSettings(userId: string) {
       /** CalDAV / CardDAV: one address for both (apps find calendars and contacts under it). */
       dav: { url: davUrl(), allowed: (await securityForOrg((await membershipOf(userId))?.orgId)).integrations.dav },
       /** JMAP (access/jmap.ts): the session address; allowed with IMAP. */
-      jmap: { url: `${(process.env.APP_ORIGIN ?? "http://localhost:3000").replace(/\/+$/, "")}/.well-known/jmap` },
+      jmap: { url: `${(process.env.APP_ORIGIN || "http://localhost:3000").replace(/\/+$/, "")}/.well-known/jmap` },
       /** Exchange ActiveSync (access/eas): the "Exchange" account type of phones; allowed with IMAP. */
       eas: { url: cs.eas },
     },

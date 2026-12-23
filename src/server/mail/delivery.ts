@@ -49,7 +49,7 @@ import { recordTlsSession, resultType, systemReportTransport, sendTlsReports, ty
 
 export interface SmtpSendResult {
   accepted: string[];
-  rejected: { address: string; response: string; permanent: boolean }[];
+  rejected: { address: string; response: string; permanent: boolean; giveUpEarly?: boolean }[];
 }
 
 export interface Transport {
@@ -63,20 +63,31 @@ const TRANSACTION_CODES = new Set(["EAUTH", "ECONNECTION", "ETIMEDOUT", "ESOCKET
 const TRANSACTION_COMMAND = /^(CONN|API|GREETING|EHLO|HELO|LHLO|STARTTLS|AUTH|MAIL|RSET)\b/i;
 
 /**
+ * Attempts after which a refusal that won't fix itself soon (giveUpEarly) is given up and the sender told, instead of
+ * being retried for the whole ~15 hours of a delivery job.
+ */
+export const GIVE_UP_EARLY_AFTER = 3;
+
+/**
  * An SMTP error as a recipient outcome. Only a 5xx answer to a recipient (RCPT TO) or to the message (DATA) is
  * permanent; a 5xx while connecting, greeting, authenticating or at MAIL FROM (a relay refusing our login, "554 no
  * service") says nothing about the recipients, so it is temporary: retried, never bounced at once.
+ * Two of those are about us and rarely pass by themselves: a login refused (535) and a sender refused at MAIL FROM
+ * (5.1.x / 5.7.x, "550 5.7.1 sender not permitted"). They are marked giveUpEarly: failed (and the sender told) after
+ * GIVE_UP_EARLY_AFTER attempts. Connection, greeting, TLS and timeout problems stay temporary.
  */
-export function errInfo(err: unknown): { response: string; permanent: boolean } {
+export function errInfo(err: unknown): { response: string; permanent: boolean; giveUpEarly: boolean } {
   const e = err as { responseCode?: number; response?: string; message?: string; code?: string; command?: string };
   const code = e.responseCode ?? 0;
   const response = e.response ?? e.message ?? String(err);
   const wholeTransaction = (e.code !== undefined && TRANSACTION_CODES.has(e.code)) || (typeof e.command === "string" && TRANSACTION_COMMAND.test(e.command));
-  return { response, permanent: !wholeTransaction && code >= 500 && code < 600 };
+  const authRefused = e.code === "EAUTH" && (code === 535 || /^535\b/.test(response));
+  const senderRefused = typeof e.command === "string" && /^MAIL\b/i.test(e.command) && code >= 500 && code < 600 && /\b5\.[17]\.\d{1,3}\b/.test(response);
+  return { response, permanent: !wholeTransaction && code >= 500 && code < 600, giveUpEarly: authRefused || senderRefused };
 }
 
 /** Socket timeouts for outbound SMTP: below the job engine's stale-lock threshold (running jobs also refresh their lock). */
-const SOCKET_TIMEOUT_MS = Number(process.env.SMTP_SOCKET_TIMEOUT_MS ?? 180_000);
+const SOCKET_TIMEOUT_MS = Number(process.env.SMTP_SOCKET_TIMEOUT_MS || 180_000);
 const timeouts = () => ({ connectionTimeout: 60_000, greetingTimeout: 60_000, socketTimeout: SOCKET_TIMEOUT_MS, dnsTimeout: 30_000 });
 
 const isLoopbackHost = (h: string) => /^(localhost|127(\.\d{1,3}){3}|::1|\[::1\])$/i.test(h.trim());
@@ -131,7 +142,7 @@ export class NodemailerTransport implements Transport {
     const byDomain = new Map<string, string[]>();
     for (const r of envelope.to) byDomain.set(domainOf(r), [...(byDomain.get(domainOf(r)) ?? []), r]);
     const result: SmtpSendResult = { accepted: [], rejected: [] };
-    const fail = (rcpts: string[], response: string, permanent: boolean) => result.rejected.push(...rcpts.map((address) => ({ address, response, permanent })));
+    const fail = (rcpts: string[], response: string, permanent: boolean, giveUpEarly = false) => result.rejected.push(...rcpts.map((address) => ({ address, response, permanent, giveUpEarly })));
     for (const [domain, rcpts] of byDomain) {
       let mx: { exchange: string; priority: number }[] = [];
       try {
@@ -155,7 +166,7 @@ export class NodemailerTransport implements Transport {
         fail(rcpts, `451 4.7.5 Not delivered to ${domain}: ${sts.problem}`, false); continue;
       }
       const hosts = sts.hosts;
-      let last: { response: string; permanent: boolean } | null = null;
+      let last: { response: string; permanent: boolean; giveUpEarly?: boolean } | null = null;
       let done = false;
       for (const host of hosts) {
         // DANE (RFC 7672) takes precedence over MTA-STS for a host with DNSSEC-signed TLSA records.
@@ -202,7 +213,7 @@ export class NodemailerTransport implements Transport {
           }
         }
       }
-      if (!done) fail(rcpts, last?.response ?? `451 4.4.1 No mail server for ${domain} accepted the connection`, false);
+      if (!done) fail(rcpts, last?.response ?? `451 4.4.1 No mail server for ${domain} accepted the connection`, false, Boolean(last?.giveUpEarly));
     }
     return result;
   }
@@ -339,6 +350,10 @@ export async function deliverRemote(payload: { messageId: string; deliveryIds: s
   if (configProblem) {
     await db.update(schema.deliveries).set({ state: "deferred", lastError: OUTGOING_PAUSED, updatedAt: new Date() }).where(inArray(schema.deliveries.id, pending.map((p) => p.id)));
     await publish({ type: "mail.changed", mailboxId: msg.mailboxId, messageIds: [msg.id] });
+    // The organization's administrators are told (once a day), as the note senders see says.
+    const { alertAdminsOnce } = await import("./sending-alerts");
+    const box = await db.query.mailboxes.findFirst({ where: eq(schema.mailboxes.id, msg.mailboxId), columns: { orgId: true } });
+    if (box) await alertAdminsOnce(box.orgId, "relay").catch((e: unknown) => console.error("[deliver] could not tell administrators", e));
     throw new RequeueJobError(configProblem);
   }
   const raw = await blobStore().get(msg.rawBlobKey);
@@ -363,8 +378,9 @@ export async function deliverRemote(payload: { messageId: string; deliveryIds: s
       const now = new Date();
       if (accepted.has(p.recipient.toLowerCase()) && !rej) {
         await tx.update(schema.deliveries).set({ state: "sent", remoteResponse: "250 accepted", lastError: null, updatedAt: now }).where(eq(schema.deliveries.id, p.id));
-      } else if (rej?.permanent) {
-        await tx.update(schema.deliveries).set({ state: "bounced", remoteResponse: rej.response, lastError: rej.response, updatedAt: now }).where(eq(schema.deliveries.id, p.id));
+      } else if (rej?.permanent || (rej?.giveUpEarly && ctx.attempt >= GIVE_UP_EARLY_AFTER)) {
+        // Refused for good, or a login / sender refusal that kept coming back: failed, and the sender gets a bounce.
+        await tx.update(schema.deliveries).set({ state: rej.permanent ? "bounced" : "failed", remoteResponse: rej.response, lastError: rej.response, updatedAt: now }).where(eq(schema.deliveries.id, p.id));
         failures.push({ address: p.recipient, response: rej.response });
       } else {
         const response = rej?.response ?? "The receiving server did not confirm the message";
@@ -382,6 +398,19 @@ export async function deliverRemote(payload: { messageId: string; deliveryIds: s
   });
   await publish({ type: "mail.changed", mailboxId: msg.mailboxId, messageIds: [msg.id] });
   if (deferred.length) throw new Error(`${deferred.length} recipient(s) deferred, will retry: ${deferred[0]}`);
+}
+
+/**
+ * Worker start: remote deliveries held by the relay settings (requeued every 5 minutes, see deliverRemote) run now,
+ * so mail goes out as soon as the fixed worker starts instead of up to 5 minutes later. Nothing when still paused.
+ */
+export async function resumePausedDeliveries(): Promise<number> {
+  if (transport.paused?.()) return 0;
+  const r = await getDb().execute(sql`
+    update jobs j set run_at = now()
+    where j.queue = 'mail.deliver' and j.status = 'pending' and j.run_at > now()
+      and exists (select 1 from deliveries d where d.id::text in (select jsonb_array_elements_text(j.payload->'deliveryIds')) and d.state = 'deferred' and d.last_error = ${OUTGOING_PAUSED})`);
+  return r.rowCount ?? 0;
 }
 
 /**

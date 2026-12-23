@@ -84,7 +84,7 @@ export function allowedEndpoint(endpoint: string): boolean {
   try { u = new URL(endpoint); } catch { return false; }
   if (u.protocol !== "https:" || u.port || u.username || u.password) return false;
   const host = u.hostname.toLowerCase();
-  const extra = (process.env.PUSH_ALLOWED_HOSTS ?? "").split(",").map((h) => h.trim().toLowerCase()).filter(Boolean);
+  const extra = (process.env.PUSH_ALLOWED_HOSTS || "").split(",").map((h) => h.trim().toLowerCase()).filter(Boolean);
   return extra.includes(host) || /^(fcm|android|jmt17)\.googleapis\.com$/.test(host) || host === "updates.push.services.mozilla.com"
     || /(^|\.)push\.apple\.com$/.test(host) || /(^|\.)notify\.windows\.com$/.test(host);
 }

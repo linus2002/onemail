@@ -58,3 +58,14 @@ describe("delimited files for the attachment table view", () => {
     expect(parseDelimited('a,b\n"cut,1\nc,d\n', ",", true)).toEqual([["a", "b"]]);
   });
 });
+
+describe("delimited files: round 8 audit", () => {
+  it("parses a 1 MB line of empty quoted cells in linear time", () => {
+    const line = '"",'.repeat(350_000);
+    const started = Date.now();
+    const rows = parseDelimited(`a\n${line}x\n`, ",");
+    expect(Date.now() - started).toBeLessThan(3000);
+    expect(rows).toEqual([["a"], [...Array.from({ length: 350_000 }, () => ""), "x"]]);
+  });
+});
+

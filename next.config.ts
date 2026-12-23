@@ -54,14 +54,8 @@ const config: NextConfig = {
       { source: "/((?!api/|_next/static|_next/image).*)", headers: [{ key: "Content-Security-Policy", value: csp }] },
     ];
   },
-  async redirects() {
-    // Calendar and contacts apps look for CalDAV / CardDAV here (RFC 6764); the service runs separately (services/dav).
-    const dav = process.env.DAV_PUBLIC_URL;
-    return dav ? [
-      { source: "/.well-known/caldav", destination: dav, permanent: false },
-      { source: "/.well-known/carddav", destination: dav, permanent: false },
-    ] : [];
-  },
+  // /.well-known/caldav and /.well-known/carddav redirect to DAV_PUBLIC_URL from src/proxy.ts, read per request:
+  // a redirects() entry here would be fixed at build time (a Docker image built without it never redirects).
   async rewrites() {
     // MTA-STS: https://mta-sts.<domain>/.well-known/mta-sts.txt (src/server/mail/mta-sts.ts).
     return [

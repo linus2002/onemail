@@ -12,6 +12,7 @@ import { subscribe, type StampedEvent } from "@/server/platform/realtime";
 import { membership } from "@/server/apps/streams";
 import { watchFolderShares } from "@/server/mail/folder-share-live";
 import { chatScope } from "@/server/chat/service";
+import { chatEventFilter, isChatEvent } from "@/server/chat/event-filter";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -52,18 +53,8 @@ export async function GET(req: NextRequest) {
         groupCache.set(groupId, { member, at: Date.now() });
         return member;
       };
-      // Chat: the person's organizations and conversations, loaded once per connection and again when stale (a
-      // minute), or sooner (5 s) for a conversation not in it yet (just joined or added). Events of big
-      // conversations come without their members; those of other organizations are dropped without a lookup.
-      let chat: { orgs: Set<string>; conversations: Set<string>; at: number } | null = null;
-      let chatLoading: Promise<void> | null = null;
-      const loadChat = () => (chatLoading ??= chatScope(userId).then((s) => { chat = { orgs: new Set(s.orgs), conversations: new Set(s.conversations), at: Date.now() }; }).finally(() => { chatLoading = null; }));
-      const isChatMember = async (conversationId: string, orgId?: string) => {
-        if (!chat || Date.now() - chat.at > 60_000) await loadChat();
-        if (orgId && !chat!.orgs.has(orgId)) return false;
-        if (!chat!.conversations.has(conversationId) && Date.now() - chat!.at > 5_000) await loadChat();
-        return chat!.conversations.has(conversationId);
-      };
+      // Team chat: only to the conversation's members (chat/event-filter.ts).
+      const chatFilter = chatEventFilter(userId, chatScope);
       // Folders shared with me: only "this share changed", never the owner's mailbox events themselves.
       const shares = watchFolderShares(userId, (shareId, modseq) => send(`id: share-${shareId}-${modseq}\nevent: shared.changed\ndata: ${JSON.stringify({ type: "shared.changed", shareId })}\n\n`));
       await shares.ready.catch(() => undefined);
@@ -84,19 +75,10 @@ export async function GET(req: NextRequest) {
           if (await isMember(ev.groupId).catch(() => false)) emit();
           return;
         }
-        // Team chat: only to the conversation's members (named in the event, or looked up for big conversations).
-        // The member list itself isn't passed on.
-        if (ev.type === "chat.changed") {
-          const member = ev.userIds ? ev.userIds.includes(userId) : await isChatMember(ev.conversationId, ev.orgId).catch(() => false);
-          // A small conversation's event names its members: keep the cached list in step (joined, added, left).
-          if (ev.userIds && chat) { if (member) chat.conversations.add(ev.conversationId); else chat.conversations.delete(ev.conversationId); }
-          if (member) send(`id: ${ev.eventId}\nevent: chat.changed\ndata: ${JSON.stringify({ type: ev.type, conversationId: ev.conversationId, eventId: ev.eventId, at: ev.at })}\n\n`);
-          return;
-        }
-        if (ev.type === "chat.typing") {
-          if (ev.userId === userId) return;
-          const member = ev.userIds ? ev.userIds.includes(userId) : await isChatMember(ev.conversationId, ev.orgId).catch(() => false);
-          if (member) send(`event: chat.typing\ndata: ${JSON.stringify({ type: ev.type, conversationId: ev.conversationId, parentId: ev.parentId ?? null, userId: ev.userId, name: ev.name })}\n\n`);
+        // Team chat: only to the conversation's members; the member list itself isn't passed on.
+        if (isChatEvent(ev)) {
+          const out = await chatFilter.handle(ev).catch(() => null);
+          if (out) send(out);
           return;
         }
         const visible = "mailboxId" in ev ? allowed.has(ev.mailboxId) : ev.userId === user.userId;

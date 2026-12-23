@@ -25,10 +25,11 @@ export function quickReplyPlain(opts: { text: string; quote: string; signature?:
 }
 
 /**
- * Unsent quick-reply text, per mailbox and conversation (a message on its own: per message), kept when another
- * message is opened, gone on reload. `messageId` is the message the text was started as an answer to.
+ * Unsent quick-reply text, per mailbox and conversation (conversation view off, or a message on its own: per
+ * message), kept when another message is opened, gone on reload. `messageId` is the message the text was started as
+ * an answer to, `messageAt` that message's time (ms).
  */
-export type QuickDraft = { text: string; all: boolean; messageId?: string };
+export type QuickDraft = { text: string; all: boolean; messageId?: string; messageAt?: number };
 const drafts = new Map<string, QuickDraft>();
 const keyOf = (mailboxId: string, key: string) => `${mailboxId}:${key}`;
 export const getQuickDraft = (mailboxId: string, key: string): QuickDraft | undefined => drafts.get(keyOf(mailboxId, key));
@@ -46,6 +47,25 @@ export function takeQuickDraft(mailboxId: string, key: string, oldKeys: string[]
   }
   return undefined;
 }
+/**
+ * Which message the quick reply answers. `started` is the message the text was begun on, `shown` the newest message
+ * shown now. Only a message that is really newer than the one the text was begun on takes over (and the reply says
+ * so); otherwise the reply still answers the message it was begun on.
+ */
+export function quickReplyTarget(started: { id: string; at?: number }, shown: { id: string; at: number }, hasText: boolean): { id: string; newer: boolean } {
+  if (!hasText || started.id === shown.id) return { id: shown.id, newer: false };
+  const newer = started.at === undefined || shown.at > started.at;
+  return { id: newer ? shown.id : started.id, newer };
+}
+
+/** r / a in the mail app while a quick reply has text: the event that moves that text into the full composer. */
+export const QUICK_REPLY_HANDOFF = "relaymail:quick-reply-handoff";
+/** Asks the open quick reply to carry its text into the full composer; false when there is no quick reply with text. */
+export function handOffToQuickReply(mode: "reply" | "reply_all"): boolean {
+  if (typeof window === "undefined") return false;
+  return !window.dispatchEvent(new CustomEvent(QUICK_REPLY_HANDOFF, { detail: { mode }, cancelable: true }));
+}
+
 /** Some quick reply has text not sent yet (leaving the page asks first). */
 export const hasQuickDrafts = () => [...drafts.values()].some((d) => d.text.trim() !== "");
 

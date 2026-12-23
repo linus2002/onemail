@@ -39,6 +39,16 @@ export const FIXED = [
   "Outgoing mail is paused by the server; your administrator has been told.",
   "Sending stopped before it finished. Try sending it again.",
   "This message is already being sent or was sent",
+  // Sending and the Outbox, eighth audit (mail/compose-service.ts, jobs/handlers.ts, mail/sending-alerts.ts).
+  "This message is still being processed. Try sending it again in a moment.",
+  "It couldn't be signed or encrypted. Check your certificates and keys in Settings, then send it again.",
+  "Something went wrong while sending it. Try sending it again.",
+  "Couldn't send a message with no subject",
+  "Mail can't be sent: the sending service (worker) isn't running",
+  "Outgoing mail is paused: the server's relay settings are incomplete",
+  "Check Admin console → Status for details.",
+  "Many previews are being prepared right now. Try again in a moment.",
+  "This list's position marker isn't valid. Load the list again.",
 ] as const;
 
 /**
@@ -151,6 +161,7 @@ export const PATTERNS = [
   "{name} mentioned you in {group}",
   // A message that couldn't be sent (jobs/handlers.ts returnToDrafts): the notification's title and body.
   "Couldn't send \"{subject}\"",
+  "It is back in Drafts. {message} Details: {detail}",
   "It is back in Drafts. {message}",
 ] as const;
 

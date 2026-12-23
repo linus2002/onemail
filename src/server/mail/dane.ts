@@ -72,7 +72,7 @@ export function parseResponse(buf: Buffer, expectId?: number): DnsAnswer & { tru
 }
 
 function resolverAddress(): string {
-  const configured = (process.env.DNS_SERVERS ?? "").split(",").map((s) => s.trim()).find(Boolean);
+  const configured = (process.env.DNS_SERVERS || "").split(",").map((s) => s.trim()).find(Boolean);
   return (configured ?? dns.getServers()[0] ?? "127.0.0.1").replace(/^\[|\](:\d+)?$/g, "").replace(/:53$/, "");
 }
 
