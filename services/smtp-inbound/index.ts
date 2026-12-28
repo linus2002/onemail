@@ -17,6 +17,8 @@ import { dataAnswer } from "../../src/server/mail/smtp-answer";
 import { enqueue } from "../../src/server/platform/jobs";
 import { INBOUND_DSN_QUEUE } from "../../src/server/mail/delivery";
 import { perIpConcurrency } from "../../src/server/access/limits";
+import { inboundTlsRefusal } from "../../src/server/mail/strict-tls";
+import { recordSmtpRefusal } from "../../src/server/mail/mail-log";
 
 const e = env();
 const MAX_RCPT = 100;
@@ -142,8 +144,14 @@ const server = new SMTPServer({
 
     resolveRecipient(address.address).then(
       async (r) => {
-        if (!r) return cb(Object.assign(new Error("5.1.1 Recipient address rejected: user unknown"), { responseCode: 550 }));
-        if (!r.group && !r.stream && await mailboxFull(r.mailboxIds, declared)) return cb(Object.assign(new Error("4.2.2 Mailbox full, try again later"), { responseCode: 452 }));
+        // Admin console → Mail log: refusals of a hosted domain's recipients are logged for its organization.
+        const refused = (code: number, reason: string) => void recordSmtpRefusal({ recipients: [address.address], code, reason, stage: "rcpt",
+          mailFrom: session.envelope.mailFrom ? session.envelope.mailFrom.address : null, remoteIp: session.remoteAddress, helo: session.hostNameAppearsAs });
+        if (!r) { refused(550, "5.1.1 Recipient address rejected: user unknown"); return cb(Object.assign(new Error("5.1.1 Recipient address rejected: user unknown"), { responseCode: 550 })); }
+        if (!r.group && !r.stream && await mailboxFull(r.mailboxIds, declared)) { refused(452, "4.2.2 Mailbox full, try again later"); return cb(Object.assign(new Error("4.2.2 Mailbox full, try again later"), { responseCode: 452 })); }
+        // The recipient's organization requires TLS for mail from this sender's domain (Admin → Mail policies → Encrypted delivery).
+        const tlsRefusal = await inboundTlsRefusal(session.envelope.mailFrom ? session.envelope.mailFrom.address : "", address.address, Boolean(session.secure));
+        if (tlsRefusal) { refused(530, tlsRefusal); return cb(Object.assign(new Error(tlsRefusal), { responseCode: 530 })); }
         cb();
       },
     ).catch(() => cb(Object.assign(new Error("4.3.0 Temporary lookup failure"), { responseCode: 451 })));
@@ -162,8 +170,11 @@ const server = new SMTPServer({
       chunks.push(c);
     });
     stream.on("error", drop);
+    // Admin console → Mail log: a message refused here is logged for the organizations of its recipients.
+    const refused = (code: number, reason: string) => void recordSmtpRefusal({ recipients: session.envelope.rcptTo.map((r) => r.address), code, reason, stage: "data",
+      mailFrom: session.envelope.mailFrom ? session.envelope.mailFrom.address : null, remoteIp: session.remoteAddress, helo: session.hostNameAppearsAs });
     stream.on("end", () => {
-      if (tooBig || stream.sizeExceeded) { drop(); return cb(Object.assign(new Error("5.3.4 Message too large"), { responseCode: 552 })); }
+      if (tooBig || stream.sizeExceeded) { drop(); refused(552, "5.3.4 Message too large"); return cb(Object.assign(new Error("5.3.4 Message too large"), { responseCode: 552 })); }
       if (overloaded) return cb(Object.assign(new Error("4.3.1 Insufficient system resources, try again later"), { responseCode: 452 }));
       const raw = Buffer.concat(chunks);
       chunks.length = 0;
@@ -189,6 +200,7 @@ const server = new SMTPServer({
         },
         (err: unknown) => {
           console.error("[smtp] ingest failed", err);
+          refused(451, "4.3.0 Temporary processing failure, try again later");
           cb(Object.assign(new Error("4.3.0 Temporary processing failure, try again later"), { responseCode: 451 }));
         },
       );

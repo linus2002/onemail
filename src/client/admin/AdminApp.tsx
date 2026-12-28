@@ -3,7 +3,7 @@ import { clearOfflineMail } from "../pwa";
 import { Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { useSearchParams } from "next/navigation";
 import { SideToggle } from "../SideDrawer";
-import { Activity, DoorOpen, DatabaseBackup, FolderSync, LogIn, LogOut, Download, Upload, Archive, ArrowLeft, PenLine, Inbox, ArrowLeftRight, FileSearch, AtSign, BarChart3, Building2, FileLock2, LockKeyhole, ShieldAlert, Check, Copy, Globe, KeyRound, LayoutDashboard, MailPlus, RefreshCw, ScrollText, ShieldCheck, Trash2, UserPlus, Users, UsersRound, X } from "lucide-react";
+import { Activity, MailSearch, DoorOpen, DatabaseBackup, FolderSync, LogIn, LogOut, Download, Upload, Archive, ArrowLeft, PenLine, Inbox, ArrowLeftRight, FileSearch, AtSign, BarChart3, Building2, FileLock2, LockKeyhole, ShieldAlert, Check, Copy, Globe, KeyRound, LayoutDashboard, MailPlus, RefreshCw, ScrollText, ShieldCheck, Trash2, UserPlus, Users, UsersRound, X } from "lucide-react";
 import { AliasesModal, AliasesSection, GroupsSection } from "./GroupsAliases";
 import { MailPoliciesSection, SpamControlSection } from "./PoliciesSpam";
 import { SignaturesSection, WorkDetailsModal } from "./Signatures";
@@ -15,6 +15,7 @@ import { SharedMailboxesSection } from "./SharedMailboxes";
 import { BackupsSection } from "./Backups";
 import { ResourcesSection } from "./Resources";
 import { StatusSection } from "./Status";
+import { MailLogSection } from "./MailLog";
 import { api } from "../api";
 import { Modal, ToastProvider, useMenu, useToast, LoadingMail } from "../mail/ui";
 import { formatSize } from "../mail/types";
@@ -33,7 +34,7 @@ import { t as tr } from "../i18n";
 import { EmptyState } from "./EmptyState";
 import { DevicesList } from "../mail/Devices";
 
-type Section = "signatures" | "resources" | "status" | "backups" | "directory" | "sso" | "roles" | "dashboard" | "users" | "groups" | "shared" | "aliases" | "policies" | "spam" | "security" | "reports" | "retention" | "ediscovery" | "migration" | "domains" | "audit" | "org";
+type Section = "signatures" | "resources" | "status" | "backups" | "directory" | "sso" | "roles" | "dashboard" | "users" | "groups" | "shared" | "aliases" | "policies" | "spam" | "security" | "reports" | "retention" | "ediscovery" | "migration" | "domains" | "audit" | "mail-log" | "org";
 interface UserRow { id: string; email: string; displayName: string; role: "super_admin" | "admin" | "user"; customRoleId: string | null; customRoleName: string | null; status: "active" | "suspended" | "deleted"; mfa: boolean; lastLogin: string | null; usedBytes: number; quotaBytes: number; isSelf: boolean; mailboxId: string | null; aliases: string[]; recovery: boolean; forwarding: boolean; directory: boolean; jobTitle: string | null; department: string | null; mobilePhone: string | null; officePhone: string | null }
 interface Invite { id: string; address: string; displayName: string; role: string; notifyEmail: string | null; createdAt: string; expiresAt: string; expired: boolean }
 type RecordKey = "ownership" | "mx" | "spf" | "dkim" | "dkimNext" | "dmarc" | "tlsrpt" | "mtaSts" | "mtaStsHost" | "bimi" | "autoconfig" | "autodiscover" | "srvImaps" | "srvSubmission";
@@ -59,7 +60,7 @@ const ACTION: Record<string, string> = {
   "org.create": "Created the organization", "admin.user.invite": "Invited a user", "user.invite_accept": "Accepted an invitation", "admin.user.update": "Updated a user",
   "admin.user.delete": "Deleted a user", "admin.user.sign_out": "Signed a user out", "admin.user.invite_resend": "Resent an invitation", "admin.user.invite_revoke": "Revoked an invitation",
   "admin.domain.add": "Added a domain", "admin.domain.verify": "Checked domain DNS", "admin.domain.dkim_generate": "Generated a DKIM key", "admin.domain.dkim_rotate": "Started a DKIM key rotation", "admin.domain.dkim_rotate_cancel": "Cancelled a DKIM key rotation", "admin.domain.dkim_active": "DKIM signing started", "admin.domain.verified": "Domain verified", "admin.domain.primary": "Changed the primary domain",
-  "admin.domain.remove": "Removed a domain", "admin.domain.mta_sts": "Changed the MTA-STS policy", "admin.domain.warmup": "Changed sending warm-up", "mail.merge_start": "Started a mail merge", "admin.audit.retention": "Changed audit log retention", "admin.org.logo": "Changed the logo", "admin.org.logo_remove": "Removed the logo", "admin.org.announce": "Posted an announcement", "admin.org.announce_end": "Ended an announcement", "admin.audit.export": "Exported the audit log", "mail.share_link": "Created a message link", "mail.share_revoke": "Turned off a message link", "admin.domain.alias_set": "Made a domain an alias", "admin.domain.alias_remove": "Removed a domain alias",
+  "admin.domain.remove": "Removed a domain", "admin.domain.mta_sts": "Changed the MTA-STS policy", "admin.domain.warmup": "Changed sending warm-up", "mail.merge_start": "Started a mail merge", "admin.audit.retention": "Changed audit log retention", "admin.org.logo": "Changed the logo", "admin.org.logo_remove": "Removed the logo", "admin.org.announce": "Posted an announcement", "admin.org.announce_end": "Ended an announcement", "admin.audit.export": "Exported the audit log", "admin.mail_log.export": "Exported the mail log", "mail.share_link": "Created a message link", "mail.share_revoke": "Turned off a message link", "admin.domain.alias_set": "Made a domain an alias", "admin.domain.alias_remove": "Removed a domain alias",
   "admin.group.calendar": "Changed a group calendar", "admin.group.archive_on": "Turned on a group archive", "admin.group.archive_off": "Turned off a group archive", "admin.domain.bimi": "Set a brand logo (BIMI)", "admin.domain.bimi_remove": "Removed a brand logo (BIMI)", "admin.domain.catch_all_set": "Set a catch-all address", "admin.domain.catch_all_remove": "Turned off a catch-all address", "admin.org.update": "Updated the organization", "user.password_change": "Changed their password", "user.mfa_enable": "Turned on two-factor",
   "user.mfa_disable": "Turned off two-factor", "admin.alias.add": "Added an email alias", "admin.alias.remove": "Removed an email alias",
   "admin.group.create": "Created a group", "admin.group.update": "Updated a group", "admin.group.delete": "Deleted a group", "admin.group.members_add": "Added group members",
@@ -96,7 +97,8 @@ const ACTION: Record<string, string> = {
   "admin.ediscovery.export_create": "Started an eDiscovery export", "admin.ediscovery.export_download": "Downloaded an eDiscovery export", "admin.ediscovery.export_delete": "Deleted an eDiscovery export", "admin.quarantine.delete": "Deleted a quarantined message", "mail.empty_folder": "Emptied a folder",
   "admin.signature.create": "Created an organization signature", "admin.signature.update": "Updated an organization signature", "admin.signature.delete": "Deleted an organization signature", "admin.signature.settings": "Changed signature settings",
   "admin.user.mfa_reset": "Reset someone's two-factor", "admin.shared.delete": "Deleted a shared mailbox", "admin.scim.token_create": "Created a SCIM token", "admin.scim.token_revoke": "Revoked a SCIM token",
-  "admin.resource.create": "Added a room or equipment", "admin.resource.archive": "Removed a room or equipment", "admin.domain.disclaimer": "Set a domain disclaimer", "admin.domain.disclaimer_remove": "Removed a domain disclaimer",
+  "admin.resource.create": "Added a room or equipment", "admin.resource.archive": "Removed a room or equipment", "admin.resource.approval": "Changed who approves a room", "calendar.resource.approve": "Approved a room booking", "calendar.resource.decline": "Declined a room booking", "mail.phishing_report": "Reported a message as phishing", "admin.phishing.release": "Released a reported message", "admin.phishing.delete": "Deleted a reported message everywhere",
+  "admin.domain.disclaimer": "Set a domain disclaimer", "admin.domain.disclaimer_remove": "Removed a domain disclaimer",
   "admin.ai.update": "Changed AI settings", "admin.journal.update": "Changed journaling settings", "admin.group.policies": "Changed a group's policies", "admin.report_schedule_update": "Changed the scheduled report", "admin.report_send_now": "Sent a report now",
   "admin.smime.trust_add": "Added a trusted S/MIME certificate", "admin.smime.trust_remove": "Removed a trusted S/MIME certificate", "admin.spam.learning_reset": "Reset spam learning",
   "admin.ediscovery.review_tag": "Tagged a message in eDiscovery", "admin.ediscovery.preserved_download": "Downloaded a preserved message in eDiscovery",
@@ -138,16 +140,16 @@ export default function AdminApp() {
   return <ToastProvider><Suspense fallback={<LoadingMail />}><Console accessLoaded={accessLoaded} onAccess={onAccess} /></Suspense></ToastProvider>;
 }
 
-const SECTIONS: Section[] = ["signatures", "resources", "status", "backups", "directory", "sso", "roles", "dashboard", "users", "groups", "shared", "aliases", "policies", "spam", "security", "reports", "retention", "ediscovery", "migration", "domains", "audit", "org"];
+const SECTIONS: Section[] = ["signatures", "resources", "status", "backups", "directory", "sso", "roles", "dashboard", "users", "groups", "shared", "aliases", "policies", "spam", "security", "reports", "retention", "ediscovery", "migration", "domains", "audit", "mail-log", "org"];
 
 function Console({ accessLoaded, onAccess }: { accessLoaded: boolean; onAccess: (r: Overview) => void }) {
   // The open section lives in the URL (?section=users), so a refresh keeps it and Back/Forward move between sections.
   const params = useSearchParams();
   const fromUrl = params.get("section");
-  const ALL: [Section, string, typeof Users][] = [["dashboard", "Dashboard", LayoutDashboard], ["users", "Users", Users], ["groups", "Groups", UsersRound], ["shared", "Shared mailboxes", Inbox], ["aliases", "Email aliases", AtSign], ["policies", "Mail policies", FileLock2], ["signatures", "Signatures", PenLine], ["spam", "Spam control", ShieldAlert], ["security", "Security policies", LockKeyhole], ["reports", "Reports", BarChart3], ["status", "Status", Activity], ["retention", "Retention", Archive], ["ediscovery", "eDiscovery", FileSearch], ["migration", "Migration", ArrowLeftRight], ["backups", "Backups", DatabaseBackup], ["domains", "Domains", Globe], ["audit", "Audit log", ScrollText], ["org", "Organization", Building2], ["resources", "Rooms and equipment", DoorOpen], ["directory", "Directory sync", FolderSync], ["sso", "Single sign-on", LogIn], ["roles", "Admin roles", KeyRound]];
+  const ALL: [Section, string, typeof Users][] = [["dashboard", "Dashboard", LayoutDashboard], ["users", "Users", Users], ["groups", "Groups", UsersRound], ["shared", "Shared mailboxes", Inbox], ["aliases", "Email aliases", AtSign], ["policies", "Mail policies", FileLock2], ["signatures", "Signatures", PenLine], ["spam", "Spam control", ShieldAlert], ["security", "Security policies", LockKeyhole], ["reports", "Reports", BarChart3], ["mail-log", "Mail log", MailSearch], ["status", "Status", Activity], ["retention", "Retention", Archive], ["ediscovery", "eDiscovery", FileSearch], ["migration", "Migration", ArrowLeftRight], ["backups", "Backups", DatabaseBackup], ["domains", "Domains", Globe], ["audit", "Audit log", ScrollText], ["org", "Organization", Building2], ["resources", "Rooms and equipment", DoorOpen], ["directory", "Directory sync", FolderSync], ["sso", "Single sign-on", LogIn], ["roles", "Admin roles", KeyRound]];
   // Each section needs a permission; the server checks the same table for every request.
   const NEED: Record<Section, string | null> = { dashboard: null, users: "users", groups: "groups", aliases: "groups", shared: "shared", policies: "policies", signatures: "policies", spam: "spam", security: "security",
-    reports: "reports", status: "reports", retention: "retention", ediscovery: "ediscovery", migration: "migration", backups: "backups", domains: "domains", audit: "audit", org: "org", resources: "org", roles: "__full", directory: "directory", sso: "__full" };
+    reports: "reports", "mail-log": "reports", status: "reports", retention: "retention", ediscovery: "ediscovery", migration: "migration", backups: "backups", domains: "domains", audit: "audit", org: "org", resources: "org", roles: "__full", directory: "directory", sso: "__full" };
   const NAV = ALL.filter(([k]) => { const n = NEED[k]; return n === null || (n === "__full" ? accessNow().full : can(n)); });
   // A section this admin can't use (an old link, or a scoped role) opens the dashboard instead of a page of errors.
   const section: Section = SECTIONS.includes(fromUrl as Section) && NAV.some(([k]) => k === fromUrl) ? (fromUrl as Section) : "dashboard";
@@ -214,7 +216,7 @@ function Console({ accessLoaded, onAccess }: { accessLoaded: boolean; onAccess: 
   const GROUPS: [string | null, Section[]][] = [
     [null, ["dashboard"]],
     ["People", ["users", "groups", "shared", "aliases", "roles"]],
-    ["Mail", ["policies", "signatures", "spam", "domains", "resources"]],
+    ["Mail", ["policies", "signatures", "spam", "mail-log", "domains", "resources"]],
     ["Security & compliance", ["security", "retention", "ediscovery", "audit", "reports"]],
     ["Organization", ["org", "status", "backups", "migration", "directory", "sso"]],
   ];
@@ -261,6 +263,7 @@ function Console({ accessLoaded, onAccess }: { accessLoaded: boolean; onAccess: 
           {section === "status" && <StatusSection />}
           {section === "domains" && <DomainsSection />}
           {section === "audit" && <AuditSection />}
+          {section === "mail-log" && <MailLogSection />}
           {section === "org" && <OrgSection onName={setOrgName} />}
           {section === "roles" && <RolesSection />}
           {section === "directory" && <DirectorySection />}

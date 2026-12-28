@@ -14,6 +14,8 @@ import { blobStore } from "../platform/storage";
 import { ingestRaw } from "../mail/ingest";
 import { DEFAULT_RULES, orgSpam, parseListValue, parseRules, parseSpamSettings, policyRulesSchema, spamSettingsSchema } from "../mail/policy";
 import { adminContext, type AdminCtx } from "./admin";
+import { clearManagedCache } from "../mail/managed-settings";
+import { registerPolicyControlRoutes } from "./policy-controls";
 import type { RouteRegistrar } from "../api/router";
 
 const uuid = z.string().uuid();
@@ -100,7 +102,8 @@ export async function updatePolicy(ctx: AdminCtx, id: string, raw: unknown) {
   const v = policyPatch.parse(raw);
   if (v.name) await nameFree(ctx.orgId, v.name, p.id);
   await getDb().update(schema.mailPolicies).set({ ...v, updatedAt: new Date() }).where(eq(schema.mailPolicies.id, p.id));
-  await audit({ orgId: ctx.orgId, actorUserId: ctx.userId, action: "admin.policy.update", targetType: "policy", targetId: p.id, meta: { name: v.name ?? p.name, rulesChanged: Boolean(v.rules) } });
+  await audit({ orgId: ctx.orgId, actorUserId: ctx.userId, action: "admin.policy.update", targetType: "policy", targetId: p.id, meta: { name: v.name ?? p.name, rulesChanged: Boolean(v.rules), ...(v.rules ? { settingsAccess: v.rules.settingsAccess, hiddenApps: v.rules.hiddenApps } : {}) } });
+  clearManagedCache();
 }
 
 /** Assign mailboxes to a policy. Assigning to the default policy clears the explicit assignment. */
@@ -113,6 +116,7 @@ export async function assignPolicy(ctx: AdminCtx, id: string, mailboxIds: string
   if (valid.length !== ids.length) throw new AppError("invalid_input", "Users must belong to this organization");
   await db.update(schema.mailboxes).set({ policyId: p.isDefault ? null : p.id }).where(inArray(schema.mailboxes.id, ids));
   await audit({ orgId: ctx.orgId, actorUserId: ctx.userId, action: "admin.policy.assign", targetType: "policy", targetId: p.id, meta: { name: p.name, count: ids.length } });
+  clearManagedCache();
   return { assigned: ids.length };
 }
 
@@ -126,6 +130,7 @@ export async function makeDefaultPolicy(ctx: AdminCtx, id: string) {
     await tx.update(schema.mailboxes).set({ policyId: null }).where(eq(schema.mailboxes.policyId, p.id));
   });
   await audit({ orgId: ctx.orgId, actorUserId: ctx.userId, action: "admin.policy.default", targetType: "policy", targetId: p.id, meta: { name: p.name } });
+  clearManagedCache();
 }
 
 export async function deletePolicy(ctx: AdminCtx, id: string) {
@@ -133,6 +138,7 @@ export async function deletePolicy(ctx: AdminCtx, id: string) {
   if (p.isDefault) throw new AppError("invalid_input", "The default policy cannot be deleted. Make another policy the default first.");
   await getDb().delete(schema.mailPolicies).where(eq(schema.mailPolicies.id, p.id)); // assigned mailboxes fall back to the default
   await audit({ orgId: ctx.orgId, actorUserId: ctx.userId, action: "admin.policy.delete", targetType: "policy", targetId: p.id, meta: { name: p.name } });
+  clearManagedCache();
 }
 
 // ================================================================ spam control
@@ -221,6 +227,7 @@ export async function deleteQuarantined(ctx: AdminCtx, id: string) {
 
 // ================================================================ routes
 export function registerPolicyRoutes(route: RouteRegistrar) {
+  registerPolicyControlRoutes(route);
   const ctxOf = (userId: string) => adminContext(userId);
 
   route("GET", "admin/mail-policies", async ({ user }) => listPolicies(await ctxOf(user.userId)));

@@ -180,7 +180,11 @@ export function SearchResults({ scope, query, actions, onClose }: { scope: Scope
     for (const key of list) {
       searchIn(key, query, actions).then(
         (hits) => { if (!cancelled) setSections((cur) => cur.map((s) => (s.key === key ? { key, hits } : s))); },
-        (e: unknown) => { if (!cancelled) setSections((cur) => cur.map((s) => (s.key === key ? { key, hits: [], error: errText(e) } : s))); });
+        (e: unknown) => {
+          // An app turned off by the administrator (mail/managed-settings.ts) simply has no results.
+          const off = e instanceof Error && e.message === "This app is turned off for your account by your administrator";
+          if (!cancelled) setSections((cur) => cur.map((s) => (s.key === key ? { key, hits: [], error: off ? undefined : errText(e) } : s)));
+        });
     }
     return () => { cancelled = true; };
     // actions are fresh closures each render; the search depends only on what and where.

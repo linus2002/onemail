@@ -11,6 +11,7 @@
  * bounces, reports counters and recipient suggestions. The From domain's
  * disclaimer is added to the text and HTML body (not to signed or encrypted mail).
  */
+import { applyOutboundRules, applyTagsAndHeaders, queueRuleCopies } from "../mail/org-mail-rules";
 import { simpleParser } from "mailparser";
 import { SMTPServer, type SMTPServerOptions } from "smtp-server";
 import addressparser from "nodemailer/lib/addressparser";
@@ -56,9 +57,11 @@ function splitHead(raw: Buffer) {
   return i < 0 ? { head: s, rest: "" } : { head: s.slice(0, i), rest: s.slice(i) };
 }
 /** Remove Bcc headers (recipients must not see them); add Date / Message-ID / Sender when missing. */
-export function prepareRaw(raw: Buffer, opts: { messageIdDomain: string; sender?: string | null }): { raw: Buffer; messageId: string } {
+export function prepareRaw(raw: Buffer, opts: { messageIdDomain: string; sender?: string | null; replaceSender?: boolean }): { raw: Buffer; messageId: string } {
   let { head, rest } = splitHead(raw);
   head = head.replace(/^bcc:.*(?:\r?\n[ \t].*)*\r?\n?/gim, "");
+  // replaceSender: the Sender header is ours to write (on behalf of), whatever the app put there.
+  if (opts.sender && opts.replaceSender) head = head.replace(/^sender:.*(?:\r?\n[ \t].*)*\r?\n?/gim, "");
   let messageId = /^message-id:\s*(<[^>\r\n]+>)/im.exec(head)?.[1];
   const add: string[] = [];
   if (!messageId) { messageId = `<${crypto.randomUUID()}@${opts.messageIdDomain}>`; add.push(`Message-ID: ${messageId}`); }
@@ -78,20 +81,24 @@ export async function submitRaw(user: ClientUser, mailFrom: string, rcptTo: stri
   if (!fromAddrs.length || fromAddrs.some((f) => !allowed.includes(f))) throw new AppError("forbidden", "The From address must be one you're allowed to send as from this mailbox");
   // One From header only: a second one (checked by nobody, shown by some mail programs) would go out under our DKIM signature.
   if ((head.match(/^from:/gim) ?? []).length > 1) throw new AppError("invalid_input", "A message can have only one From header");
-  // A Sender header the app wrote must be an address this person may send as, too.
+  const sendAs = await sendAsFor(mb.id, fromAddrs[0]!);
+  const viaUs = sendAs && !sendAs.smtpHost; // Send mail as without its own SMTP: name the mailbox in Sender:
+  // A delegate sending "on behalf of" (shared mailbox setting, or Settings → Delegation): Sender: names them, always.
+  const onBehalf = viaUs ? null : await onBehalfSender(mb.id, user.userId);
+  const ownAddress = onBehalf ? (addressparser(onBehalf, { flatten: true }) as { address?: string }[])[0]?.address?.toLowerCase() : undefined;
+  // A Sender header the app wrote must be an address this person may send as, too (or, on behalf, their own).
   const senderHeader = /^sender:\s*((?:.*)(?:\r?\n[ \t].*)*)/im.exec(head)?.[1]?.replace(/\r?\n[ \t]+/g, " ");
   if (senderHeader !== undefined) {
     const senders = (addressparser(senderHeader, { flatten: true }) as { address?: string }[]).map((x) => (x.address ?? "").toLowerCase()).filter(Boolean);
-    if ((head.match(/^sender:/gim) ?? []).length > 1 || senders.length !== 1 || !allowed.includes(senders[0]!)) throw new AppError("forbidden", "The Sender address must be one you're allowed to send as from this mailbox");
+    const ok = (a: string) => allowed.includes(a) || a === ownAddress;
+    if ((head.match(/^sender:/gim) ?? []).length > 1 || senders.length !== 1 || !ok(senders[0]!)) throw new AppError("forbidden", "The Sender address must be one you're allowed to send as from this mailbox");
   }
-  const to = [...new Set(rcptTo.map((r) => r.toLowerCase()))];
+  let to = [...new Set(rcptTo.map((r) => r.toLowerCase()))];
   if (!to.length) throw new AppError("invalid_input", "Add at least one recipient");
   // A domain that is warming up is limited for mail apps as on the web.
   await assertWarmup(mb.orgId, fromAddrs[0]!, to);
 
-  const sendAs = await sendAsFor(mb.id, fromAddrs[0]!);
-  const viaUs = sendAs && !sendAs.smtpHost; // Send mail as without its own SMTP: name the mailbox in Sender:
-  const prepared = prepareRaw(input, { messageIdDomain: mb.address.split("@")[1]!, sender: viaUs ? mb.address : await onBehalfSender(mb.id, user.userId) });
+  const prepared = prepareRaw(input, { messageIdDomain: mb.address.split("@")[1]!, sender: viaUs ? mb.address : onBehalf, replaceSender: Boolean(onBehalf) });
   const messageId = prepared.messageId;
   // The From domain's disclaimer (Admin → Domains), as on the web; signed or encrypted mail is left as is.
   const disclaimer = await domainDisclaimer(getDb(), mb.orgId, fromAddrs[0]!, to);
@@ -110,6 +117,12 @@ export async function submitRaw(user: ClientUser, mailFrom: string, rcptTo: stri
   await checkOutbound(mb.id, to, parsed.attachments.map((a) => ({ filename: a.filename ?? "attachment", sizeBytes: a.size ?? a.content.length })), content);
   // Mail apps send straight out, so their attachments are scanned here (invalid_input → 554, scanner down → 451).
   for (const a of parsed.attachments) await scanUpload(a.content, a.filename ?? "attachment", { orgId: mb.orgId, mailboxId: mb.id, source: "mail_app" });
+  // The organization's outgoing mail rules (mail/org-mail-rules.ts): refused with the rule's message, or headers
+  // added, redirected, copied to a compliance address (after the commit, below).
+  const ruled = await applyOutboundRules(mb.orgId, { raw, from: fromAddrs[0]!, to, subject: parsed.subject ?? "" });
+  if (ruled.refused) throw new AppError("forbidden", ruled.refused);
+  raw = ruled.raw;
+  to = ruled.to;
 
   const db = getDb();
   const local: string[] = [], remote: string[] = [];
@@ -146,6 +159,8 @@ export async function submitRaw(user: ClientUser, mailFrom: string, rcptTo: stri
       await enqueue(LOCAL_DELIVERY_QUEUE, job, { tx, maxAttempts: 10, runAt: new Date(Date.now() + 60_000) });
     }
     await bumpRecipientStats(tx, user.userId, [...headerTo, ...headerCc, ...bcc]);
+    if (ruled.tags.length) await applyTagsAndHeaders(mb.id, row!.id, ruled.tags, [], tx);
+    await queueRuleCopies(mb.orgId, key, ruled.bcc, tx);
     return { id: row!.id, job };
   });
   const messageRowId = committed.id;

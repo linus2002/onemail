@@ -2,7 +2,8 @@
  * A small POP3 client (RFC 1939, CAPA/STLS RFC 2449/2595) for fetching mail from
  * outside accounts that only offer POP.
  *
- * - Read-only: it never sends DELE, so mail stays on the provider.
+ * - Leaves mail on the provider, unless the account says not to: then dele() marks a message that was copied, and
+ *   the server removes it when the session ends with QUIT (a session that breaks off removes nothing).
  * - Encrypted: port 995 (implicit TLS), or STLS on port 110. A server without STLS
  *   is refused unless private hosts are allowed (local development), because the
  *   password would otherwise cross the network in the clear.
@@ -187,6 +188,11 @@ export class Pop3Client {
    */
   async retrieve(n: number, maxBytes = MAX_RETR_BYTES): Promise<Buffer> {
     return (await this.expect(true, `Couldn't download message ${n}`, `RETR ${n}`, Math.ceil(maxBytes * 1.05) + MAX_LINE)).body!;
+  }
+
+  /** Mark a message for deletion (done by the server at QUIT). */
+  async dele(n: number): Promise<void> {
+    await this.expect(false, `Couldn't delete message ${n}`, `DELE ${n}`);
   }
 
   async count(): Promise<number> {

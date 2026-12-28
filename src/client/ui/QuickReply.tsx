@@ -9,6 +9,7 @@ import { queueOfflineSend } from "../pwa";
 import { announceSend, htmlToPlain, loadReplySignature } from "../mail/Composer";
 import type { MessageDetail, Preferences } from "../mail/types";
 import { useToast } from "../mail/ui";
+import { checkBeforeSend } from "../mail/SendWarnings";
 import { EmojiPicker } from "./EmojiPicker";
 import { firstName, hasQuickDrafts, isProtectedMessage, QUICK_REPLY_HANDOFF, quickReplyHtml, quickReplyPlain, quickReplyTarget, replyAllUseful, setQuickDraft, takeQuickDraft } from "./quick-reply";
 
@@ -128,6 +129,8 @@ export function QuickReply({ mailboxId, m, prefs, draftKey, ownAddresses = [], o
     if (busy || !text.trim()) return;
     if (!prep) { toast({ text: tr("The reply is still being prepared. Try again in a moment."), kind: "error" }); return; }
     setBusy(true);
+    // The same checks as the composer (Settings → Compose): a mentioned attachment can't be added here.
+    if (!(await checkBeforeSend({ to: prep.to, cc: prep.cc, bcc: "", subject: prep.subject, text, attachments: 0, replyAll: mode === "reply_all" }, prefs))) { setBusy(false); return; }
     let sendBody: Record<string, unknown> | null = null;
     try {
       // The same signature, quote and threading the composer would use.

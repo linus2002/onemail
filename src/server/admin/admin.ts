@@ -26,6 +26,7 @@ import { registerDomainRoutingRoutes } from "./domain-routing";
 import { auditSettings, exportAudit, setAuditSettings } from "./audit-log";
 import { publicBranding, setAnnouncement, setLogo } from "./branding";
 import { registerPolicyRoutes } from "./policies";
+import { registerPhishingReportRoutes } from "../mail/phishing-reports";
 import { registerSignatureRoutes } from "./signatures";
 import { profileSchema, profileValues, type ProfilePatch } from "../mail/org-signatures";
 import { registerSecurityRoutes } from "./security";
@@ -34,6 +35,7 @@ import { registerRetentionRoutes } from "./retention";
 import { registerMigrationRoutes } from "./migration";
 import { registerSharedRoutes } from "./shared";
 import { registerEdiscoveryRoutes } from "./ediscovery";
+import { registerMailLogRoutes } from "./mail-log";
 import { assertPasswordAllowed, passwordRules, securityForOrg } from "../auth/security-policy";
 import { adminResetLink, adoptInvitationEmail } from "../auth/recovery";
 import { accessFor, assertAllowed, assertCustomRoleTarget, assertMayActOnAccount, registerRoleRoutes, roleBeyondActor, ROLE_BEYOND_ACTOR_ERROR, ruleFor, scopedUserIds, unlinkFromDirectory } from "./roles";
@@ -608,6 +610,8 @@ export function registerAdminRoutes(baseRoute: RouteRegistrar) {
   route("POST", "admin/users/import/preview", async ({ user, body }) => previewImport(await adminContext(user.userId), body));
   route("POST", "admin/users/import", async ({ user, body }) => runImport(await adminContext(user.userId), body));
   registerPolicyRoutes(route);
+  // Reported phishing (mail/phishing-reports.ts): the reader's report, and Spam control → Reported.
+  registerPhishingReportRoutes(route, adminContext);
   registerSignatureRoutes(route);
   registerSecurityRoutes(route);
   registerReportRoutes(route);
@@ -615,6 +619,7 @@ export function registerAdminRoutes(baseRoute: RouteRegistrar) {
   registerMigrationRoutes(route);
   registerSharedRoutes(route);
   registerEdiscoveryRoutes(route);
+  registerMailLogRoutes(route);
 
   route("GET", "admin/audit/export", async ({ user, query }) => {
     const ctx = await adminContext(user.userId);

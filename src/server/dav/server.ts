@@ -22,6 +22,7 @@ import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { getDb, schema } from "../db";
 import type { Attendee } from "../db/schema";
 import { authenticateClient, ClientAuthError, clientCredentialStamp, type ClientUser } from "../access/auth";
+import { appHidden } from "../mail/managed-settings";
 import { calendarAccess, sharedWithMe, type CalendarLevel } from "../apps/calendar-sharing";
 import { calendarCancellations, deleteEvent, primaryMailbox, respondFromEvent, scheduleReminder } from "../apps/calendar-service";
 import { isOverrideOf, overrideUid, seriesOfOverride } from "../apps/recurrence";
@@ -34,6 +35,7 @@ import { readCard, writeCard } from "./vcard";
 import { answer, child, davError, descendants, elements, multistatus, nameOf, NS, parseXml, pn, propRequest, xmlEscape, type MultiResponse, type PropName, type PropRequest, type PropValue } from "./xml";
 import { mailboxAddressSet } from "../mail/domain-alias";
 import { bookResources as bookRooms } from "../apps/resources";
+import { davAttachments } from "../apps/event-attachments";
 import { AppError } from "../platform/errors";
 
 export const BASE = "/dav";
@@ -231,7 +233,8 @@ async function calendarOwner(cal: typeof schema.calendars.$inferSelect) {
 
 async function eventText(e: EventRow, cal: typeof schema.calendars.$inferSelect): Promise<string> {
   if (e.davRaw && e.davRawVersion === e.davVersion) return e.davRaw;
-  return writeCalendarObject(e, await calendarOwner(cal));
+  // Files on the event (apps/event-attachments.ts) go as ATTACH links; a device's own text is served as it sent it.
+  return writeCalendarObject(e, await calendarOwner(cal), await davAttachments(e));
 }
 
 // ---------------------------------------------------------------- address books
@@ -809,6 +812,9 @@ export async function handleDav(req: DavRequest): Promise<DavResponse> {
     if (req.body.length > MAX_BODY) throw new DavError(413, "Request too large");
     const user = await authenticate(req);
     const t = route(path, user.userId);
+    // Calendar or Contacts turned off for the person by their mail policy (mail/managed-settings.ts).
+    const app = ["calendarHome", "calendar", "event"].includes(t.kind) ? "calendar" as const : ["bookHome", "book", "card"].includes(t.kind) ? "contacts" as const : null;
+    if (app && await appHidden(user.userId, app)) throw new DavError(403, "This app is turned off for your account by your administrator", davError(NS.d, "need-privileges"));
     let res: DavResponse;
     switch (method) {
       case "PROPFIND": res = await propfind(user, t, req); break;

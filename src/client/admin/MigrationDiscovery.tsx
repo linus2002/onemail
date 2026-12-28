@@ -1,6 +1,6 @@
 "use client";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ArrowLeft, Download, FileSearch, Gavel, Paperclip, Play, Plug, Plus, RefreshCw, Search, Square, Trash2, Upload } from "lucide-react";
+import { ArrowLeft, Download, FileSearch, Gavel, KeyRound, LogIn, Paperclip, Play, Plug, Plus, RefreshCw, Search, Square, Trash2, Upload } from "lucide-react";
 import { api, ApiError } from "../api";
 import { Modal, useMenu, useToast, LoadingMail, pressable } from "../mail/ui";
 import { formatSize } from "../mail/types";
@@ -14,6 +14,7 @@ import { useUrlParam } from "./urlParam";
 import { t as tr } from "../i18n";
 import { translateServerMessage } from "../apps/server-messages";
 import { EmptyState } from "./EmptyState";
+import { oauthErrorText, takeOAuthResult } from "../mail/ExternalAccounts";
 
 const I = { size: 16, strokeWidth: 1.6 } as const;
 const fmt = (n: number) => num(n);
@@ -21,10 +22,14 @@ const when = (d: string | null) => (d ? fmtDate(d) : "—");
 
 // ================================================================ migration
 type AccountStatus = "pending" | "queued" | "running" | "done" | "failed" | "stopped";
-interface MigrationRow { id: string; name: string; host: string; port: number; secure: boolean; createdAt: string; accounts: number; active: number; done: number; failed: number; messagesTotal: number; messagesImported: number }
-interface Account { id: string; mailboxId: string; address: string; displayName: string; username: string; status: AccountStatus; messagesTotal: number; messagesImported: number; messagesSkipped: number; bytesImported: number; lastError: string | null; startedAt: string | null; finishedAt: string | null; folders: { path: string; total: number; imported: number; skipped: number }[] }
-interface Options { skipSpamTrash: boolean; since: string | null; excludeFolders: string[] }
-interface MigrationDetail { id: string; name: string; host: string; port: number; secure: boolean; options: Options; accounts: Account[] }
+type Provider = "imap" | "microsoft" | "google";
+type AuthMode = "password" | "consent" | "service";
+interface MigrationRow { id: string; name: string; host: string; port: number; secure: boolean; provider: Provider; authMode: AuthMode; createdAt: string; accounts: number; active: number; done: number; failed: number; messagesTotal: number; messagesImported: number }
+interface Account { id: string; mailboxId: string; address: string; displayName: string; username: string; status: AccountStatus; signedIn: boolean; messagesTotal: number; messagesImported: number; messagesSkipped: number; bytesImported: number; lastError: string | null; startedAt: string | null; finishedAt: string | null; folders: { path: string; total: number; imported: number; skipped: number }[] }
+interface Options { skipSpamTrash: boolean; since: string | null; excludeFolders: string[]; includeDrafts?: boolean }
+interface MigrationDetail { id: string; name: string; host: string; port: number; secure: boolean; provider: Provider; authMode: AuthMode; options: Options; accounts: Account[] }
+/** Provider names are not translated. */
+const PROVIDER_LABEL: Record<Provider, string> = { imap: "IMAP", microsoft: "Microsoft 365", google: "Google Workspace" };
 interface TestResult { ok: boolean; error: string | null; folders: { path: string; copy: boolean; note: string }[] }
 
 // Labels are English here and translated where shown.
@@ -48,6 +53,13 @@ export function MigrationSection() {
   // The open migration is in the URL (&id=…), so a refresh or Back keeps the place.
   const [open, setOpen] = useUrlParam("id");
   const [creating, setCreating] = useState(false);
+  const [apps, setApps] = useState(false);
+  const toast = useToast();
+  // Back from signing in for an account (?oauth=ok or ?oauth_error=…).
+  useEffect(() => {
+    const r = takeOAuthResult();
+    if (r) toast("ok" in r ? { text: tr("Signed in. You can start this account now.") } : { text: oauthErrorText(r.error), kind: "error" });
+  }, [toast]);
   const load = useCallback(() => { void api<MigrationRow[]>("admin/migrations").then((r) => { setRows(r); setError(null); }, (e) => setError(errText(e))); }, []);
   useEffect(() => { if (!open) load(); }, [open, load]);
   // Refreshes while accounts are copying; a failed refresh shows once and pauses until Try again succeeds.
@@ -60,7 +72,7 @@ export function MigrationSection() {
   if (open) return <MigrationDetailView key={open} id={open} onBack={() => setOpen(null)} />;
   return (
     <div className="admin-page">
-      <div className="row" style={{ justifyContent: "space-between" }}><h2>{tr("Migration")}</h2><button className="btn btn-primary" onClick={() => setCreating(true)}><Plus {...I} />{tr("New migration")}</button></div>
+      <div className="row" style={{ justifyContent: "space-between", flexWrap: "wrap" }}><h2>{tr("Migration")}</h2><div className="row"><button className="btn" onClick={() => setApps(true)}><KeyRound {...I} />{tr("Sign-in apps")}</button><button className="btn btn-primary" onClick={() => setCreating(true)}><Plus {...I} />{tr("New migration")}</button></div></div>
       <div className="muted">{tr("Copy existing mail into people's mailboxes from another provider over IMAP (Gmail, Microsoft 365, Yahoo, another Bishnoi or any IMAP server). Folders, read and flagged state, and original dates are kept. You can run it again before switching over; it only copies mail that arrived since.")}</div>
       {error && <LoadError error={error} onRetry={load} what="the migrations" />}
       {!rows ? (error ? null : <LoadingMail />) : rows.length === 0 ? (
@@ -71,7 +83,7 @@ export function MigrationSection() {
           <tbody>{rows.map((r) => (
             <tr key={r.id} style={{ cursor: "pointer" }} onClick={() => setOpen(r.id)}>
               <td><button className="link-btn" onClick={() => setOpen(r.id)}>{r.name}</button><div className="muted" style={{ fontSize: 11.5 }}>{tr("Created {date}", { date: fmtDate(r.createdAt, "dateLong") })}</div></td>
-              <td className="muted">{r.host}:{r.port}</td>
+              <td className="muted">{r.provider === "imap" ? `${r.host}:${r.port}` : PROVIDER_LABEL[r.provider]}</td>
               <td className="num">{r.accounts}</td>
               <td><Progress done={r.messagesImported} total={r.messagesTotal} /></td>
               <td className="muted">{r.accounts === 0 ? tr("No accounts") : r.active ? tr("{n} copying", { n: r.active }) : r.failed ? <span className="error">{tr("{n} failed", { n: r.failed })}</span> : r.done === r.accounts ? tr("Finished") : tr("{done} of {total} finished", { done: r.done, total: r.accounts })}</td>
@@ -80,15 +92,89 @@ export function MigrationSection() {
         </table>
       )}
       {creating && <MigrationModal onClose={() => setCreating(false)} onSaved={(id) => { setCreating(false); if (id) setOpen(id); }} />}
+      {apps && <OAuthAppsModal onClose={() => setApps(false)} />}
     </div>
+  );
+}
+
+// ================================================================ provider sign-in apps
+interface OAuthApp { provider: "microsoft" | "google"; configured: boolean; clientId: string; hasSecret: boolean; tenantId: string; serviceAccountEmail: string | null; allowUserImport: boolean; consentReady: boolean; serviceReady: boolean; consentScopes: string; serviceScopes: string }
+
+/** The organization's Microsoft and Google apps, used to sign in to mailboxes there (secrets are never shown again). */
+function OAuthAppsModal({ onClose }: { onClose: () => void }) {
+  const [d, setD] = useState<{ redirectUri: string; canEdit: boolean; apps: OAuthApp[] } | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const load = useCallback(() => { void api<NonNullable<typeof d>>("admin/migrations/oauth-apps").then(setD, (e) => setError(errText(e))); }, []);
+  useEffect(load, [load]);
+  return (
+    <Modal title={tr("Sign-in apps")} onClose={onClose}>
+      <div className="muted" style={{ fontSize: 12 }}>{tr("Register an app with Microsoft or Google so mail can be read with a sign-in instead of passwords. Use this redirect address:")}</div>
+      {d && <code style={{ fontSize: 12, wordBreak: "break-all", userSelect: "all" }}>{d.redirectUri}</code>}
+      {error && <div className="error" role="alert">{error}</div>}
+      {!d ? (!error && <LoadingMail compact />) : d.apps.map((a) => <OAuthAppCard key={a.provider} app={a} canEdit={d.canEdit} onSaved={load} />)}
+      {d && !d.canEdit && <div className="muted" style={{ fontSize: 11.5 }}>{tr("Only administrators can change sign-in apps.")}</div>}
+      <div className="row" style={{ justifyContent: "flex-end" }}><button className="btn btn-primary" onClick={onClose}>{tr("Close")}</button></div>
+    </Modal>
+  );
+}
+
+function OAuthAppCard({ app, canEdit, onSaved }: { app: OAuthApp; canEdit: boolean; onSaved: () => void }) {
+  const toast = useToast();
+  const [f, setF] = useState({ clientId: app.clientId, clientSecret: "", tenantId: app.tenantId, allowUserImport: app.allowUserImport, serviceAccountJson: undefined as string | null | undefined });
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const fileRef = useRef<HTMLInputElement>(null);
+  const ms = app.provider === "microsoft";
+  const save = async (e: React.FormEvent) => {
+    e.preventDefault(); setBusy(true); setError(null);
+    const body: Record<string, unknown> = { clientId: f.clientId.trim(), allowUserImport: f.allowUserImport, ...(ms ? { tenantId: f.tenantId.trim() } : {}) };
+    if (f.clientSecret) body.clientSecret = f.clientSecret;
+    if (f.serviceAccountJson !== undefined) body.serviceAccountJson = f.serviceAccountJson;
+    try { await api(`admin/migrations/oauth-apps/${app.provider}`, { method: "PUT", body }); toast({ text: tr("Saved") }); setF((x) => ({ ...x, clientSecret: "", serviceAccountJson: undefined })); onSaved(); }
+    catch (err) { setError(errText(err)); } finally { setBusy(false); }
+  };
+  const id = `oauth-${app.provider}`;
+  return (
+    <form className="admin-card" style={{ display: "grid", gap: 8 }} onSubmit={save} aria-labelledby={`${id}-h`}>
+      <div className="row" style={{ justifyContent: "space-between" }}>
+        <strong id={`${id}-h`}>{ms ? "Microsoft 365 / Outlook.com" : "Google Workspace / Gmail"}</strong>
+        <span className={`att-status ${app.consentReady || app.serviceReady ? "accepted" : ""}`}>{app.consentReady || app.serviceReady ? tr("Set up") : tr("Not set up")}</span>
+      </div>
+      <label className="muted">{tr("Client ID")}<input className="input" value={f.clientId} disabled={!canEdit} onChange={(e) => setF({ ...f, clientId: e.target.value })} autoComplete="off" /></label>
+      <label className="muted">{tr("Client secret")}<input className="input" type="password" value={f.clientSecret} disabled={!canEdit} onChange={(e) => setF({ ...f, clientSecret: e.target.value })} autoComplete="new-password" placeholder={app.hasSecret ? tr("Saved. Enter a new one to replace it.") : ""} /></label>
+      {ms && <label className="muted">{tr("Tenant ID")}<input className="input" value={f.tenantId} disabled={!canEdit} onChange={(e) => setF({ ...f, tenantId: e.target.value })} placeholder="common" autoComplete="off" />
+        <span style={{ fontSize: 11 }}>{tr("Leave empty (common) for sign-ins from any organization or Outlook.com. Application access needs your Microsoft 365 tenant ID.")}</span></label>}
+      {!ms && (
+        <div style={{ display: "grid", gap: 4 }}>
+          <span className="muted">{tr("Service account (domain-wide delegation)")}</span>
+          <div className="row" style={{ flexWrap: "wrap" }}>
+            <span className="muted" style={{ fontSize: 12 }}>{f.serviceAccountJson === null ? tr("Will be removed") : f.serviceAccountJson ? tr("New key ready to save") : app.serviceAccountEmail ?? tr("None")}</span>
+            <input ref={fileRef} type="file" accept=".json,application/json" hidden onChange={(e) => { const file = e.target.files?.[0]; if (file) void file.text().then((text) => setF((x) => ({ ...x, serviceAccountJson: text }))); e.target.value = ""; }} />
+            {canEdit && <button type="button" className="btn" onClick={() => fileRef.current?.click()}><Upload {...I} />{tr("Upload key file")}</button>}
+            {canEdit && app.serviceAccountEmail && f.serviceAccountJson !== null && <button type="button" className="btn" onClick={() => setF({ ...f, serviceAccountJson: null })}>{tr("Remove key")}</button>}
+          </div>
+        </div>
+      )}
+      <label className="row" style={{ display: "flex" }}><input type="checkbox" className="check" checked={f.allowUserImport} disabled={!canEdit} onChange={(e) => setF({ ...f, allowUserImport: e.target.checked })} />{tr("Let people import their own mailbox with this sign-in (Settings → External accounts)")}</label>
+      <div className="muted" style={{ fontSize: 11 }}>{tr("Permissions to grant:")} <code>{app.consentScopes}</code>{" · "}{tr("application access:")} <code>{app.serviceScopes}</code></div>
+      {error && <div className="error" role="alert">{error}</div>}
+      {canEdit && (
+        <div className="row" style={{ justifyContent: "flex-end" }}>
+          {app.configured && <button type="button" className="btn btn-danger" disabled={busy} onClick={async () => { if (await askConfirm(tr("Remove this sign-in app? Migrations and imports that use it stop until it is set up again."), { ok: "Remove", danger: true })) { try { await api(`admin/migrations/oauth-apps/${app.provider}`, { method: "DELETE" }); onSaved(); } catch (err) { setError(errText(err)); } } }}><Trash2 {...I} />{tr("Remove")}</button>}
+          <button className="btn btn-primary" disabled={busy}>{tr("Save")}</button>
+        </div>
+      )}
+    </form>
   );
 }
 
 const PRESETS: [string, string, number, boolean][] = [["Gmail / Google Workspace", "imap.gmail.com", 993, true], ["Microsoft 365 / Outlook.com", "outlook.office365.com", 993, true], ["Yahoo Mail", "imap.mail.yahoo.com", 993, true], ["Zoho Mail", "imap.zoho.com", 993, true]];
 
 function MigrationModal({ existing, onClose, onSaved }: { existing?: MigrationDetail; onClose: () => void; onSaved: (id?: string) => void }) {
-  const [f, setF] = useState({ name: existing?.name ?? "", host: existing?.host ?? "", port: existing?.port ?? 993, secure: existing?.secure ?? true,
+  const [f, setF] = useState({ name: existing?.name ?? "", provider: existing?.provider ?? "imap" as Provider, authMode: (existing?.authMode === "service" ? "service" : "consent") as "consent" | "service",
+    host: existing?.host ?? "", port: existing?.port ?? 993, secure: existing?.secure ?? true, includeDrafts: existing?.options.includeDrafts ?? false,
     skipSpamTrash: existing?.options.skipSpamTrash ?? true, since: existing?.options.since ?? "", exclude: existing?.options.excludeFolders.join(", ") ?? "" });
+  const imap = f.provider === "imap";
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [start] = useState(() => snapshot(f));
@@ -97,19 +183,36 @@ function MigrationModal({ existing, onClose, onSaved }: { existing?: MigrationDe
     <Modal title={existing ? tr("Migration settings") : tr("New migration")} onClose={onClose} dirty={snapshot(f) !== start && !busy}>
       <form style={{ display: "grid", gap: 10 }} onSubmit={async (e) => {
         e.preventDefault(); setError(null); setBusy(true);
-        const body = { name: f.name, host: f.host.trim(), port: Number(f.port), secure: f.secure, options: { skipSpamTrash: f.skipSpamTrash, since: f.since || null, excludeFolders: f.exclude.split(",").map((s) => s.trim()).filter(Boolean) } };
+        const options = { skipSpamTrash: f.skipSpamTrash, since: f.since || null, excludeFolders: f.exclude.split(",").map((s) => s.trim()).filter(Boolean), includeDrafts: f.includeDrafts };
+        const body = imap ? { name: f.name, ...(existing ? {} : { provider: "imap" }), host: f.host.trim(), port: Number(f.port), secure: f.secure, options }
+          : { name: f.name, ...(existing ? {} : { provider: f.provider }), authMode: f.authMode, options };
         try {
           if (existing) { await api(`admin/migrations/${existing.id}`, { method: "PATCH", body }); onSaved(); }
           else onSaved((await api<{ id: string }>("admin/migrations", { body })).id);
         } catch (err) { setError(errText(err)); } finally { setBusy(false); }
       }}>
         <label className="muted">{tr("Name")}<input className="input" required autoFocus value={f.name} onChange={(e) => setF({ ...f, name: e.target.value })} placeholder={tr("Move from Gmail")} /></label>
-        {!existing && <div className="row" style={{ flexWrap: "wrap", gap: 6 }}><span className="muted">{tr("Common servers:")}</span>{PRESETS.map(([l, host, port, secure]) => <button type="button" key={l} className="btn" onClick={() => setF({ ...f, host, port, secure, name: f.name || tr("Move from {name}", { name: l.split(" /")[0]! }) })}>{l}</button>)}</div>}
-        <div className="row" style={{ alignItems: "end" }}>
+        {!existing && (
+          <div role="radiogroup" aria-label={tr("Move from")} className="seg" style={{ justifySelf: "start" }}>
+            {(["imap", "microsoft", "google"] as Provider[]).map((p) => <button type="button" key={p} role="radio" aria-checked={f.provider === p} className={f.provider === p ? "on" : ""} onClick={() => setF({ ...f, provider: p, includeDrafts: p !== "imap", name: f.name })}>{p === "imap" ? tr("Any IMAP server") : PROVIDER_LABEL[p]}</button>)}
+          </div>
+        )}
+        {!imap && (
+          <>
+            <label className="muted">{tr("How accounts sign in")}<select className="input" value={f.authMode} onChange={(e) => setF({ ...f, authMode: e.target.value as "consent" | "service" })}>
+              <option value="consent">{tr("Each account signs in once (no passwords)")}</option>
+              <option value="service">{f.provider === "google" ? tr("Service account with domain-wide delegation (all mailboxes)") : tr("Application access for the whole tenant (all mailboxes)")}</option>
+            </select></label>
+            <div className="muted" style={{ fontSize: 11.5 }}>{tr("Uses the organization's sign-in app for {provider} (Sign-in apps). Mail is read over IMAP; tokens are renewed during long migrations.", { provider: PROVIDER_LABEL[f.provider] })}</div>
+          </>
+        )}
+        {imap && !existing && <div className="row" style={{ flexWrap: "wrap", gap: 6 }}><span className="muted">{tr("Common servers:")}</span>{PRESETS.map(([l, host, port, secure]) => <button type="button" key={l} className="btn" onClick={() => setF({ ...f, host, port, secure, name: f.name || tr("Move from {name}", { name: l.split(" /")[0]! }) })}>{l}</button>)}</div>}
+        {imap && <div className="row" style={{ alignItems: "end" }}>
           <label className="muted" style={{ flex: 1 }}>{tr("IMAP server")}<input className="input" required value={f.host} onChange={(e) => setF({ ...f, host: e.target.value })} placeholder="imap.example.com" /></label>
           <label className="muted" style={{ width: 90 }}>{tr("Port")}<input className="input" type="number" min={1} max={65535} required value={f.port} onChange={(e) => setF({ ...f, port: Number(e.target.value) })} /></label>
-        </div>
-        <label className="row" style={{ display: "flex" }}><input type="checkbox" className="check" checked={f.secure} onChange={(e) => setF({ ...f, secure: e.target.checked, port: e.target.checked && f.port === 143 ? 993 : !e.target.checked && f.port === 993 ? 143 : f.port })} />{tr("Use SSL/TLS (port 993). Turn off for STARTTLS on port 143.")}</label>
+        </div>}
+        {imap && <label className="row" style={{ display: "flex" }}><input type="checkbox" className="check" checked={f.secure} onChange={(e) => setF({ ...f, secure: e.target.checked, port: e.target.checked && f.port === 143 ? 993 : !e.target.checked && f.port === 993 ? 143 : f.port })} />{tr("Use SSL/TLS (port 993). Turn off for STARTTLS on port 143.")}</label>}
+        <label className="row" style={{ display: "flex" }}><input type="checkbox" className="check" checked={f.includeDrafts} onChange={(e) => setF({ ...f, includeDrafts: e.target.checked })} />{tr("Copy drafts")}</label>
         <label className="row" style={{ display: "flex" }}><input type="checkbox" className="check" checked={f.skipSpamTrash} onChange={(e) => setF({ ...f, skipSpamTrash: e.target.checked })} />{tr("Skip Spam and Trash")}</label>
         <label className="muted">{tr("Only copy mail since (optional)")}<input className="input" type="date" value={f.since} onChange={(e) => setF({ ...f, since: e.target.value })} style={{ maxWidth: 200 }} /></label>
         <label className="muted">{tr("Folders to leave out (optional, comma-separated)")}<input className="input" value={f.exclude} onChange={(e) => setF({ ...f, exclude: e.target.value })} placeholder={tr("Notes, Old/Receipts")} /></label>
@@ -144,8 +247,12 @@ function MigrationDetailView({ id, onBack }: { id: string; onBack: () => void })
   if (!d) return <LoadingMail />;
   const totals = d.accounts.reduce((t, a) => ({ done: t.done + a.messagesImported, total: t.total + a.messagesTotal }), { done: 0, total: 0 });
   const startable = d.accounts.filter((a) => !["queued", "running"].includes(a.status));
+  const consent = d.provider !== "imap" && d.authMode === "consent";
+  const signIn = async (a: Account) => {
+    try { window.location.assign((await api<{ url: string }>(`admin/migrations/${id}/accounts/${a.id}/authorize`, { method: "POST" })).url); } catch (e) { toast({ text: errText(e), kind: "error" }); }
+  };
   const summary = [
-    `${d.host}:${d.port}`, d.secure ? "SSL/TLS" : "STARTTLS",
+    d.provider === "imap" ? `${d.host}:${d.port}` : PROVIDER_LABEL[d.provider], d.provider === "imap" ? (d.secure ? "SSL/TLS" : "STARTTLS") : d.authMode === "service" ? tr("application access") : tr("each account signs in"),
     d.options.skipSpamTrash ? tr("Spam and Trash skipped") : "",
     d.options.since ? tr("mail since {date}", { date: d.options.since }) : "",
     d.options.excludeFolders.length ? tr("leaving out {folders}", { folders: d.options.excludeFolders.join(", ") }) : "",
@@ -172,7 +279,7 @@ function MigrationDetailView({ id, onBack }: { id: string; onBack: () => void })
         <h3>{tr("Accounts")}</h3>
         <div className="row">
           {active && <button className="btn" onClick={() => void run(() => api(`admin/migrations/${id}/stop`, { body: {} }), (r) => tr("Stopped {n}", { n: (r as { stopped: number }).stopped }))}><Square {...I} />{tr("Stop all")}</button>}
-          {startable.length > 0 && <button className="btn" onClick={() => void run(() => api(`admin/migrations/${id}/start`, { body: {} }), (r) => { const n = (r as { started: number }).started; return tr(n === 1 ? "Started {n} account" : "Started {n} accounts", { n }); })}><Play {...I} />{startable.every((a) => a.status === "pending") ? tr("Start all") : tr("Start or sync all")}</button>}
+          {startable.length > 0 && <button className="btn" onClick={() => void run(() => api(`admin/migrations/${id}/start`, { body: {} }), (r) => { const { started: n, needSignIn } = r as { started: number; needSignIn?: number }; return tr(n === 1 ? "Started {n} account" : "Started {n} accounts", { n }) + (needSignIn ? ` · ${tr("{n} still need to sign in", { n: needSignIn })}` : ""); })}><Play {...I} />{startable.every((a) => a.status === "pending") ? tr("Start all") : tr("Start or sync all")}</button>}
           <button className="btn btn-primary" onClick={() => setAdding(true)}><Plus {...I} />{tr("Add accounts")}</button>
         </div>
       </div>
@@ -184,6 +291,7 @@ function MigrationDetailView({ id, onBack }: { id: string; onBack: () => void })
               <td><div>{a.displayName}</div><div className="muted" style={{ fontSize: 11.5 }}>{a.address}</div></td>
               <td className="muted" style={{ wordBreak: "break-all" }}>{a.username}</td>
               <td><span className={`att-status ${STATUS[a.status][1]}`}>{tr(STATUS[a.status][0])}</span>
+                {consent && !a.signedIn && <div><button className="link-btn" style={{ fontSize: 11.5 }} onClick={() => void signIn(a)}><LogIn size={12} /> {tr("Needs sign-in")}</button></div>}
                 {a.lastError && <div className={a.status === "failed" ? "error" : "muted"} style={{ fontSize: 11.5, maxWidth: 260 }}>{a.lastError}</div>}
                 {a.status === "done" && a.finishedAt && <div className="muted" style={{ fontSize: 11 }}>{when(a.finishedAt)}</div>}</td>
               <td><Progress done={a.messagesImported} total={a.messagesTotal} />{a.messagesSkipped > 0 && <div className="muted" style={{ fontSize: 11 }}>{tr("{n} skipped", { n: fmt(a.messagesSkipped) })}</div>}</td>
@@ -191,9 +299,10 @@ function MigrationDetailView({ id, onBack }: { id: string; onBack: () => void })
                 ...(["queued", "running"].includes(a.status)
                   ? [{ label: tr("Stop"), onClick: () => void run(() => api(`admin/migrations/${id}/stop`, { body: { accountIds: [a.id] } }), tr("Stopping")) }]
                   : [{ label: a.status === "pending" ? tr("Start") : a.status === "done" ? tr("Sync again (new mail only)") : tr("Resume"), onClick: () => void run(() => api(`admin/migrations/${id}/start`, { body: { accountIds: [a.id] } }), tr("Started")) }]),
-                { label: tr("Test connection"), onClick: () => void runTest(a.username, { accountId: a.id }) },
+                ...(consent && !["queued", "running"].includes(a.status) ? [{ label: a.signedIn ? tr("Sign in again…") : tr("Sign in…"), onClick: () => void signIn(a) }] : []),
+                ...(!consent || a.signedIn ? [{ label: tr("Test connection"), onClick: () => void runTest(a.username, { accountId: a.id }) }] : []),
                 ...(a.folders.length ? [{ label: tr("Folder details…"), onClick: () => setDetail(a) }] : []),
-                ...(["queued", "running"].includes(a.status) ? [] : [{ label: tr("Change password…"), onClick: async () => { const pw = await askPassword(tr("Password for {user} on the old mail server (or an app password)", { user: a.username }), { title: tr("Change password"), ok: tr("Save"), autoComplete: "off" }); if (pw) void run(() => api(`admin/migrations/${id}/accounts/${a.id}`, { method: "PATCH", body: { password: pw } }), tr("Password updated")); } }]),
+                ...(["queued", "running"].includes(a.status) || d.provider !== "imap" ? [] : [{ label: tr("Change password…"), onClick: async () => { const pw = await askPassword(tr("Password for {user} on the old mail server (or an app password)", { user: a.username }), { title: tr("Change password"), ok: tr("Save"), autoComplete: "off" }); if (pw) void run(() => api(`admin/migrations/${id}/accounts/${a.id}`, { method: "PATCH", body: { password: pw } }), tr("Password updated")); } }]),
                 { divider: true, label: "" },
                 { label: tr("Remove from migration"), danger: true, onClick: async () => { if (await askConfirm(tr("Remove {user}? Mail already copied is kept.", { user: a.username }), { ok: "Remove", danger: true })) void run(() => api(`admin/migrations/${id}/accounts/${a.id}`, { method: "DELETE" }), tr("Account removed")); } },
               ])}>{tr("Manage")}</button></td>
@@ -202,7 +311,7 @@ function MigrationDetailView({ id, onBack }: { id: string; onBack: () => void })
         </table>
       )}
 
-      {adding && <AddAccountsModal migrationId={id} people={people} onTest={(u, p) => void runTest(u, { username: u, password: p })} onClose={() => setAdding(false)} onAdded={(n, dup) => {
+      {adding && <AddAccountsModal migrationId={id} people={people} passwordless={d.provider !== "imap"} onTest={(u, p) => void runTest(u, { username: u, password: p })} onClose={() => setAdding(false)} onAdded={(n, dup) => {
         setAdding(false);
         toast({ text: dup ? tr(n === 1 ? "Added {n} account ({dup} already listed)" : "Added {n} accounts ({dup} already listed)", { n, dup }) : tr(n === 1 ? "Added {n} account" : "Added {n} accounts", { n }) });
         load();
@@ -232,7 +341,8 @@ function MigrationDetailView({ id, onBack }: { id: string; onBack: () => void })
   );
 }
 
-function AddAccountsModal({ migrationId, people, onTest, onClose, onAdded }: { migrationId: string; people: ReturnType<typeof usePeople>; onTest: (u: string, p: string) => void; onClose: () => void; onAdded: (n: number, dup: number) => void }) {
+/** passwordless: a provider migration (accounts sign in with the provider; no password is entered here). */
+function AddAccountsModal({ migrationId, people, passwordless, onTest, onClose, onAdded }: { migrationId: string; people: ReturnType<typeof usePeople>; passwordless?: boolean; onTest: (u: string, p: string) => void; onClose: () => void; onAdded: (n: number, dup: number) => void }) {
   const [mode, setMode] = useState<"one" | "csv">("one");
   const [one, setOne] = useState({ mailboxId: "", username: "", password: "" });
   const [csv, setCsv] = useState("");
@@ -248,15 +358,17 @@ function AddAccountsModal({ migrationId, people, onTest, onClose, onAdded }: { m
       const [dest, username, ...pw] = line.split(",");
       const mailboxId = byEmail.get((dest ?? "").trim().toLowerCase());
       if (!mailboxId) problems.push(tr("Line {line}: no one here uses {email}", { line: i + 1, email: (dest ?? "").trim() || tr("(blank)") }));
+      else if (passwordless && !username?.trim()) problems.push(tr("Line {line}: needs the address at the provider", { line: i + 1 }));
+      else if (passwordless) rows.push({ mailboxId, username: username!.trim(), password: "" });
       else if (!username?.trim() || !pw.join(",")) problems.push(tr("Line {line}: needs a source username and password", { line: i + 1 }));
       else rows.push({ mailboxId, username: username.trim(), password: pw.join(",").trim() });
     });
     return { rows, problems };
-  }, [csv, byEmail]);
+  }, [csv, byEmail, passwordless]);
 
   const submit = async (accounts: typeof parsed.rows) => {
     setError(null); setBusy(true);
-    try { const r = await api<{ added: number; duplicates: number }>(`admin/migrations/${migrationId}/accounts`, { body: { accounts } }); onAdded(r.added, r.duplicates); }
+    try { const r = await api<{ added: number; duplicates: number }>(`admin/migrations/${migrationId}/accounts`, { body: { accounts: passwordless ? accounts.map(({ password: _p, ...a }) => a) : accounts } }); onAdded(r.added, r.duplicates); }
     catch (e) { setError(errText(e)); } finally { setBusy(false); }
   };
   const count = parsed.rows.length;
@@ -272,17 +384,17 @@ function AddAccountsModal({ migrationId, people, onTest, onClose, onAdded }: { m
             setOne({ ...one, mailboxId: e.target.value, username: one.username || (p?.email ?? "") });
           }}><option value="">{tr("Choose a person")}</option>{people.map((p) => <option key={p.mailboxId} value={p.mailboxId!}>{p.displayName} · {p.email}</option>)}</select></label>
           <label className="muted">{tr("Username on the old server (usually their old email address)")}<input className="input" required value={one.username} onChange={(e) => setOne({ ...one, username: e.target.value })} autoComplete="off" /></label>
-          <label className="muted">{tr("Password or app password")}<input className="input" type="password" required value={one.password} onChange={(e) => setOne({ ...one, password: e.target.value })} autoComplete="new-password" /></label>
-          <div className="muted" style={{ fontSize: 11.5 }}>{tr("Passwords are stored encrypted, are never shown again, and are deleted with the migration.")}</div>
+          {!passwordless && <label className="muted">{tr("Password or app password")}<input className="input" type="password" required value={one.password} onChange={(e) => setOne({ ...one, password: e.target.value })} autoComplete="new-password" /></label>}
+          <div className="muted" style={{ fontSize: 11.5 }}>{passwordless ? tr("No password is needed: the account signs in with the provider, or the organization's app reads it.") : tr("Passwords are stored encrypted, are never shown again, and are deleted with the migration.")}</div>
           {error && <div className="error">{error}</div>}
           <div className="row" style={{ justifyContent: "flex-end" }}>
-            <button type="button" className="btn" disabled={!one.username || !one.password} onClick={() => onTest(one.username, one.password)}><Plug {...I} />{tr("Test")}</button>
+            {!passwordless && <button type="button" className="btn" disabled={!one.username || !one.password} onClick={() => onTest(one.username, one.password)}><Plug {...I} />{tr("Test")}</button>}
             <button className="btn btn-primary" disabled={busy}><Plus {...I} />{tr("Add")}</button>
           </div>
         </form>
       ) : (
         <div style={{ display: "grid", gap: 10 }}>
-          <div className="muted">{tr("One account per line:")} <code>{tr("email here, username on old server, password")}</code></div>
+          <div className="muted">{tr("One account per line:")} <code>{passwordless ? tr("email here, address at the provider") : tr("email here, username on old server, password")}</code></div>
           <textarea className="input" rows={8} value={csv} onChange={(e) => setCsv(e.target.value)} placeholder={"ann@yourcompany.com, ann@oldmail.com, app-password\nben@yourcompany.com, ben@oldmail.com, app-password"} style={{ fontFamily: "monospace", fontSize: 12 }} />
           <div className="row"><input ref={fileRef} type="file" accept=".csv,.xlsx,.txt,text/csv,text/plain,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" hidden onChange={(e) => { const f = e.target.files?.[0]; if (f) void readSpreadsheet(f).then(setCsv, (err: Error) => void showAlert(err.message, { title: tr("Couldn't read the file") })); e.target.value = ""; }} />
             <button className="btn" onClick={() => fileRef.current?.click()}><Upload {...I} />{tr("Load a CSV or Excel file")}</button>

@@ -8,6 +8,7 @@ import { fmt as fmtDate, fromInput, fromWallDate, toInput, toWallDate } from "..
 import { askConfirm, askPrompt, errText, useUnsavedGuard } from "./dialogs";
 import { useEmptyNames } from "./emptyNames";
 import { t as tr } from "../i18n";
+import { MyGroupTasks } from "./GroupSpaces";
 
 interface Task {
   id: string; parentId: string | null; list: string; title: string; notes: string; priority: "high" | "medium" | "low" | "none";
@@ -16,7 +17,7 @@ interface Task {
   /** Mine = I created it; otherwise it was assigned to me (I can change its status only). */
   mine?: boolean; owner?: { name: string; email: string } | null; assignee?: { name: string; email: string } | null;
 }
-type Filter = { kind: "all" | "today" | "upcoming" | "overdue" | "completed" | "assigned" } | { kind: "list"; list: string };
+type Filter = { kind: "all" | "today" | "upcoming" | "overdue" | "completed" | "assigned" | "group" } | { kind: "list"; list: string };
 const REPEAT_LABEL = { daily: "Every day", weekdays: "Every weekday", weekly: "Every week", monthly: "Every month", yearly: "Every year" } as const;
 const PRIO_LABEL = { high: "High", medium: "Medium", low: "Low", none: "None" } as const;
 const PRIO_ARIA = { high: "High priority", medium: "Medium priority", low: "Low priority", none: "" } as const;
@@ -46,12 +47,13 @@ export function TodoApp({ openItemId, onOpenedItem }: { openItemId?: string | nu
   useEffect(() => { void load(); }, [load]);
   // Open a given task (e.g. a search result), in a view that lists it.
   const handled = useRef<string | null>(null);
+  const [groupOpenId, setGroupOpenId] = useState<string | null>(null);
   useEffect(() => {
     if (!openItemId || !loaded || handled.current === openItemId) return;
     handled.current = openItemId;
     const task = tasks.find((x) => x.id === openItemId);
     if (task) { setFilter(task.status === "completed" ? { kind: "completed" } : { kind: "list", list: task.list }); setOpenId(task.id); }
-    else toast({ text: tr("That task wasn't found. It may have been deleted.") });
+    else { setFilter({ kind: "group" }); setGroupOpenId(openItemId); } // not a personal task: maybe a Streams group task
     onOpenedItem?.();
   }, [openItemId, loaded]); // eslint-disable-line react-hooks/exhaustive-deps
   // A remembered empty list that now has tasks on the server doesn't need remembering any more.
@@ -74,6 +76,7 @@ export function TodoApp({ openItemId, onOpenedItem }: { openItemId?: string | nu
       case "completed": return t.status === "completed";
       case "list": return t.list === filter.list;
       case "assigned": return t.status !== "completed" && (t.mine === false || Boolean(t.assignee));
+      case "group": return false; // Streams group tasks: their own view (GroupSpaces.tsx)
     }
   });
   const [board, setBoard] = useState(false);
@@ -97,7 +100,7 @@ export function TodoApp({ openItemId, onOpenedItem }: { openItemId?: string | nu
   };
   const toggle = (t: Task) => void patch(t.id, { status: t.status === "completed" ? "open" : "completed" });
   const open = tasks.find((t) => t.id === openId) ?? null;
-  const filterTitle = filter.kind === "list" ? listName(filter.list) : tr({ all: "All tasks", today: "Due today", upcoming: "Upcoming", overdue: "Overdue", completed: "Completed", assigned: "Assigned" }[filter.kind]);
+  const filterTitle = filter.kind === "list" ? listName(filter.list) : tr({ all: "All tasks", today: "Due today", upcoming: "Upcoming", overdue: "Overdue", completed: "Completed", assigned: "Assigned", group: "Group tasks" }[filter.kind]);
   const nav = (f: Filter, label: string) => (
     <button key={label} className={`navitem${JSON.stringify(f) === JSON.stringify(filter) ? " active" : ""}`} onClick={() => { setFilter(f); setOpenId(null); }}>
       <span>{label}</span>{f.kind !== "completed" && count(f) > 0 && <span className="count">{count(f)}</span>}
@@ -109,15 +112,15 @@ export function TodoApp({ openItemId, onOpenedItem }: { openItemId?: string | nu
       <aside className="app-side">
         <button className="btn btn-primary primary" onClick={() => document.getElementById("todo-quick")?.focus()}><Plus {...I} />{tr("New Task")}</button>
         <div className="section-title">{tr("My tasks")}</div>
-        {nav({ kind: "all" }, tr("All tasks"))}{nav({ kind: "today" }, tr("Due today"))}{nav({ kind: "upcoming" }, tr("Upcoming"))}{nav({ kind: "overdue" }, tr("Overdue"))}{nav({ kind: "assigned" }, tr("Assigned"))}{nav({ kind: "completed" }, tr("Completed"))}
+        {nav({ kind: "all" }, tr("All tasks"))}{nav({ kind: "today" }, tr("Due today"))}{nav({ kind: "upcoming" }, tr("Upcoming"))}{nav({ kind: "overdue" }, tr("Overdue"))}{nav({ kind: "assigned" }, tr("Assigned"))}{nav({ kind: "group" }, tr("Group tasks"))}{nav({ kind: "completed" }, tr("Completed"))}
         <div className="section-title">{tr("Lists")}<button className="icon-btn sm" title={tr("New list")} onClick={async () => { const n = (await askPrompt(tr("List name")))?.trim(); if (n) { setExtraLists((l) => [...l, n.slice(0, 60)]); setFilter({ kind: "list", list: n.slice(0, 60) }); } }}><ListPlus size={16} strokeWidth={1.6} /></button></div>
         {lists.map((l) => nav({ kind: "list", list: l }, listName(l)))}
       </aside>
       <div className="app-main">
-        <div className="app-toolbar"><h2>{filterTitle}</h2><span className="muted">{tr(shown.length === 1 ? "{n} task" : "{n} tasks", { n: shown.length })}</span>
-          <span className="seg" style={{ marginLeft: "auto" }}><button className={board ? "" : "on"} onClick={() => setBoard(false)}>{tr("List")}</button><button className={board ? "on" : ""} onClick={() => setBoard(true)}>{tr("Board")}</button></span>
+        <div className="app-toolbar"><h2>{filterTitle}</h2>{filter.kind === "group" ? <span className="muted">{tr("Assigned to you in your Streams groups")}</span> : <span className="muted">{tr(shown.length === 1 ? "{n} task" : "{n} tasks", { n: shown.length })}</span>}
+          {filter.kind !== "group" && <span className="seg" style={{ marginLeft: "auto" }}><button className={board ? "" : "on"} onClick={() => setBoard(false)}>{tr("List")}</button><button className={board ? "on" : ""} onClick={() => setBoard(true)}>{tr("Board")}</button></span>}
         </div>
-        <div className={open ? "split-view" : ""} style={{ flex: 1, minHeight: 0 }}>
+        {filter.kind === "group" ? <MyGroupTasks openTaskId={groupOpenId} /> : <div className={open ? "split-view" : ""} style={{ flex: 1, minHeight: 0 }}>
           {board ? (
             <div className="todo-board">
               {(["open", "in_progress", "completed"] as const).map((st) => {
@@ -169,7 +172,7 @@ export function TodoApp({ openItemId, onOpenedItem }: { openItemId?: string | nu
           )}
           {open && <TaskDetail key={open.id} task={open} subs={tasks.filter((s) => s.parentId === open.id)} lists={lists} onPatch={patch} onAddSub={(title) => add(title, open)} onToggle={toggle}
             onDelete={async () => { try { await api(`tasks/${open.id}`, { method: "DELETE" }); setOpenId(null); void load(); toast({ text: tr("Task deleted") }); return true; } catch (e) { toast({ text: tr("Couldn't delete the task: {error}", { error: errText(e) }), kind: "error" }); return false; } }} onClose={() => setOpenId(null)} />}
-        </div>
+        </div>}
       </div>
     </div>
   );

@@ -16,6 +16,7 @@ import { AppError } from "../platform/errors";
 import { subscribe, type StampedEvent } from "../platform/realtime";
 import { authenticateClient, ClientAuthError, clientCredentialStamp, type ClientUser } from "./auth";
 import * as store from "./imap-store";
+import { requireMailbox } from "../auth/authz";
 import { bodyStructure, cachedRaw, envelope, findPart, headerFields, iliteral, inSet, istr, joinParts, parseMime, parseMimeCached, parseSequenceSet, toSequenceSet, type MimePart } from "./mime";
 
 export interface ImapOptions { tls?: { key: Buffer; cert: Buffer }; implicitTls?: boolean; allowPlaintext?: boolean; maxMessageBytes?: number; hostname?: string }
@@ -447,6 +448,13 @@ class Session {
       case "IDLE": return this.startIdle(tag);
     }
     this.need("selected");
+    // A folder of someone else's mailbox: access can be taken away (or cut to read only) while it is selected
+    // (Settings → Delegation, Admin → Shared mailboxes); checked with each command, so it ends at once.
+    if (this.sel!.box.path.startsWith("Shared/") && !(await this.selStillAllowed())) {
+      this.sel = null;
+      this.write(`${tag} NO [NOPERM] You no longer have access to this mailbox\r\n`);
+      return;
+    }
     switch (cmd) {
       case "CLOSE": {
         // What is flagged \Deleted now, not in this session's last snapshot (another client may have undeleted it since).
@@ -499,6 +507,18 @@ class Session {
     }
     out.push(`${tag} OK Done\r\n`);
     this.write(joinParts(out));
+  }
+
+  /** The selected folder's mailbox can still be opened; read only from now on if its access was cut to reading. */
+  private async selStillAllowed(): Promise<boolean> {
+    const sel = this.sel!;
+    let permission: string;
+    try { permission = (await requireMailbox(this.user!.userId, sel.box.mailboxId, "read")).permission; } catch (e) {
+      if (e instanceof AppError && (e.code === "not_found" || e.code === "forbidden")) return false;
+      throw e;
+    }
+    if (permission === "read") { sel.readOnly = true; sel.box = { ...sel.box, readOnly: true, canSend: false }; }
+    return true;
   }
 
   private async select(tag: string, examine: boolean, path: string, qr: Qresync | null) {

@@ -7,7 +7,7 @@
  */
 import { and, eq } from "drizzle-orm";
 import { getDb, schema } from "../db";
-import { permits } from "../auth/authz";
+import { livePermission, permits } from "../auth/authz";
 
 export const SEND_SENDER_INACTIVE = "It wasn't sent because the account that sent it is suspended or deleted.";
 export const SEND_SENDER_NO_ACCESS = "It wasn't sent because the person who sent it can no longer send from this mailbox.";
@@ -25,8 +25,9 @@ export async function senderProblem(mailboxId: string, sentByUserId: string | nu
   if (member && member.status !== "active") return SEND_SENDER_INACTIVE;
   // Still allowed to send from this mailbox, as at sending (auth/authz.ts requireMailbox with "send"): the owner,
   // or a delegate. Their access row is the membership that counts here, so someone who left keeps none.
-  const access = await db.query.mailboxAccess.findFirst({ where: and(eq(schema.mailboxAccess.mailboxId, mailboxId), eq(schema.mailboxAccess.userId, userId)), columns: { permission: true } });
-  if (!access || !permits(access.permission, "send")) return SEND_SENDER_NO_ACCESS;
+  // Access the owner delegated counts only while it is live (owner active, delegation allowed: authz.ts delegationLive).
+  const permission = await livePermission(userId, mailboxId);
+  if (!permission || !permits(permission, "send")) return SEND_SENDER_NO_ACCESS;
   if (!member) return SEND_SENDER_NO_ACCESS; // not (or no longer) in the mailbox's organization
   return null;
 }

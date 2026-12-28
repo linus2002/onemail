@@ -8,6 +8,7 @@ import { dayKey, fmt as fmtDate } from "../time";
 import { askConfirm, askPrompt, errText } from "./dialogs";
 import { t as tr } from "../i18n";
 import { AddPollDialog, emptyPoll, PollCard, PollEditor, pollBody, pollReady, type Poll, type PollDraft } from "./StreamPoll";
+import { ActivityLine, GroupEvents, GroupNotes, GroupTasks, SpaceTabs, type Activity, type SpaceTab } from "./GroupSpaces";
 
 interface Group { id: string; name: string; description: string; color: string; role: "moderator" | "member"; memberCount: number; unread: number; postAddress: string | null }
 interface Member { userId: string; displayName: string; email: string; role: "moderator" | "member" }
@@ -18,6 +19,8 @@ interface Post {
   sharedEmail: { subject: string; from: string; date: string; html: string; snippet: string } | null;
   files?: PostFile[];
   poll?: Poll | null;
+  /** An activity entry of the group's tasks, events or notes (GroupSpaces.tsx), instead of text. */
+  activity?: Activity | null;
 }
 interface PostFile { id: string; filename: string; contentType: string; sizeBytes: number; scanStatus?: string }
 const MAX_FILE = 25 * 1024 * 1024;
@@ -116,6 +119,9 @@ export function StreamsApp({ tick, focusGroupId }: { tick: number; focusGroupId:
   const [creating, setCreating] = useState(false);
   const [managing, setManaging] = useState(false);
   const [editing, setEditing] = useState<Post | null>(null);
+  // A group's space: its posts, tasks, events or notes. "My Streams" (all groups) shows posts.
+  const [space, setSpace] = useState<SpaceTab>("posts");
+  const tab: SpaceTab = groupId ? space : "posts";
   const group = groups.find((g) => g.id === groupId) ?? null;
   const [meId, setMeId] = useState("");
   useEffect(() => { api<{ user: { id: string } }>("me").then((r) => setMeId(r.user.id), () => undefined); }, []);
@@ -245,7 +251,15 @@ export function StreamsApp({ tick, focusGroupId }: { tick: number; focusGroupId:
           )}
         </div>
         <div className="app-body">
-          <div className={`stream-wrap${compact ? " compact" : ""}`}>
+          {groupId && <div className="stream-wrap" style={{ paddingBottom: 0 }}><SpaceTabs value={tab} onChange={setSpace} /></div>}
+          {groupId && tab !== "posts" && (
+            <div id="space-panel" role="tabpanel" aria-labelledby={`space-tab-${tab}`} className="stream-wrap">
+              {tab === "tasks" && <GroupTasks key={groupId} groupId={groupId} members={members} tick={tick} />}
+              {tab === "events" && <GroupEvents groupId={groupId} tick={tick} />}
+              {tab === "notes" && <GroupNotes groupId={groupId} tick={tick} />}
+            </div>
+          )}
+          {tab === "posts" && <div id={groupId ? "space-panel" : undefined} role={groupId ? "tabpanel" : undefined} aria-labelledby={groupId ? "space-tab-posts" : undefined} className={`stream-wrap${compact ? " compact" : ""}`}>
             {groups.length > 0 && (
               <div className="post-card composer-card">
                 {!groupId && (
@@ -268,10 +282,11 @@ export function StreamsApp({ tick, focusGroupId }: { tick: number; focusGroupId:
                 </div>
               </div>
             )}
-            {posts.map((p) => <PostCard key={p.id} post={p} showGroup={!groupId} compact={compact} members={groupId ? members : null} onChanged={() => loadFeed("refresh")} onEdit={() => setEditing(p)} openMenu={menu.openAt} />)}
+            {posts.map((p) => <PostCard key={p.id} post={p} showGroup={!groupId} compact={compact} members={groupId ? members : null} onChanged={() => loadFeed("refresh")} onEdit={() => setEditing(p)} openMenu={menu.openAt}
+              onOpenSpace={(k) => { setGroupId(p.groupId); setSpace(k === "task" ? "tasks" : k === "event" ? "events" : "notes"); }} />)}
             {posts.length === 0 && <div className="empty"><Users size={34} strokeWidth={1.4} /><div>{groups.length ? tr("No posts yet. Start the conversation.") : tr("You are not in any group yet.")}</div></div>}
             {nextBefore && <button className="btn" style={{ justifySelf: "center" }} onClick={() => void loadFeed("more")}>{tr("Load older posts")}</button>}
-          </div>
+          </div>}
         </div>
       </div>
       {creating && <CreateGroup onClose={() => setCreating(false)} onCreated={async (id) => { setCreating(false); await loadGroups(); setGroupId(id); }} />}
@@ -309,8 +324,9 @@ function useGroupMembers(groupId: string, given: Member[] | null, needed: boolea
   return given ?? loaded ?? [];
 }
 
-function PostCard({ post, showGroup, compact, members: given, onChanged, onEdit, openMenu }: {
+function PostCard({ post, showGroup, compact, members: given, onChanged, onEdit, openMenu, onOpenSpace }: {
   post: Post; showGroup: boolean; compact: boolean; members: Member[] | null; onChanged: () => Promise<void>; onEdit: () => void; openMenu: (el: HTMLElement, items: { label: string; onClick?: () => void; danger?: boolean }[]) => void;
+  onOpenSpace: (kind: Activity["kind"]) => void;
 }) {
   const toast = useToast();
   const [comment, setComment] = useState("");
@@ -323,8 +339,8 @@ function PostCard({ post, showGroup, compact, members: given, onChanged, onEdit,
   const fail = useCallback((e: unknown) => toast({ text: errText(e), kind: "error" }), [toast]);
   const items = useMemo(() => [
     ...(post.canModerate ? [{ label: post.pinned ? tr("Unpin post") : tr("Pin to top"), onClick: () => void api(`streams/posts/${post.id}/pin`, { body: { pinned: !post.pinned } }).then(onChanged, fail) }] : []),
-    ...(post.mine ? [{ label: tr("Edit post"), onClick: onEdit }] : []),
-    ...((post.mine || post.canModerate) && !post.poll ? [{ label: tr("Add poll"), onClick: () => setAddingPoll(true) }] : []),
+    ...(post.mine && !post.activity ? [{ label: tr("Edit post"), onClick: onEdit }] : []),
+    ...((post.mine || post.canModerate) && !post.poll && !post.activity ? [{ label: tr("Add poll"), onClick: () => setAddingPoll(true) }] : []),
     ...(post.mine || post.canModerate ? [{ label: tr("Delete post"), danger: true, onClick: async () => { if (await askConfirm(tr("Delete this post?"), { ok: "Delete post", danger: true })) void api(`streams/posts/${post.id}`, { method: "DELETE" }).then(onChanged, fail); } }] : []),
   ], [post, onChanged, onEdit, fail]);
   // "in {group}", split around the group name so the name keeps its colour.
@@ -349,6 +365,7 @@ function PostCard({ post, showGroup, compact, members: given, onChanged, onEdit,
         {compact && !open && <button className="icon-btn sm" aria-expanded={false} title={tr("Open post by {name}", { name: post.authorName ?? tr("Former member") })} aria-label={tr("Open post by {name}", { name: post.authorName ?? tr("Former member") })} onClick={() => setOpen(true)}><ChevronDown {...I} /></button>}
         {items.length > 0 && <button className="icon-btn sm" title={tr("Post options")} onClick={(e) => openMenu(e.currentTarget, items)}><MoreHorizontal {...I} /></button>}
       </div>
+      {post.activity && <ActivityLine activity={post.activity} who={post.authorName ?? tr("Former member")} onOpen={onOpenSpace} />}
       {post.text && <div className="post-body" dangerouslySetInnerHTML={{ __html: post.html }} />}
       {post.sharedEmail && <SharedEmailCard email={post.sharedEmail} />}
       {post.poll && <PollCard key={post.poll.id} poll={post.poll} canClose={post.poll.mineToClose || post.mine || post.canModerate} onChanged={onChanged} />}

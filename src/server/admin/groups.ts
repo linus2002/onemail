@@ -3,6 +3,7 @@
  * mailbox and can be sent from) and groups (one address that delivers to
  * every member). Org admins only; every change is audit-logged.
  */
+import { clearManagedCache } from "../mail/managed-settings";
 import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import { z } from "zod";
 import { getDb, schema } from "../db";
@@ -148,6 +149,7 @@ export async function updateGroupPolicies(ctx: AdminCtx, groupId: string, raw: u
   if (!Object.keys(patch).length) return { ok: true };
   await getDb().update(schema.mailGroups).set(patch).where(eq(schema.mailGroups.id, g.id));
   await audit({ orgId: ctx.orgId, actorUserId: ctx.userId, action: "admin.group.policies", targetType: "group", targetId: g.id, meta: { group: g.address, ...patch } });
+  if (patch.policyId !== undefined) clearManagedCache(); // locked settings and apps off follow the group's policy (mail/managed-settings.ts)
   return { ok: true };
 }
 

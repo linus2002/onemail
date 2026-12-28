@@ -90,7 +90,20 @@ export const preferencesSchema = z.object({
   views: z.object({
     newsletters: z.boolean().default(true),
     notifications: z.boolean().default(true),
-  }).default({ newsletters: true, notifications: true }),
+    /** Unread mail ranked without AI (mail/important.ts). */
+    important: z.boolean().default(true),
+  }).default({ newsletters: true, notifications: true, important: true }),
+  /** Checks before a message goes (Settings → Compose): each warning can be turned off. */
+  sendWarnings: z.object({
+    /** The text mentions an attachment but none is attached. */
+    attachment: z.boolean().default(true),
+    /** A recipient is outside the organization. */
+    external: z.boolean().default(true),
+    emptySubject: z.boolean().default(true),
+    /** Reply all to more than replyAllThreshold people. */
+    replyAll: z.boolean().default(true),
+    replyAllThreshold: z.number().int().min(2).max(500).default(10),
+  }).default({ attachment: true, external: true, emptySubject: true, replyAll: true, replyAllThreshold: 10 }),
   snoozePresets: z.array(z.object({ label: z.string().trim().min(1, "Give each snooze option a name").max(40), minutes: z.number().int().min(1).max(525600) })).max(7)
     .default([
       { label: "Later today (3 hours)", minutes: 180 },

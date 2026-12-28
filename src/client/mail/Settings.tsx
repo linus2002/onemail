@@ -6,20 +6,24 @@ import { api, ApiError, hasUnsavedWork, registerUnsavedWork } from "../api";
 import { currentHistoryIndex, historyIndexOf } from "./history-index";
 import type { Folder, Preferences, Tag } from "./types";
 import { useToast, LoadingMail } from "./ui";
-import { ExternalAccounts } from "./ExternalAccounts";
+import { ExternalAccounts, ImportFromAccount } from "./ExternalAccounts";
 import { Forwarding } from "./Forwarding";
+import { Delegation } from "./Delegation";
 import { SendAs } from "./SendAs";
 import { LanguageRegion } from "./Region";
 import { StorageView } from "./Storage";
 import { ImportMail } from "./ImportMail";
 import { LargeFiles } from "./LargeFiles";
 import { MailApps } from "./MailApps";
+import { LockedArea, ManagedNote, modeOf, type Managed, type ManagedArea } from "./Managed";
 import { PushNotifications } from "./PushNotifications";
 import { ApiSettings } from "./ApiSettings";
 import { SmimeSettings } from "./SmimeSettings";
 import { PgpSettings } from "./PgpSettings";
 import { MailMerges } from "./MailMerge";
 import { FolderSettings } from "./FolderSettings";
+import { SendWarningSettings } from "./SendWarnings";
+import { SnippetSettings } from "./Snippets";
 import { fmt as fmtDate, fromInput, toInput } from "../time";
 import { mailMoveTargets, templateFolderIds } from "./folders";
 import { PasswordStrength } from "../PasswordStrength";
@@ -35,7 +39,7 @@ const KEYWORDS: Partial<Record<string, string>> = {
   notifications: "push phone mobile alerts devices install app",
   region: "time zone language locale date format week",
   reading: "mark as read images conversation thread snooze",
-  compose: "editor undo send font cc bcc signature placement",
+  compose: "editor undo send font cc bcc signature placement warning forgot attachment external outside subject reply all",
   signatures: "signature",
   filters: "rules sort move auto",
   autoarchive: "archive old mail",
@@ -54,14 +58,19 @@ const KEYWORDS: Partial<Record<string, string>> = {
   folders: "folder folders unread size notifications bell alerts conversation thread create new manage",
   import: "mbox eml upload",
   largefiles: "attachments links",
+  snippets: "text templates quick text canned responses #",
   security: "password two-factor 2fa passkey sessions recovery email sign out devices login history",
+  delegation: "delegate assistant access share mailbox send on behalf send as",
 };
 
-type Section = "appearance" | "notifications" | "region" | "reading" | "compose" | "signatures" | "folders" | "filters" | "autoarchive" | "moderation" | "vacation" | "antispam" | "sendas" | "forwarding" | "external" | "mailapps" | "api" | "smime" | "pgp" | "merges" | "storage" | "import" | "largefiles" | "security";
+type Section = "appearance" | "notifications" | "region" | "reading" | "compose" | "snippets" | "signatures" | "folders" | "filters" | "autoarchive" | "moderation" | "vacation" | "antispam" | "sendas" | "forwarding" | "delegation" | "external" | "mailapps" | "api" | "smime" | "pgp" | "merges" | "storage" | "import" | "largefiles" | "security";
 const SECTIONS: [Section, string][] = [
-  ["appearance", "Appearance & layout"], ["notifications", "Notifications"], ["region", "Language & region"], ["reading", "Mail view options"], ["compose", "Compose"], ["signatures", "Signatures"],
-  ["folders", "Folders"], ["filters", "Filters"], ["autoarchive", "Auto-archive"], ["moderation", "Group moderation"], ["vacation", "Vacation reply"], ["antispam", "Anti-spam lists"], ["sendas", "Send mail as"], ["forwarding", "Forwarding"], ["external", "External accounts"], ["mailapps", "Mail apps and sync"], ["api", "API & webhooks"], ["smime", "S/MIME"], ["pgp", "OpenPGP"], ["merges", "Mail merges"], ["storage", "Storage"], ["import", "Import mail"], ["largefiles", "Large files"], ["security", "Security & sessions"],
+  ["appearance", "Appearance & layout"], ["notifications", "Notifications"], ["region", "Language & region"], ["reading", "Mail view options"], ["compose", "Compose"], ["snippets", "Snippets"], ["signatures", "Signatures"],
+  ["folders", "Folders"], ["filters", "Filters"], ["autoarchive", "Auto-archive"], ["moderation", "Group moderation"], ["vacation", "Vacation reply"], ["antispam", "Anti-spam lists"], ["sendas", "Send mail as"], ["forwarding", "Forwarding"], ["delegation", "Delegation"], ["external", "External accounts"], ["mailapps", "Mail apps and sync"], ["api", "API & webhooks"], ["smime", "S/MIME"], ["pgp", "OpenPGP"], ["merges", "Mail merges"], ["storage", "Storage"], ["import", "Import mail"], ["largefiles", "Large files"], ["security", "Security & sessions"],
 ];
+
+/** Settings sections an administrator can lock or hide (the server's areas, mail/managed-areas.ts). */
+const SECTION_AREA: Partial<Record<Section, ManagedArea>> = { signatures: "signatures", filters: "filters", vacation: "autoReply", forwarding: "forwarding", delegation: "delegation" };
 
 interface Props {
   mailboxId: string;
@@ -170,8 +179,12 @@ export function Settings(p: Props) {
   const setSection = (s: Section) => { if (p.onSection) p.onSection(s); else setOwnSection(s); };
   const [find, setFind] = useState("");
   const [integrations, setIntegrations] = useState<{ apiTokens: boolean; webhooks: boolean; smime: boolean } | null>(null);
-  useEffect(() => { void api<{ integrations: { apiTokens: boolean; webhooks: boolean; smime: boolean } }>("me").then((r) => setIntegrations(r.integrations), () => undefined); }, []);
-  const off = (k: Section) => (k === "api" && integrations && !integrations.apiTokens && !integrations.webhooks) || (k === "smime" && integrations && !integrations.smime);
+  // Settings areas the person's administrator locked or hid (Managed.tsx).
+  const [managed, setManaged] = useState<Managed | null>(null);
+  useEffect(() => { void api<{ integrations: { apiTokens: boolean; webhooks: boolean; smime: boolean }; managed?: Managed }>("me").then((r) => { setIntegrations(r.integrations); setManaged(r.managed ?? null); }, () => undefined); }, []);
+  const managedMode = (k: Section) => k === "mailapps" ? (modeOf(managed, "mailApps") === "hidden" && modeOf(managed, "appPasswords") === "hidden" ? "hidden" : "open")
+    : SECTION_AREA[k] ? modeOf(managed, SECTION_AREA[k]) : "open";
+  const off = (k: Section) => (k === "api" && integrations && !integrations.apiTokens && !integrations.webhooks) || (k === "smime" && integrations && !integrations.smime) || managedMode(k) === "hidden";
   const shown = SECTIONS.filter(([k]) => !off(k)).filter(([k, l]) => !find.trim() || `${l} ${t(l)} ${KEYWORDS[k] ?? ""}`.toLowerCase().includes(find.trim().toLowerCase()));
   const toast = useToast();
   // Changes that take effect at once get a short "Saved" (one for a burst of changes, such as typing a number).
@@ -302,25 +315,30 @@ export function Settings(p: Props) {
             <Row label="Default font" htmlFor="set-font"><select id="set-font" className="input" style={{ width: 200 }} value={pr.compose.fontFamily} onChange={(e) => update({ compose: { fontFamily: e.target.value } })}>{["Arial", "Verdana", "Georgia", "Times New Roman", "Courier New", "Tahoma"].map((f) => <option key={f}>{f}</option>)}</select></Row>
             <Row label="Default font size" htmlFor="set-font-size"><select id="set-font-size" className="input" style={{ width: 120 }} value={pr.compose.fontSize} onChange={(e) => update({ compose: { fontSize: e.target.value } })}>{["9pt", "10pt", "11pt", "12pt", "14pt"].map((f) => <option key={f}>{f}</option>)}</select></Row>
             <Row label="Bcc field"><label className="row"><input type="checkbox" checked={pr.compose.showCcBcc} onChange={(e) => update({ compose: { showCcBcc: e.target.checked } })} /> {t("Always show")}</label></Row>
+            <SendWarningSettings prefs={pr} update={update} Row={Row} />
           </>
         )}
-        {section === "signatures" && <Signatures address={p.mailboxAddress} mailboxId={p.mailboxId} />}
+        {section === "snippets" && <SnippetSettings />}
+        {managedMode(section) === "hidden" && <ManagedNote hidden />}
+        {section === "signatures" && managedMode(section) !== "hidden" && <LockedArea locked={managedMode(section) === "locked"}><Signatures address={p.mailboxAddress} mailboxId={p.mailboxId} /></LockedArea>}
         {section === "folders" && <FolderSettings mailboxId={p.mailboxId} folders={p.folders} prefs={pr} update={update} canWrite={p.canWrite ?? true} mailbox={{ kind: p.mailboxKind ?? "personal", permission: p.mailboxPermission ?? "owner" }} onOpenFolder={p.onOpenFolder} onNotificationSettings={() => void go("notifications")} />}
-        {section === "filters" && <Filters mailboxId={p.mailboxId} folders={p.folders} tags={p.tags} />}
+        {section === "filters" && managedMode(section) !== "hidden" && <LockedArea locked={managedMode(section) === "locked"}><Filters mailboxId={p.mailboxId} folders={p.folders} tags={p.tags} /></LockedArea>}
         {section === "autoarchive" && <AutoArchive mailboxId={p.mailboxId} folders={p.folders} />}
         {section === "moderation" && <GroupModeration />}
-        {section === "vacation" && <Vacation mailboxId={p.mailboxId} />}
+        {section === "vacation" && managedMode(section) !== "hidden" && <LockedArea locked={managedMode(section) === "locked"}><Vacation mailboxId={p.mailboxId} /></LockedArea>}
         {section === "antispam" && <AntiSpam mailboxId={p.mailboxId} />}
         {section === "sendas" && <SendAs mailboxId={p.mailboxId} defaultName={p.mailboxName ?? ""} canChange={!p.sharedMailbox || p.sharedMailbox.canChange} />}
-        {section === "forwarding" && <Forwarding mailboxId={p.mailboxId} canChange={!p.sharedMailbox || p.sharedMailbox.canChange} visible={p.visible ?? true} />}
+        {section === "forwarding" && managedMode(section) !== "hidden" && <LockedArea locked={managedMode(section) === "locked"}><Forwarding mailboxId={p.mailboxId} canChange={!p.sharedMailbox || p.sharedMailbox.canChange} visible={p.visible ?? true} /></LockedArea>}
+        {section === "delegation" && managedMode(section) !== "hidden" && <LockedArea locked={managedMode(section) === "locked"}><Delegation mailboxId={p.mailboxId} isOwnPersonal={(p.mailboxPermission ?? "owner") === "owner" && (p.mailboxKind ?? "user") === "user"} /></LockedArea>}
         {section === "external" && !p.sharedMailbox && <ExternalAccounts mailboxId={p.mailboxId} visible={p.visible ?? true} />}
-        {section === "mailapps" && <MailApps />}
+        {section === "mailapps" && managedMode(section) !== "hidden" && <MailApps access={{ mailApps: modeOf(managed, "mailApps"), appPasswords: modeOf(managed, "appPasswords") }} />}
         {section === "api" && <ApiSettings />}
         {section === "smime" && <SmimeSettings />}
         {section === "pgp" && <PgpSettings address={p.mailboxAddress} />}
         {section === "merges" && <MailMerges mailboxId={p.mailboxId} visible={p.visible ?? true} />}
         {section === "largefiles" && <><h2>{t("Large files")}</h2><LargeFiles mailboxId={p.mailboxId} /></>}
         {section === "import" && <ImportMail mailboxId={p.mailboxId} folders={p.folders} canChange={!p.sharedMailbox || p.sharedMailbox.canChange} visible={p.visible ?? true} />}
+        {section === "import" && !p.sharedMailbox && <ImportFromAccount mailboxId={p.mailboxId} />}
         {section === "storage" && <StorageView mailboxId={p.mailboxId} canChange={!p.sharedMailbox || p.sharedMailbox.canChange} onShowFolder={p.onShowFolder} />}
         {section === "security" && <Security />}
       </section>

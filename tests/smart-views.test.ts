@@ -149,8 +149,8 @@ describe("smart view classifier", () => {
   });
 
   it("shows both views unless turned off", () => {
-    expect(preferencesSchema.parse({}).views).toEqual({ newsletters: true, notifications: true });
-    expect(preferencesSchema.parse({ views: { notifications: false } }).views).toEqual({ newsletters: true, notifications: false });
+    expect(preferencesSchema.parse({}).views).toEqual({ newsletters: true, notifications: true, important: true });
+    expect(preferencesSchema.parse({ views: { notifications: false } }).views).toEqual({ newsletters: true, notifications: false, important: true });
   });
 });
 

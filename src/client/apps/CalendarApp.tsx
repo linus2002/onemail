@@ -8,6 +8,8 @@ import { askChoice, askConfirm, askPrompt, errText, useUnsavedGuard } from "./di
 import { addAllDays, addWallDays, allDayDiff, allDayInput, allDayInstant, allDayWall, fromAllDayInput, wallDayDiff, wallMinutes, wallToAllDay } from "./allDay";
 import { t as tr } from "../i18n";
 import { decodeTextFile } from "../../lib/decode-text";
+import { GroupEventInfo, type GroupOccurrence } from "./GroupSpaces";
+import { ApprovalsButton, BookingStates, EventFiles, useEventExtras } from "./CalendarExtras";
 
 interface Calendar { id: string; name: string; color: string; isDefault: boolean; visible: boolean; access?: "owner" | "edit" | "view" | "free_busy"; owner?: { name: string; email: string }; group?: boolean; feed?: { detail: "full" | "busy" } | null }
 interface Occ {
@@ -15,6 +17,8 @@ interface Occ {
   rrule: string | null; reminderMinutes: number | null; showAs?: "busy" | "free" | "out_of_office"; attendees: { email: string; name?: string; status: string }[]; organizer?: string | null; resourceIds?: string[]; occurrence: string; color: string; seriesStartsAt?: string; seriesEndsAt?: string;
   access?: "owner" | "edit" | "view" | "free_busy";
   proposals?: { email: string; name?: string; startsAt: string; endsAt: string; comment?: string }[];
+  /** An event of a Streams group the person is in (GroupSpaces.tsx), shown over their calendars. */
+  streamGroupId?: string;
 }
 /**
  * Layout works on "wall dates": browser-local Date objects whose fields show
@@ -124,7 +128,11 @@ export function CalendarApp({ openEventId, openAt, onOpenedEvent }: { openEventI
   const [sharing, setSharing] = useState<Calendar | null>(null);
   const [feedFor, setFeedFor] = useState<Calendar | null>(null);
   const [bookingOpen, setBookingOpen] = useState(false);
+  // Events of the person's Streams groups, shown over their calendars (each group can be turned off).
+  const [streamGroups, setStreamGroups] = useState<{ id: string; name: string; color: string; visible: boolean }[]>([]);
+  const [groupOcc, setGroupOcc] = useState<GroupOccurrence | null>(null);
   const setEdit = (e: (Partial<Occ> & { startsAt: string; endsAt: string }) | null) => {
+    if (e?.streamGroupId) { setGroupOcc(e as unknown as GroupOccurrence); return; }
     if (e?.access === "free_busy") { toast({ text: tr("Busy {start}–{end}", { start: fmtDate(e.startsAt, "time"), end: fmtDate(e.endsAt, "time") }) }); return; }
     setEditRaw(e);
   };
@@ -138,8 +146,14 @@ export function CalendarApp({ openEventId, openAt, onOpenedEvent }: { openEventI
   const load = useCallback(() => {
     const v = ++loadVersion.current;
     // A day more on each side: all-day events (UTC dates) can sit up to a day off the zone's midnights; the views place them by day.
-    api<Occ[]>(`calendar/events?from=${new Date(fromWallDate(from).getTime() - 86400_000).toISOString()}&to=${new Date(fromWallDate(to).getTime() + 86400_000).toISOString()}`)
-      .then((list) => { if (v === loadVersion.current) setEvents(list.map((e) => ({ ...e, ...occWall(e) }))); }, (e: Error) => { if (v === loadVersion.current) toast({ text: e.message, kind: "error" }); });
+    const span = `from=${new Date(fromWallDate(from).getTime() - 86400_000).toISOString()}&to=${new Date(fromWallDate(to).getTime() + 86400_000).toISOString()}`;
+    // Group events come along; without them (Streams unavailable) the person's own calendars still show.
+    Promise.all([api<Occ[]>(`calendar/events?${span}`), api<{ groups: typeof streamGroups; events: Occ[] }>(`streams/calendar?${span}`).catch(() => null)])
+      .then(([list, overlay]) => {
+        if (v !== loadVersion.current) return;
+        if (overlay) setStreamGroups(overlay.groups);
+        setEvents([...list, ...(overlay?.events ?? [])].sort((a, b) => a.startsAt.localeCompare(b.startsAt)).map((e) => ({ ...e, ...occWall(e) })));
+      }, (e: Error) => { if (v === loadVersion.current) toast({ text: e.message, kind: "error" }); });
   }, [from, to, toast]);
   useEffect(() => { void loadCalendars(); }, [loadCalendars]);
   useEffect(() => { load(); }, [load, calendars]);
@@ -230,6 +244,15 @@ export function CalendarApp({ openEventId, openAt, onOpenedEvent }: { openEventI
             </label>
           ))}
         </div>
+        {streamGroups.length > 0 && <div className="section-title">{tr("Streams groups")}</div>}
+        <div className="cal-list">
+          {streamGroups.map((g) => (
+            <label key={g.id} title={tr("Events of the Streams group {name}", { name: g.name })}>
+              <input type="checkbox" className="check" checked={g.visible} style={{ accentColor: g.color }} onChange={async (e) => { try { await api(`streams/groups/${g.id}/calendar-visibility`, { method: "PUT", body: { visible: e.target.checked } }); load(); } catch (err) { toast({ text: errText(err), kind: "error" }); } }} />
+              <span className="grow ellipsis" style={{ flex: 1 }}>{g.name}</span>
+            </label>
+          ))}
+        </div>
         {calendars.some((c) => c.access && c.access !== "owner" && !c.group) && <div className="section-title">{tr("Shared with me")}</div>}
         <div className="cal-list">
           {calendars.filter((c) => c.access && c.access !== "owner" && !c.group).map((c) => (
@@ -253,6 +276,7 @@ export function CalendarApp({ openEventId, openAt, onOpenedEvent }: { openEventI
         <div className="app-toolbar cal-toolbar">
           <button className="btn" onClick={() => setCursor(toWallDate(new Date()))}>{tr("Today")}</button>
           <button className="btn" title={tr("Public links where people pick a free time with you")} onClick={() => setBookingOpen(true)}><CalendarClock size={16} strokeWidth={1.6} />{tr("Booking pages")}</button>
+          <ApprovalsButton onDecided={() => void load()} />
           <span className="muted" style={{ fontSize: 11 }} title={tr("Change it in Settings → Language & region")}>{zone()}</span>
           <button className="icon-btn" onClick={() => step(-1)} aria-label={tr("Previous")}><ChevronLeft size={16} strokeWidth={1.6} /></button>
           <button className="icon-btn" onClick={() => step(1)} aria-label={tr("Next")}><ChevronRight size={16} strokeWidth={1.6} /></button>
@@ -317,6 +341,7 @@ export function CalendarApp({ openEventId, openAt, onOpenedEvent }: { openEventI
           )}
         </div>
       </div>
+      {groupOcc && <GroupEventInfo key={groupOcc.id + groupOcc.startsAt} occ={groupOcc} onClose={() => setGroupOcc(null)} onChanged={load} />}
       {edit && <EventEditor key={`${edit.id ?? "new"}:${edit.occurrence ?? edit.startsAt}`} calendars={calendars} initial={edit} onClose={() => setEdit(null)} onSaved={() => { setEdit(null); load(); }} />}
       {menu.node}
     </div>
@@ -414,7 +439,9 @@ function EventEditor({ calendars, initial, onClose, onSaved }: { calendars: Cale
     resourceIds: initial.resourceIds ?? [],
   }));
   const [f, setF] = useState(f0);
-  const dirty = JSON.stringify(f) !== JSON.stringify(f0);
+  // Files on the event and its rooms' approval state (CalendarExtras.tsx).
+  const extras = useEventExtras(initial.id);
+  const dirty = JSON.stringify(f) !== JSON.stringify(f0) || extras.changed;
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   // Leaving the calendar, reloading or signing out with the event half filled in asks first.
@@ -435,6 +462,7 @@ function EventEditor({ calendars, initial, onClose, onSaved }: { calendars: Cale
       rrule: f.rrule || null, reminderMinutes: f.reminder === "" ? null : Number(f.reminder), showAs: f.showAs,
       attendees: parseGuests(f.attendees).map((g) => ({ ...g, status: "needs_action" })),
       ...(ro ? {} : { resourceIds: f.resourceIds }),
+      ...(ro || !extras.ids ? {} : { attachmentIds: extras.ids }),
     };
     // A repeating event: change only this date, or the whole series?
     let onlyThis = false;
@@ -539,7 +567,9 @@ function EventEditor({ calendars, initial, onClose, onSaved }: { calendars: Cale
           : <input className="input" disabled={ro} placeholder={tr("Invite guests (email addresses) — they receive an email invitation")} value={f.attendees} onChange={(e) => setF({ ...f, attendees: e.target.value })} />}
         {!ro && f.attendees.trim() && <Availability emails={parseGuests(f.attendees).map((g) => g.email)} start={span.start} end={span.end} />}
         <ResourcePicker selected={f.resourceIds} start={span.start} end={span.end} eventId={initial.id} disabled={ro} onChange={(resourceIds) => setF({ ...f, resourceIds })} />
+        <BookingStates bookings={extras.bookings} />
         <textarea className="input" disabled={ro} rows={4} placeholder={tr("Description")} value={f.description} onChange={(e) => setF({ ...f, description: e.target.value })} />
+        <EventFiles files={extras.files} disabled={ro} onChange={extras.setFiles} />
         {!isNew && (initial.attendees ?? []).length > 0 && (
           <div style={{ display: "grid", gap: 4 }}>
             <span className="muted" style={{ fontSize: 11 }}>{tr("Guest responses")}</span>
@@ -767,7 +797,7 @@ function BookingPages({ calendars, onClose }: { calendars: Calendar[]; onClose: 
   );
 }
 
-type BookableResource = { id: string; name: string; kind: "room" | "equipment"; capacity: number | null; location: string; archivedAt?: string | null; busy: { startsAt: string; endsAt: string }[] };
+type BookableResource = { id: string; name: string; kind: "room" | "equipment"; capacity: number | null; location: string; archivedAt?: string | null; requiresApproval?: boolean; busy: { startsAt: string; endsAt: string; tentative?: boolean }[] };
 
 /** Rooms and equipment for the event, each marked free or taken at the chosen time (the server refuses a clash too). */
 function ResourcePicker({ selected, start, end, eventId, disabled, onChange }: { selected: string[]; start: Date; end: Date; eventId?: string; disabled: boolean; onChange: (ids: string[]) => void }) {
@@ -780,7 +810,8 @@ function ResourcePicker({ selected, start, end, eventId, disabled, onChange }: {
     return () => { cancelled = true; };
   }, [s, e, eventId]);
   if (!list?.length) return null;
-  const taken = (r: BookableResource) => r.busy.some((b) => Date.parse(b.startsAt) < e && Date.parse(b.endsAt) > s);
+  const clash = (r: BookableResource) => r.busy.filter((b) => Date.parse(b.startsAt) < e && Date.parse(b.endsAt) > s);
+  const taken = (r: BookableResource) => clash(r).length > 0;
   return (
     <fieldset style={{ border: 0, padding: 0, margin: 0, display: "grid", gap: 4 }}>
       <legend className="muted" style={{ fontSize: 11 }}>{tr("Rooms and equipment")}</legend>
@@ -791,7 +822,7 @@ function ResourcePicker({ selected, start, end, eventId, disabled, onChange }: {
           <label key={r.id} className="row" style={{ fontSize: 12.5, gap: 6 }}>
             <input type="checkbox" disabled={disabled || ((busy || archived) && !on)} checked={on} onChange={(ev) => onChange(ev.target.checked ? [...selected, r.id] : selected.filter((x) => x !== r.id))} />
             <span>{r.name}{r.capacity ? ` · ${tr("{n} people", { n: r.capacity })}` : ""}{r.location ? ` · ${r.location}` : ""}</span>
-            <span className={busy ? "error" : "muted"} style={{ fontSize: 11 }}>{archived ? tr("No longer bookable") : busy ? tr("Booked at this time") : tr("Free")}</span>
+            <span className={busy ? "error" : "muted"} style={{ fontSize: 11 }}>{archived ? tr("No longer bookable") : busy ? (clash(r).every((b) => b.tentative) ? tr("Requested at this time (awaiting approval)") : tr("Booked at this time")) : tr("Free")}{r.requiresApproval && !archived ? ` · ${tr("Needs approval")}` : ""}</span>
           </label>
         );
       })}

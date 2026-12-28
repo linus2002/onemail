@@ -8,6 +8,7 @@ import { claimOnce } from "../mail/once";
 import { renderMarkdown } from "./markdown";
 import { deleteFilesOf, filesOfPosts } from "./app-files";
 import { insertPoll, parsePoll, pollsOfPosts, registerStreamPollRoutes, type PollInput, type PollView } from "./stream-polls";
+import { registerGroupSpaceRoutes } from "./group-spaces";
 import { and, desc, eq, inArray, lt, sql } from "drizzle-orm";
 import { z } from "zod";
 import { getDb, schema, type DBOrTx } from "../db";
@@ -202,6 +203,7 @@ async function deleteGroupFiles(groupId: string) {
 // ================================================================ routes
 export function registerStreamRoutes(route: RouteRegistrar) {
   registerStreamPollRoutes(route);
+  registerGroupSpaceRoutes(route);
   const db = () => getDb();
   const textSchema = z.string().max(20_000);
   const mentionsSchema = z.array(uuid).max(50).default([]);
@@ -317,6 +319,7 @@ export function registerStreamRoutes(route: RouteRegistrar) {
     if (!post) throw notFound("Post");
     await membership(user.userId, post.groupId);
     if (post.authorId !== user.userId) throw new AppError("forbidden", "You can only edit your own posts");
+    if (post.activity) throw new AppError("forbidden", "Activity entries can't be edited");
     const { text, mentions } = z.object({ text: textSchema, mentions: mentionsSchema }).parse(body);
     await db().update(schema.streamPosts).set({ text, html: renderPostHtml(text, await validMentions(post.groupId, mentions)), editedAt: new Date() }).where(eq(schema.streamPosts.id, post.id));
     await changed(post.groupId);

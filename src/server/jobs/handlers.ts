@@ -2,6 +2,7 @@
  * Job handlers executed by services/worker. Each handler is idempotent where
  * possible because the job engine guarantees at-least-once execution.
  */
+import { applyOutboundRules, applyTagsAndHeaders, queueRuleCopies, RULE_COPY_QUEUE, ruleCopyJob } from "../mail/org-mail-rules";
 import { journal, journalJob, JOURNAL_QUEUE, JOURNAL_RETRY_QUEUE } from "../mail/journal";
 import { sendNotices } from "../mail/confidential";
 import { TRAIN_QUEUE, trainJob } from "../mail/spam-learning";
@@ -143,10 +144,16 @@ async function sendFromOutbox(p: Record<string, unknown>, mailboxId: string, mes
   // … or who can no longer send from this mailbox (mail/sender-active.ts).
   const blocked = await senderProblem(mailboxId, msg.sentByUserId);
   if (blocked) { await returnToDrafts(mailboxId, messageId, blocked); return; }
-  const { raw, messageIdHeader, envelope } = await buildMime(messageId);
-  const { key } = await blobStore().put(raw);
-
+  const built = await buildMime(messageId);
+  const { messageIdHeader, envelope } = built;
+  let raw = built.raw;
   const sender = await db.query.mailboxes.findFirst({ where: eq(schema.mailboxes.id, mailboxId), columns: { orgId: true } });
+  // The organization's outgoing mail rules (mail/org-mail-rules.ts): refused (rules changed since it was queued), or
+  // headers added, redirected, tagged, copied to a compliance address.
+  const ruled = sender ? await applyOutboundRules(sender.orgId, { raw, from: (msg.fromAddress ?? envelope.from).toLowerCase(), to: envelope.to, subject: msg.subject }) : null;
+  if (ruled?.refused) { await returnToDrafts(mailboxId, messageId, ruled.refused); return; }
+  if (ruled) { raw = ruled.raw; envelope.to = ruled.to; }
+  const { key } = await blobStore().put(raw);
   const local: string[] = [];
   const remote: string[] = [];
   // Confidential: the message stays here; each recipient gets a notice with a personal link instead (below).
@@ -181,6 +188,10 @@ async function sendFromOutbox(p: Record<string, unknown>, mailboxId: string, mes
     }).where(and(eq(m.id, messageId), eq(m.folderId, outbox.id)));
     // The draft was already counted (at its own size); the sent message replaces it.
     await tx.update(schema.mailboxes).set({ usedBytes: sql`greatest(0, ${schema.mailboxes.usedBytes} + ${raw.length - (msg.sizeBytes ?? 0)})` }).where(eq(schema.mailboxes.id, mailboxId));
+    if (ruled && (ruled.tags.length || ruled.bcc.length)) {
+      await applyTagsAndHeaders(mailboxId, messageId, ruled.tags, [], tx);
+      await queueRuleCopies(sender!.orgId, key, ruled.bcc, tx);
+    }
     const tagIds = Array.isArray(p.tagIds) ? (p.tagIds as string[]) : [];
     if (tagIds.length) {
       const valid = await tx.select({ id: schema.tags.id }).from(schema.tags).where(and(eq(schema.tags.mailboxId, mailboxId), inArray(schema.tags.id, tagIds)));
@@ -555,6 +566,7 @@ const maintenance: JobHandler = async (_p, ctx) => {
   await step("MTA-STS policy cache prune", () => pruneStsCache());
   await step("CalDAV / CardDAV change log prune", () => pruneDavChanges());
   await step("webhook delivery history prune", () => pruneDeliveries());
+  await step("mail log prune", async () => (await import("../mail/mail-log")).pruneMailLog()); // older than MAIL_LOG_RETENTION_DAYS
   await step("expired API tokens purge", () => purgeExpiredTokens());
   await step("service heartbeat prune", () => pruneHeartbeats());
   await step("once-only claims prune", () => pruneOnce());
@@ -589,6 +601,7 @@ export async function ensurePeriodicJobs() {
 }
 
 export const handlers: Record<string, JobHandler> = {
+  [RULE_COPY_QUEUE]: ruleCopyJob,
   "mail.send": send,
   "mail.deliver": deliver,
   [LOCAL_DELIVERY_QUEUE]: deliverLocalJob,

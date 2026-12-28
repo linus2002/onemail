@@ -20,6 +20,7 @@ import { AppError } from "../platform/errors";
 import { domainOf, isValidEmail, normalizeEmail } from "./address";
 import { isSealerDomain } from "./arc";
 import { checkContent, dlpRuleSchema } from "./dlp";
+import { MANAGED_APPS, SETTING_AREAS, settingModeSchema, type SettingArea } from "./managed-areas";
 import { allowUnverifiedSending } from "../env";
 
 // ================================================================ mail policy rules
@@ -54,6 +55,10 @@ export const policyRulesSchema = z.object({
   publicLinks: z.boolean().default(true),
   /** Content rules (data-loss prevention): outgoing mail that matches is refused. */
   contentRules: z.array(dlpRuleSchema).max(50).default([]),
+  /** Which personal settings people can change, see read-only, or not see at all (managed-settings.ts). */
+  settingsAccess: z.object(Object.fromEntries(SETTING_AREAS.map((a) => [a, settingModeSchema])) as Record<SettingArea, typeof settingModeSchema>).prefault({}),
+  /** Apps turned off for the people this policy covers (managed-settings.ts). */
+  hiddenApps: z.array(z.enum(MANAGED_APPS)).max(MANAGED_APPS.length).default([]),
 });
 export type PolicyRules = z.output<typeof policyRulesSchema>;
 export const DEFAULT_RULES: PolicyRules = policyRulesSchema.parse({});
@@ -212,6 +217,8 @@ export const spamSettingsSchema = z.object({
   safeLinks: z.boolean().default(true),
   /** From the warning page, people may still open a link found dangerous. */
   safeLinksAllowContinue: z.boolean().default(true),
+  /** A small "External" tag on received mail from outside the organization (mail/sender-check.ts). */
+  externalTag: z.boolean().default(true),
 });
 export type SpamSettings = z.output<typeof spamSettingsSchema>;
 export const DEFAULT_SPAM: SpamSettings = spamSettingsSchema.parse({});

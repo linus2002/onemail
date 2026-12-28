@@ -9,6 +9,7 @@
  * what changed and the state at the key before can still be read when the device repeats a request it never got
  * the answer to (its Adds are then answered again from eas_client_ids, not added twice).
  */
+import { managedFor } from "../../mail/managed-settings";
 import { createHash, randomInt } from "node:crypto";
 import { and, eq, ilike, inArray, isNull, or, sql } from "drizzle-orm";
 import { simpleParser, type AddressObject, type ParsedMail } from "mailparser";
@@ -1218,6 +1219,8 @@ async function settings(ctx: Ctx, doc: WNode | null) {
         : [el("Settings:Accounts", [el("Settings:Account", [el("Settings:UserDisplayName", ctx.user.displayName), el("Settings:EmailAddresses", [el("Settings:PrimarySmtpAddress", addresses[0]!), ...addresses.map((a) => el("Settings:SmtpAddress", a))])])])])]));
     } else if (s.tag === "Settings:Oof") {
       const set = child(s, "Settings:Set");
+      // The vacation reply locked or hidden by the person's mail policy (mail/managed-settings.ts): access denied.
+      if (set && (await managedFor(ctx.user.userId)).settings.autoReply !== "open") { out.push(el("Settings:Oof", [el("Settings:Status", 3)])); continue; }
       if (set) {
         const state = Number(textOf(set, "Settings:OofState") ?? 0);
         const msgs = kids(set, "Settings:OofMessage");

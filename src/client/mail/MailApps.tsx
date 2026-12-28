@@ -1,4 +1,5 @@
 "use client";
+import { LockedArea, ManagedNote, type SettingMode } from "./Managed";
 import { t } from "../i18n";
 import { useCallback, useEffect, useState } from "react";
 import { Check, Copy, KeyRound, Trash2 } from "lucide-react";
@@ -32,7 +33,9 @@ function CopyButton({ value }: { value: string }) {
   );
 }
 
-export function MailApps() {
+/** access: what the person's administrator manages here (Managed.tsx); open when left out. */
+export function MailApps({ access }: { access?: { mailApps: SettingMode; appPasswords: SettingMode } } = {}) {
+  const appsMode = access?.mailApps ?? "open", pwMode = access?.appPasswords ?? "open";
   const toast = useToast();
   const [d, setD] = useState<Data | null>(null);
   const [name, setName] = useState("");
@@ -51,6 +54,7 @@ export function MailApps() {
       <h2>{t("Mail apps and sync")}</h2>
       <div className="muted">{t("Use Bishnoi in Outlook, Apple Mail, Thunderbird or your phone's mail app. IMAP keeps everything in sync with the web; POP only downloads your Inbox.")}</div>
 
+      {appsMode !== "hidden" && <LockedArea locked={appsMode === "locked"}>
       <div className="admin-card">
         <label className="row" style={{ display: "flex" }}>
           <input type="checkbox" className="check" disabled={!d.orgAllows.imap} checked={d.imapEnabled && d.orgAllows.imap} onChange={(e) => save({ imapEnabled: e.target.checked }, e.target.checked ? t("IMAP access is on") : t("IMAP access is off"))} />
@@ -68,6 +72,7 @@ export function MailApps() {
           </label>
         )}
       </div>
+      </LockedArea>}
 
       <h3>{t("Set up automatically")}</h3>
       <div className="muted" style={{ fontSize: 12.5 }}>{t("Outlook, Thunderbird and most mail apps find these settings by themselves: add an account with your email address and password. On iPhone, iPad and Mac, install this profile to add mail, calendars and contacts at once.")}</div>
@@ -104,7 +109,9 @@ export function MailApps() {
       <div className="muted" style={{ fontSize: 11.5 }}>{t("You get your own calendars, calendars shared with you and group calendars, your contacts, and the organization directory (read-only). Events with guests you create on a device are sent as invitations by Bishnoi. Contacts you delete on a device go to Trash in Bishnoi.")}</div>
       </>}
 
+      {pwMode !== "hidden" && <>
       <h3>{t("App passwords")}</h3>
+      {pwMode === "locked" && <ManagedNote />}
       <div className="muted" style={{ fontSize: 11.5 }}>{t("A separate password for each mail app.")} {d.twoFactor ? t("Mail apps can't ask for your two-factor code, so they need one of these.") : t("Recommended: if a device is lost, revoke its password without changing your main one.")}</div>
       {d.appPasswords.length > 0 && (
         <table className="table" style={{ maxWidth: 620 }}><tbody>
@@ -117,10 +124,11 @@ export function MailApps() {
           ))}
         </tbody></table>
       )}
-      <form className="row" style={{ maxWidth: 480 }} onSubmit={(e) => { e.preventDefault(); if (creating) return; setCreating(true); void withPassword((password) => api<{ name: string; password: string }>("me/app-passwords", { body: password === undefined ? { name } : { name, password } })).then((r) => { if (!r) return; setCreated(r); setName(""); load(); }, (err) => toast({ text: errText(err), kind: "error" })).finally(() => setCreating(false)); }}>
+      {pwMode === "open" && <form className="row" style={{ maxWidth: 480 }} onSubmit={(e) => { e.preventDefault(); if (creating) return; setCreating(true); void withPassword((password) => api<{ name: string; password: string }>("me/app-passwords", { body: password === undefined ? { name } : { name, password } })).then((r) => { if (!r) return; setCreated(r); setName(""); load(); }, (err) => toast({ text: errText(err), kind: "error" })).finally(() => setCreating(false)); }}>
         <input className="input" required maxLength={60} placeholder={t("App name, such as iPhone Mail")} aria-label={t("App name, such as iPhone Mail")} value={name} onChange={(e) => setName(e.target.value)} />
         <button className="btn btn-primary" disabled={creating}><KeyRound {...I} />{creating ? t("Creating…") : t("Create")}</button>
-      </form>
+      </form>}
+      </>}
       {created && (
         // Shown once: Esc and clicks outside don't close it (like the recovery codes), only Done does.
         <Modal title={t("App password for {name}", { name: created.name })} onClose={() => undefined}>

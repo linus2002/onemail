@@ -9,7 +9,8 @@ import type { MessageDetail, Preferences } from "./types";
 
 /** Whether a smart view is shown in the folder pane (on unless turned off in Settings → Folders). */
 export const smartViewOn = (prefs: Pick<Preferences, "views">, kind: string) =>
-  kind === "newsletters" ? prefs.views?.newsletters !== false : kind === "notifications" ? prefs.views?.notifications !== false : true;
+  kind === "newsletters" ? prefs.views?.newsletters !== false : kind === "notifications" ? prefs.views?.notifications !== false
+    : kind === "important" ? prefs.views?.important !== false : true;
 
 /**
  * The reader's "Not a newsletter" / "Not a notification": the message (and the sender's other categorized mail)
@@ -46,7 +47,7 @@ export function SmartViewSettings({ mailboxId, prefs, update, canWrite }: { mail
       setSenders((s) => s && s.filter((x) => x.address !== address));
     } catch (e) { setError(errText(e)); }
   };
-  const views = prefs.views ?? { newsletters: true, notifications: true };
+  const views = { newsletters: true, notifications: true, important: true, ...prefs.views };
   return (
     <section className="smart-view-settings">
       <h3>{t("Smart views")}</h3>
@@ -59,6 +60,11 @@ export function SmartViewSettings({ mailboxId, prefs, update, canWrite }: { mail
         <input type="checkbox" checked={views.notifications} onChange={(e) => void update({ views: { notifications: e.target.checked } })} />
         {t("Show Notifications in the folder pane")}
       </label>
+      <label className="row" style={{ gap: 8 }}>
+        <input type="checkbox" checked={views.important !== false} onChange={(e) => void update({ views: { important: e.target.checked } })} />
+        {t("Show Important mail in the folder pane")}
+      </label>
+      <p className="muted" style={{ margin: "0 0 0 26px", fontSize: 12.5 }}>{t("Important mail ranks your unread mail by who it's from (people you write to, favourite contacts, colleagues) and whether it was sent to you directly. It works without AI.")}</p>
       <h4>{t("Senders kept out of these views")}</h4>
       <p className="muted" style={{ marginTop: 0 }}>{t("Mail from these senders isn't sorted into either view. Removing a sender sorts their new mail again; mail already received stays as it is.")}</p>
       {error && <p className="muted" role="alert">{error}</p>}

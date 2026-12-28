@@ -11,6 +11,7 @@
  * events keep their local time across daylight-saving changes in every client.
  */
 import { acceptedRRule, formatIcsDate, resolveTzid } from "../apps/recurrence";
+import { attachLines } from "../apps/formats";
 import { fromWall, isValidTimeZone, offsetMinutes, pad2, wallOf } from "../../lib/time";
 import type { Attendee } from "../db/schema";
 
@@ -284,7 +285,8 @@ export type EventForDevice = {
 const STATUS_PARTSTAT: Record<Attendee["status"], string> = { accepted: "ACCEPTED", declined: "DECLINED", tentative: "TENTATIVE", needs_action: "NEEDS-ACTION" };
 
 /** One event as a calendar object resource. `owner`: the calendar owner, the organizer of events they invite people to. */
-export function writeCalendarObject(e: EventForDevice, owner: { email: string; name: string } | null): string {
+/** `attach`: the event's files as links (apps/event-attachments.ts davAttachments). */
+export function writeCalendarObject(e: EventForDevice, owner: { email: string; name: string } | null, attach: { url: string; filename: string; contentType: string }[] = []): string {
   const zone = !e.allDay && e.timezone !== "UTC" && isValidTimeZone(e.timezone) ? e.timezone : null;
   const when = (name: string, d: Date) => e.allDay ? `${name};VALUE=DATE:${formatIcsDate(d, true)}` : zone ? `${name};TZID=${zone}:${localStamp(d, zone)}` : `${name}:${formatIcsDate(d)}`;
   const lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Bishnoi//CalDAV//EN", "CALSCALE:GREGORIAN"];
@@ -299,6 +301,7 @@ export function writeCalendarObject(e: EventForDevice, owner: { email: string; n
   }
   if (e.showAs === "free") lines.push("TRANSP:TRANSPARENT");
   if (e.showAs === "out_of_office") lines.push("X-MICROSOFT-CDO-BUSYSTATUS:OOF");
+  lines.push(...attachLines(attach));
   const organizer = e.organizer ? { email: e.organizer, name: "" } : e.attendees.length ? owner : null;
   if (organizer) lines.push(`ORGANIZER${organizer.name ? `;CN=${paramValue(organizer.name)}` : ""}:mailto:${organizer.email}`);
   for (const a of e.attendees) lines.push(`ATTENDEE;${a.name ? `CN=${paramValue(a.name)};` : ""}ROLE=REQ-PARTICIPANT;PARTSTAT=${STATUS_PARTSTAT[a.status]};RSVP=TRUE:mailto:${a.email}`);

@@ -9,6 +9,7 @@ import { NextResponse } from "next/server";
 import { and, asc, desc, eq, gte, ilike, inArray, isNull, lt, or, sql, type SQL } from "drizzle-orm";
 import { z } from "zod";
 import { getDb, schema } from "../db";
+import { registerCalendarExtrasRoutes } from "./calendar-extras-routes";
 import type { Attendee } from "../db/schema";
 import { AppError, notFound } from "../platform/errors";
 import { blobStore } from "../platform/storage";
@@ -88,6 +89,8 @@ const eventSchema = z.object({
   showAs: z.enum(["busy", "free", "out_of_office"]).default("busy"),
   attendees: z.array(z.object({ email: z.string().email(), name: z.string().max(200).optional(), status: z.enum(["needs_action", "accepted", "declined", "tentative"]).default("needs_action") })).max(200).default([]),
   resourceIds: z.array(uuid).max(20).optional(),
+  /** Files on the event (event-attachments.ts): uploads or files it already has. */
+  attachmentIds: z.array(uuid).max(20).optional(),
 }).refine((e) => e.endsAt >= e.startsAt, { message: "End must be after start", path: ["endsAt"] });
 
 /**
@@ -201,6 +204,7 @@ export function registerAppRoutes(route: RouteRegistrar) {
   const db = () => getDb();
 
   // ---------------- calendar
+  registerCalendarExtrasRoutes(route); // files on events, room approvals
   route("GET", "calendars", async ({ user }) => [
     // The feed token's hash never leaves the server; only whether a link exists and what it shows.
     ...(await ensureDefaultCalendar(user.userId)).map(({ feedTokenHash, ...c }) => ({ ...c, access: "owner", feed: feedTokenHash ? { detail: c.feedDetail ?? "full" } : null })),

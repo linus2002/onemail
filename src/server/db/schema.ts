@@ -586,6 +586,26 @@ export const quarantinedMessages = pgTable("quarantined_messages", {
   createdAt: createdAt(),
 }, (t) => [index("quarantined_org_idx").on(t.orgId, t.createdAt), index("quarantined_mailbox_idx").on(t.mailboxId, t.createdAt)]);
 
+/** Messages people reported as phishing (mail/phishing-reports.ts), migration 0123. */
+export const phishingReports = pgTable("phishing_reports", {
+  id: id(),
+  orgId: uuid("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+  mailboxId: uuid("mailbox_id").notNull().references(() => mailboxes.id, { onDelete: "cascade" }),
+  messageId: uuid("message_id").references((): AnyPgColumn => messages.id, { onDelete: "set null" }),
+  reporterUserId: uuid("reporter_user_id").references(() => users.id, { onDelete: "set null" }),
+  messageIdHeader: text("message_id_header"),
+  fromAddress: text("from_address"),
+  fromName: text("from_name"),
+  subject: text("subject").notNull().default(""),
+  snippet: text("snippet").notNull().default(""),
+  /** open | released | deleted */
+  status: text("status").$type<"open" | "released" | "deleted">().notNull().default("open"),
+  resolvedByUserId: uuid("resolved_by_user_id").references(() => users.id, { onDelete: "set null" }),
+  resolvedAt: ts("resolved_at"),
+  createdAt: createdAt(),
+}, (t) => [index("phishing_reports_org_idx").on(t.orgId, t.status, t.createdAt), index("phishing_reports_msgid_idx").on(t.orgId, t.messageIdHeader),
+  uniqueIndex("phishing_reports_once_idx").on(t.mailboxId, t.messageId)]);
+
 /**
  * Copies of permanently deleted mail, kept for a while when the organization turns it on
  * (Admin → Retention). Filled by a database trigger on messages, so every deletion path counts.
@@ -715,6 +735,11 @@ export const mailboxAccess = pgTable("mailbox_access", {
   mailboxId: uuid("mailbox_id").notNull().references(() => mailboxes.id, { onDelete: "cascade" }),
   userId: uuid("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
   permission: mailboxPermission("permission").notNull(),
+  /** Who gave this access (drizzle/0119): "admin" (an administrator; shared mailbox members) or "owner" (the owner delegated it, mail/delegation.ts). */
+  grantedVia: text("granted_via").$type<"admin" | "owner">().notNull().default("admin"),
+  grantedBy: uuid("granted_by").references((): AnyPgColumn => users.id, { onDelete: "set null" }),
+  /** A delegate who may send: "as" the mailbox or "on_behalf" (Sender: names them); null follows mailboxes.send_mode. */
+  sendMode: text("send_mode").$type<"as" | "on_behalf">(),
   createdAt: createdAt(),
 }, (t) => [primaryKey({ columns: [t.mailboxId, t.userId] }), index("mailbox_access_user_idx").on(t.userId)]);
 
@@ -1031,6 +1056,8 @@ export const messages = pgTable("messages", {
   index("messages_conversation_idx").on(t.conversationId, t.receivedAt),
   index("messages_unread_idx").on(t.mailboxId, t.folderId).where(sql`${t.isRead} = false`),
   index("messages_msgid_idx").on(t.mailboxId, t.messageIdHeader),
+  // Every copy of a reported message in the organization (mail/phishing-reports.ts), migration 0123.
+  index("messages_msgid_header_idx").on(t.messageIdHeader).where(sql`${t.messageIdHeader} is not null`),
   index("messages_snooze_idx").on(t.snoozedUntil).where(sql`${t.snoozedUntil} is not null`),
   index("messages_scheduled_send_idx").on(t.scheduledSendAt).where(sql`${t.scheduledSendAt} is not null`),
   index("messages_search_idx").using("gin", t.searchVector),
@@ -1041,6 +1068,8 @@ export const messages = pgTable("messages", {
   index("messages_category_idx").on(t.mailboxId, t.category, t.receivedAt.desc()).where(sql`${t.category} is not null`),
   // The newsletter re-check walks newsletters in id order (mail/smart-views.ts recheckNewsletters), migration 0114.
   index("messages_newsletter_id_idx").on(t.id).where(sql`${t.category} = 'newsletter'`),
+  // The admin mail log: an organization's sent mail by time (admin/mail-log.ts), migration 0118.
+  index("messages_outbound_sent_idx").on(t.mailboxId, t.sentAt.desc()).where(sql`${t.direction} = 'outbound' and ${t.sentAt} is not null`),
 ]);
 
 /** App passwords: for mail clients (IMAP, POP, SMTP), required when two-factor is on. Only a SHA-256 is stored. */
@@ -1286,6 +1315,16 @@ export const externalAccounts = pgTable("external_accounts", {
   intervalMinutes: integer("interval_minutes").notNull().default(10),
   /** First sync: new (only mail arriving from now), recent (last 30 days) or all. */
   initialSync: text("initial_sync").notNull().default("recent"),
+  /** password, or oauth (IMAP with XOAUTH2: oauthProvider microsoft | google, oauthEnc the encrypted token set). Migration 0124. */
+  authKind: text("auth_kind").notNull().default("password"),
+  oauthProvider: text("oauth_provider"),
+  oauthEnc: text("oauth_enc"),
+  /** periodic (fetch every intervalMinutes) or once (a one-time import: status becomes "done" after the first full pass). */
+  mode: text("mode").notNull().default("periodic"),
+  /** POP3: false deletes each message on the server once it is safely copied here. */
+  leaveOnServer: boolean("leave_on_server").notNull().default(true),
+  /** Failed runs in a row (not counting a rejected password): the next run waits longer each time. */
+  failCount: integer("fail_count").notNull().default(0),
   messagesImported: integer("messages_imported").notNull().default(0),
   lastSyncAt: ts("last_sync_at"),
   lastSuccessAt: ts("last_success_at"),
@@ -1853,6 +1892,8 @@ export const streamPosts = pgTable("stream_posts", {
   html: text("html").notNull().default(""),
   sharedEmail: jsonb("shared_email").$type<SharedEmail>(),
   pinned: boolean("pinned").notNull().default(false),
+  /** Set on a group space's activity entry (apps/group-spaces.ts; 0120): what happened, shown in the reader's language. */
+  activity: jsonb("activity").$type<StreamActivity>(),
   createdAt: createdAt(),
   editedAt: ts("edited_at"),
 }, (t) => [index("stream_posts_group_idx").on(t.groupId, t.createdAt)]);
@@ -1872,6 +1913,81 @@ export const streamLikes = pgTable("stream_likes", {
   userId: uuid("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
   createdAt: createdAt(),
 }, (t) => [primaryKey({ columns: [t.postId, t.userId] })]);
+
+// ---------------------------------------------------------------- group spaces: a Streams group's tasks, events and notes (apps/group-spaces.ts; 0120)
+export type StreamActivity = {
+  kind: "task" | "event" | "note"; action: "created" | "assigned" | "status" | "changed" | "deleted"; id: string; title: string;
+  status?: "open" | "in_progress" | "done";
+};
+export const streamTasks = pgTable("stream_tasks", {
+  id: id(),
+  groupId: uuid("group_id").notNull().references(() => streamGroups.id, { onDelete: "cascade" }),
+  createdBy: uuid("created_by").references(() => users.id, { onDelete: "set null" }),
+  title: text("title").notNull(),
+  notes: text("notes").notNull().default(""),
+  priority: text("priority").$type<"high" | "medium" | "low" | "none">().notNull().default("none"),
+  status: text("status").$type<"open" | "in_progress" | "done">().notNull().default("open"),
+  dueAt: ts("due_at"),
+  completedAt: ts("completed_at"),
+  createdAt: createdAt(),
+  updatedAt: updatedAt(),
+}, (t) => [index("stream_tasks_group_idx").on(t.groupId, t.status)]);
+
+export const streamTaskAssignees = pgTable("stream_task_assignees", {
+  taskId: uuid("task_id").notNull().references(() => streamTasks.id, { onDelete: "cascade" }),
+  userId: uuid("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+}, (t) => [primaryKey({ columns: [t.taskId, t.userId] }), index("stream_task_assignees_user_idx").on(t.userId)]);
+
+export const streamTaskComments = pgTable("stream_task_comments", {
+  id: id(),
+  taskId: uuid("task_id").notNull().references(() => streamTasks.id, { onDelete: "cascade" }),
+  authorId: uuid("author_id").references(() => users.id, { onDelete: "set null" }),
+  text: text("text").notNull(),
+  createdAt: createdAt(),
+}, (t) => [index("stream_task_comments_task_idx").on(t.taskId, t.createdAt)]);
+
+export const streamEvents = pgTable("stream_events", {
+  id: id(),
+  groupId: uuid("group_id").notNull().references(() => streamGroups.id, { onDelete: "cascade" }),
+  createdBy: uuid("created_by").references(() => users.id, { onDelete: "set null" }),
+  uid: text("uid").notNull(),
+  title: text("title").notNull(),
+  description: text("description").notNull().default(""),
+  location: text("location").notNull().default(""),
+  startsAt: ts("starts_at").notNull(),
+  endsAt: ts("ends_at").notNull(),
+  allDay: boolean("all_day").notNull().default(false),
+  timezone: text("timezone").notNull().default("UTC"),
+  rrule: text("rrule"),
+  exdates: jsonb("exdates").$type<string[]>().notNull().default([]),
+  createdAt: createdAt(),
+  updatedAt: updatedAt(),
+}, (t) => [index("stream_events_group_idx").on(t.groupId, t.startsAt)]);
+
+export const streamEventRsvps = pgTable("stream_event_rsvps", {
+  eventId: uuid("event_id").notNull().references(() => streamEvents.id, { onDelete: "cascade" }),
+  userId: uuid("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+  status: text("status").$type<"accepted" | "tentative" | "declined">().notNull(),
+  updatedAt: updatedAt(),
+}, (t) => [primaryKey({ columns: [t.eventId, t.userId] })]);
+
+/** Groups whose events someone turned off in their Calendar (shown by default). */
+export const streamCalendarHidden = pgTable("stream_calendar_hidden", {
+  groupId: uuid("group_id").notNull().references(() => streamGroups.id, { onDelete: "cascade" }),
+  userId: uuid("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+}, (t) => [primaryKey({ columns: [t.groupId, t.userId] })]);
+
+export const streamNotes = pgTable("stream_notes", {
+  id: id(),
+  groupId: uuid("group_id").notNull().references(() => streamGroups.id, { onDelete: "cascade" }),
+  createdBy: uuid("created_by").references(() => users.id, { onDelete: "set null" }),
+  updatedBy: uuid("updated_by").references(() => users.id, { onDelete: "set null" }),
+  title: text("title").notNull().default(""),
+  html: text("html").notNull().default(""),
+  text: text("text").notNull().default(""),
+  createdAt: createdAt(),
+  updatedAt: updatedAt(),
+}, (t) => [index("stream_notes_group_idx").on(t.groupId, t.updatedAt)]);
 
 // ---------------------------------------------------------------- reports + retention
 /**
@@ -1934,10 +2050,49 @@ export const migrations = pgTable("migrations", {
   secure: boolean("secure").notNull().default(true),
   /** { skipSpamTrash, since (YYYY-MM-DD) | null, excludeFolders: string[] } */
   options: jsonb("options").$type<Record<string, unknown>>().notNull().default({}),
+  /** imap (any server), microsoft or google (IMAP with XOAUTH2; host and port are the provider's). Migration 0124. */
+  provider: text("provider").notNull().default("imap"),
+  /** password | consent (each account signs in once) | service (the organization's app reads every mailbox). */
+  authMode: text("auth_mode").notNull().default("password"),
   createdBy: uuid("created_by").references(() => users.id, { onDelete: "set null" }),
   createdAt: createdAt(),
   updatedAt: updatedAt(),
 }, (t) => [index("migrations_org_idx").on(t.orgId)]);
+
+/** The organization's sign-in app per provider (migration/oauth.ts). Secrets are encrypted; never returned. Migration 0124. */
+export const migrationOauthApps = pgTable("migration_oauth_apps", {
+  id: id(),
+  orgId: uuid("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+  /** microsoft | google */
+  provider: text("provider").notNull(),
+  clientId: text("client_id").notNull().default(""),
+  clientSecretEnc: text("client_secret_enc"),
+  /** Microsoft: the directory (tenant) id or domain; "common" for personal and work accounts alike. */
+  tenantId: text("tenant_id"),
+  /** Google: the service account key (JSON, encrypted) for domain-wide delegation. */
+  serviceAccountEnc: text("service_account_enc"),
+  serviceAccountEmail: text("service_account_email"),
+  /** People may import their own mailbox from this provider (Settings → External accounts). */
+  allowUserImport: boolean("allow_user_import").notNull().default(false),
+  createdBy: uuid("created_by").references(() => users.id, { onDelete: "set null" }),
+  createdAt: createdAt(),
+  updatedAt: updatedAt(),
+}, (t) => [uniqueIndex("migration_oauth_apps_org_provider").on(t.orgId, t.provider)]);
+
+/** Provider sign-ins in progress: the state parameter (hashed), its purpose and PKCE verifier (encrypted). Used once. */
+export const migrationOauthStates = pgTable("migration_oauth_states", {
+  id: id(),
+  stateHash: text("state_hash").notNull(),
+  userId: uuid("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+  orgId: uuid("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+  provider: text("provider").notNull(),
+  /** admin_account | user_import */
+  purpose: text("purpose").notNull(),
+  target: jsonb("target").$type<Record<string, unknown>>().notNull().default({}),
+  verifierEnc: text("verifier_enc").notNull(),
+  expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+  createdAt: createdAt(),
+}, (t) => [uniqueIndex("migration_oauth_states_hash").on(t.stateHash), index("migration_oauth_states_expires").on(t.expiresAt)]);
 
 export type MigrationFolderState = { uidValidity: string; lastUid: number; total: number; imported: number; skipped: number; localFolderId?: string };
 
@@ -1947,6 +2102,8 @@ export const migrationAccounts = pgTable("migration_accounts", {
   mailboxId: uuid("mailbox_id").notNull().references(() => mailboxes.id, { onDelete: "cascade" }),
   username: text("username").notNull(),
   passwordEnc: text("password_enc").notNull(),
+  /** Consent sign-in (provider migrations): the encrypted token set. Migration 0124. */
+  oauthEnc: text("oauth_enc"),
   /** pending (not started) | queued | running | done | failed | stopped */
   status: text("status").notNull().default("pending"),
   folderState: jsonb("folder_state").$type<Record<string, MigrationFolderState>>().notNull().default({}),
@@ -2041,6 +2198,9 @@ export const calendarResources = pgTable("calendar_resources", {
   capacity: integer("capacity"),
   location: text("location").notNull().default(""),
   description: text("description").notNull().default(""),
+  /** Bookings wait for one of the approvers (apps/resource-approvals.ts), migration 0123. */
+  requiresApproval: boolean("requires_approval").notNull().default(false),
+  approverUserIds: jsonb("approver_user_ids").$type<string[]>().notNull().default([]),
   archivedAt: ts("archived_at"),
   createdAt: createdAt(),
 }, (t) => [index("calendar_resources_org_idx").on(t.orgId)]);
@@ -2049,8 +2209,22 @@ export const calendarResources = pgTable("calendar_resources", {
 export const resourceBookings = pgTable("resource_bookings", {
   resourceId: uuid("resource_id").notNull().references(() => calendarResources.id, { onDelete: "cascade" }),
   eventId: uuid("event_id").notNull().references(() => events.id, { onDelete: "cascade" }),
+  /** confirmed | pending (an approver hasn't decided; holds the slot as tentative) | declined (frees it). Migration 0123. */
+  status: text("status").$type<"confirmed" | "pending" | "declined">().notNull().default("confirmed"),
+  /** The event's time and repeat rule the request or decision was for (a moved event asks again). */
+  timing: text("timing"),
+  decidedByUserId: uuid("decided_by_user_id").references(() => users.id, { onDelete: "set null" }),
+  decidedAt: ts("decided_at"),
+  note: text("note").notNull().default(""),
   createdAt: createdAt(),
 }, (t) => [primaryKey({ columns: [t.resourceId, t.eventId] }), index("resource_bookings_event_idx").on(t.eventId)]);
+
+/** Files attached to an event (apps/event-attachments.ts): attachment rows with no message, kept while linked. Migration 0123. */
+export const eventAttachments = pgTable("event_attachments", {
+  eventId: uuid("event_id").notNull().references(() => events.id, { onDelete: "cascade" }),
+  attachmentId: uuid("attachment_id").notNull().references(() => attachments.id, { onDelete: "cascade" }),
+  createdAt: createdAt(),
+}, (t) => [primaryKey({ columns: [t.eventId, t.attachmentId] }), index("event_attachments_attachment_idx").on(t.attachmentId)]);
 
 /** Public scheduling links (apps/booking-pages.ts): /book/<slug>. */
 export const bookingPages = pgTable("booking_pages", {
@@ -2251,3 +2425,41 @@ export const smartViewBackfill = pgTable("smart_view_backfill", {
   after: uuid("after").notNull().default("00000000-0000-0000-0000-000000000000"),
   doneAt: ts("done_at"),
 });
+
+/**
+ * Admin console → Mail log (mail/mail-log.ts, admin/mail-log.ts; migration 0118): what isn't stored anywhere else.
+ * Per recipient of incoming mail (accepted, spam, quarantined, refused, mailbox full ...) with the connecting address
+ * and sender checks; refusals while the sending server was still connected; each attempt to hand outgoing mail to a
+ * remote server and its answer. Metadata only (never the message body). Kept MAIL_LOG_RETENTION_DAYS (30) days.
+ * trace_id groups the rows written for one received message.
+ */
+export const mailLogEvents = pgTable("mail_log_events", {
+  id: id(),
+  orgId: uuid("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+  createdAt: createdAt(),
+  traceId: uuid("trace_id").notNull(),
+  /** What happened: received (one recipient of incoming mail), smtp_rejected, relay_attempt. */
+  event: text("event").notNull(),
+  /** delivered, spam, quarantined, queued, rejected, bounced (see admin/mail-log.ts STATUSES). */
+  status: text("status").notNull(),
+  mailFrom: citext("mail_from"),
+  fromAddress: citext("from_address"),
+  recipient: citext("recipient"),
+  subject: text("subject").notNull().default(""),
+  messageIdHeader: text("message_id_header"),
+  remoteIp: text("remote_ip"),
+  helo: text("helo"),
+  /** No foreign keys: the log outlives the message, mailbox or delivery. */
+  messageId: uuid("message_id"),
+  mailboxId: uuid("mailbox_id"),
+  deliveryId: uuid("delivery_id"),
+  detail: jsonb("detail").$type<Record<string, unknown>>().notNull().default({}),
+}, (t) => [
+  index("mail_log_events_org_time_idx").on(t.orgId, t.createdAt.desc(), t.id.desc()),
+  index("mail_log_events_org_recipient_idx").on(t.orgId, t.recipient, t.createdAt.desc()),
+  index("mail_log_events_org_from_idx").on(t.orgId, t.fromAddress, t.createdAt.desc()),
+  index("mail_log_events_org_msgid_idx").on(t.orgId, t.messageIdHeader).where(sql`${t.messageIdHeader} is not null`),
+  index("mail_log_events_delivery_idx").on(t.deliveryId).where(sql`${t.deliveryId} is not null`),
+  index("mail_log_events_trace_idx").on(t.traceId),
+  index("mail_log_events_time_idx").on(t.createdAt),
+]);

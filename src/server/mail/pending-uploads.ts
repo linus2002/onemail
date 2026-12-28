@@ -6,7 +6,7 @@
  * - a mailbox may hold at most MAX_PENDING_UPLOAD_BYTES of them, and never more than its free space
  *   (assertUploadRoom, before a new upload is stored);
  * - ones left behind for a day (a composer closed without saving) are deleted by maintenance (pruneUnattachedUploads).
- *   Files kept for an unfinished mail merge stay.
+ *   Files kept for an unfinished mail merge stay, and so do files on calendar events (apps/event-attachments.ts).
  */
 import { sql } from "drizzle-orm";
 import { getDb } from "../db";
@@ -34,6 +34,7 @@ export async function pruneUnattachedUploads(hours = 24): Promise<number> {
     delete from attachments a
     where a.message_id is null and a.created_at < now() - make_interval(hours => ${hours})
       and not exists (select 1 from mail_merges mm where mm.status not in ('done', 'cancelled') and mm.attachment_ids ? a.id::text)
+      and not exists (select 1 from event_attachments ea where ea.attachment_id = a.id)
     returning a.blob_key`);
   await releaseBlobs(rows.map((r) => r.blob_key));
   return rows.length;

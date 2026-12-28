@@ -27,6 +27,7 @@ import { recordStat } from "../reports/stats";
 import { addressInScope, blockedFile, listMatch, orgDomainNames, orgSpam, policyForMailbox, type OrgSpam } from "./policy";
 import { forwardPlan, LOOP_HEADER, REDIRECT_QUEUE } from "./forwarding";
 import { claimedOnce, claimOnce, releaseOnce } from "./once";
+import { applyTagsAndHeaders, auditMatches, mailRuleOutcome, quarantineByRule, queueRuleCopies, type RuleMessage } from "./org-mail-rules";
 import { relayedBy } from "./relay-tag";
 import { createHash } from "node:crypto";
 import { recordDetection, ScannerUnavailableError, scanFile, type ScanStatus, type ScanVerdict } from "../security/virus-scan";
@@ -42,6 +43,7 @@ import { ingestReportMail, reportKindOf, type ReportKind } from "../admin/mail-r
 import { queueWebhooks } from "../platform/webhooks";
 import { looksLikeSmime, unwrapIncoming, type SmimeStatus } from "./smime";
 import { collectAutocrypt, looksLikePgp, unwrapIncomingPgp, type PgpStatus } from "./pgp";
+import { recordInbound } from "./mail-log";
 
 export interface Envelope {
   mailFrom: string;
@@ -696,6 +698,12 @@ export async function ingestRaw(raw: Buffer, envelope: Envelope, opts: IngestOpt
       ...(parsed.messageId ? {} : { onceKey: contentKey }) })
       .catch((e: unknown) => console.error("[journal] couldn't queue a report", e));
   }
+  // Admin console → Mail log (mail-log.ts): each recipient's outcome, for mail from outside (not local deliveries or imports).
+  if (!opts.trustedLocal && !opts.importToFolderId) {
+    await recordInbound({ envelope, from: from.address, subject, messageIdHeader, rawKey: rawBlob.key, results,
+      auth: { spf: auth.spf, dkim: auth.dkim, dmarc: auth.dmarc, dmarcPolicy: auth.dmarcPolicy, arc: auth.arc?.result },
+      released: opts.bypassSpam ? "quarantine" : opts.approvedGroupId ? "moderator" : undefined });
+  }
   return results;
 
   /** Report counters (mail_stats_daily) for one delivery outcome. */
@@ -709,7 +717,49 @@ export async function ingestRaw(raw: Buffer, envelope: Envelope, opts: IngestOpt
     for (const metric of list) await recordStat(mb?.orgId, mailboxId, metric);
   }
 
-  async function deliverToMailbox(mailboxId: string, rcpt: string): Promise<RecipientResult> {
+  /**
+   * The organization's mail rules (org-mail-rules.ts) for one recipient: refuse, hold, deliver elsewhere, or deliver
+   * here with tags / headers / compliance copies. null: no rule applies (delivered as usual). Not for imports, mail
+   * released from quarantine, or the organization's own mail (its outgoing rules applied when it was sent).
+   */
+  async function applyInboundRules(mailboxId: string, rcpt: string): Promise<RecipientResult | null> {
+    const box = await getDb().query.mailboxes.findFirst({ where: eq(schema.mailboxes.id, mailboxId), columns: { orgId: true } });
+    if (!box) return null;
+    if (opts.trustedLocal && (await domainsFor(box.orgId)).has(domainOf(from.address))) return null;
+    const m: RuleMessage = { senders: [...new Set([from.address, envelope.mailFrom ?? ""].filter(Boolean).map((a) => a.toLowerCase()))], recipients: [rcpt.toLowerCase()], subject };
+    const o = await mailRuleOutcome(box.orgId, "inbound", m).catch((e: unknown) => { console.error("[mail rules] couldn't read the rules; delivering as usual", e); return null; });
+    if (!o) return null;
+    await auditMatches(box.orgId, "inbound", o, m);
+    if (o.reject) return { address: rcpt, mailboxId, status: "rejected", reason: `550 5.7.1 ${o.reject.message}` };
+    if (o.quarantine) {
+      await quarantineByRule(o.quarantine, { orgId: box.orgId, mailboxId, onceId, rawBlobKey: rawBlob.key, mailFrom: envelope.mailFrom || null, fromAddress: from.address, fromName: from.name ?? null,
+        subject, snippet: makeSnippet(text), remoteIp: envelope.remoteIp ?? null, sizeBytes: raw.length });
+      return { address: rcpt, mailboxId, status: "quarantined", reason: `held by the mail rule ${o.quarantine.name}` };
+    }
+    let r: RecipientResult | null = null;
+    if (o.redirect) {
+      const target = await resolveRecipient(o.redirect.address);
+      for (const id of target?.mailboxIds ?? []) { const one = await deliverToMailbox(id, rcpt, true); r ??= { ...one, address: rcpt }; }
+      if (!r) console.warn(`[mail rules] ${o.redirect.rule.name}: ${o.redirect.address} isn't a mailbox here; delivered to the original recipient`);
+    }
+    r ??= await deliverToMailbox(mailboxId, rcpt, true);
+    if (r.messageId && r.mailboxId && (o.tags.length || o.headers.length)) {
+      await applyTagsAndHeaders(r.mailboxId, r.messageId, o.tags, o.headers).catch((e: unknown) => console.error("[mail rules] couldn't tag the message", e));
+    }
+    // One compliance copy per message and address, however many recipients matched.
+    if (o.bcc.length && (r.status === "delivered" || r.status === "spam")) {
+      const fresh: string[] = [];
+      for (const a of o.bcc) if (await claimOnce(`rulecopy:${box.orgId}:${onceId}:${a}`)) fresh.push(a);
+      await queueRuleCopies(box.orgId, rawBlob.key, fresh).catch((e: unknown) => console.error("[mail rules] couldn't queue a compliance copy", e));
+    }
+    return r;
+  }
+
+  async function deliverToMailbox(mailboxId: string, rcpt: string, skipRules = false): Promise<RecipientResult> {
+    if (!skipRules && !opts.importToFolderId && !opts.bypassSpam) {
+      const ruled = await applyInboundRules(mailboxId, rcpt);
+      if (ruled) return ruled;
+    }
     const db = getDb();
     // Everything read from other tables is read before the transaction: inside it, its connection is held (with the
     // lock below), and waiting there for a second one from the pool could use up the pool when many messages arrive

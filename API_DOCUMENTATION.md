@@ -120,6 +120,16 @@ Returns `{items[], nextCursor, errors?, highlight?}` with keyset pagination. Wit
 | DELETE `mailboxes/:mb/smart-view-senders?address=` *(write)* | — | "Sort mail from X again": their new mail is categorized again; mail already received stays as it is → `{ok}` |
 | GET `mailboxes/:mb/attachment-files` *(read)* | `kind?` (image, document, pdf, spreadsheet, presentation, archive, other), `q?` (≤200, file name or sender), `sort` (date_desc · date_asc · size_desc · size_asc · name_asc · name_desc), `all?` (Spam and Trash too), `cursor?`, `limit` (1–200, default 60) | `{items[{id, filename, kind, contentType, sizeBytes, scanStatus, messageId, subject, fromAddress, …}], nextCursor}`; inline pictures left out |
 
+## Mailbox delegation (`src/server/mail/delegation.ts`)
+The owner of a personal mailbox gives colleagues access (`mailbox_access` rows with `granted_via = 'owner'`). Levels: `read` = `read` (read only) or `organize`; `send` = `none`, `on_behalf` (From: the owner, Sender: the delegate) or `as`. A send level needs `organize`. Owner-given access is paused while the owner or delegate is suspended or the organization turns delegation off.
+| Method & path | Body | Result |
+|---|---|---|
+| GET `mailboxes/:mb/delegates` *(owner)* | — | `{allowed, delegates[{userId, name, email, active, read, send, managedByAdmin}]}` |
+| POST `mailboxes/:mb/delegates` *(owner)* | `{address, read, send}` (a colleague's address) | Adds or changes; the delegate is notified |
+| PATCH / DELETE `mailboxes/:mb/delegates/:uid` *(owner)* | `{read, send}` / — | Only access the owner gave; removal is immediate |
+| GET `me/delegated-to-me` · DELETE `me/delegated-to-me/:mb` | — | Mailboxes delegated to me `[{mailboxId, address, ownerName, live, read, send}]` · give access back |
+| GET `admin/delegations` · PUT `admin/delegations/settings` `{allowUsers}` · DELETE `admin/delegations/:mb/:uid` | | Admin (*shared* permission): every delegation in the organization, the "Users may delegate their mailbox" setting, revoke |
+
 ## AI (`src/server/mail/ai.ts`; only when the organization has an AI service set up)
 | Method & path | Body | Result |
 |---|---|---|

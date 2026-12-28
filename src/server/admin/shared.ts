@@ -22,6 +22,7 @@ import { createMailbox } from "../org/provisioning";
 import { adminContext, assertAddressFree, type AdminCtx } from "./admin";
 import type { RouteRegistrar } from "../api/router";
 import { isProtected, protectionFor } from "../mail/retention";
+import { registerAdminDelegationRoutes } from "../mail/delegation";
 
 const uuid = z.string().uuid();
 export const ACCESS = ["read", "write", "delegate"] as const;
@@ -150,6 +151,8 @@ export async function removeMember(ctx: AdminCtx, id: string, userId: string) {
 
 export function registerSharedRoutes(route: RouteRegistrar) {
   const c = (userId: string) => adminContext(userId);
+  // People's own mailboxes they delegated to colleagues (mail/delegation.ts): seen, revoked and allowed here.
+  registerAdminDelegationRoutes(route, c);
   route("GET", "admin/shared-mailboxes", async ({ user }) => listShared(await c(user.userId)));
   route("POST", "admin/shared-mailboxes", async ({ user, body }) => createShared(await c(user.userId), body));
   route("GET", "admin/shared-mailboxes/:id", async ({ user, params }) => sharedDetail(await c(user.userId), uuid.parse(params.id)));

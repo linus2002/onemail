@@ -42,6 +42,13 @@ import r10Send from "./r10-send";
 import r10Access from "./r10-access";
 import r10Auth from "./r10-auth";
 import r10Apps from "./r10-apps";
+import fMailLog from "./f-mail-log";
+import fDelegation from "./f-delegation";
+import fGroupSpaces from "./f-group-spaces";
+import fAdminPolicy from "./f-admin-policy";
+import fAiCompose from "./f-ai-compose";
+import fPhishingCal from "./f-phishing-cal";
+import fMigration from "./f-migration";
 import r9Admin from "./r9-admin";
 import r9Access from "./r9-access";
 import r9Send from "./r9-send";
@@ -55,4 +62,4 @@ import r8Server from "./r8-server";
 
 export type AreaCatalog = { es: Record<string, string>; fr: Record<string, string>; de: Record<string, string>; pt: Record<string, string>; fil: Record<string, string> };
 
-export const AREAS: AreaCatalog[] = [calendarStreams, appsSmall, adminShell, adminMigrationReports, adminPoliciesSecurity, adminDirectory, features, fixesCalendar, fixesSync, fixesMail, fixesUi, toolbar, signatures, auditDec2026, uxMail, uxAdmin, uxCompose, r4Mail, r4Apps, r4Server, r5Mail, r5Apps, r5Server, folderSettings, mentions, r6Mail, r6Folders, r6Sig, chat, zReader, zChat, zViews, r7Previews, r7Send, r7Reader, r7Chat, r7Views, r8Send, r8Reader, r8Chat, r8Previews, r8Server, r9Admin, r9Access, r9Send, r9Deploy, r9Mail, r9Apps, r10Admin, r10Send, r10Access, r10Auth, r10Apps];
+export const AREAS: AreaCatalog[] = [calendarStreams, appsSmall, adminShell, adminMigrationReports, adminPoliciesSecurity, adminDirectory, features, fixesCalendar, fixesSync, fixesMail, fixesUi, toolbar, signatures, auditDec2026, uxMail, uxAdmin, uxCompose, r4Mail, r4Apps, r4Server, r5Mail, r5Apps, r5Server, folderSettings, mentions, r6Mail, r6Folders, r6Sig, chat, zReader, zChat, zViews, r7Previews, r7Send, r7Reader, r7Chat, r7Views, r8Send, r8Reader, r8Chat, r8Previews, r8Server, r9Admin, r9Access, r9Send, r9Deploy, r9Mail, r9Apps, r10Admin, r10Send, r10Access, r10Auth, r10Apps, fMailLog, fDelegation, fGroupSpaces, fAdminPolicy, fAiCompose, fPhishingCal, fMigration];

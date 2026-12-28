@@ -3,6 +3,7 @@
  * outgoing rules, undo-send window and scheduled send (both via Outbox + a
  * delayed job), MIME generation, and dispatch to local or remote delivery.
  */
+import { refusedByOutboundRule } from "./org-mail-rules";
 import { confidentialInput } from "./confidential";
 import { sendAsFor, verifiedSendAs } from "./send-as";
 import { and, eq, inArray, ne, notInArray, sql } from "drizzle-orm";
@@ -245,6 +246,9 @@ async function sendOnce(ctx: MailboxContext, raw: ComposeInput, opts: SendOption
     : [];
   const content = [input.subject, input.plainText ? input.html : htmlToText(input.html), ...atts.map((a) => `${a.filename}\n${a.textContent ?? ""}`)].join("\n");
   const rules = await checkOutbound(ctx.mailboxId, all.map((a) => a.address), atts, content);
+  // The organization's outgoing mail rules (org-mail-rules.ts): a refusal is told now, with the rule's message.
+  const ruleRefusal = await refusedByOutboundRule(ctx.orgId, { senders: [input.from.toLowerCase()], recipients: all.map((a) => a.address.toLowerCase()), subject: input.subject });
+  if (ruleRefusal) throw new AppError("forbidden", ruleRefusal);
   await assertWarmup(ctx.orgId, input.from, all.map((a) => a.address));
   // S/MIME: a certificate for the From address, and (to encrypt) one for every recipient, before anything is queued.
   if (input.smime && (input.smime.sign || input.smime.encrypt)) {
@@ -537,7 +541,12 @@ export async function cancelSend(ctx: MailboxContext, messageId: string) {
 export async function onBehalfSender(mailboxId: string, userId: string | null | undefined): Promise<string | null> {
   if (!userId) return null;
   const mb = await getDb().query.mailboxes.findFirst({ where: eq(schema.mailboxes.id, mailboxId) });
-  if (mb?.kind !== "shared" || mb.sendMode !== "on_behalf") return null;
+  if (!mb) return null;
+  // A delegate's own way of sending (Settings → Delegation: "on behalf of" or "as"), else the shared mailbox's setting.
+  const access = await getDb().query.mailboxAccess.findFirst({ where: and(eq(schema.mailboxAccess.mailboxId, mailboxId), eq(schema.mailboxAccess.userId, userId)), columns: { permission: true, sendMode: true } });
+  if (!access || access.permission === "owner") return null;
+  const mode = access.sendMode ?? (mb.kind === "shared" ? mb.sendMode : "as");
+  if (mode !== "on_behalf") return null;
   const own = await getDb().select({ address: schema.mailboxes.address, name: schema.users.displayName }).from(schema.mailboxAccess)
     .innerJoin(schema.mailboxes, eq(schema.mailboxes.id, schema.mailboxAccess.mailboxId)).innerJoin(schema.users, eq(schema.users.id, schema.mailboxAccess.userId))
     .where(and(eq(schema.mailboxAccess.userId, userId), eq(schema.mailboxAccess.permission, "owner"), eq(schema.mailboxes.kind, "user"))).limit(1);

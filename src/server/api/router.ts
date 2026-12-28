@@ -38,10 +38,13 @@ import { registerAppRoutes } from "../apps/routes";
 import { registerStreamRoutes } from "../apps/streams";
 import { registerChatRoutes } from "../chat/routes";
 import { registerSmartViewRoutes } from "../mail/smart-view-routes";
+import { registerDelegationRoutes } from "../mail/delegation";
+import { registerAiComposeRoutes } from "../mail/ai-compose-routes";
 import { registerAdminRoutes } from "../admin/admin";
 import { DEFAULT_SECURITY, passwordRules } from "../auth/security-policy";
 import * as recovery from "../auth/recovery";
 import * as external from "../mail/external-sync";
+import { registerMigrationOAuthRoutes } from "../migration/oauth-routes";
 import * as forwarding from "../mail/forwarding";
 import * as sendAs from "../mail/send-as";
 import { orgDirectory } from "../mail/directory";
@@ -74,6 +77,7 @@ import { unsubscribe } from "../mail/unsubscribe";
 import { setMuted } from "../mail/mute";
 import { attachmentPreview } from "../mail/attachment-preview";
 import { adminContext } from "../admin/admin";
+import { assertManagedRoute, managedFor } from "../mail/managed-settings";
 import * as groupDelivery from "../mail/group-delivery";
 import { SlidingWindow } from "../platform/rate-limit";
 import { takeShared } from "../platform/shared-rate-limit";
@@ -250,6 +254,8 @@ route("GET", "me", async ({ user }) => {
   preferences: await getPreferences(user.userId),
   /** AI help (mail/ai.ts): set up on the server and allowed by the organization. */
   ai: await ai.aiAvailable(user.userId),
+  /** Settings areas locked or hidden and apps turned off by the person's mail policy (mail/managed-settings.ts). */
+  managed: await managedFor(user.userId),
   };
 }, { restricted: true });
 route("PATCH", "me/preferences", async ({ user, body }) => updatePreferences(user.userId, body));
@@ -447,6 +453,8 @@ route("POST", "mailboxes/:mb/external-accounts", async (c) => external.addAccoun
 route("PATCH", "mailboxes/:mb/external-accounts/:id", async (c) => { await external.updateAccount(await mb(c, "admin"), c.user.userId, uuid.parse(c.params.id), c.body); return { ok: true }; });
 route("DELETE", "mailboxes/:mb/external-accounts/:id", async (c) => { await external.removeAccount(await mb(c, "admin"), c.user.userId, uuid.parse(c.params.id)); return { ok: true }; });
 route("POST", "mailboxes/:mb/external-accounts/:id/sync", async (c) => { await external.syncNow((await mb(c, "admin")).mailboxId, uuid.parse(c.params.id)); return { ok: true }; });
+// Import from Gmail / Outlook.com (provider sign-in) and its callback.
+registerMigrationOAuthRoutes(route);
 
 // ---------------------------------------------------------------- account forwarding (changing it needs "send": it sends mail out of the mailbox)
 route("GET", "mailboxes/:mb/forwarding", async (c) => forwarding.forwardingOverview(await mb(c, "read")));
@@ -1210,6 +1218,8 @@ registerAppRoutes(route);
 registerStreamRoutes(route);
 registerChatRoutes(route);
 registerSmartViewRoutes(route);
+registerDelegationRoutes(route);
+registerAiComposeRoutes(route);
 registerAdminRoutes(route);
 
 // ---------------------------------------------------------------- dispatcher
@@ -1260,6 +1270,8 @@ export async function dispatch(req: NextRequest, segments: string[]): Promise<Ne
         : await sessionUser(req, { allowRestricted: found.r.restricted });
     const isJson = req.headers.get("content-type")?.includes("application/json");
     const body = ["POST", "PUT", "PATCH", "DELETE"].includes(req.method) && isJson && !found.r.rawBody ? await readJson(req, found.r.public ? MAX_PUBLIC_JSON_BYTES : MAX_JSON_BYTES) : undefined;
+    // Apps turned off and settings locked by the person's mail policy (mail/managed-settings.ts).
+    if (!found.r.public && user) await assertManagedRoute(user.userId, req.method, found.r.pattern);
     const result = await found.r.handler({ req, params: found.params, user, body, query: req.nextUrl.searchParams });
     // Browser sessions: until when this sign-in can still be good (the offline copy of mail follows it, public/sw.js).
     const session = found.r.public || viaToken ? undefined : user;

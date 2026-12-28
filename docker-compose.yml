@@ -95,6 +95,8 @@ x-common-env: &common-env
   BACKUP_KEEP_DAYS: ${BACKUP_KEEP_DAYS:-}
   BLOB_GC: ${BLOB_GC:-}
   BLOB_GC_GRACE_HOURS: ${BLOB_GC_GRACE_HOURS:-}
+  # Admin console → Mail log: days of message trace kept (30 by default).
+  MAIL_LOG_RETENTION_DAYS: ${MAIL_LOG_RETENTION_DAYS:-}
   # Integrations that may reach private networks (off unless "true")
   PUSH_ALLOWED_HOSTS: ${PUSH_ALLOWED_HOSTS:-}
   WEBHOOK_ALLOW_PRIVATE_HOSTS: ${WEBHOOK_ALLOW_PRIVATE_HOSTS:-}

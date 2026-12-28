@@ -6,6 +6,7 @@
  */
 import { orgSpam } from "./policy";
 import { rewriteLinks } from "./safe-links";
+import { checkReceived, type SenderCheck } from "./sender-check";
 import { queueTraining } from "./spam-learning";
 import { unsubscribeInfo } from "./unsubscribe";
 import { reminderFor } from "./reply-reminders";
@@ -21,6 +22,7 @@ import { folderByKind, templateFolderIds } from "../org/provisioning";
 import { highlightTerms, MAX_SEARCH_TERMS, parseSearchQuery, type SearchHighlight, type SearchTerm } from "./search-query";
 import { assertDeletable, notProtectedSql, protectionFor } from "./retention";
 import { brandLogoFor } from "./bimi";
+import { IMPORTANT_LIMIT, importantScore, importantSignals, importantWhere } from "./important";
 
 const m = schema.messages;
 
@@ -135,7 +137,7 @@ export const queryBool = z.union([z.boolean(), z.enum(["true", "false", "1", "0"
 
 export const listQuerySchema = z.object({
   folderId: z.string().uuid().optional(),
-  view: z.enum(["folder", "unread", "flagged", "archived", "attachments", "tag", "all", "newsletters", "notifications"]).default("folder"),
+  view: z.enum(["folder", "unread", "flagged", "archived", "attachments", "tag", "all", "newsletters", "notifications", "important"]).default("folder"),
   flag: z.enum(["info", "important", "followup"]).optional(),
   tagId: z.string().uuid().optional(),
   q: z.string().max(500).optional(),
@@ -262,6 +264,7 @@ export async function listMessages(mailboxId: string, q: ListQuery, viewerUserId
   if (q.open) where.push(isNull(m.handledAt));
   let errors: string[] | undefined;
   let highlight: SearchHighlight | undefined;
+  let importantScoreSql: SQL | null = null;
   const searching = Boolean(q.q?.trim());
   const folderList = await db.select({ id: schema.folders.id, kind: schema.folders.kind, parentId: schema.folders.parentId }).from(schema.folders).where(eq(schema.folders.mailboxId, mailboxId));
   const templateIds = templateFolderIds(folderList);
@@ -281,6 +284,12 @@ export async function listMessages(mailboxId: string, q: ListQuery, viewerUserId
     // Smart views (smart-views.ts): like the views above, Spam, Trash, Drafts, Outbox and templates are left out.
     if (q.view === "newsletters") where.push(eq(m.category, "newsletter"));
     if (q.view === "notifications") where.push(eq(m.category, "notification"));
+    // Important (important.ts): ranked unread mail, one page by score rather than by date.
+    if (q.view === "important") {
+      const signals = await importantSignals(mailboxId, viewerUserId);
+      importantScoreSql = importantScore(signals);
+      where.push(importantWhere(signals, importantScoreSql));
+    }
     if (q.view === "tag") {
       if (!q.tagId) throw new AppError("invalid_input", "tagId is required");
       where.push(sql`exists (select 1 from message_tags mt where mt.message_id = ${m.id} and mt.tag_id = ${q.tagId})`);
@@ -298,7 +307,7 @@ export async function listMessages(mailboxId: string, q: ListQuery, viewerUserId
   const bySize = q.sort.startsWith("size");
   const ascending = q.sort.endsWith("asc");
   // Conversation grouping and size sorting are mutually exclusive (as in the reference product).
-  const grouped = q.conversation && !bySize && !searching;
+  const grouped = q.conversation && !bySize && !searching && !importantScoreSql;
   const sortCol = bySize ? sql`size_bytes` : sql`received_at`;
   const cursor = q.cursor ? decodeCursor(q.cursor, bySize) : null;
   const cmp = ascending ? sql`>` : sql`<`;
@@ -317,7 +326,9 @@ export async function listMessages(mailboxId: string, q: ListQuery, viewerUserId
           from messages where ${whereSql} order by coalesce(conversation_id, id), received_at desc`
     : sql`select ${cols}, 1 as thread_count from messages where ${whereSql}`;
 
-  const listSql = sql`
+  const listSql = importantScoreSql
+    ? sql`select ${cols}, 1 as thread_count from messages where ${whereSql} order by ${importantScoreSql} desc, received_at desc, id desc limit ${Math.min(q.limit, IMPORTANT_LIMIT)}`
+    : sql`
     select * from (${base}) x where true ${cursorCond}
     order by ${sortCol} ${dir}, id ${dir}
     limit ${q.limit + 1}`;
@@ -357,7 +368,7 @@ export async function listMessages(mailboxId: string, q: ListQuery, viewerUserId
     scheduledSendAt: r.scheduled_send_at ? new Date(r.scheduled_send_at as string).toISOString() : null,
   }));
   const last = page[page.length - 1];
-  const nextCursor = rows.rows.length > q.limit && last
+  const nextCursor = !importantScoreSql && rows.rows.length > q.limit && last
     ? encodeCursor(bySize ? Number(last.size_bytes) : new Date(last.received_at as string).toISOString(), last.id as string)
     : null;
   return { items, nextCursor, errors, highlight };
@@ -375,15 +386,18 @@ export async function getMessage(mailboxId: string, messageId: string) {
     db.select({ recipient: schema.deliveries.recipient, state: schema.deliveries.state, lastError: schema.deliveries.lastError }).from(schema.deliveries).where(eq(schema.deliveries.messageId, messageId)),
   ]);
   const { searchVector: _sv, rawBlobKey: _rb, ...rest } = msg;
-  // Safe links: received mail's links go through the click-time check (mail/safe-links.ts) when the organization has it on.
-  if (rest.direction === "inbound" && rest.htmlBody) {
+  let senderCheck: SenderCheck | null = null;
+  if (rest.direction === "inbound") {
     const box = await db.query.mailboxes.findFirst({ where: eq(schema.mailboxes.id, mailboxId), columns: { orgId: true } });
-    if (box && (await orgSpam(box.orgId)).settings.safeLinks) rest.htmlBody = rewriteLinks(rest.htmlBody, msg.id);
+    // Phishing protection (mail/sender-check.ts): External tag, impersonation warning, suspicious links marked.
+    if (box) ({ senderCheck, htmlBody: rest.htmlBody } = await checkReceived(box.orgId, mailboxId, rest));
+    // Safe links: received mail's links go through the click-time check (mail/safe-links.ts) when the organization has it on.
+    if (box && rest.htmlBody && (await orgSpam(box.orgId)).settings.safeLinks) rest.htmlBody = rewriteLinks(rest.htmlBody, msg.id);
   }
   const [brandLogo, unsubscribe, replyReminder, muted] = await Promise.all([
     brandLogoFor(mailboxId, msg), unsubscribeInfo(mailboxId, msg), msg.direction === "outbound" ? reminderFor(msg.id) : null, isMuted(msg.conversationId),
   ]);
-  return { ...rest, attachments: atts, tagIds: tagRows.map((t) => t.tagId), deliveries, brandLogo, unsubscribe, replyReminder, muted };
+  return { ...rest, attachments: atts, tagIds: tagRows.map((t) => t.tagId), deliveries, brandLogo, unsubscribe, replyReminder, muted, senderCheck };
 }
 
 export async function getConversation(mailboxId: string, conversationId: string) {

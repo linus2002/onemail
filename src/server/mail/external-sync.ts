@@ -14,7 +14,13 @@
  *   run (dedupe key `ext:<id>`, so there is never more than one waiting).
  *   Maintenance re-creates a missing schedule; "Sync now" pulls it forward.
  * - A rejected password stops the schedule (status "error") so we don't keep
- *   hammering the provider; other errors are shown and retried next interval.
+ *   hammering the provider; other errors are shown and retried with backoff: each
+ *   failed run in a row doubles the wait (up to MAX_BACKOFF_MS).
+ * - Sign-in: a password, or a Microsoft / Google sign-in (IMAP with XOAUTH2, the
+ *   organization's app; migration/oauth.ts), renewed before each run.
+ * - Mode: periodic, or once (a one-time import: the account is "done" after the
+ *   first full pass). POP3 can delete mail on the server once it is copied
+ *   (leaveOnServer false).
  */
 import { and, eq, sql } from "drizzle-orm";
 import { z } from "zod";
@@ -29,9 +35,10 @@ import { importFailureKind, importGivenUp, ingestRaw, isTransientIngestError, ne
 import { policyForMailbox } from "./policy";
 import { normalizeEmail } from "./address";
 import { HOST_RE, SourceAuthError, sourceFactory, vetHost, type MailSource } from "../migration/source";
-import { ensureFolderPath, planFolders } from "../migration/engine";
+import { ensureFolderPath, planFolders, sourceProvider } from "../migration/engine";
 import type { MailboxContext } from "../auth/authz";
 import { Pop3Client, Pop3TooLargeError } from "./pop3-client";
+import { beginSignIn, connectWithToken, consentReady, consentToken, isOAuthProvider, OAuthGrantError, orgApp, providerImap, sealTokens, OAUTH_PROVIDERS, type OAuthProvider, type TokenSet } from "../migration/oauth";
 
 export const SYNC_QUEUE = "external.sync";
 export const MAX_ACCOUNTS = 5;
@@ -39,6 +46,10 @@ export const INTERVALS = [5, 10, 15, 30, 60] as const;
 const CHUNK = 25;
 const MAX_MESSAGE_BYTES = 50 * 1024 * 1024;
 const RECENT_DAYS = 30;
+/** Longest wait between runs after repeated failures. */
+const MAX_BACKOFF_MS = 24 * 3600_000;
+/** Minutes until the next run after `fails` failed runs in a row: the interval, doubled per failure. */
+export const backoffMinutes = (intervalMinutes: number, fails: number) => Math.min(MAX_BACKOFF_MS / 60_000, intervalMinutes * 2 ** Math.min(Math.max(fails, 0), 10));
 /** POP3: longest time between progress saves (see syncPop3). */
 const SAVE_EVERY_MS = 5_000;
 /** The save on a failed run is retried this many times, waiting EXIT_SAVE_DELAY_MS longer each time. */
@@ -61,16 +72,24 @@ export const accountInput = z.object({
   username: z.string().trim().min(1).max(320),
   password: z.string().min(1).max(1000),
   folderScope: z.enum(["inbox", "all"]).default("inbox"),
-  deliverTo: z.enum(["folder", "inbox"]).default("folder"),
+  /** A folder named after the account, the Inbox, or an existing folder (its id). */
+  deliverTo: z.union([z.enum(["folder", "inbox"]), z.string().uuid()]).default("folder"),
   intervalMinutes: interval.default(10),
   initialSync: z.enum(["new", "recent", "all"]).default("recent"),
+  mode: z.enum(["periodic", "once"]).default("periodic"),
+  /** POP3 only: false deletes mail on the other server once it is copied here. */
+  leaveOnServer: z.boolean().default(true),
 });
+/** The same settings for a provider sign-in (no server or password). */
+export const providerImportInput = accountInput.pick({ folderScope: true, deliverTo: true, intervalMinutes: true, initialSync: true, mode: true })
+  .extend({ provider: z.enum(OAUTH_PROVIDERS) });
 // No defaults: a partial update must not reset settings that weren't sent.
 const patchInput = z.object({
   password: z.string().min(1).max(1000),
   intervalMinutes: interval,
   folderScope: z.enum(["inbox", "all"]),
   paused: z.boolean(),
+  leaveOnServer: z.boolean(),
 }).partial();
 
 async function assertAllowed(mailboxId: string) {
@@ -80,6 +99,7 @@ async function assertAllowed(mailboxId: string) {
 
 const publicAccount = (a: typeof X.$inferSelect, folderName: string | null) => ({
   id: a.id, protocol: a.protocol, email: a.email, host: a.host, port: a.port, secure: a.secure, username: a.username, status: a.status,
+  authKind: a.authKind, oauthProvider: a.oauthProvider, mode: a.mode, leaveOnServer: a.leaveOnServer, failCount: a.failCount,
   folderScope: a.folderScope, intervalMinutes: a.intervalMinutes, initialSync: a.initialSync, targetFolderId: a.targetFolderId, targetFolderName: folderName ?? "Inbox",
   messagesImported: a.messagesImported, lastSyncAt: a.lastSyncAt, lastSuccessAt: a.lastSuccessAt, lastError: a.lastError, createdAt: a.createdAt,
 });
@@ -149,10 +169,36 @@ async function trySignIn(cfg: SignIn, mailboxId?: string) {
   try { return (await src.listFolders()).length; } finally { await src.close().catch(() => undefined); }
 }
 
+/** Providers people can sign in with here: the organization set up the app and lets people import. */
+export async function importProviders(mailboxId: string): Promise<OAuthProvider[]> {
+  const mb = await getDb().query.mailboxes.findFirst({ where: eq(schema.mailboxes.id, mailboxId), columns: { orgId: true } });
+  if (!mb) return [];
+  const apps = await getDb().select().from(schema.migrationOauthApps).where(eq(schema.migrationOauthApps.orgId, mb.orgId));
+  return OAUTH_PROVIDERS.filter((p) => apps.some((a) => a.provider === p && a.allowUserImport && consentReady(a)));
+}
+
 export async function listAccounts(mailboxId: string) {
   const rows = await getDb().select({ a: X, folder: schema.folders.name }).from(X).leftJoin(schema.folders, eq(schema.folders.id, X.targetFolderId)).where(eq(X.mailboxId, mailboxId)).orderBy(X.createdAt);
   const { rules } = await policyForMailbox(mailboxId);
-  return { allowed: rules.externalAccounts, maxAccounts: MAX_ACCOUNTS, accounts: rows.map((r) => publicAccount(r.a, r.folder)) };
+  return { allowed: rules.externalAccounts, maxAccounts: MAX_ACCOUNTS, providers: rules.externalAccounts ? await importProviders(mailboxId) : [], accounts: rows.map((r) => publicAccount(r.a, r.folder)) };
+}
+
+/** Where fetched mail goes: a folder named after the account, the Inbox (null), or one of the mailbox's folders. */
+async function targetFolder(mailboxId: string, deliverTo: string, email: string): Promise<{ id: string | null; name: string | null }> {
+  if (deliverTo === "inbox") return { id: null, name: null };
+  if (deliverTo === "folder") return { id: await ensureFolderPath(mailboxId, null, [email.replace(/[/\\]/g, "-").slice(0, 100)]), name: email };
+  const f = await getDb().query.folders.findFirst({ where: and(eq(schema.folders.id, deliverTo), eq(schema.folders.mailboxId, mailboxId)) });
+  if (!f || !["inbox", "archive", "custom"].includes(f.kind)) throw new AppError("invalid_input", "Choose your Inbox, Archive or one of your own folders");
+  return { id: f.kind === "inbox" ? null : f.id, name: f.kind === "inbox" ? null : f.name };
+}
+
+/** Limits shared by accounts added with a password and with a provider sign-in. */
+async function assertCanAdd(ctx: MailboxContext, v: { email: string; host: string; username: string; mode: string; initialSync: string }) {
+  const existing = await getDb().select({ id: X.id, host: X.host, username: X.username }).from(X).where(eq(X.mailboxId, ctx.mailboxId));
+  if (existing.length >= MAX_ACCOUNTS) throw new AppError("invalid_input", `You can connect up to ${MAX_ACCOUNTS} accounts`);
+  if (existing.some((e) => e.host === v.host && e.username.toLowerCase() === v.username.toLowerCase())) throw new AppError("conflict", "This account is already connected");
+  if (normalizeEmail(v.email) === ctx.address) throw new AppError("invalid_input", "That's this mailbox's own address");
+  if (v.mode === "once" && v.initialSync === "new") throw new AppError("invalid_input", "A one-time import needs mail to copy: choose all mail or the last 30 days");
 }
 
 export async function testAccount(mailboxId: string, raw: unknown) {
@@ -166,20 +212,18 @@ export async function addAccount(ctx: MailboxContext, userId: string, raw: unkno
   await assertAllowed(ctx.mailboxId);
   const v = accountInput.parse(raw);
   const db = getDb();
-  const existing = await db.select({ id: X.id, host: X.host, username: X.username }).from(X).where(eq(X.mailboxId, ctx.mailboxId));
-  if (existing.length >= MAX_ACCOUNTS) throw new AppError("invalid_input", `You can connect up to ${MAX_ACCOUNTS} accounts`);
-  if (existing.some((e) => e.host === v.host && e.username.toLowerCase() === v.username.toLowerCase())) throw new AppError("conflict", "This account is already connected");
-  if (normalizeEmail(v.email) === ctx.address) throw new AppError("invalid_input", "That's this mailbox's own address");
+  await assertCanAdd(ctx, v);
   await vetHost(v.host);
   await trySignIn(v, ctx.mailboxId); // only save details that work
-  const targetFolderId = v.deliverTo === "folder" ? await ensureFolderPath(ctx.mailboxId, null, [v.email.replace(/[/\\]/g, "-").slice(0, 100)]) : null;
+  const target = await targetFolder(ctx.mailboxId, v.deliverTo, v.email);
   const [a] = await db.insert(X).values({
     mailboxId: ctx.mailboxId, protocol: v.protocol, email: v.email, host: v.host, port: v.port, secure: v.secure, username: v.username, passwordEnc: encryptSecret(v.password),
-    targetFolderId, folderScope: v.protocol === "pop3" ? "inbox" : v.folderScope, intervalMinutes: v.intervalMinutes, initialSync: v.initialSync,
+    targetFolderId: target.id, folderScope: v.protocol === "pop3" ? "inbox" : v.folderScope, intervalMinutes: v.intervalMinutes, initialSync: v.initialSync,
+    mode: v.mode, leaveOnServer: v.protocol === "pop3" ? v.leaveOnServer : true,
   }).returning();
   await enqueue(SYNC_QUEUE, { accountId: a!.id }, { dedupeKey: dedupe(a!.id), maxAttempts: 3 });
-  await audit({ orgId: ctx.orgId, actorUserId: userId, action: "user.external_account_add", targetType: "external_account", targetId: a!.id, meta: { email: v.email, host: v.host } });
-  return publicAccount(a!, targetFolderId ? v.email : null);
+  await audit({ orgId: ctx.orgId, actorUserId: userId, action: "user.external_account_add", targetType: "external_account", targetId: a!.id, meta: { email: v.email, host: v.host, protocol: v.protocol, mode: v.mode, leaveOnServer: a!.leaveOnServer } });
+  return publicAccount(a!, target.name);
 }
 
 export async function updateAccount(ctx: MailboxContext, userId: string, id: string, raw: unknown) {
@@ -187,16 +231,18 @@ export async function updateAccount(ctx: MailboxContext, userId: string, id: str
   const v = patchInput.parse(raw);
   const set: Partial<typeof X.$inferInsert> = { updatedAt: new Date() };
   if (v.password) {
+    if (a.authKind === "oauth") throw new AppError("invalid_input", "This account signs in with the provider. Choose Sign in again.");
     await trySignIn({ protocol: a.protocol, host: a.host, port: a.port, secure: a.secure, username: a.username, password: v.password }, ctx.mailboxId);
     Object.assign(set, { passwordEnc: encryptSecret(v.password), status: "active", lastError: null });
   }
   if (v.intervalMinutes) set.intervalMinutes = v.intervalMinutes;
   if (v.folderScope && a.protocol !== "pop3") set.folderScope = v.folderScope;
-  if (v.paused !== undefined) set.status = v.paused ? "paused" : "active";
+  if (v.leaveOnServer !== undefined && a.protocol === "pop3") set.leaveOnServer = v.leaveOnServer;
+  if (v.paused !== undefined && a.status !== "done") set.status = v.paused ? "paused" : "active";
   if (set.status === "active") await assertAllowed(ctx.mailboxId);
   await getDb().update(X).set(set).where(eq(X.id, a.id));
   if (set.status === "active") await syncNow(ctx.mailboxId, a.id);
-  await audit({ orgId: ctx.orgId, actorUserId: userId, action: "user.external_account_update", targetType: "external_account", targetId: a.id, meta: { email: a.email, password: v.password ? "changed" : undefined, paused: v.paused } });
+  await audit({ orgId: ctx.orgId, actorUserId: userId, action: "user.external_account_update", targetType: "external_account", targetId: a.id, meta: { email: a.email, password: v.password ? "changed" : undefined, paused: v.paused, leaveOnServer: v.leaveOnServer } });
 }
 
 export async function removeAccount(ctx: MailboxContext, userId: string, id: string) {
@@ -207,8 +253,13 @@ export async function removeAccount(ctx: MailboxContext, userId: string, id: str
 
 /** Run as soon as possible: pull a waiting run forward, or queue one if none is waiting or running. */
 export async function syncNow(mailboxId: string, id: string) {
-  const a = await orgAccount(mailboxId, id);
-  if (a.status !== "active") throw new AppError("conflict", a.status === "paused" ? "Resume this account first" : "Update the password first");
+  let a = await orgAccount(mailboxId, id);
+  // A finished one-time import can be run again: it copies only mail that arrived since.
+  if (a.status === "done") {
+    await assertAllowed(mailboxId);
+    [a] = await getDb().update(X).set({ status: "active", updatedAt: new Date() }).where(eq(X.id, a.id)).returning() as [typeof a];
+  }
+  if (a.status !== "active") throw new AppError("conflict", a.status === "paused" ? "Resume this account first" : a.authKind === "oauth" ? "Sign in again first" : "Update the password first");
   const pulled = await getDb().update(schema.jobs).set({ runAt: new Date() })
     .where(and(eq(schema.jobs.queue, SYNC_QUEUE), eq(schema.jobs.dedupeKey, dedupe(a.id)), eq(schema.jobs.status, "pending"))).returning({ id: schema.jobs.id });
   if (!pulled.length) await enqueue(SYNC_QUEUE, { accountId: a.id }, { dedupeKey: dedupe(a.id), maxAttempts: 3 });
@@ -238,6 +289,65 @@ const MISSING_TRIES = 5;
 /** At most this many remembered per folder (a server that returns nothing at all mustn't grow the state forever). */
 const MAX_MISSING = 200;
 
+/** Sign in to an account's IMAP server: its password, or a provider token (renewed and kept when it runs out). */
+async function openExternalSource(a: typeof X.$inferSelect): Promise<MailSource> {
+  if (a.authKind !== "oauth") return sourceFactory()({ host: a.host, port: a.port, secure: a.secure, username: a.username, password: decryptSecret(a.passwordEnc) });
+  const mb = await getDb().query.mailboxes.findFirst({ where: eq(schema.mailboxes.id, a.mailboxId), columns: { orgId: true } });
+  const app = mb && isOAuthProvider(a.oauthProvider) ? await orgApp(mb.orgId, a.oauthProvider) : undefined;
+  if (!app || !isOAuthProvider(a.oauthProvider)) throw new OAuthGrantError("The sign-in app for this provider was removed");
+  let enc = a.oauthEnc;
+  return connectWithToken({ ...providerImap(a.oauthProvider), username: a.username },
+    (force) => consentToken(app, enc, async (next) => { enc = next; await getDb().update(X).set({ oauthEnc: next }).where(eq(X.id, a.id)); }, force));
+}
+
+// ================================================================ provider sign-in (people importing their own mailbox)
+/** Start "Import from Gmail / Outlook.com": the settings travel with the sign-in and are applied when it returns. */
+export async function startProviderImport(ctx: MailboxContext, userId: string, raw: unknown) {
+  await assertAllowed(ctx.mailboxId);
+  const v = providerImportInput.parse(raw);
+  if (!(await importProviders(ctx.mailboxId)).includes(v.provider)) throw new AppError("forbidden", "Your organization doesn't allow importing from this provider");
+  if (v.deliverTo !== "folder" && v.deliverTo !== "inbox") await targetFolder(ctx.mailboxId, v.deliverTo, "");
+  const n = (await getDb().select({ id: X.id }).from(X).where(eq(X.mailboxId, ctx.mailboxId))).length;
+  if (n >= MAX_ACCOUNTS) throw new AppError("invalid_input", `You can connect up to ${MAX_ACCOUNTS} accounts`);
+  if (v.mode === "once" && v.initialSync === "new") throw new AppError("invalid_input", "A one-time import needs mail to copy: choose all mail or the last 30 days");
+  return beginSignIn({ userId, orgId: ctx.orgId, provider: v.provider, purpose: "user_import", target: { mailboxId: ctx.mailboxId, settings: v } });
+}
+
+/** "Sign in again" for a provider account whose sign-in expired or was revoked. */
+export async function reauthorizeAccount(ctx: MailboxContext, userId: string, id: string) {
+  const a = await orgAccount(ctx.mailboxId, id);
+  if (a.authKind !== "oauth" || !isOAuthProvider(a.oauthProvider)) throw new AppError("invalid_input", "This account signs in with a password");
+  await assertAllowed(ctx.mailboxId);
+  return beginSignIn({ userId, orgId: ctx.orgId, provider: a.oauthProvider, purpose: "user_import", target: { mailboxId: ctx.mailboxId, accountId: a.id }, loginHint: a.username });
+}
+
+/** The provider sent the person back with a token: connect the account (or renew its sign-in). */
+export async function completeProviderImport(ctx: MailboxContext, userId: string, provider: OAuthProvider, target: Record<string, unknown>, tokens: TokenSet, email: string | null) {
+  await assertAllowed(ctx.mailboxId);
+  if (!(await importProviders(ctx.mailboxId)).includes(provider)) throw new AppError("forbidden", "Your organization doesn't allow importing from this provider");
+  if (!email) throw new AppError("invalid_input", "The provider didn't say which account signed in", { oauthError: "no_email" });
+  const db = getDb();
+  if (typeof target.accountId === "string") {
+    const a = await orgAccount(ctx.mailboxId, target.accountId);
+    if (email !== a.username.toLowerCase()) throw new AppError("invalid_input", "The account signed in isn't the one listed", { oauthError: "wrong_account" });
+    await db.update(X).set({ oauthEnc: sealTokens(tokens), status: a.status === "done" ? "done" : "active", failCount: 0, lastError: null, updatedAt: new Date() }).where(eq(X.id, a.id));
+    if (a.status !== "done") await syncNow(ctx.mailboxId, a.id);
+    await audit({ orgId: ctx.orgId, actorUserId: userId, action: "user.external_account_update", targetType: "external_account", targetId: a.id, meta: { email: a.email, signIn: "renewed" } });
+    return a.id;
+  }
+  const v = providerImportInput.parse(target.settings);
+  const imap = providerImap(provider);
+  await assertCanAdd(ctx, { email, host: imap.host, username: email, mode: v.mode, initialSync: v.initialSync });
+  const t = await targetFolder(ctx.mailboxId, v.deliverTo, email);
+  const [a] = await db.insert(X).values({
+    mailboxId: ctx.mailboxId, protocol: "imap", email, ...imap, username: email, passwordEnc: "", authKind: "oauth", oauthProvider: provider, oauthEnc: sealTokens(tokens),
+    targetFolderId: t.id, folderScope: v.folderScope, intervalMinutes: v.intervalMinutes, initialSync: v.initialSync, mode: v.mode,
+  }).returning();
+  await enqueue(SYNC_QUEUE, { accountId: a!.id }, { dedupeKey: dedupe(a!.id), maxAttempts: 3 });
+  await audit({ orgId: ctx.orgId, actorUserId: userId, action: "user.external_account_add", targetType: "external_account", targetId: a!.id, meta: { email, host: imap.host, provider, mode: v.mode } });
+  return a!.id;
+}
+
 export const syncJob: JobHandler = async (payload) => {
   const db = getDb();
   const a = await db.query.externalAccounts.findFirst({ where: eq(X.id, String(payload.accountId ?? "")) });
@@ -248,6 +358,10 @@ export const syncJob: JobHandler = async (payload) => {
     await db.update(X).set({ status: "paused", lastError: "Your organization turned off outside mail accounts", updatedAt: new Date() }).where(eq(X.id, a.id));
     return;
   }
+  if (a.authKind === "oauth" && !(isOAuthProvider(a.oauthProvider) && (await importProviders(a.mailboxId)).includes(a.oauthProvider))) {
+    await db.update(X).set({ status: "paused", lastError: "Your organization turned off importing from this provider", updatedAt: new Date() }).where(eq(X.id, a.id));
+    return;
+  }
   const started = Date.now();
   const state = { ...a.syncState };
   let imported = a.messagesImported, newMail = 0;
@@ -255,6 +369,11 @@ export const syncJob: JobHandler = async (payload) => {
   let passedOver = 0;
   let source: MailSource | null = null;
   const save = (extra: Partial<typeof X.$inferInsert> = {}) => db.update(X).set({ syncState: state, messagesImported: imported, lastSyncAt: new Date(), updatedAt: new Date(), ...extra }).where(eq(X.id, a.id));
+  /** A complete run: failures in a row start over; a one-time import is finished (no next run). */
+  const completed = async (extra: Partial<typeof X.$inferInsert>) => {
+    await save({ ...extra, failCount: 0, lastSuccessAt: new Date(), ...(a.mode === "once" ? { status: "done" } : {}) });
+    return a.mode === "once" ? undefined : next();
+  };
 
   try {
     if (a.protocol === "pop3") {
@@ -264,12 +383,13 @@ export const syncJob: JobHandler = async (payload) => {
         return next();
       }
       if (r === "more") { await save(); return { requeueAt: new Date() }; }
-      await save({ lastError: null, lastSuccessAt: new Date() });
       if (newMail) await publish({ type: "folders.changed", mailboxId: a.mailboxId });
-      return next();
+      return await completed({ lastError: null });
     }
-    source = await sourceFactory()({ host: a.host, port: a.port, secure: a.secure, username: a.username, password: decryptSecret(a.passwordEnc) });
-    const plans = planFolders(await source.listFolders(), { skipSpamTrash: true, since: null, excludeFolders: [] });
+    source = await openExternalSource(a);
+    // Gmail and Exchange name their special folders (and hold non-mail folders) in known ways, password or sign-in alike.
+    const provider = a.authKind === "oauth" ? sourceProvider(a.oauthProvider ?? "") : a.host === "imap.gmail.com" ? "google" : a.host === "outlook.office365.com" ? "microsoft" : "imap";
+    const plans = planFolders(await source.listFolders(), { skipSpamTrash: true, since: null, excludeFolders: [] }, provider);
     const root = async () => {
       if (a.targetFolderId && (await db.query.folders.findFirst({ where: and(eq(schema.folders.id, a.targetFolderId), eq(schema.folders.mailboxId, a.mailboxId)) }))) return a.targetFolderId;
       return (await folderByKind(db, a.mailboxId, "inbox")).id;
@@ -382,23 +502,26 @@ export const syncJob: JobHandler = async (payload) => {
       }
       firstPassDone();
     }
-    await save({ lastError: passedOver ? `${passedOver} message(s) couldn't be copied: larger than 50 MB, or the server didn't send them.` : null, lastSuccessAt: new Date() });
     if (newMail) await publish({ type: "folders.changed", mailboxId: a.mailboxId });
-    return next();
+    return await completed({ lastError: passedOver ? `${passedOver} message(s) couldn't be copied: larger than 50 MB, or the server didn't send them.` : null });
   } catch (e) {
     const message = (e instanceof Error ? e.message : String(e)).slice(0, 500);
     if (e instanceof SourceAuthError) {
-      await save({ status: "error", lastError: "The server rejected the password. Enter the current password (or a new app password) to resume." });
+      await save({ status: "error", lastError: a.authKind === "oauth"
+        ? "The sign-in for this account has expired or was revoked. Choose Sign in again to resume."
+        : "The server rejected the password. Enter the current password (or a new app password) to resume." });
       return; // don't keep retrying a bad password
     }
+    // Failed again: the next run waits longer each time (see backoffMinutes), and the reason is shown.
+    const fails = a.failCount + 1, wait = backoffMinutes(a.intervalMinutes, fails - 1);
     // Retried a few times: for POP3 this save also carries the last unsaved batch of seen UIDLs (see syncPop3),
     // and a short database blip shouldn't make those messages be fetched again.
     for (let i = 0; ; i++) {
-      const ok = await save({ lastError: `Couldn't fetch mail: ${message}. Trying again in ${a.intervalMinutes} minutes.` }).then(() => true, () => false);
+      const ok = await save({ failCount: fails, lastError: `Couldn't fetch mail: ${message}. Trying again in ${wait} minutes.` }).then(() => true, () => false);
       if (ok || i >= EXIT_SAVE_RETRIES) break;
       await new Promise((r) => setTimeout(r, EXIT_SAVE_DELAY_MS * (i + 1)));
     }
-    return next();
+    return { requeueAt: new Date(Date.now() + wait * 60_000) };
   } finally {
     await source?.close().catch(() => undefined);
   }
@@ -497,6 +620,9 @@ async function syncPop3(
       const status = r[0]?.status;
       if (status === "over_quota") return "over_quota";
       if (status === "delivered" || status === "spam") counted(fresh);
+      // Not leaving a copy: deleted on the server once stored here (or found here already). The server removes it
+      // when the session ends normally, so a run cut short leaves everything in place.
+      if (!a.leaveOnServer && (status === "delivered" || status === "spam" || status === "duplicate")) await pop.dele(m.n);
       seen.add(m.uid); keep(); await progress();
     }
     keep(true);

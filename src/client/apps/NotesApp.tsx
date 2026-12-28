@@ -10,7 +10,7 @@ import { useEmptyNames } from "./emptyNames";
 import { fetchPages } from "./paging";
 import { t } from "../i18n";
 
-interface Note { id: string; title: string; html: string; text: string; color: string; pinned: boolean; notebook: string; remindAt?: string | null; sourceMessageId: string | null; updatedAt: string; role?: "owner" | "editor" | "viewer"; owner?: { name: string; email: string } }
+export interface Note { id: string; title: string; html: string; text: string; color: string; pinned: boolean; notebook: string; remindAt?: string | null; sourceMessageId: string | null; updatedAt: string; role?: "owner" | "editor" | "viewer"; owner?: { name: string; email: string } }
 const COLORS: [string, string][] = [["default", "var(--bg)"], ["yellow", "#fff8d6"], ["green", "#e6f6ea"], ["blue", "#e7f0ff"], ["pink", "#fde8ef"], ["purple", "#f1e9fe"]];
 const COLOR_NAME: Record<string, string> = { default: "Default", yellow: "Yellow", green: "Green", blue: "Blue", pink: "Pink", purple: "Purple" };
 const I = { size: 18, strokeWidth: 1.6 } as const;
@@ -149,7 +149,14 @@ const readUnsaved = (id: string): Unsaved | null => {
 const keepUnsaved = (id: string, v: Omit<Unsaved, "at">) => { try { localStorage.setItem(unsavedKey(id), JSON.stringify({ ...v, at: new Date().toISOString() })); } catch { /* storage full or blocked */ } };
 const dropUnsaved = (id: string) => { try { localStorage.removeItem(unsavedKey(id)); } catch { /* storage unavailable */ } };
 
-function NoteEditor({ note, fresh, allBooks, onClose, onDeleted }: { note: Note; fresh: boolean; allBooks: string[]; onClose: () => void; onDeleted: () => void }) {
+/**
+ * A Streams group's shared note (GroupSpaces.tsx) in this editor: saved at `path` with the same conflict guard, edited by
+ * every member; `footer` takes the place of the owner's and shared-note controls (it gets the save status).
+ */
+export type GroupNoteMode = { path: string; footer: (status: string) => React.ReactNode; onSaved?: (n: Note) => void };
+
+export function NoteEditor({ note, fresh, allBooks, onClose, onDeleted, group }: { note: Note; fresh: boolean; allBooks: string[]; onClose: () => void; onDeleted: () => void; group?: GroupNoteMode }) {
+  const path = group?.path ?? `notes/${note.id}`;
   const [title, setTitle] = useState(note.title);
   const [color, setColor] = useState(note.color);
   const [pinned, setPinned] = useState(note.pinned);
@@ -201,8 +208,9 @@ function NoteEditor({ note, fresh, allBooks, onClose, onDeleted }: { note: Note;
       dirty.current = false;
       try {
         const fields = owner ? { title, html: body, color, pinned, ...extra } : { title, html: body };
-        const saved = await api<Note>(`notes/${note.id}`, { method: "PATCH", body: force ? fields : { ...fields, baseUpdatedAt: base.current } });
+        const saved = await api<Note>(path, { method: "PATCH", body: force ? fields : { ...fields, baseUpdatedAt: base.current } });
         base.current = saved.updatedAt;
+        group?.onSaved?.(saved);
         conflicted.current = false;
         setConflict(false);
         if (!dirty.current) dropUnsaved(note.id);
@@ -218,7 +226,7 @@ function NoteEditor({ note, fresh, allBooks, onClose, onDeleted }: { note: Note;
     const next = queue.current.then(run, run);
     queue.current = next;
     return next;
-  }, [note.id, owner, ro]);
+  }, [note.id, owner, ro, path, group]);
   /** Shows the version saved elsewhere (the person's own text is left on the clipboard first, when the browser allows). */
   const reloadLatest = async () => {
     try {
@@ -226,7 +234,7 @@ function NoteEditor({ note, fresh, allBooks, onClose, onDeleted }: { note: Note;
       if (mine.trim()) await navigator.clipboard?.writeText(`${latest.current.title}\n\n${mine}`).catch(() => undefined);
       // Also kept here, offered back below the latest version (the clipboard may be refused or overwritten).
       if (dirty.current) keepUnsaved(note.id, { title: latest.current.title, html: html.current });
-      const fresh = await api<Note>(`notes/${note.id}`);
+      const fresh = await api<Note>(path);
       clearTimeout(timer.current);
       base.current = fresh.updatedAt;
       html.current = fresh.html;
@@ -247,8 +255,8 @@ function NoteEditor({ note, fresh, allBooks, onClose, onDeleted }: { note: Note;
   /** A note made with "New Note" and closed without anything in it. */
   const leftEmpty = () => fresh && !touched.current && !latest.current.title.trim() && !html.current.replace(/<[^>]*>|&nbsp;/g, "").trim();
   // Leaving without closing (Back, switching app): save what's pending, or remove the untouched new note.
-  const live = useRef({ save, leftEmpty });
-  useEffect(() => { live.current = { save, leftEmpty }; });
+  const live = useRef({ save, leftEmpty, path });
+  useEffect(() => { live.current = { save, leftEmpty, path }; });
   useEffect(() => {
     // Shown again right after going away (development double mount): keep the note.
     const waiting = pendingDelete.get(note.id);
@@ -257,7 +265,7 @@ function NoteEditor({ note, fresh, allBooks, onClose, onDeleted }: { note: Note;
       clearTimeout(timer.current);
       if (gone.current) return;
       if (live.current.leftEmpty()) {
-        pendingDelete.set(note.id, setTimeout(() => { pendingDelete.delete(note.id); void api(`notes/${note.id}`, { method: "DELETE" }).catch(() => undefined); }, 0));
+        pendingDelete.set(note.id, setTimeout(() => { pendingDelete.delete(note.id); void api(live.current.path, { method: "DELETE" }).catch(() => undefined); }, 0));
       } else if (dirty.current) void live.current.save();
     };
   }, [note.id]);
@@ -267,7 +275,7 @@ function NoteEditor({ note, fresh, allBooks, onClose, onDeleted }: { note: Note;
     clearTimeout(timer.current);
     if (leftEmpty()) {
       gone.current = true; // the unmount cleanup mustn't delete it a second time
-      try { await api(`notes/${note.id}`, { method: "DELETE" }); } catch { /* left behind empty: harmless */ }
+      try { await api(path, { method: "DELETE" }); } catch { /* left behind empty: harmless */ }
       onClose();
       return;
     }
@@ -321,8 +329,9 @@ function NoteEditor({ note, fresh, allBooks, onClose, onDeleted }: { note: Note;
           <button title={t("Link")} onClick={async () => { const u = await askPrompt(t("Link URL (https://…)")); if (u && /^https?:/i.test(u)) exec("createLink", u); }}><Link2 {...I} /></button>
         </div>}
         <div ref={ed} className="editor input" contentEditable={!ro} suppressContentEditableWarning style={{ minHeight: 260, background: "transparent" }} onInput={schedule} role="textbox" aria-multiline="true" aria-label={t("Note")} />
-        <AppFiles kind="notes" id={note.id} readOnly={ro} />
-        {!owner && <div className="row" style={{ justifyContent: "space-between" }}>
+        {!group && <AppFiles kind="notes" id={note.id} readOnly={ro} />}
+        {group && <div className="row" style={{ justifyContent: "space-between", flexWrap: "wrap" }}>{group.footer(status)}</div>}
+        {!owner && !group && <div className="row" style={{ justifyContent: "space-between" }}>
           <span className="muted" style={{ fontSize: 11 }}>{status}</span>
           <button className="btn" onClick={async () => { if (await askConfirm(t("Remove this shared note from your list?"), { ok: "Remove", danger: true })) { clearTimeout(timer.current); try { await api(`notes/${note.id}/shares/me`, { method: "DELETE" }); gone.current = true; dirty.current = false; onDeleted(); } catch (e) { setStatus(errText(e)); } } }}><UserMinus {...I} />{t("Remove from my notes")}</button>
         </div>}

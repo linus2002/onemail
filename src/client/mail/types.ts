@@ -71,7 +71,9 @@ export interface Preferences {
   /** Per-folder settings (Settings → Folders); server: settings/preferences.ts. */
   folders: { notify: string[]; quiet: string[]; flat: string[] };
   /** Smart views shown in the folder pane (Settings → Folders); server: settings/preferences.ts. */
-  views?: { newsletters: boolean; notifications: boolean };
+  views?: { newsletters: boolean; notifications: boolean; important?: boolean };
+  /** Checks before sending (Settings → Compose); server: settings/preferences.ts. */
+  sendWarnings?: { attachment: boolean; external: boolean; emptySubject: boolean; replyAll: boolean; replyAllThreshold: number };
 }
 
 /** Folder kinds whose new mail can notify (server: NOTIFIABLE_FOLDER_KINDS). */
@@ -92,7 +94,7 @@ export type View =
   | { kind: "folder"; folderId: string }
   | { kind: "unread" } | { kind: "flagged"; flag?: "info" | "important" | "followup" } | { kind: "archived" } | { kind: "attachments" } | { kind: "all" }
   /** Smart views (server: mail/smart-views.ts), and the attachments browser (files, not messages). */
-  | { kind: "newsletters" } | { kind: "notifications" } | { kind: "files" }
+  | { kind: "newsletters" } | { kind: "notifications" } | { kind: "files" } | { kind: "important" }
   | { kind: "tag"; tagId: string }
   /** Shared mailboxes. */
   | { kind: "assigned"; who: "me" | "none" | "open" };

@@ -28,6 +28,7 @@ import { buildItip, parseItip, type ItipEvent, type ItipMethod, type PartStat } 
 import { formatForUser, regionFor } from "../settings/preferences";
 import { writableCalendar } from "./calendar-sharing";
 import { bookResources } from "./resources";
+import { assertAttachable, filesOfEvent, invitationFiles, setEventFiles } from "./event-attachments";
 import { requireMailbox } from "../auth/authz";
 import { fromWall, isValidTimeZone, wallOf } from "../../lib/time";
 
@@ -39,6 +40,8 @@ export interface EventInput {
   showAs?: "busy" | "free" | "out_of_office";
   /** Rooms and equipment booked with it (apps/resources.ts); undefined leaves bookings as they are. */
   resourceIds?: string[];
+  /** Files on the event (apps/event-attachments.ts): uploads or files it already has; undefined leaves them as they are. */
+  attachmentIds?: string[];
 }
 
 const STATUS_TO_PARTSTAT: Record<Attendee["status"], PartStat> = { needs_action: "NEEDS-ACTION", accepted: "ACCEPTED", declined: "DECLINED", tentative: "TENTATIVE" };
@@ -103,10 +106,12 @@ function toItip(e: EventRow, organizer: { email: string; name?: string } | null,
  */
 export type PreparedEvent = { input: EventInput; attendees: Attendee[]; orgId: string | null };
 
-export async function prepareEvent(userId: string, given: EventInput): Promise<PreparedEvent> {
+/** `relatedEventId`: an event whose files the new one may take too (a date detached from its series). */
+export async function prepareEvent(userId: string, given: EventInput, relatedEventId?: string): Promise<PreparedEvent> {
   const input = allDayUtc(given, given.timezone);
   const { level } = await writableCalendar(userId, input.calendarId);
   if (level !== "owner" && input.attendees.length) throw guestsNeedOwner();
+  await assertAttachable(userId, input.attachmentIds, relatedEventId);
   const me = await primaryMailbox(userId);
   const attendees = dedupeAttendees(input.attendees.map((a) => ({ ...a, status: "needs_action" as const })), me?.address);
   return { input, attendees, orgId: input.resourceIds?.length ? await orgOf(userId) : null };
@@ -114,9 +119,10 @@ export async function prepareEvent(userId: string, given: EventInput): Promise<P
 
 /** Saves the event and its room bookings with `tx` only: a clash refuses both. */
 export async function insertEvent(tx: Tx, p: PreparedEvent) {
-  const { resourceIds, ...fields } = p.input;
+  const { resourceIds, attachmentIds, ...fields } = p.input;
   const [r] = await tx.insert(schema.events).values({ ...fields, attendees: p.attendees, uid: `${crypto.randomUUID()}@relaymail` }).returning();
   if (resourceIds?.length) await bookResources(tx, p.orgId!, r!, resourceIds);
+  if (attachmentIds?.length) await setEventFiles(tx, r!.id, attachmentIds);
   return r!;
 }
 
@@ -146,7 +152,7 @@ export async function detachOccurrence(userId: string, id: string, occurrence: s
   if (level !== "owner" && event.attendees.length) throw guestsNeedOwner();
   const occ = new Date(occurrence);
   if (Number.isNaN(occ.getTime())) throw new AppError("invalid_input", "Unknown date");
-  const p = await prepareEvent(userId, { ...input, rrule: null });
+  const p = await prepareEvent(userId, { ...input, rrule: null }, id);
   const sequence = event.sequence + 1;
   const row = await getDb().transaction(async (tx) => {
     // The date leaves the series first, so the series' own room booking for it doesn't count as a clash.
@@ -198,8 +204,12 @@ export async function updateEvent(userId: string, id: string, given: EventInput)
   const added = attendees.filter((a) => !prev.has(a.email)).map((a) => a.email);
   // Guests hear only about changes that matter to them (iTIP): time, repeat rule, title, place or description.
   // A reminder, colour, calendar or "show as" change is personal: no new SEQUENCE, no mail to everyone.
-  const changed = meaningfulChange(event, input);
-  const { resourceIds, ...fields } = input;
+  // New or removed files are news for the guests too (the invitation carries them).
+  await assertAttachable(userId, input.attachmentIds, id);
+  const filesBefore = input.attachmentIds ? (await filesOfEvent(id)).map((f) => f.id).sort() : null;
+  const filesChanged = Boolean(filesBefore && JSON.stringify(filesBefore) !== JSON.stringify([...new Set(input.attachmentIds)].sort()));
+  const changed = meaningfulChange(event, input) || filesChanged;
+  const { resourceIds, attachmentIds, ...fields } = input;
   // Cancelled and changed dates follow the series when it moves (and go when they're no longer one of its dates).
   const carried = remapExceptions(event, fields);
   const row = await db.transaction(async (tx) => {
@@ -208,6 +218,7 @@ export async function updateEvent(userId: string, id: string, given: EventInput)
     // Bookings move with the event; a new time that clashes refuses the change.
     const keep = resourceIds ?? (await tx.select({ id: schema.resourceBookings.resourceId }).from(schema.resourceBookings).where(eq(schema.resourceBookings.eventId, id))).map((b) => b.id);
     if (keep.length || resourceIds) await bookResources(tx, await orgOf(userId), r!, keep);
+    if (attachmentIds) await setEventFiles(tx, id, attachmentIds);
     return r!;
   });
   await scheduleReminder(row!);
@@ -457,7 +468,9 @@ export const inviteJob: JobHandler = async (p) => {
     ? (await db.select().from(schema.events).where(and(eq(schema.events.calendarId, event.calendarId), isOverrideOf(event.uid), sql`${schema.events.organizer} is null`)))
       .flatMap((o) => { const rid = new Date(o.uid.slice(event!.uid.length + 1)); return Number.isNaN(rid.getTime()) ? [] : [toItip({ ...o, sequence: event!.sequence }, organizer, rid)]; })
     : [];
-  const ics = buildItip(method, toItip(event, organizer, recurrenceId), changedDates);
+  // Files on the event (event-attachments.ts): links for calendar apps, and the files themselves while they fit.
+  const files = method === "REQUEST" && p.eventId ? await invitationFiles(event.id) : { mail: [], links: [], omitted: [] };
+  const ics = buildItip(method, { ...toItip(event, organizer, recurrenceId), attach: files.links }, changedDates);
   const when = fmtWhen(event.startsAt, event.endsAt, event.allDay, event.timezone);
   const prefix = method === "CANCEL" ? "Cancelled" : method === "DECLINECOUNTER" ? "Time kept" : event.sequence > 0 ? "Updated invitation" : "Invitation";
   const subject = `${prefix}: ${event.title} @ ${when}`;
@@ -467,8 +480,11 @@ export const inviteJob: JobHandler = async (p) => {
       method === "CANCEL" ? `${mb.displayName} has cancelled this event.` : method === "DECLINECOUNTER" ? `${mb.displayName} kept the original time for this event.` : `${mb.displayName} has invited you to an event.`, "",
       event.title, `When: ${when}`, event.location ? `Where: ${event.location}` : "", `Organizer: ${mb.displayName} <${mb.address}>`,
       `Guests: ${event.attendees.map((a) => a.email).join(", ")}`, event.description ? `\n${event.description}` : "",
+      files.mail.length ? `\nFiles: ${files.mail.map((f) => f.filename).join(", ")}` : "",
+      files.omitted.length ? `\nFiles (too large to attach; open them from the event in your calendar): ${files.omitted.join(", ")}` : "",
     ].filter((l) => l !== "").join("\n"),
     icalEvent: { method, filename: "invite.ics", content: ics },
+    ...(files.mail.length ? { attachments: files.mail } : {}),
     headers: { "Auto-Submitted": "auto-generated" },
   });
   await sendSystemMessage(mb.id, raw, mb.address, to, { subject, snippet: method === "CANCEL" ? "Event cancelled" : "Event invitation" });

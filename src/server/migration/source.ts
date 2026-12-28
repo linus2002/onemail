@@ -14,7 +14,8 @@ import { lookup } from "node:dns/promises";
 import { BlockList, isIP } from "node:net";
 import { AppError } from "../platform/errors";
 
-export interface SourceConfig { host: string; port: number; secure: boolean; username: string; password: string }
+/** `accessToken`: sign in with XOAUTH2 (Microsoft 365, Google) instead of the password. */
+export interface SourceConfig { host: string; port: number; secure: boolean; username: string; password: string; accessToken?: string }
 export interface SourceFolder { path: string; name: string; delimiter: string; specialUse?: string; selectable: boolean }
 export interface SourceMessage { uid: number; source: Buffer; flags: Set<string>; internalDate?: Date }
 export interface OpenedFolder { uidValidity: string; uids: number[] }
@@ -100,7 +101,7 @@ export const imapSource: SourceFactory = async (cfg) => {
     // Not on the SSL/TLS port: STARTTLS is required (a server that doesn't offer it, or an attacker on the path who
     // strips it, gets a failed connection, never the password in clear text). MIGRATION_ALLOW_PLAINTEXT=true allows it.
     ...(cfg.secure || process.env.MIGRATION_ALLOW_PLAINTEXT === "true" ? {} : { doSTARTTLS: true }),
-    auth: { user: cfg.username, pass: cfg.password }, logger: false, disableAutoIdle: true,
+    auth: cfg.accessToken ? { user: cfg.username, accessToken: cfg.accessToken } : { user: cfg.username, pass: cfg.password }, logger: false, disableAutoIdle: true,
     connectionTimeout: 30_000, greetingTimeout: 20_000, socketTimeout: 5 * 60_000,
   } as ConstructorParameters<typeof ImapFlow>[0]);
   client.on("error", () => undefined); // surfaced through the awaited calls instead of crashing the worker
@@ -108,7 +109,7 @@ export const imapSource: SourceFactory = async (cfg) => {
     await client.connect();
   } catch (e) {
     const err = e as { authenticationFailed?: boolean; responseText?: string; message?: string; code?: string };
-    if (err.authenticationFailed) throw new SourceAuthError("The server rejected the username or password");
+    if (err.authenticationFailed) throw new SourceAuthError(cfg.accessToken ? "The server didn't accept the sign-in for this mailbox" : "The server rejected the username or password");
     // The reason stays in the server log: shown in the console (refused, timed out, reset…), it would tell which
     // ports are open on the server named.
     console.warn(`[imap-source] could not connect to ${cfg.host}:${cfg.port}: ${err.code ?? err.responseText ?? err.message ?? "connection failed"}`);

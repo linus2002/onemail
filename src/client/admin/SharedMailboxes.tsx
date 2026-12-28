@@ -11,6 +11,7 @@ import { snapshot, useAdminDirty } from "./dirty";
 import { useUrlParam } from "./urlParam";
 import { t } from "../i18n";
 import { EmptyState } from "./EmptyState";
+import { DelegationsAdmin } from "./Delegations";
 
 const I = { size: 16, strokeWidth: 1.6 } as const;
 
@@ -58,6 +59,7 @@ export function SharedMailboxesSection() {
         </table>
       )}
       {creating && <CreateShared onClose={() => setCreating(false)} onCreated={(id) => { setCreating(false); setOpen(id); }} />}
+      <DelegationsAdmin />
     </div>
   );
 }

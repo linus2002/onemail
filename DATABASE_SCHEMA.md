@@ -5,7 +5,7 @@ Source of truth: `src/server/db/schema.ts`; generated SQL in `drizzle/`. Postgre
 ## Tenancy and isolation
 `organizations` → `domains`, `mailboxes` (each has `org_id`) → `folders`, `messages`, `tags`, `filters`, … (each has `mailbox_id`).
 
-Users reach mailboxes only through `mailbox_access(mailbox_id, user_id, permission ∈ owner|delegate|write|read)`. Every mailbox route calls `requireMailbox()`, and every query after that is filtered by `mailbox_id`. A mailbox the user cannot see returns 404, never 403, so ids can't be probed. Org roles live in `org_members.role` (super_admin | admin | user).
+Users reach mailboxes only through `mailbox_access(mailbox_id, user_id, permission ∈ owner|delegate|write|read)`; `granted_via` (admin | owner: the owner delegated it in Settings → Delegation, only counted while owner and delegate are active and the organization allows delegation), `granted_by` and `send_mode` (as | on_behalf, null = the mailbox's) say who gave it and how a delegate sends. Every mailbox route calls `requireMailbox()`, and every query after that is filtered by `mailbox_id`. A mailbox the user cannot see returns 404, never 403, so ids can't be probed. Org roles live in `org_members.role` (super_admin | admin | user).
 
 ## Tables
 

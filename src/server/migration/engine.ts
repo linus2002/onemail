@@ -21,6 +21,7 @@ import { decryptSecret } from "../security/crypto";
 import { folderByKind } from "../org/provisioning";
 import { importFailureKind, importGivenUp, importOutage, ingestRaw, isTransientIngestError, nextImportFailure } from "../mail/ingest";
 import { SourceAuthError, sourceFactory, type MailSource, type SourceFolder } from "./source";
+import { connectWithToken, consentToken, isOAuthProvider, orgApp, providerImap, PROVIDER_NAMES, serviceToken, OAuthGrantError } from "./oauth";
 
 export const MIGRATION_QUEUE = "migration.account";
 export const MAX_ATTEMPTS = 6;
@@ -37,14 +38,18 @@ let SLICE_MS = 4 * 60_000;
 /** Tests: shorten the time slice. */
 export function setSliceMs(ms: number) { SLICE_MS = ms; }
 
-export type MigrationOptions = { skipSpamTrash: boolean; since: string | null; excludeFolders: string[] };
+/** includeDrafts: copy the Drafts folder into Drafts (off unless chosen). */
+export type MigrationOptions = { skipSpamTrash: boolean; since: string | null; excludeFolders: string[]; includeDrafts?: boolean };
 export const defaultOptions = (o: Record<string, unknown> = {}): MigrationOptions => ({
   skipSpamTrash: o.skipSpamTrash !== false,
+  includeDrafts: o.includeDrafts === true,
   since: typeof o.since === "string" && o.since ? o.since : null,
   excludeFolders: Array.isArray(o.excludeFolders) ? o.excludeFolders.filter((x): x is string => typeof x === "string") : [],
 });
 
-type LocalKind = "inbox" | "sent" | "spam" | "trash" | "archive" | "custom";
+type LocalKind = "inbox" | "sent" | "drafts" | "spam" | "trash" | "archive" | "custom";
+/** Whose server it is: imap (any), or a provider whose folder names are known when the server doesn't mark them. */
+export type SourceProvider = "imap" | "microsoft" | "google";
 export type FolderPlan = { path: string; kind: LocalKind; segments: string[]; direction: "inbound" | "outbound" } | { path: string; skip: string };
 
 const SPECIAL: Record<string, LocalKind | null> = {
@@ -54,14 +59,41 @@ const SPECIAL: Record<string, LocalKind | null> = {
 };
 const SKIP_REASON: Record<string, string> = { "\\All": "Contains copies of mail in other folders", "\\Flagged": "Contains copies of mail in other folders", "\\Important": "Contains copies of mail in other folders", "\\Drafts": "Drafts are not migrated" };
 
-/** Decide where each source folder goes (pure; unit-tested). */
-export function planFolders(folders: SourceFolder[], opts: MigrationOptions): FolderPlan[] {
+/**
+ * Gmail labels appear as folders under "[Gmail]" (or "[Google Mail]"); a server that doesn't mark special folders
+ * (SPECIAL-USE) is recognised by these names.
+ */
+const GOOGLE_NAMES: Record<string, string> = {
+  "all mail": "\\All", "sent mail": "\\Sent", "drafts": "\\Drafts", "spam": "\\Junk", "trash": "\\Trash", "bin": "\\Trash", "starred": "\\Flagged", "important": "\\Important",
+};
+/** Exchange Online / Microsoft 365 folder names (top level), and its folders that hold no mail. */
+const MICROSOFT_NAMES: Record<string, string> = {
+  "sent items": "\\Sent", "deleted items": "\\Trash", "junk email": "\\Junk", "junk e-mail": "\\Junk", "drafts": "\\Drafts", "archive": "\\Archive",
+};
+const MICROSOFT_NOT_MAIL = new Set(["calendar", "contacts", "tasks", "notes", "journal", "outbox", "sync issues", "conversation history", "rss feeds", "rss subscriptions", "social activity notifications", "yammer root", "files", "conversation action settings", "quick step settings"]);
+
+function providerSpecial(f: SourceFolder, provider: SourceProvider): string | null | undefined {
+  const parts = f.path.split(f.delimiter || "/");
+  if (provider === "google" && parts.length === 2 && /^\[(gmail|google mail)\]$/i.test(parts[0]!)) return GOOGLE_NAMES[parts[1]!.toLowerCase()];
+  if (provider === "microsoft" && parts.length === 1) {
+    const name = parts[0]!.toLowerCase();
+    if (MICROSOFT_NOT_MAIL.has(name)) return null;
+    return MICROSOFT_NAMES[name];
+  }
+  return undefined;
+}
+
+/** Decide where each source folder goes (pure; unit-tested). Gmail labels become folders; Exchange folders map by name. */
+export function planFolders(folders: SourceFolder[], opts: MigrationOptions, provider: SourceProvider = "imap"): FolderPlan[] {
   const excluded = new Set(opts.excludeFolders.map((f) => f.trim().toLowerCase()).filter(Boolean));
   return folders.map((f): FolderPlan => {
     const isInbox = f.path.toUpperCase() === "INBOX" || f.specialUse === "\\Inbox";
-    const special = isInbox ? "\\Inbox" : f.specialUse;
+    const byName = f.specialUse ? undefined : providerSpecial(f, provider);
+    if (byName === null) return { path: f.path, skip: "Not a mail folder" };
+    const special = isInbox ? "\\Inbox" : f.specialUse ?? byName;
     if (!f.selectable) return { path: f.path, skip: "Container folder" };
     if (excluded.has(f.path.toLowerCase()) || excluded.has(f.name.toLowerCase())) return { path: f.path, skip: "Excluded" };
+    if (special === "\\Drafts" && opts.includeDrafts) return { path: f.path, kind: "drafts", segments: [], direction: "outbound" };
     if (special && special in SPECIAL) {
       const kind = SPECIAL[special];
       if (!kind) return { path: f.path, skip: SKIP_REASON[special]! };
@@ -131,6 +163,26 @@ async function finish(accountId: string, status: "done" | "failed" | "queued", l
   }
 }
 
+export const sourceProvider = (p: string): SourceProvider => (isOAuthProvider(p) ? p : "imap");
+
+/**
+ * Sign in to a migration's source for one account: the password (imap), or a provider token (consent: the
+ * account's own, renewed before it runs out and kept encrypted; service: the organization's application access).
+ * Called at the start of every slice of work, so long migrations always connect with a current token.
+ */
+export async function openMigrationSource(mig: typeof schema.migrations.$inferSelect, acct: Pick<typeof A.$inferSelect, "id" | "username" | "passwordEnc" | "oauthEnc">): Promise<MailSource> {
+  if (!isOAuthProvider(mig.provider)) return sourceFactory()({ host: mig.host, port: mig.port, secure: mig.secure, username: acct.username, password: decryptSecret(acct.passwordEnc) });
+  const provider = mig.provider;
+  const app = await orgApp(mig.orgId, provider);
+  if (!app) throw new OAuthGrantError(`The organization's ${PROVIDER_NAMES[provider]} sign-in app isn't set up. Set it up under Migration → Sign-in apps.`);
+  let enc = acct.oauthEnc;
+  const token = mig.authMode === "service"
+    ? (force: boolean) => serviceToken(app, acct.username, force)
+    : (force: boolean) => consentToken(app, enc, async (next) => { enc = next; await getDb().update(A).set({ oauthEnc: next }).where(eq(A.id, acct.id)); }, force)
+      .catch((e: unknown) => { throw e instanceof OAuthGrantError && !enc ? new OAuthGrantError("This account hasn't signed in yet. Choose Sign in for it, then start it again.") : e; });
+  return connectWithToken({ ...providerImap(provider), username: acct.username }, token);
+}
+
 export const migrationJob: JobHandler = async (payload, { attempt }) => {
   const accountId = String(payload.accountId ?? "");
   const acct = await claim(accountId);
@@ -147,8 +199,8 @@ export const migrationJob: JobHandler = async (payload, { attempt }) => {
   const totals = () => Object.values(state).reduce((s, f) => s + f.total, 0);
 
   try {
-    source = await sourceFactory()({ host: mig.host, port: mig.port, secure: mig.secure, username: acct.username, password: decryptSecret(acct.passwordEnc) });
-    const plans = planFolders(await source.listFolders(), opts);
+    source = await openMigrationSource(mig, acct);
+    const plans = planFolders(await source.listFolders(), opts, sourceProvider(mig.provider));
     const since = opts.since ? new Date(`${opts.since}T00:00:00Z`) : undefined;
 
     for (const plan of plans) {

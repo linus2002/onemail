@@ -28,13 +28,35 @@ export interface MailboxContext {
   permission: MailboxPermission;
 }
 
+/**
+ * Access the mailbox's owner gave (Settings → Delegation, mail/delegation.ts) counts only while the owner and the
+ * delegate are both active in the mailbox's organization and the organization lets people delegate their mailbox;
+ * otherwise it is paused (kept, but opens nothing). Administrator-given access is unaffected. For queries over
+ * mailbox_access joined to mailboxes (both under their own names).
+ */
+export const delegationLive = sql`("mailbox_access"."granted_via" <> 'owner' or (
+  exists (select 1 from mailbox_access oa join users ou on ou.id = oa.user_id
+    join org_members om on om.user_id = oa.user_id and om.org_id = "mailboxes"."org_id" and om.status = 'active'
+    where oa.mailbox_id = "mailbox_access"."mailbox_id" and oa.permission = 'owner' and ou.status = 'active')
+  and exists (select 1 from users du join org_members dm on dm.user_id = du.id and dm.org_id = "mailboxes"."org_id" and dm.status = 'active'
+    where du.id = "mailbox_access"."user_id" and du.status = 'active')
+  and coalesce((select o.policies #>> '{delegation,allowUsers}' from organizations o where o.id = "mailboxes"."org_id"), 'true') <> 'false'))`;
+
+/** This person's permission on the mailbox as it counts now (delegationLive), or null. Not group archives. */
+export async function livePermission(userId: string, mailboxId: string): Promise<MailboxPermission | null> {
+  const rows = await getDb().select({ permission: schema.mailboxAccess.permission }).from(schema.mailboxAccess)
+    .innerJoin(schema.mailboxes, eq(schema.mailboxes.id, schema.mailboxAccess.mailboxId))
+    .where(and(eq(schema.mailboxAccess.userId, userId), eq(schema.mailboxAccess.mailboxId, mailboxId), delegationLive)).limit(1);
+  return rows[0]?.permission ?? null;
+}
+
 export async function requireMailbox(userId: string, mailboxId: string, cap: Capability): Promise<MailboxContext> {
   const rows = await getDb().select({
     mailboxId: schema.mailboxes.id, orgId: schema.mailboxes.orgId, address: schema.mailboxes.address,
     displayName: schema.mailboxes.displayName, permission: schema.mailboxAccess.permission, disabledAt: schema.mailboxes.disabledAt,
   }).from(schema.mailboxAccess)
     .innerJoin(schema.mailboxes, eq(schema.mailboxes.id, schema.mailboxAccess.mailboxId))
-    .where(and(eq(schema.mailboxAccess.userId, userId), eq(schema.mailboxAccess.mailboxId, mailboxId)))
+    .where(and(eq(schema.mailboxAccess.userId, userId), eq(schema.mailboxAccess.mailboxId, mailboxId), delegationLive))
     .limit(1);
   const r = rows[0] ?? await groupArchiveAccess(userId, mailboxId);
   // Same response for "doesn't exist" and "not yours" so mailbox ids cannot be probed.
@@ -76,7 +98,7 @@ export async function listAccessibleMailboxes(userId: string) {
     aliases: sql<string[]>`coalesce((select array_agg(al.address::text order by al.address) from mailbox_aliases al where al.mailbox_id = ${schema.mailboxes.id}), '{}')`,
   }).from(schema.mailboxAccess)
     .innerJoin(schema.mailboxes, eq(schema.mailboxes.id, schema.mailboxAccess.mailboxId))
-    .where(and(eq(schema.mailboxAccess.userId, userId), sql`${schema.mailboxes.disabledAt} is null`))
+    .where(and(eq(schema.mailboxAccess.userId, userId), sql`${schema.mailboxes.disabledAt} is null`, delegationLive))
     // Own mailbox first, then shared ones by name, then group archives.
     .orderBy(sql`${schema.mailboxAccess.permission} <> 'owner'`, schema.mailboxes.displayName);
   return [...own, ...archives.filter((a) => !own.some((o) => o.id === a.id))];

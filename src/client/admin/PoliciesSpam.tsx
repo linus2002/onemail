@@ -13,6 +13,8 @@ import { confirmLeave, useAdminDirty } from "./dirty";
 import { TableScroll, usePaged } from "./listTools";
 import { t } from "../i18n";
 import { EmptyState } from "./EmptyState";
+import { PhishingReports } from "./PhishingReports";
+import { AppsCard, controlsSummary, MailRulesSection, SettingsAccessCard, StrictTlsSection, type ManagedApp, type SettingsAccess } from "./PolicyControls";
 
 const I = { size: 16, strokeWidth: 1.6 } as const;
 const when = (iso: string) => fmtDate(iso, "dateTimeLong");
@@ -23,13 +25,14 @@ interface Rules {
   sending: Scope; receiving: Scope; maxRecipients: number; hourlyLimit: number | null; dailyLimit: number | null;
   maxAttachmentMb: number | null; blockedExtensions: string[]; externalForwarding: boolean; externalAccounts: boolean; sendMailAs: boolean; imapAccess: boolean; popAccess: boolean; publicLinks: boolean;
   contentRules?: ContentRule[];
+  settingsAccess?: SettingsAccess; hiddenApps?: ManagedApp[];
 }
 interface Policy { id: string; name: string; description: string; isDefault: boolean; rules: Rules; users: number; updatedAt: string }
 interface PolicyFull extends Omit<Policy, "users"> { users: { mailboxId: string; address: string; displayName: string }[] }
 
 type AuthAction = "score" | "spam" | "quarantine" | "reject";
 type DmarcAction = AuthAction | "policy";
-interface SpamSettings { threshold: number; highScore: number; highScoreAction: "spam" | "quarantine" | "reject"; spfFail: AuthAction; dkimFail: AuthAction; dmarcFail: DmarcAction; trustedArcSealers: string[]; quarantineDigest: boolean; senderLogos: boolean; safeLinks: boolean; safeLinksAllowContinue: boolean }
+interface SpamSettings { threshold: number; highScore: number; highScoreAction: "spam" | "quarantine" | "reject"; spfFail: AuthAction; dkimFail: AuthAction; dmarcFail: DmarcAction; trustedArcSealers: string[]; quarantineDigest: boolean; senderLogos: boolean; safeLinks: boolean; safeLinksAllowContinue: boolean; externalTag?: boolean }
 interface ListEntry { id: string; list: "allow" | "block"; kind: "email" | "domain" | "ip"; value: string; note: string; createdAt: string }
 interface Quarantined { id: string; fromAddress: string | null; fromName: string | null; subject: string; snippet: string; reason: string; score: number | null; remoteIp: string | null; sizeBytes: number; createdAt: string; recipient: string; recipientName: string }
 
@@ -55,6 +58,7 @@ function summary(r: Rules): string[] {
   if (r.sendMailAs === false) out.push(t("No sending as outside addresses"));
   if (r.imapAccess === false) out.push(t("No IMAP"));
   if (r.popAccess === false) out.push(t("No POP"));
+  out.push(...controlsSummary(r));
   return out.length ? out : [t("No restrictions")];
 }
 
@@ -65,14 +69,27 @@ export function MailPoliciesSection() {
   // The open policy lives in the URL (?section=policies&id=…), like the other sections' detail views.
   const [openId, setOpenId] = useUrlParam("id");
   const [creating, setCreating] = useState(false);
+  // Organization-wide controls next to the policies (PolicyControls.tsx), also kept in the URL.
+  const [view, setView] = useUrlParam("view");
   const load = useCallback(() => { setError(null); void api<Policy[]>("admin/mail-policies").then(setPolicies, (e) => setError(errText(e))); }, []);
   useEffect(load, [load]);
   const defaultId = policies?.find((p) => p.isDefault)?.id ?? "";
+  const tabs = (
+    <div className="seg" style={{ alignSelf: "flex-start" }}>
+      {([[null, "Policies"], ["rules", "Mail rules"], ["tls", "Encrypted delivery"]] as const).map(([k, label]) => (
+        <button key={label} className={view === k ? "on" : ""} aria-pressed={view === k} onClick={() => void confirmLeave().then((ok) => { if (ok) setView(k); })}>{t(label)}</button>
+      ))}
+    </div>
+  );
+  if (!openId && (view === "rules" || view === "tls")) {
+    return <div className="admin-page"><h2>{t("Mail policies")}</h2>{tabs}{view === "rules" ? <MailRulesSection /> : <StrictTlsSection />}</div>;
+  }
 
   if (openId) return <PolicyDetail id={openId} defaultId={defaultId} onBack={() => { void confirmLeave().then((ok) => { if (ok) { setOpenId(null); load(); } }); }} onDeleted={() => { setOpenId(null); load(); }} />;
   return (
     <div className="admin-page">
       <div className="row" style={{ justifyContent: "space-between" }}><h2>{t("Mail policies")}</h2><button className="btn btn-primary" onClick={() => setCreating(true)}><Plus {...I} />{t("Create policy")}</button></div>
+      {tabs}
       <div className="muted">{t("A mail policy controls who people can send mail to and receive it from, how much they can send, and which attachments are allowed. Everyone follows the default policy unless you assign them another one.")}</div>
       {error ? <LoadError error={error} onRetry={load} what="the mail policies" /> : !policies ? <LoadingMail /> : (
         <TableScroll><table className="table">
@@ -259,6 +276,9 @@ function PolicyDetail({ id, defaultId, onBack, onDeleted }: { id: string; defaul
           <div className="muted" style={{ fontSize: 11.5 }}>{t("When this is off, filters that forward mail automatically only forward to people in the organization.")}</div>
         </div>
 
+        <SettingsAccessCard value={r.settingsAccess ?? {}} onChange={(settingsAccess) => setRules({ settingsAccess })} />
+        <AppsCard value={r.hiddenApps ?? []} onChange={(hiddenApps) => setRules({ hiddenApps })} />
+
         <div className="row" style={{ justifyContent: "flex-end" }}>{dirty && <span className="muted unsaved-note" role="status">{t("Unsaved changes")}</span>}<button className="btn btn-primary" disabled={busy}><CheckCircle2 {...I} />{t("Save policy")}</button></div>
       </form>
 
@@ -304,7 +324,7 @@ const KIND: Record<ListEntry["kind"], string> = { email: "Address", domain: "Dom
 
 export function SpamControlSection() {
   const toast = useToast();
-  const [tab, setTab] = useState<"settings" | "lists" | "quarantine">("settings");
+  const [tab, setTab] = useState<"settings" | "lists" | "quarantine" | "reported">("settings");
   const [data, setData] = useState<{ settings: SpamSettings; lists: ListEntry[]; quarantined: number; learning: { spam: number; ham: number; active: boolean; needed: number } } | null>(null);
   const [loadErr, setLoadErr] = useState<string | null>(null);
   const load = useCallback(() => { void api<NonNullable<typeof data>>("admin/spam").then(setData, (e) => setLoadErr(errText(e))); }, []);
@@ -319,6 +339,7 @@ export function SpamControlSection() {
         <button className={tab === "settings" ? "on" : ""} aria-pressed={tab === "settings"} onClick={() => setTab("settings")}>{t("Settings")}</button>
         <button className={tab === "lists" ? "on" : ""} aria-pressed={tab === "lists"} onClick={() => void confirmLeave().then((ok) => { if (ok) setTab("lists"); })}>{t("Allowed and blocked senders")}</button>
         <button className={tab === "quarantine" ? "on" : ""} aria-pressed={tab === "quarantine"} onClick={() => void confirmLeave().then((ok) => { if (ok) setTab("quarantine"); })}>{t("Quarantine")}{data.quarantined ? ` (${data.quarantined})` : ""}</button>
+        <button className={tab === "reported" ? "on" : ""} aria-pressed={tab === "reported"} onClick={() => void confirmLeave().then((ok) => { if (ok) setTab("reported"); })}>{t("Reported phishing")}</button>
       </div>
       {tab === "settings" && <SpamSettingsForm settings={data.settings} onSaved={load} />}
       {tab === "settings" && (
@@ -334,6 +355,7 @@ export function SpamControlSection() {
       )}
       {tab === "lists" && <SenderLists entries={data.lists} onChanged={load} />}
       {tab === "quarantine" && <QuarantineList onChanged={load} />}
+      {tab === "reported" && <PhishingReports onChanged={load} />}
     </div>
   );
 }
@@ -411,6 +433,8 @@ function SpamSettingsForm({ settings, onSaved }: { settings: SpamSettings; onSav
           {t("Check links in received mail when they're clicked, and warn about spam and phishing sites (safe links)")}</label>
         {s.safeLinks !== false && <label className="row" style={{ fontSize: 12.5, paddingLeft: 24 }}><input type="checkbox" checked={s.safeLinksAllowContinue !== false} onChange={(e) => setS({ ...s, safeLinksAllowContinue: e.target.checked })} />
           {t("Let people open a link anyway after the warning")}</label>}
+        <label className="row" style={{ fontSize: 12.5 }}><input type="checkbox" checked={s.externalTag !== false} onChange={(e) => setS({ ...s, externalTag: e.target.checked })} />
+          {t("Tag received mail from outside the organization as External")}</label>
       </div>
 
       <div className="admin-card">

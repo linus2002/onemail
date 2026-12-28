@@ -9,6 +9,7 @@ import tls from "node:tls";
 import { authenticateClient, clientCredentialStamp, type ClientUser } from "./auth";
 import { compileSieve, deleteScript, getScript, listScripts, MAX_SCRIPT_BYTES, putScript, renameScript, setActive, SIEVE_EXTENSIONS, SIEVE_FOLDER_CAP, SieveError } from "../mail/sieve";
 import { AppError } from "../platform/errors";
+import { managedFor, MANAGED_SETTING_ERROR } from "../mail/managed-settings";
 import { limitConnections, MAX_COMMAND_LINE, preAuthDeadlineMs } from "./limits";
 
 export interface ManageSieveOptions { tls?: { key: Buffer; cert: Buffer }; implicitTls?: boolean; allowPlaintext?: boolean; hostname?: string }
@@ -189,6 +190,10 @@ class SieveSession {
     if (!this.user) return this.send('NO "Sign in first"');
     if (!(await this.stillSignedIn())) return;
     const mb = this.user.mailboxId;
+    // Filters locked or hidden by the person's mail policy (mail/managed-settings.ts): scripts can be read, not changed.
+    if (["PUTSCRIPT", "SETACTIVE", "DELETESCRIPT", "RENAMESCRIPT"].includes(cmd) && (await managedFor(this.user.userId)).settings.filters !== "open") {
+      return this.send(`NO ${quote(MANAGED_SETTING_ERROR)}`);
+    }
     switch (cmd) {
       case "LISTSCRIPTS":
         for (const s of await listScripts(mb)) this.send(`${quote(s.name)}${s.active ? " ACTIVE" : ""}`);

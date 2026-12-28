@@ -47,6 +47,14 @@ export interface IcsEvent {
   timeZone?: string | null;
   /** A stored event's zone (events.timezone), when exporting rows: the same as timeZone. */
   timezone?: string | null;
+  /** Files on the event, as links (ATTACH;FMTTYPE=…:url; apps/event-attachments.ts). */
+  attach?: { url: string; filename: string; contentType: string }[];
+}
+
+/** ATTACH lines (URL form) for an event's files. Parameter values can't hold quotes, ";" , ":" or line breaks. */
+export function attachLines(files: IcsEvent["attach"]): string[] {
+  const param = (v: string) => `"${v.replace(/["\r\n;:\\]/g, "").slice(0, 200)}"`;
+  return (files ?? []).filter((f) => /^https?:\/\//.test(f.url)).map((f) => `ATTACH;FMTTYPE=${/^[\w.+-]+\/[\w.+-]+$/.test(f.contentType) ? f.contentType : "application/octet-stream"};FILENAME=${param(f.filename)}:${f.url}`);
 }
 
 /**
@@ -408,6 +416,7 @@ function itipVevent(method: ItipMethod, e: ItipEvent, zone: string | null, chang
   }
   if (method === "CANCEL") lines.push("STATUS:CANCELLED");
   if (e.comment) lines.push(`COMMENT:${esc(e.comment)}`);
+  if (method !== "CANCEL") lines.push(...attachLines(e.attach));
   if (e.organizer) lines.push(`ORGANIZER${cn(e.organizer.name)}:mailto:${e.organizer.email}`);
   for (const a of e.attendees) lines.push(`ATTENDEE${cn(a.name)};ROLE=REQ-PARTICIPANT;PARTSTAT=${a.partstat}${method === "REQUEST" ? ";RSVP=TRUE" : ""}:mailto:${a.email}`);
   lines.push("END:VEVENT");

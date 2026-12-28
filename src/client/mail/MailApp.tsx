@@ -42,12 +42,14 @@ import { clearOfflineMail, currentSubscription, flushOfflineOutbox, registerServ
 import { TeamStats } from "./TeamNotes";
 import { StickyNotes } from "./StickyNotes";
 import { ChatButton, ChatPanel } from "../chat/ChatPanel";
+import { appOff, type Managed } from "./Managed";
 import { CHAT_EVENT, CHAT_TYPING_EVENT, openChat, toggleChat } from "../chat/store";
 import { conversationView, tabNotifies } from "./mail-rules";
 import { applyAppearance } from "../appearance";
 import { ShareFolderDialog, SharedFolderView, type SharedFolder } from "./SharedFolders";
 import { AttachmentBrowser } from "./AttachmentBrowser";
 import { smartViewOn } from "./SmartViews";
+import { ImportantBanner } from "./ImportantView";
 import { handOffToQuickReply } from "../ui/quick-reply";
 
 const VIEWS: [View, string, boolean?][] = [
@@ -55,7 +57,7 @@ const VIEWS: [View, string, boolean?][] = [
   [{ kind: "flagged", flag: "important" }, "  Important"], [{ kind: "flagged", flag: "info" }, "  Info"], [{ kind: "flagged", flag: "followup" }, "  Follow-up"],
   [{ kind: "archived" }, "Archived"], [{ kind: "attachments" }, "With attachments"], [{ kind: "files" }, "  Attachments"],
   // Smart views (server: mail/smart-views.ts); each can be hidden in Settings → Folders.
-  [{ kind: "newsletters" }, "Newsletters"], [{ kind: "notifications" }, "Notifications"],
+  [{ kind: "important" }, "Important mail"], [{ kind: "newsletters" }, "Newsletters"], [{ kind: "notifications" }, "Notifications"],
 ];
 
 type AppKey = "mail" | "calendar" | "todo" | "notes" | "contacts" | "bookmarks" | "streams";
@@ -95,7 +97,7 @@ function decodeView(s: string | null): View | null {
   if (kind === "tag" && arg) return { kind: "tag", tagId: arg };
   if (kind === "flagged") return arg === "info" || arg === "important" || arg === "followup" ? { kind: "flagged", flag: arg } : { kind: "flagged" };
   if (kind === "assigned" && (arg === "me" || arg === "none" || arg === "open")) return { kind: "assigned", who: arg };
-  if (kind === "unread" || kind === "archived" || kind === "attachments" || kind === "all" || kind === "newsletters" || kind === "notifications" || kind === "files") return { kind };
+  if (kind === "unread" || kind === "archived" || kind === "attachments" || kind === "all" || kind === "newsletters" || kind === "notifications" || kind === "files" || kind === "important") return { kind };
   return null;
 }
 /** Waits for `p` (failures ignored), but no longer than `ms`. */
@@ -178,7 +180,7 @@ function Workspace({ firstMe }: { firstMe: unknown }) {
   const toast = useToast();
   const toastError = useCallback((e: unknown) => toast({ text: errText(e), kind: "error" }), [toast]);
   const menu = useMenu();
-  const [me, setMe] = useState<{ user: { id: string; email: string; displayName: string }; orgRole: "super_admin" | "admin" | "user"; adminAccess?: boolean; mailboxes: Mailbox[]; preferences: Preferences; ai?: boolean;
+  const [me, setMe] = useState<{ user: { id: string; email: string; displayName: string }; orgRole: "super_admin" | "admin" | "user"; adminAccess?: boolean; mailboxes: Mailbox[]; preferences: Preferences; ai?: boolean; managed?: Managed;
     branding?: { logoVersion: string | null; announcement: { id: string; text: string; level: "info" | "warning"; until: string | null } | null } | null } | null>(null);
   const [dismissedNotice, setDismissedNotice] = useState<string | null>(null);
   useEffect(() => { try { setDismissedNotice(localStorage.getItem("rm.announcement.dismissed")); } catch { /* storage unavailable */ } }, []);
@@ -306,6 +308,9 @@ function Workspace({ firstMe }: { firstMe: unknown }) {
   const [app, setApp] = useState<AppKey>("mail");
   const appRef = useRef<AppKey>("mail");
   useEffect(() => { appRef.current = app; }, [app]);
+  // An app the administrator turned off (Managed.tsx), opened from an old link or notification: back to Mail
+  // (adjusted while rendering, React's pattern for state that follows other state).
+  if (app !== "mail" && appOff(me?.managed, app)) setApp("mail");
   /**
    * Leaving Calendar, Contacts, Notes, ToDo… closes its editors, so an edit not saved there would be lost: ask first.
    * (Mail's composers and Settings stay mounted while another app shows: they don't count.) then: what goes with the switch.
@@ -1286,7 +1291,7 @@ function Workspace({ firstMe }: { firstMe: unknown }) {
   const savedHere = activeQuery ? savedSearches.find((x) => x.query === activeQuery) : undefined;
   const title = savedHere ? savedHere.name : activeQuery ? tr("Search: {query}", { query: activeQuery }) : (currentFolder ? folderLabel(currentFolder) : undefined)
     ?? (view?.kind === "assigned" ? tr({ me: "Assigned to me", none: "Unassigned", open: "Not handled yet" }[view.who])
-      : view?.kind === "tag" ? tr("Tag: {name}", { name: tags.find((t) => t.id === view.tagId)?.name ?? "" }) : tr({ unread: "Unread", flagged: "Flagged", archived: "Archived", attachments: "With attachments", all: "All messages", newsletters: "Newsletters", notifications: "Notifications", files: "Attachments" }[view?.kind as string] ?? ""));
+      : view?.kind === "tag" ? tr("Tag: {name}", { name: tags.find((t) => t.id === view.tagId)?.name ?? "" }) : tr({ unread: "Unread", flagged: "Flagged", archived: "Archived", attachments: "With attachments", all: "All messages", newsletters: "Newsletters", notifications: "Notifications", files: "Attachments", important: "Important mail" }[view?.kind as string] ?? ""));
   const shownViews = VIEWS.filter(([v]) => smartViewOn(prefs, v.kind));
   const browsingFiles = activeTab === "mail" && !activeShare && !activeQuery && view?.kind === "files";
   const goView = (v: View, nextSort: Sort = "date_desc") => { setActiveShare(null); setActiveQuery(""); setQuery(""); setSort(nextSort); setView(v); setActiveTab("mail"); if (isMobile) setPaneOpen(false); };
@@ -1679,7 +1684,7 @@ function Workspace({ firstMe }: { firstMe: unknown }) {
           </form>
           <button className="icon-btn" title={tr("Sync now")} onClick={refresh}><RefreshCw {...ic} /></button>
           <AppLauncher
-            apps={APPS.map(({ key, label, Icon }) => ({ key, label: tr(label), Icon, hint: tr(APP_HINTS[key]), active: app === key, onOpen: () => switchApp(key, () => { if (key === "mail" && activeTab === "settings") setActiveTab("mail"); }) }))}
+            apps={APPS.filter((a) => !appOff(me.managed, a.key)).map(({ key, label, Icon }) => ({ key, label: tr(label), Icon, hint: tr(APP_HINTS[key]), active: app === key, onOpen: () => switchApp(key, () => { if (key === "mail" && activeTab === "settings") setActiveTab("mail"); }) }))}
             more={[
               { key: "settings", label: tr("Settings"), hint: tr("Signatures, filters, mail apps, security"), Icon: SettingsIcon, onOpen: () => switchApp("mail", openSettings) },
               ...(me.adminAccess || me.orgRole !== "user" ? [{ key: "admin", label: tr("Admin console"), hint: tr("Users, domains, policies and reports"), Icon: ShieldCheck, onOpen: () => { window.location.href = "/admin"; } }] : []),
@@ -1692,7 +1697,7 @@ function Workspace({ firstMe }: { firstMe: unknown }) {
             {notifOpen && (
               <NotificationPanel notes={notes} recent={recent} onReload={() => void loadNotes()}
                 onClose={() => { setNotifOpen(false); setRecent([]); }}
-                onOpenNote={(n) => { if (n.link?.startsWith("message:")) { const [, mbId, msgId] = n.link.split(":"); window.open(`/mail/message?mb=${encodeURIComponent(mbId ?? "")}&id=${encodeURIComponent(msgId ?? "")}`, "_blank", "popup,width=960,height=820"); } else if (n.link?.startsWith("calendar:")) { const ev = n.link.slice(9) || null; switchApp("calendar", () => setCalendarEvent(ev)); } else if (n.link?.startsWith("todo:")) switchApp("todo"); else if (n.link?.startsWith("notes:")) switchApp("notes"); else if (n.link?.startsWith("chat:")) openChat(n.link.slice(5)); else if (n.link?.startsWith("streams:")) { const g = n.link.slice(8); switchApp("streams", () => setStreamFocus(g)); } else if (n.link?.startsWith("folder-share:")) { const id = n.link.slice(13); switchApp("mail", () => { setActiveTab("mail"); setShareQuery(""); void loadSharedWithMe().then(() => setActiveShare(id)); }); } }}
+                onOpenNote={(n) => { if (n.link?.startsWith("message:")) { const [, mbId, msgId] = n.link.split(":"); window.open(`/mail/message?mb=${encodeURIComponent(mbId ?? "")}&id=${encodeURIComponent(msgId ?? "")}`, "_blank", "popup,width=960,height=820"); } else if (n.link?.startsWith("calendar:")) { const ev = n.link.slice(9) || null; switchApp("calendar", () => setCalendarEvent(ev)); } else if (n.link?.startsWith("todo:")) { const id = n.link.slice(5) || null; switchApp("todo", () => setAppItem(id)); } else if (n.link?.startsWith("notes:")) switchApp("notes"); else if (n.link?.startsWith("chat:")) openChat(n.link.slice(5)); else if (n.link?.startsWith("streams:")) { const g = n.link.slice(8); switchApp("streams", () => setStreamFocus(g)); } else if (n.link?.startsWith("folder-share:")) { const id = n.link.slice(13); switchApp("mail", () => { setActiveTab("mail"); setShareQuery(""); void loadSharedWithMe().then(() => setActiveShare(id)); }); } else if (n.link?.startsWith("mailbox:")) { const id = n.link.slice(8); if (me.mailboxes.some((m) => m.id === id)) switchApp("mail", () => switchMailbox(id)); } }}
                 onOpenMail={(n) => switchApp("mail", () => { const f = folders.find((x) => x.id === n.folderId); if (f) goView({ kind: "folder", folderId: f.id }); if (n.messageId) setPendingMsg(n.messageId); })} />
             )}
           </span>
@@ -1736,7 +1741,7 @@ function Workspace({ firstMe }: { firstMe: unknown }) {
       </header>
 
       <nav className="appbar" aria-label={tr("Applications")}>
-        {APPS.map(({ key, label, Icon }) => (
+        {APPS.filter((a) => !appOff(me.managed, a.key)).map(({ key, label, Icon }) => (
           <button key={key} data-app={key} className={app === key ? "active" : ""} title={tr(label)} aria-current={app === key ? "page" : undefined} onClick={() => switchApp(key, () => { if (key === "mail" && activeTab === "settings") setActiveTab("mail"); })}>
             <span className="ico"><Icon size={17} strokeWidth={1.7} /></span>{tr(label)}
           </button>
@@ -1998,8 +2003,9 @@ function Workspace({ firstMe }: { firstMe: unknown }) {
                 </div>
               )}
               {(currentFolder?.kind === "outbox" || currentFolder?.kind === "sent") && <OutboxNotice />}
+              {view?.kind === "important" && !activeQuery && !activeShare && <ImportantBanner mailboxId={mailbox.id} items={items} ai={Boolean(me?.ai)} onOrder={setItems} />}
               <LoadingBar active={loading && items.length > 0} />
-              {listError !== null && !loading && items.length === 0 ? <div className="list" style={{ padding: "0 24px" }}><LoadError error={listError} what="the messages" onRetry={() => void loadList(false)} /></div> : <MessageList grouped={sort.startsWith("date")} items={items} loading={loading} hasMore={Boolean(cursor)} loadMore={listLoadMore} selected={selected} openId={open?.id ?? null} tags={tags} prefs={prefs}
+              {listError !== null && !loading && items.length === 0 ? <div className="list" style={{ padding: "0 24px" }}><LoadError error={listError} what="the messages" onRetry={() => void loadList(false)} /></div> : <MessageList grouped={sort.startsWith("date") && !(view?.kind === "important" && !activeQuery)} items={items} loading={loading} hasMore={Boolean(cursor)} loadMore={listLoadMore} selected={selected} openId={open?.id ?? null} tags={tags} prefs={prefs}
                 highlight={activeQuery ? hl : null}
                 emptyText={activeQuery ? tr("No messages match your search.") : tr("No messages in {name}.", { name: title })} emptyKind={activeQuery ? "search" : "inbox"}
                 resetKey={`${mailbox.id}:${JSON.stringify(view)}:${activeQuery}:${sort}`}
@@ -2020,11 +2026,11 @@ function Workspace({ firstMe }: { firstMe: unknown }) {
         </button>
         <button className="icon-btn" title={tr("Keyboard shortcuts")} onClick={() => setShortcutsHelp(true)}><Keyboard {...ic} /></button>
         <button className="icon-btn" title={tr("Advanced search")} onClick={() => setAdvanced(true)}><SearchCheck {...ic} /></button>
-        <button className={`icon-btn${stickyOpen ? " active" : ""}`} title={tr("Sticky notes")} aria-pressed={stickyOpen} onClick={() => setStickyOpen((v) => !v)}><StickyNote {...ic} /></button>
-        <ChatButton onOpen={() => setStickyOpen(false)} />
+        {!appOff(me.managed, "notes") && <button className={`icon-btn${stickyOpen ? " active" : ""}`} title={tr("Sticky notes")} aria-pressed={stickyOpen} onClick={() => setStickyOpen((v) => !v)}><StickyNote {...ic} /></button>}
+        {!appOff(me.managed, "chat") && <ChatButton onOpen={() => setStickyOpen(false)} />}
       </aside>
-      <StickyNotes key={`sticky-${me.user.id}`} userId={me.user.id} open={stickyOpen} onClose={() => setStickyOpen(false)} />
-      <ChatPanel key={`chat-${me.user.id}`} />
+      {!appOff(me.managed, "notes") && <StickyNotes key={`sticky-${me.user.id}`} userId={me.user.id} open={stickyOpen} onClose={() => setStickyOpen(false)} />}
+      {!appOff(me.managed, "chat") && <ChatPanel key={`chat-${me.user.id}`} />}
 
       {menu.node}
       {tagColour && <TagColourModal name={tagColour.name} initial={tagColour.color} onClose={() => setTagColour(null)}

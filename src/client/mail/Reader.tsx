@@ -1,8 +1,8 @@
 "use client";
 import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { chipText } from "./colour";
-import { CalendarDays, Check, CircleHelp, MapPin, UserRound, Users } from "lucide-react";
-import { AlarmClock, AlertTriangle, Archive, ArchiveRestore, ChevronDown, Clock, CornerUpLeft, CornerUpRight, ExternalLink, FolderInput, Link2, ListChecks, OctagonAlert, Pencil, Printer, ReplyAll, RotateCcw, ShieldCheck, Tag as TagIcon, Trash2, X } from "lucide-react";
+import { CalendarDays, Check, CircleHelp, Download, MapPin, UserRound, Users } from "lucide-react";
+import { AlarmClock, AlertTriangle, Archive, ArchiveRestore, ChevronDown, Clock, CornerUpLeft, CornerUpRight, ExternalLink, FolderInput, Link2, ListChecks, OctagonAlert, Pencil, Printer, ReplyAll, RotateCcw, ShieldAlert, ShieldCheck, Tag as TagIcon, Trash2, X } from "lucide-react";
 import { api } from "../api";
 import { askChoice, askConfirm, errText } from "../apps/dialogs";
 import { LoadingMail, useToast } from "./ui";
@@ -44,6 +44,7 @@ import { useContactCard, type ContactActions } from "../ui/ContactCard";
 import { notCategoryItems } from "./SmartViews";
 import { OutboxBanner } from "./OutboxBanner";
 import { translateServerMessage } from "../apps/server-messages";
+import { ExternalTag, guardLinks, reportPhishing, SenderBanner } from "./PhishingProtection";
 
 interface Props {
   mailboxId: string;
@@ -165,6 +166,7 @@ export function MessageBody({ mailboxId, m, prefs, hl, attachmentBase }: { mailb
   const closeViewer = useCallback(() => setViewing(null), []);
   const files = m.attachments.filter((a) => !a.isInline);
   const previewable = files.filter(canPreview);
+  const zipFiles = files.filter((a) => a.scanStatus !== "infected");
   const byCid = new Map(m.attachments.filter((a) => a.contentId).map((a) => [a.contentId!.replace(/^<|>$/g, ""), a.id]));
   let html = m.htmlBody ?? `<pre>${(m.textBody ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;")}</pre>`;
   html = html.replace(/src="cid:([^"]+)"/gi, (_s, cid: string) => {
@@ -228,8 +230,16 @@ export function MessageBody({ mailboxId, m, prefs, hl, attachmentBase }: { mailb
         srcDoc={buildSrcDoc(html, allowRemote)}
         style={{ height }}
         // Marks are added to the frame's own document after it loads; a new srcDoc (e.g. Show images) starts clean and is marked again.
-        onLoad={() => { const body = frame.current?.contentDocument?.body; if (body) markDom(body, hl?.body); measure(); setTimeout(measure, 300); watch(); }}
+        onLoad={() => { const body = frame.current?.contentDocument?.body; if (body) markDom(body, hl?.body); guardLinks(frame.current?.contentDocument); measure(); setTimeout(measure, 300); watch(); }}
       />
+      {/* "Download all": one ZIP of the files (mailbox attachments only; the server caps it at 100 files and 250 MB). */}
+      {!attachmentBase && zipFiles.length > 1 && zipFiles.length <= 100 && zipFiles.reduce((n, a) => n + a.sizeBytes, 0) <= 250 * 1024 * 1024 && (
+        <div className="att-all" style={{ marginTop: 14, marginBottom: -6 }}>
+          <a className="btn btn-ghost" href={`/api/mailboxes/${mailboxId}/messages/${m.id}/attachments-zip`} download>
+            <Download size={15} strokeWidth={1.6} aria-hidden />{tr("Download all ({n} files, ZIP)", { n: zipFiles.length })}
+          </a>
+        </div>
+      )}
       {files.length > 0 && (
         <div className="att-cards">
           {files.map((a) => {
@@ -440,6 +450,7 @@ function ReaderView(p: Props) {
       { divider: true, label: "" },
       inSpam ? { label: tr("Not spam"), onClick: () => p.onAction([m.id], { op: "not_spam" }, tr("Moved to Inbox")) }
         : { label: tr("Mark as spam"), onClick: () => p.onAction([m.id], { op: "spam" }, tr("Marked as spam; sender blocked")) },
+      ...(m.direction === "inbound" ? [{ label: tr("Report phishing…"), onClick: () => void reportPhishing(p.mailboxId, m.id, toast).then((done) => { if (done && m.id === primary.id) p.onClose(); }) }] : []),
       inTrash || inSpam
         ? { label: tr("Delete permanently (#)"), danger: true, onClick: () => void deleteForever([m.id]) }
         : { label: tr("Delete"), danger: true, onClick: () => p.onAction([m.id], { op: "trash" }, tr("Moved to Trash")) },
@@ -479,6 +490,7 @@ function ReaderView(p: Props) {
           <button className="tb label tb-collapse" onClick={(e) => p.openMenu(e.currentTarget, addToItems(primary))} title={tr("Add to")}><ListChecks {...I} />{tr("Add to")}<ChevronDown size={14} /></button>
           <button className="tb label tb-collapse" onClick={() => void copyPermalink(primary)} title={tr("Permalink")}><Link2 {...I} />{tr("Permalink")}</button>
           {!ro && !p.noSnooze && <button className="tb label tb-collapse" onClick={(e) => p.openMenu(e.currentTarget, p.snoozeItems([primary.id]))} title={tr("Snooze")}><Clock {...I} />{tr("Snooze")}</button>}
+          {!ro && primary.direction === "inbound" && <button className="tb label tb-collapse" onClick={() => void reportPhishing(p.mailboxId, primary.id, toast).then((done) => { if (done) p.onClose(); })} title={tr("Report phishing…")}><ShieldAlert {...I} />{tr("Report phishing")}</button>}
         </>}
         <span className="tb-spacer" />
         <button className="tb" onClick={() => printMsg(primary, messages.length > 1)} title={tr("Print")} aria-label={tr("Print")}><Printer {...I} /></button>
@@ -489,7 +501,7 @@ function ReaderView(p: Props) {
       <div className="msg" style={{ borderBottom: 0, paddingBottom: 0 }}>
         <h2><span dir="auto">{primary.subject ? highlight(primary.subject, p.highlight?.subject) : tr("(no subject)")}</span> {primary.tagIds.map((t) => tagById.get(t)).filter(Boolean).map((t) => <span key={t!.id} className="chip" style={{ background: t!.color, color: chipText(t!.color) }}>{t!.name}</span>)}</h2>
       </div>
-      {p.ai && !isDraft && !isProtectedMessage(primary) && <AiReaderPanel key={`${primary.id}:${aiReplyTo?.id ?? ""}`} mailboxId={p.mailboxId} messageId={primary.id} replyToId={aiReplyTo?.id}
+      {p.ai && !isDraft && !isProtectedMessage(primary) && <AiReaderPanel key={`${primary.id}:${aiReplyTo?.id ?? ""}`} mailboxId={p.mailboxId} messageId={primary.id} replyToId={aiReplyTo?.id} conversationCount={p.conversationMode ? messages.length : 1} subject={primary.subject}
         onReply={p.noCompose || !aiReplyTo ? undefined : (text) => p.onReply(aiReplyTo.id, "reply", text)} />}
       {messages.map((m) => {
         const open = expanded.has(m.id) || messages.length === 1;
@@ -505,7 +517,7 @@ function ReaderView(p: Props) {
               <div style={{ flex: 1, minWidth: 0 }}>
                 <div>{open && m.fromAddress
                   ? <button type="button" className="contact-link" {...contactCard.trigger({ address: m.fromAddress, name: m.fromName ?? undefined, self: m.direction === "outbound" })}><strong dir="auto">{displayFrom(m)}</strong></button>
-                  : <strong dir="auto">{displayFrom(m)}</strong>} {m.fromName && <span className="muted">&lt;{m.fromAddress}&gt;</span>}
+                  : <strong dir="auto">{displayFrom(m)}</strong>} {m.fromName && <span className="muted">&lt;{m.fromAddress}&gt;</span>}<ExternalTag m={m} />
                   {open && !ro && canUnsubscribe(m) && <button type="button" className="unsub-link" onClick={(e) => { e.stopPropagation(); setUnsubscribing(m); }}><MailMinus size={13} />{tr("Unsubscribe")}</button>}
                   {open && m.unsubscribe?.doneAt && !inSpam && <span className="muted" style={{ fontSize: 11, marginLeft: 8 }} title={tr("Unsubscribed {time}", { time: fmtDate(m.unsubscribe.doneAt) })}>{tr("Unsubscribed")}</span>}
                 </div>
@@ -537,6 +549,7 @@ function ReaderView(p: Props) {
                 {m.folderId === p.folders.find((f) => f.kind === "spam")?.id && m.spamScore !== null && <div className="banner"><AlertTriangle {...I} />{tr("This message was classified as spam (score {score}). Links and images may be unsafe.", { score: m.spamScore.toFixed(1) })}</div>}
                 {m.authResults?.dmarc === "fail" && m.authResults.dmarcOverride?.startsWith("arc:") && <div className="banner"><ShieldCheck {...I} />{tr("Changed in transit by {forwarder}, a forwarder your organization trusts. It confirmed the original sender was authentic.", { forwarder: m.authResults.dmarcOverride.slice(4) })}</div>}
                 {m.authResults?.dmarc === "fail" && !m.authResults.dmarcOverride && <div className="banner error"><AlertTriangle {...I} />{tr("This sender failed DMARC authentication — it may be impersonating the domain shown.")}</div>}
+                <SenderBanner m={m} />
                 <SmimeBanner m={m} /><PgpBanner m={m} />{m.confidential && m.direction !== "inbound" && <ConfidentialBanner m={m} mailboxId={p.mailboxId} />}
                 {m.deliveries.some((d) => d.state === "bounced" || d.state === "failed") && <div className="banner error">{tr("Delivery failed for: {recipients}", { recipients: m.deliveries.filter((d) => d.state === "bounced" || d.state === "failed").map((d) => `${d.recipient} (${d.lastError ?? d.state})`).join("; ") })}</div>}
                 {m.deliveries.some((d) => d.state === "deferred") && (

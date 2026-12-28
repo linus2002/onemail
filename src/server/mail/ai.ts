@@ -377,3 +377,123 @@ export async function smartSearch(userId: string, question: string) {
   const query = kept.join(" ").slice(0, 500);
   return { query: query || q };
 }
+
+// ---------------------------------------------------------------- conversation summary, tasks and dates, important mail
+
+/** One message of a conversation summary, as cited: [n] in the summary is the message numbered n here. */
+export type CitedMessage = { n: number; id: string; from: string; date: string };
+
+/**
+ * A summary of a whole conversation, citing its messages: each point ends with the numbers of the messages it comes
+ * from ([2], [3]). The newest messages that fit (THREAD_CHARS in all, MESSAGE_CHARS each) are sent; signed or
+ * encrypted ones never are. `left`: how many were left out (older ones over the limit, and protected ones).
+ */
+const THREAD_CHARS = 24_000, MESSAGE_CHARS = 4000, THREAD_MESSAGES = 200;
+export async function summarizeConversation(userId: string, mailboxId: string, messageId: string) {
+  await requireAi(userId);
+  const msg = await loadMessage(mailboxId, messageId);
+  const all = msg.conversationId
+    ? await getDb().query.messages.findMany({ where: and(eq(schema.messages.mailboxId, mailboxId), eq(schema.messages.conversationId, msg.conversationId)), columns, orderBy: [asc(schema.messages.receivedAt)], limit: THREAD_MESSAGES })
+    : [msg];
+  const open = all.filter((r) => !isProtectedRow(r));
+  const picked: typeof open = [];
+  let total = 0;
+  for (const r of [...open].reverse()) {
+    const len = formatMessage(r, MESSAGE_CHARS).length;
+    if (total + len > THREAD_CHARS && picked.length) break;
+    picked.unshift(r);
+    total += len;
+  }
+  const cited: CitedMessage[] = picked.map((r, i) => ({ n: i + 1, id: r.id, from: r.fromName || r.fromAddress || "", date: (r.sentAt ?? r.receivedAt).toISOString() }));
+  const text = picked.map((r, i) => `--- Message [${i + 1}] ---\n${formatMessage(r, MESSAGE_CHARS)}`).join("\n\n");
+  const lang = await languageName(userId);
+  const answer = await ask([
+    { role: "system", content: `You summarize an email conversation for a busy reader. ${DATA_RULE} Write in ${lang}. Give at most 6 short bullet points starting with "- ": what it's about, what was decided, open questions, and anything the reader is asked to do (with dates). End each point with the numbers of the messages it comes from, like [1] or [2][3]. No introduction.` },
+    { role: "user", content: `Summarize this conversation of ${picked.length} messages, oldest first:\n${wrap(text)}` },
+  ], { maxTokens: 600, temperature: 0.2 });
+  // Only citations of messages that were sent stay.
+  const summary = answer.replace(/\[(\d{1,3})\]/g, (s, n: string) => (Number(n) >= 1 && Number(n) <= picked.length ? s : "")).trim();
+  if (!summary) throw new AppError("unavailable", "The AI service didn't write anything. Try again.");
+  return { summary, messages: cited, total: all.length, left: all.length - picked.length };
+}
+
+const DAY = /^\d{4}-\d{2}-\d{2}$/;
+const DAY_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/;
+const validDay = (s: string) => { const d = new Date(`${s.slice(0, 10)}T00:00:00Z`); return !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === s.slice(0, 10); };
+const validTime = (s: string) => DAY_TIME.test(s) && validDay(s) && Number(s.slice(11, 13)) < 24 && Number(s.slice(14, 16)) < 60;
+const clip = (v: unknown, max: number) => (typeof v === "string" ? v.replace(/\s+/g, " ").trim().slice(0, max) : "");
+
+export type ProposedTask = { title: string; due: string | null; notes: string };
+/** start/end: "YYYY-MM-DD" (all day) or "YYYY-MM-DDTHH:MM", wall time in the person's time zone. */
+export type ProposedEvent = { title: string; start: string; end: string | null; allDay: boolean; location: string };
+
+/** Keeps only well-formed proposals from the provider's answer (at most 8 of each). */
+export function parseProposals(answer: string): { tasks: ProposedTask[]; events: ProposedEvent[] } {
+  const json = looseJson(answer) as { tasks?: unknown; events?: unknown } | null;
+  const list = (v: unknown) => (Array.isArray(v) ? v.filter((x): x is Record<string, unknown> => Boolean(x) && typeof x === "object") : []);
+  const tasks: ProposedTask[] = [];
+  for (const t of list(json?.tasks)) {
+    const title = clip(t.title, 200), due = typeof t.due === "string" && DAY.test(t.due.slice(0, 10)) && validDay(t.due) ? t.due.slice(0, 10) : null;
+    if (title && tasks.length < 8) tasks.push({ title, due, notes: clip(t.notes, 500) });
+  }
+  const events: ProposedEvent[] = [];
+  for (const e of list(json?.events)) {
+    const title = clip(e.title, 200), start = typeof e.start === "string" ? e.start.trim().slice(0, 16) : "";
+    const allDay = DAY.test(start) ? true : validTime(start) ? e.allDay === true : null;
+    if (!title || allDay === null || !validDay(start) || events.length >= 8) continue;
+    const s = allDay ? start.slice(0, 10) : start;
+    let end = typeof e.end === "string" ? e.end.trim().slice(0, allDay ? 10 : 16) : null;
+    if (end && !(allDay ? DAY.test(end) && validDay(end) : validTime(end))) end = null;
+    if (end && end < s) end = null;
+    events.push({ title, start: s, end, allDay, location: clip(e.location, 200) });
+  }
+  return { tasks, events };
+}
+
+/**
+ * Things to do and meetings or dates in a message, proposed for the person to add to ToDo or Calendar themselves
+ * (nothing is created here). Dates are read relative to the day the message was sent, in the person's time zone.
+ */
+export async function extractActions(userId: string, mailboxId: string, messageId: string) {
+  await requireAi(userId);
+  const msg = await loadMessage(mailboxId, messageId);
+  const { regionFor } = await import("../settings/preferences");
+  const tz = (await regionFor(userId)).timeZone;
+  const local = (d: Date) => { try { return new Intl.DateTimeFormat("en-CA", { timeZone: tz, year: "numeric", month: "2-digit", day: "2-digit", weekday: "long" }).format(d); } catch { return d.toISOString().slice(0, 10); } };
+  const answer = await ask([
+    { role: "system", content: `You find action items and dates in an email for its reader. ${DATA_RULE} The email was sent on ${local(msg.sentAt ?? msg.receivedAt)}; today is ${local(new Date())}; times are in ${tz}. List things the reader is asked or agrees to do as tasks, and meetings, calls, appointments or deadlines with a date as events. Resolve relative dates ("next Tuesday") from the day the email was sent. Write titles in the language of the email, short and specific. Leave out anything without a clear action or date; an empty list is fine. Answer only with JSON: {"tasks": [{"title": "...", "due": "YYYY-MM-DD or null", "notes": "..."}], "events": [{"title": "...", "start": "YYYY-MM-DDTHH:MM, or YYYY-MM-DD for a whole day", "end": "same form or null", "location": "..."}]}` },
+    { role: "user", content: wrap(formatMessage(msg, 8000)) },
+  ], { maxTokens: 900, temperature: 0.1 });
+  return { ...parseProposals(answer), timeZone: tz };
+}
+
+/**
+ * Important mail, refined: of the messages the Important view ranked (ids in that order, at most 30), the ones the AI
+ * service thinks need the person's attention, most urgent first. Only senders, subjects and the list snippet go;
+ * signed or encrypted mail is left out (and keeps its place after the chosen ones).
+ */
+export async function refineImportant(userId: string, mailboxId: string, ids: string[]) {
+  await requireAi(userId);
+  const list = [...new Set(ids)].slice(0, 30);
+  if (!list.length) return { ids: [] as string[] };
+  const { inArray } = await import("drizzle-orm");
+  const rows = await getDb().query.messages.findMany({
+    where: and(eq(schema.messages.mailboxId, mailboxId), inArray(schema.messages.id, list)),
+    columns: { id: true, fromName: true, fromAddress: true, subject: true, snippet: true, receivedAt: true, smime: true, pgp: true },
+  });
+  const open = list.map((id) => rows.find((r) => r.id === id)).filter((r): r is NonNullable<typeof r> => Boolean(r) && !isProtectedRow(r!));
+  if (!open.length) return { ids: [] as string[] };
+  const text = open.map((r, i) => `[${i + 1}] From: ${r.fromName ? `${r.fromName} <${r.fromAddress ?? ""}>` : (r.fromAddress ?? "")}\nSubject: ${r.subject}\nPreview: ${r.snippet.slice(0, 200)}`).join("\n\n");
+  const answer = await ask([
+    { role: "system", content: `You help a person decide which unread emails need their attention first. ${DATA_RULE} Pick the emails that ask the reader to do, decide or answer something, or are time-sensitive, most urgent first; leave out announcements and anything that can wait. Answer only with JSON: {"important": [numbers]}` },
+    { role: "user", content: wrap(text) },
+  ], { maxTokens: 200, temperature: 0 });
+  const json = looseJson(answer) as { important?: unknown } | unknown[] | null;
+  const nums = Array.isArray(json) ? json : Array.isArray((json as { important?: unknown })?.important) ? (json as { important: unknown[] }).important : [];
+  const out: string[] = [];
+  for (const n of nums) {
+    const r = typeof n === "number" && Number.isInteger(n) ? open[n - 1] : undefined;
+    if (r && !out.includes(r.id)) out.push(r.id);
+  }
+  return { ids: out };
+}

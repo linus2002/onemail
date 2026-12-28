@@ -26,11 +26,15 @@ export const NOT_FOUND = [
   "External account not found", "Entry not found", "Deleted user not found", "Contacts not found",
   "Confidential message not found", "Comment not found", "Certificate not found", "Case not found", "Blob not found",
   "Auto-archive rule not found", "Alias not found", "Address not found", "Action not found", "Account not found",
-  "Device not found",
+  "Device not found", "Snippet not found", "Report not found", "Booking not found",
 ] as const;
 
 /** Server messages built from a few fixed variants (matched as they are). */
 export const FIXED = [
+  // Settings and apps managed by the administrator, organization mail rules (mail/managed-settings.ts, mail/org-mail-rules.ts).
+  "This setting is managed by your administrator",
+  "This app is turned off for your account by your administrator",
+  "Message refused by the organization's mail policy",
   "Only the super administrator can sign out another administrator",
   "Only the super administrator can manage the devices of another administrator",
   "Only the super administrator can require a new password from another administrator",
@@ -73,6 +77,71 @@ export const FIXED = [
   // Tenth audit (mail/sending-alerts.ts, admin/status.ts): organizations are told only that the server holds their mail.
   "Outgoing mail is temporarily held by the server; the server operator has been notified",
   "Held mail is sent automatically once the server can send again. Nothing needs to be changed in your organization.",
+  // Text snippets and "Download all" (mail/snippets.ts, mail/ai-compose-routes.ts).
+  "Snippets need an organization account",
+  "Use letters, digits, - _ or . in a snippet's name (no spaces), at most 40 characters",
+  "Write the snippet's text first",
+  "There's already a snippet with this name",
+  "Managing shared snippets needs the Mail policies admin permission",
+  "This message has no attachments to download",
+  "These attachments are too large to download together. Download them one at a time.",
+  // Group spaces in Streams (apps/group-spaces.ts, apps/streams.ts).
+  "Give the task a title",
+  "Tasks can only be assigned to members of the group",
+  "Only the person who added it or a moderator can delete this",
+  "Only the person who added this event or a moderator can change it",
+  "Activity entries can't be edited",
+  "Title is required",
+  "End must be after start",
+  "Invalid recurrence rule",
+  "Unknown time zone",
+  // Admin console → Mail log (admin/mail-log.ts).
+  "Check the search: a date or a filter isn't valid",
+  // Personal mailbox delegation (mail/delegation.ts).
+  "Your organization doesn't allow people to delegate their mailbox",
+  "Only your own personal mailbox can be delegated",
+  "Choose an active colleague in your organization",
+  "This is your own mailbox",
+  "Sending for you needs Read and organize access",
+  "An administrator gave this person access to your mailbox. Ask your administrator to change it.",
+  // Migration from other providers and accounts people fetch from (migration/oauth.ts, admin/migration.ts, mail/external-sync.ts).
+  "Enter the password (or app password) for each account",
+  "This account signs in with the provider, not a password",
+  "Add the account and sign in for it, then test it",
+  "Enter the password",
+  "Add the Google service account key under Sign-in apps first",
+  "Application access needs the Microsoft tenant ID, client ID and secret under Sign-in apps first",
+  "This migration signs in with passwords",
+  "Enter the client ID as shown by the provider",
+  "Enter the tenant ID (a GUID) or the organization's domain",
+  "Service account keys are for Google",
+  "This account doesn't sign in on its own",
+  "The account signed in isn't the one listed",
+  "The service account key must be the JSON file downloaded from Google Cloud",
+  "This isn't a service account key (type must be service_account)",
+  "The key has no client_email",
+  "The key has no private_key",
+  "The sign-in has expired or was revoked. Sign in again.",
+  "The provider rejected the organization's sign-in app. Check its client ID and secret.",
+  "The provider didn't allow access to the mailbox. Check the app's permissions and admin consent.",
+  "The provider's sign-in service didn't answer. Try again later.",
+  "The provider didn't allow lasting access. Sign in again and accept all the requested permissions.",
+  "Add the Google service account key under Migration → Sign-in apps.",
+  "Application access needs the Microsoft tenant ID and a client secret under Migration → Sign-in apps.",
+  "The Google service account key couldn't be used. Upload the key file again.",
+  "This account hasn't signed in yet.",
+  "This account hasn't signed in yet. Choose Sign in for it, then start it again.",
+  "The server didn't accept the sign-in for this mailbox",
+  "Choose your Inbox, Archive or one of your own folders",
+  "A one-time import needs mail to copy: choose all mail or the last 30 days",
+  "This account signs in with the provider. Choose Sign in again.",
+  "Sign in again first",
+  "Your organization doesn't allow importing from this provider",
+  "This account signs in with a password",
+  "The provider didn't say which account signed in",
+  "Your organization turned off importing from this provider",
+  "The sign-in for this account has expired or was revoked. Choose Sign in again to resume.",
+  "The sign-in app for this provider was removed",
 ] as const;
 
 /**
@@ -80,9 +149,11 @@ export const FIXED = [
  * {message} is itself a server message and is translated too.
  */
 export const PATTERNS = [
+  "{name}: deliver to an address on one of your organization's domains",
   "{message} ({n} tries left)",
   "{message} ({n} try left)",
   "You can have at most {n} app passwords. Revoke one you no longer use.",
+  "You can have at most {n} snippets. Delete one you no longer use.",
   "You can't send as {address}",
   "{address} is already in use or has a pending invitation",
   "{domain} is an alias of {target}. Add the address on {target} instead.",
@@ -205,6 +276,23 @@ export const PATTERNS = [
   "Your organization never verified {domain}. Its addresses, including people's sign-in addresses, were moved to {placeholder} (same names before the @). Review Admin console → Domains.",
   // The relay's own answer after the administrators' note (mail/sending-alerts.ts relayRefusedBody).
   "{message} The relay answered: {detail}",
+  // Personal mailbox delegation (mail/delegation.ts): its limit, and the delegate's notifications.
+  "You can delegate your mailbox to at most {n} people",
+  "{name} gave you access to their mailbox {address}",
+  "{name} changed your access to their mailbox {address}",
+  "{name} removed your access to their mailbox {address}",
+  "An administrator removed your access to the mailbox {address}",
+  // Migration from other providers (migration/oauth.ts, admin/migration.ts, mail/external-sync.ts).
+  "The organization's {provider} sign-in app isn't set up. Set it up under Migration → Sign-in apps.",
+  "The organization's {provider} sign-in app isn't set up",
+  "Set up the organization's {provider} sign-in app under Sign-in apps first",
+  "Couldn't fetch mail: {message}. Trying again in {n} minutes.",
+  // Phishing reports and room approvals (mail/phishing-reports.ts, apps/resource-approvals.ts, apps/event-attachments.ts).
+  "{who} reported a message as phishing: {subject}",
+  "Booking request for {resource}: {title}",
+  "{resource} was approved for {title}",
+  "{resource} was declined for {title}",
+  "An event can have at most {n} files",
 ] as const;
 
 const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");

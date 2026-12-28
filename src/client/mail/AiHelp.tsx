@@ -5,7 +5,8 @@
  * Nothing goes to the AI service until the person presses one of these.
  */
 import { useState } from "react";
-import { Languages, Sparkles, X } from "lucide-react";
+import { ListChecks, Languages, Sparkles, X } from "lucide-react";
+import { ConversationSummaryView, ProposalsView, type ConversationSummary, type Proposals } from "./AiExtras";
 import { api } from "../api";
 import { t as tr } from "../i18n";
 import { askPrompt, errText } from "../apps/dialogs";
@@ -21,9 +22,21 @@ type Translation = { language: string; subject: string; text: string; cut?: bool
  * onReply: none where the person can't send from this mailbox (no suggested replies then, only the summary).
  * replyToId: the message the suggested replies answer (and onReply replies to), the open one when not given.
  */
-export function AiReaderPanel({ mailboxId, messageId, replyToId, onReply }: { mailboxId: string; messageId: string; replyToId?: string; onReply?: (text: string) => void }) {
-  const [busy, setBusy] = useState<"summary" | "replies" | "translate" | null>(null);
+export function AiReaderPanel({ mailboxId, messageId, replyToId, onReply, conversationCount = 1, subject = "" }: {
+  mailboxId: string; messageId: string; replyToId?: string; onReply?: (text: string) => void;
+  /** Messages shown as one conversation: with more than one, Summarize sums up the conversation and cites its messages. */
+  conversationCount?: number; subject?: string;
+}) {
+  const [busy, setBusy] = useState<"summary" | "replies" | "translate" | "actions" | null>(null);
   const [summary, setSummary] = useState<string | null>(null);
+  const [thread, setThread] = useState<ConversationSummary | null>(null);
+  const [proposals, setProposals] = useState<Proposals | null>(null);
+  const findActions = async () => {
+    setBusy("actions"); setError(null);
+    try { setProposals(await api<Proposals>(`mailboxes/${mailboxId}/messages/${messageId}/ai/actions`, { method: "POST" })); }
+    catch (e) { setError(errText(e)); }
+    finally { setBusy(null); }
+  };
   /** cut: a very long message was only translated in part; incomplete: the answer stopped before the end. */
   const [translation, setTranslation] = useState<Translation | null>(null);
   const myLanguage = LANGUAGES.find((l) => l.code === language())?.name ?? "English";
@@ -39,7 +52,8 @@ export function AiReaderPanel({ mailboxId, messageId, replyToId, onReply }: { ma
   const run = async (what: "summary" | "replies") => {
     setBusy(what); setError(null);
     try {
-      if (what === "summary") setSummary((await api<{ summary: string }>(`mailboxes/${mailboxId}/messages/${messageId}/ai/summary`, { method: "POST" })).summary);
+      if (what === "summary" && conversationCount > 1) setThread(await api<ConversationSummary>(`mailboxes/${mailboxId}/messages/${messageId}/ai/conversation-summary`, { method: "POST" }));
+      else if (what === "summary") setSummary((await api<{ summary: string }>(`mailboxes/${mailboxId}/messages/${messageId}/ai/summary`, { method: "POST" })).summary);
       else setReplies((await api<{ replies: string[] }>(`mailboxes/${mailboxId}/messages/${replyToId ?? messageId}/ai/replies`, { method: "POST" })).replies);
     } catch (e) { setError(errText(e)); }
     finally { setBusy(null); }
@@ -50,7 +64,10 @@ export function AiReaderPanel({ mailboxId, messageId, replyToId, onReply }: { ma
       <div className="ai-actions">
         <Sparkles {...I} aria-hidden />
         <button className="btn" disabled={busy !== null} onClick={() => void run("summary")} title={tr("Sends this conversation to your organization's AI service")}>
-          {busy === "summary" ? tr("Summarizing…") : tr("Summarize")}
+          {busy === "summary" ? tr("Summarizing…") : conversationCount > 1 ? tr("Summarize conversation") : tr("Summarize")}
+        </button>
+        <button className="btn" disabled={busy !== null} onClick={() => void findActions()} title={tr("Sends this message to your organization's AI service")}>
+          <ListChecks size={15} strokeWidth={1.6} aria-hidden />{busy === "actions" ? tr("Looking…") : tr("Tasks and dates")}
         </button>
         <button className="btn" disabled={busy !== null} onClick={() => void translateTo(translation?.language ?? myLanguage)} title={tr("Sends this message to your organization's AI service")}>
           <Languages size={15} strokeWidth={1.6} aria-hidden />{busy === "translate" ? tr("Translating…") : tr("Translate")}
@@ -67,6 +84,8 @@ export function AiReaderPanel({ mailboxId, messageId, replyToId, onReply }: { ma
           <div className="ai-text">{summary}</div>
         </div>
       )}
+      {thread && <ConversationSummaryView data={thread} onClose={() => setThread(null)} />}
+      {proposals && <ProposalsView data={proposals} subject={subject} onClose={() => setProposals(null)} />}
       {translation && (
         <div className="ai-summary" aria-live="polite">
           <div className="ai-head"><strong>{tr("Translation")}</strong>

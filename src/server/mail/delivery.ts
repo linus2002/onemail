@@ -17,9 +17,11 @@ import { publish } from "../platform/realtime";
 import { domainOf } from "./address";
 import { ingestRaw, resolveRecipient, type AuthResults } from "./ingest";
 import { recordStat } from "../reports/stats";
+import { recordRelayAttempt } from "./mail-log";
 import { relayHeader } from "./relay-tag";
 import { applyStsPolicy, stsPolicyFor } from "./mta-sts";
 import { daneFor, daneTlsOptions } from "./dane";
+import { orgStrictTls, requirementFor, strictTlsDeferral, strictTlsOptions, type TlsRequirement } from "./strict-tls";
 import { lookup } from "node:dns/promises";
 import { createHash } from "node:crypto";
 import { isInternalAddress } from "../migration/source";
@@ -52,8 +54,11 @@ export interface SmtpSendResult {
   rejected: { address: string; response: string; permanent: boolean; giveUpEarly?: boolean }[];
 }
 
+/** requireTls: the organization's encrypted-delivery requirement for a recipient domain (strict-tls.ts), or null. */
+export type SendOptions = { requireTls?: (domain: string) => TlsRequirement | null };
+
 export interface Transport {
-  send(raw: Buffer, envelope: { from: string; to: string[] }, dkim?: { domainName: string; keySelector: string; privateKey: string }): Promise<SmtpSendResult>;
+  send(raw: Buffer, envelope: { from: string; to: string[] }, dkim?: { domainName: string; keySelector: string; privateKey: string }, opts?: SendOptions): Promise<SmtpSendResult>;
   /** Why this transport can't send anything right now (its settings), or null: deliveries wait without using attempts. */
   paused?(): string | null;
 }
@@ -146,11 +151,21 @@ export class NodemailerTransport implements Transport {
     return relayConfigProblem();
   }
 
-  async send(raw: Buffer, envelope: { from: string; to: string[] }, dkim?: { domainName: string; keySelector: string; privateKey: string }): Promise<SmtpSendResult> {
+  async send(raw: Buffer, envelope: { from: string; to: string[] }, dkim?: { domainName: string; keySelector: string; privateKey: string }, opts: SendOptions = {}): Promise<SmtpSendResult> {
     const e = env();
     if (e.OUTBOUND_MODE === "relay") {
       const problem = relayConfigProblem();
       if (problem) throw new Error(problem); // temporary: kept queued (with this as the status) until the configuration is fixed
+      // Encrypted delivery required for some recipients: the relay connection must be encrypted, or they wait (and bounce in the end).
+      const plainRelay = !e.SMTP_RELAY_SECURE && !relayRequiresTls(e);
+      const held = plainRelay && opts.requireTls ? envelope.to.filter((r) => opts.requireTls!(domainOf(r))) : [];
+      if (held.length) {
+        const rest = envelope.to.filter((r) => !held.includes(r));
+        const refused = held.map((address) => ({ address, response: strictTlsDeferral(domainOf(address), "the relay connection isn't encrypted"), permanent: false }));
+        if (!rest.length) return { accepted: [], rejected: refused };
+        const r = await this.send(raw, { from: envelope.from, to: rest }, dkim);
+        return { accepted: r.accepted, rejected: [...r.rejected, ...refused] };
+      }
       const t = nodemailer.createTransport({
         host: e.SMTP_RELAY_HOST, port: e.SMTP_RELAY_PORT, secure: e.SMTP_RELAY_SECURE, requireTLS: relayRequiresTls(e),
         auth: e.SMTP_RELAY_USER ? { user: e.SMTP_RELAY_USER, pass: e.SMTP_RELAY_PASS ?? "" } : undefined, dkim, ...timeouts(),
@@ -201,12 +216,14 @@ export class NodemailerTransport implements Transport {
           continue;
         }
         const report: TlsPolicy | null = dane ? { type: "tlsa", strings: dane.records.map((r) => `${r.usage} ${r.selector} ${r.matching} ${r.data.toString("hex")}`) } : stsReport;
+        // The organization requires TLS to this domain (strict-tls.ts): never plaintext; DANE and MTA-STS, when they apply, are stricter still.
+        const required = opts.requireTls?.(domain) ?? null;
         try {
           const tls = dane
             ? dane.unusable ? { requireTLS: true, opportunisticTLS: false, tls: { rejectUnauthorized: false } } : await daneTlsOptions(domain, host.exchange, dane.records, e.SMTP_HOSTNAME, 25, vetted.address)
             : sts.enforce
               ? { requireTLS: true, opportunisticTLS: false, tls: { servername: host.exchange.replace(/\.$/, ""), rejectUnauthorized: true, minVersion: "TLSv1.2" as const } }
-              : { opportunisticTLS: true };
+              : required ? strictTlsOptions(required, host.exchange.replace(/\.$/, "")) : { opportunisticTLS: true };
           // Connected by the vetted address; the certificate is still checked against (and SNI sent for) the MX name.
           const servername = host.exchange.replace(/\.$/, "");
           const t = nodemailer.createTransport({
@@ -225,6 +242,8 @@ export class NodemailerTransport implements Transport {
           if (report && tlsProblem) {
             await recordTlsSession(domain, report, host.exchange, false, resultType(err));
             last = { response: `451 4.7.5 TLS to ${host.exchange} failed: ${(err as Error).message}`, permanent: false };
+          } else if (required && (tlsProblem || /EREQUIRETLS|ETLS/.test((err as { code?: string }).code ?? ""))) {
+            last = { response: strictTlsDeferral(domain, `${host.exchange}: ${(err as Error).message}`), permanent: false };
           }
           if (last.permanent) {
             fail(rcpts, last.response, true);
@@ -260,6 +279,14 @@ export class NodemailerTransport implements Transport {
 }
 
 let transport: Transport = new NodemailerTransport();
+
+/** The sending mailbox's organization's encrypted-delivery requirements (strict-tls.ts), for transport.send. */
+async function strictTlsSendOptions(mailboxId: string): Promise<SendOptions> {
+  const box = await getDb().query.mailboxes.findFirst({ where: eq(schema.mailboxes.id, mailboxId), columns: { orgId: true } });
+  if (!box) return {};
+  const s = await orgStrictTls(box.orgId);
+  return s.outbound.length ? { requireTls: (domain) => requirementFor(s, domain) } : {};
+}
 export function setTransport(t: Transport) {
   transport = t;
 }
@@ -408,7 +435,7 @@ export async function deliverRemote(payload: { messageId: string; deliveryIds: s
   let result: SmtpSendResult;
   let relayKind: "auth" | "sender" | null = null;
   try {
-    result = smtp ? await getUserSmtp().send(smtp, raw, { from: msg.fromAddress, to }) : await transport.send(raw, { from: envFrom, to }, await dkimFor(envFrom));
+    result = smtp ? await getUserSmtp().send(smtp, raw, { from: msg.fromAddress, to }) : await transport.send(raw, { from: envFrom, to }, await dkimFor(envFrom), await strictTlsSendOptions(msg.mailboxId));
     if (smtp) await noteSendAsError(msg.mailboxId, msg.fromAddress, null);
   } catch (err) {
     // The whole attempt failed (connection, TLS, relay settings ...): the same outcome for every recipient.
@@ -462,6 +489,8 @@ export async function deliverRemote(payload: { messageId: string; deliveryIds: s
     // Failed recipients and the bounce to the sender commit together; the bounce job retries on its own.
     await queueBounce(tx, msg.mailboxId, msg, failures);
   });
+  // Admin console → Mail log: this attempt's answer per recipient (mail-log.ts; never fails the delivery).
+  await recordRelayAttempt({ mailboxId: msg.mailboxId, messageId: msg.id, attempt: ctx.attempt, via: smtp ? "own_smtp" : env().OUTBOUND_MODE === "relay" ? "relay" : "direct", deliveryIds: pending.map((p) => p.id) });
   await publish({ type: "mail.changed", mailboxId: msg.mailboxId, messageIds: [msg.id] });
   if (deferred.length) throw new Error(`${deferred.length} recipient(s) deferred, will retry: ${deferred[0]}`);
 }

@@ -5,7 +5,7 @@ import { t as tr } from "../i18n";
 import { queueOfflineSend } from "../pwa";
 import {
   AlignCenter, AlignLeft, AlignRight, Baseline, Bold, CalendarClock, FileText, Highlighter, Paintbrush, PilcrowLeft, PilcrowRight, Subscript, Superscript, Image as ImageIcon, IndentDecrease, IndentIncrease, Italic, Link2,
-  List, ListOrdered, Minus, MoreHorizontal, Smile, Paperclip, Quote, Redo2, RemoveFormatting, Strikethrough, Table, Underline, Undo2, Users, X, Building2, Copy,
+  List, ListOrdered, Minus, MoreHorizontal, Smile, Paperclip, Quote, Redo2, RemoveFormatting, Strikethrough, Table, Underline, Undo2, Users, X, Building2, Copy, TextQuote,
 } from "lucide-react";
 
 const I = { size: 18, strokeWidth: 1.6 } as const;
@@ -18,6 +18,8 @@ import { fmt as fmtDate, fromInput, toInput, zone } from "../time";
 import { noteServerTime } from "./server-clock";
 import { templateFolderIds } from "./folders";
 import { AiWriteButton } from "./AiHelp";
+import { checkBeforeSend } from "./SendWarnings";
+import { loadSnippets, matchSnippets, snippetPreview, SnippetMenu, type Snippet } from "./Snippets";
 import { plainQuoteOf, plainSignatureAt, plainSignatureBlock, withPlainSignature } from "./plain-signature";
 import { fillPersonalSignature, loadSignatureProfile } from "./personal-signature";
 import { EmojiPicker } from "../ui/EmojiPicker";
@@ -490,7 +492,10 @@ export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTit
    * the suggestions were found for: while it's an earlier one (the answer for what's typed now hasn't come), the
    * list stays in view but Enter and Tab wait.
    */
-  const [mention, setMention] = useState<{ query: string; x: number; y: number; caretTop: number; range: Range; sugs: Suggestion[]; sugsFor: string | null; hi: number } | null>(null);
+  const [mention, setMention] = useState<{ query: string; x: number; y: number; caretTop: number; range: Range; sugs: Suggestion[]; sugsFor: string | null; hi: number; /** "#name": snippets offered instead of people. */ snips?: Snippet[] } | null>(null);
+  /** The person's snippets, for "#name" (Snippets.tsx). */
+  const snippetList = useRef<Snippet[]>([]);
+  useEffect(() => { loadSnippets().then((l) => { snippetList.current = l; }, () => undefined); }, []);
   const mentionTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
   const mentionQuery = useRef<string | null>(null);
   /** An input method is composing in the message: what's typed isn't final, so mentions wait for it to finish. */
@@ -503,6 +508,20 @@ export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTit
     if (!node || node.nodeType !== Node.TEXT_NODE || !editor.current?.contains(node) || node.parentElement?.closest("a")) { mentionQuery.current = null; setMention(null); return; }
     const before = (node.textContent ?? "").slice(0, sel!.anchorOffset);
     const m = /(?:^|[\s(\u00a0])@([^\s@,;<>()]{0,40})$/.exec(before);
+    // "#name": the snippets whose name matches, in the same list at the caret (only when some do).
+    const h = m ? null : /(?:^|[\s(\u00a0])#([\p{L}\p{N}_.-]{0,40})$/u.exec(before);
+    const snips = h ? matchSnippets(snippetList.current, h[1]!) : [];
+    if (h && snips.length) {
+      const range = document.createRange();
+      range.setStart(node, sel!.anchorOffset - h[1]!.length - 1);
+      range.setEnd(node, sel!.anchorOffset);
+      const box = range.getBoundingClientRect();
+      const query = h[1]!;
+      clearTimeout(mentionTimer.current);
+      mentionQuery.current = null;
+      setMention((cur) => ({ query, x: box.left, y: box.bottom + 4, caretTop: box.top, range, sugs: [], sugsFor: query, hi: cur?.snips && cur.query === query ? Math.min(cur.hi, snips.length - 1) : 0, snips }));
+      return;
+    }
     if (!m) { mentionQuery.current = null; setMention(null); return; }
     const range = document.createRange();
     range.setStart(node, sel!.anchorOffset - m[1]!.length - 1);
@@ -554,9 +573,24 @@ export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTit
     mentionQuery.current = null;
     setMention(null);
   };
+  /** "#name" chosen: the snippet's text in place of what was typed, through the editing commands (Undo takes it out). */
+  const pickSnippet = (s: Snippet) => {
+    const m = mention;
+    if (!m || !editor.current) return;
+    if (m.range.toString() !== `#${m.query}`) { checkMention(); return; }
+    editor.current.focus();
+    const sel = window.getSelection();
+    sel?.removeAllRanges();
+    sel?.addRange(m.range);
+    document.execCommand("insertHTML", false, s.html);
+    dirty.current = true;
+    setMention(null);
+  };
+  const mentionCount = mention ? (mention.snips ? mention.snips.length : mention.sugs.length) : 0;
   const mentionKeys = (e: React.KeyboardEvent) => {
-    if (!mention?.sugs.length || imeKey(e)) return;
-    if (e.key === "ArrowDown") { e.preventDefault(); setMention({ ...mention, hi: Math.min(mention.hi + 1, mention.sugs.length - 1) }); }
+    if (!mention || !mentionCount || imeKey(e)) return;
+    if (mention.snips && (e.key === "Enter" || e.key === "Tab")) { e.preventDefault(); e.stopPropagation(); pickSnippet(mention.snips[mention.hi]!); return; }
+    if (e.key === "ArrowDown") { e.preventDefault(); setMention({ ...mention, hi: Math.min(mention.hi + 1, mentionCount - 1) }); }
     else if (e.key === "ArrowUp") { e.preventDefault(); setMention({ ...mention, hi: Math.max(mention.hi - 1, 0) }); }
     // A list still for an earlier query waits for the new one rather than putting in someone no longer asked for.
     else if (e.key === "Enter" || e.key === "Tab") { e.preventDefault(); e.stopPropagation(); if (mention.sugsFor === mention.query) pickMention(mention.sugs[mention.hi]!); }
@@ -885,6 +919,11 @@ export function Composer({ init, mailboxId, fromAddresses, prefs, onClose, onTit
       sending.current = false;
       return;
     }
+    // The checks the person has on (Settings → Compose): a forgotten attachment, outside recipients, no subject, Reply all to many.
+    if (!(await checkBeforeSend({ to, cc, bcc, subject, text: ownTextOf(body(), plain), attachments: uploads.filter((u) => !u.error && !u.contentId).length, replyAll: init.replyMode === "reply_all" }, prefs, { scheduled: Boolean(scheduledAt) }))) {
+      sending.current = false;
+      return;
+    }
     setBusy(true);
     let sendBody: Record<string, unknown> | null = null;
     // Nothing left to autosave once it is on its way; put back if the send fails.
@@ -1039,6 +1078,25 @@ ${tr("Send it as a download link instead? Anyone with the link can download it f
       setTemplates(out);
     } catch (e) { toast({ text: e instanceof ApiError ? errText(e) : tr("Could not load templates"), kind: "error" }); }
   }
+
+  /** The Snippets menu, and where the caret was when it opened. */
+  const [snipMenu, setSnipMenu] = useState(false);
+  const snipRange = useRef<Range | null>(null);
+  const plainRef = useRef<HTMLTextAreaElement>(null);
+  const closeSnipMenu = () => setSnipMenu(false);
+  const insertSnippet = (sn: Snippet) => {
+    setSnipMenu(false);
+    dirty.current = true;
+    if (plain) {
+      const el = plainRef.current;
+      const a = el?.selectionStart ?? 0, b = el?.selectionEnd ?? a;
+      setPlainBody((cur) => cur.slice(0, a) + sn.text + cur.slice(b));
+      requestAnimationFrame(() => { el?.focus(); el?.setSelectionRange(a + sn.text.length, a + sn.text.length); });
+      return;
+    }
+    restoreSelection(snipRange.current);
+    document.execCommand("insertHTML", false, sn.html);
+  };
 
   async function insertTemplate(id: string) {
     setTemplates(null);
@@ -1378,13 +1436,13 @@ ${tr("Send it as a download link instead? Anyone with the link can download it f
       )}
       {!plain && emojiAt && <EmojiPicker anchor={emojiAt.anchor} onPick={insertEmoji} onClose={() => { setEmojiAt(null); restoreSelection(emojiAt.range); }} />}
       {plain
-        ? <textarea className="editor" dir="auto" value={plainBody} onChange={(e) => setPlainBody(e.target.value)} aria-label={tr("Message body")} />
+        ? <textarea ref={plainRef} className="editor" dir="auto" value={plainBody} onChange={(e) => setPlainBody(e.target.value)} aria-label={tr("Message body")} />
         : <div className="editor" ref={editor} contentEditable suppressContentEditableWarning role="textbox" aria-multiline="true" aria-label={tr("Message body")} dir="auto"
             style={{ fontFamily: prefs.compose.fontFamily, fontSize: prefs.compose.fontSize }} onInput={(e) => { dirty.current = true; if (!(e.nativeEvent as InputEvent).isComposing) checkMention(); }}
             onCompositionStart={() => { composing.current = true; }}
             onCompositionEnd={() => { composing.current = false; checkMention(); }}
-            aria-autocomplete="list" aria-controls={mention?.sugs.length ? mentionListId : undefined}
-            aria-activedescendant={mention?.sugs.length ? `${mentionListId}-${mention.hi}` : undefined}
+            aria-autocomplete="list" aria-controls={mentionCount ? mentionListId : undefined}
+            aria-activedescendant={mention && mentionCount ? `${mentionListId}-${mention.hi}` : undefined}
             onKeyDown={mentionKeys}
             onBlur={() => setTimeout(() => { mentionQuery.current = null; setMention(null); }, 150)}
             onPaste={(e) => {
@@ -1393,7 +1451,26 @@ ${tr("Send it as a download link instead? Anyone with the link can download it f
               if (img) { e.preventDefault(); void insertImage(img); }
             }} />}
       {/* Floats on the page beside the caret, so the composer never crops it. */}
-      {!plain && mention && mention.sugs.length > 0 && typeof document !== "undefined" && createPortal(
+      {!plain && mention?.snips && mention.snips.length > 0 && typeof document !== "undefined" && createPortal(
+        <div className="suggest floating mention-suggest" role="listbox" id={mentionListId} aria-label={tr("Insert a snippet")}
+          style={{
+            left: Math.max(8, Math.min(mention.x, window.innerWidth - 336)), zIndex: FLOAT_Z,
+            ...(window.innerHeight - mention.y >= 288 || mention.caretTop < 288 ? { top: mention.y } : { bottom: window.innerHeight - mention.caretTop + 4 }),
+          }}>
+          <div className="sug-head" role="presentation">{tr("Insert a snippet")}</div>
+          {mention.snips.map((s, i) => (
+            <div key={s.id} role="option" id={`${mentionListId}-${i}`} aria-selected={i === mention.hi} className={i === mention.hi ? "on" : undefined}
+              onMouseEnter={() => setMention({ ...mention, hi: i })} onMouseDown={(e) => { e.preventDefault(); pickSnippet(s); }}>
+              <div style={{ padding: "4px 0", minWidth: 0 }}>
+                <div>#{s.name}</div>
+                <div className="muted" style={{ fontSize: 11.5, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", maxWidth: 300 }}>{snippetPreview(s)}</div>
+              </div>
+            </div>
+          ))}
+        </div>,
+        document.body,
+      )}
+      {!plain && mention && !mention.snips && mention.sugs.length > 0 && typeof document !== "undefined" && createPortal(
         <div className="suggest floating mention-suggest" role="listbox" id={mentionListId} aria-label={tr("Mention someone")}
           style={{
             left: Math.max(8, Math.min(mention.x, window.innerWidth - 336)), zIndex: FLOAT_Z,
@@ -1501,6 +1578,10 @@ ${tr("Send it as a download link instead? Anyone with the link can download it f
             </div>
           )}
         </span>
+        <span style={{ position: "relative" }}>
+          <button className="btn" onMouseDown={(e) => e.preventDefault()} onClick={() => { snipRange.current = saveSelection(); setSnipMenu((v) => !v); }} aria-haspopup="menu" aria-expanded={snipMenu} title={tr("Insert a snippet (or type # and its name)")}><TextQuote {...I} />{tr("Snippets")}</button>
+          {snipMenu && <SnippetMenu onPick={insertSnippet} onClose={closeSnipMenu} />}
+        </span>
         {ai && <AiWriteButton getText={aiText} apply={aiApply} mailboxId={mailboxId} replyToMessageId={init.inReplyToMessageId} onError={(m) => toast({ text: m, kind: "error" })} />}
         <select className="btn" value={priority} onChange={(e) => setPriority(e.target.value as typeof priority)} title={tr("Priority")}>
           <option value="high">{tr("High priority")}</option><option value="normal">{tr("Normal priority")}</option><option value="low">{tr("Low priority")}</option>
@@ -1548,6 +1629,21 @@ ${tr("Send it as a download link instead? Anyone with the link can download it f
 
 function escapeHtml(s: string) {
   return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+/** What the person wrote (no signature or quoted message), for the checks before sending. */
+function ownTextOf(body: string, plain: boolean): string {
+  if (plain) {
+    const at = body.search(/\n(?:-- \n|On .{4,200} wrote:\n|>)/);
+    return at < 0 ? body : body.slice(0, at);
+  }
+  const tmp = document.createElement("div");
+  tmp.innerHTML = body;
+  const own = document.createElement("div");
+  for (const n of Array.from(tmp.childNodes)) {
+    if (n instanceof Element && (n.matches("blockquote,[data-signature]") || n.querySelector("blockquote,[data-signature]"))) break;
+    own.appendChild(n);
+  }
+  return htmlToPlain(own.innerHTML).trim();
 }
 export function htmlToPlain(html: string): string {
   const div = document.createElement("div");
