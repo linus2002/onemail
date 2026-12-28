@@ -16,13 +16,15 @@ import { AppError } from "../platform/errors";
 import { subscribe, type StampedEvent } from "../platform/realtime";
 import { authenticateClient, ClientAuthError, clientCredentialStamp, type ClientUser } from "./auth";
 import * as store from "./imap-store";
-import { bodyStructure, envelope, findPart, headerFields, iliteral, inSet, istr, joinParts, parseMime, parseSequenceSet, toSequenceSet, type MimePart } from "./mime";
+import { bodyStructure, cachedRaw, envelope, findPart, headerFields, iliteral, inSet, istr, joinParts, parseMime, parseMimeCached, parseSequenceSet, toSequenceSet, type MimePart } from "./mime";
 
 export interface ImapOptions { tls?: { key: Buffer; cert: Buffer }; implicitTls?: boolean; allowPlaintext?: boolean; maxMessageBytes?: number; hostname?: string }
 
 type Tok = { t: "atom"; v: string } | { t: "str"; v: string } | { t: "lit"; v: Buffer } | { t: "list"; v: Tok[] };
 const MAX_LINE = 64 * 1024;
 const AUTH_TIMEOUT_MS = 60_000;
+/** From connecting to signing in, not extended by traffic (MAIL_PREAUTH_DEADLINE_MS). */
+const preAuthDeadlineMs = () => Number(process.env.MAIL_PREAUTH_DEADLINE_MS || 60_000);
 const IDLE_TIMEOUT_MS = 30 * 60_000;
 const SESSION_TIMEOUT_MS = 30 * 60_000;
 
@@ -190,6 +192,8 @@ class Session {
   /** What the sign-in was checked against, re-checked now and then: a suspension or a revoked app password ends the session. */
   private cred: { appPasswordId: string | null; stamp: string | null; checkedAt: number } | null = null;
   private timer: ReturnType<typeof setTimeout> | undefined;
+  /** Sign in within this long of connecting, however much is sent meanwhile (a byte at a time can't keep a socket forever). */
+  private authDeadline: ReturnType<typeof setTimeout> | undefined;
   private secure: boolean;
   private closed = false;
   /** CONDSTORE turned on for this connection (ENABLE, SELECT (CONDSTORE), or a CONDSTORE command): FETCH responses then carry MODSEQ. */
@@ -203,6 +207,7 @@ class Session {
     socket.on("error", () => this.close());
     socket.on("close", () => this.close());
     this.touch();
+    this.authDeadline = setTimeout(() => { if (!this.user) { this.write("* BYE Sign-in took too long\r\n"); this.socket.end(); this.close(); } }, preAuthDeadlineMs());
     this.write(`* OK [CAPABILITY ${this.caps()}] ${opts.hostname ?? "Bishnoi"} IMAP ready\r\n`);
   }
 
@@ -222,7 +227,7 @@ class Session {
     clearTimeout(this.timer);
     this.timer = setTimeout(() => { this.write("* BYE Autologout; idle for too long\r\n"); this.socket.end(); }, this.idle ? IDLE_TIMEOUT_MS : this.user ? SESSION_TIMEOUT_MS : AUTH_TIMEOUT_MS);
   }
-  private close() { if (this.closed) return; this.closed = true; clearTimeout(this.timer); this.idle?.stop(); this.idle = null; }
+  private close() { if (this.closed) return; this.closed = true; clearTimeout(this.timer); clearTimeout(this.authDeadline); this.idle?.stop(); this.idle = null; }
 
   /**
    * Most a client may have waiting to be read: before sign-in one line with its small literals, after it one message's
@@ -346,6 +351,7 @@ class Session {
     const stamp = await clientCredentialStamp(who.userId, { appPasswordId });
     this.cred = { appPasswordId, stamp, checkedAt: Date.now() };
     this.user = who;
+    clearTimeout(this.authDeadline);
     this.write(`${tag} OK [CAPABILITY ${this.caps()}] Signed in\r\n`);
   }
 
@@ -434,7 +440,7 @@ class Session {
       case "CREATE": await store.createFolder(userId, tv(a[0])); this.write(`${tag} OK Created\r\n`); return;
       case "DELETE": await store.deleteFolder(userId, await this.box(tv(a[0]))); this.write(`${tag} OK Deleted\r\n`); return;
       case "RENAME": await store.renameFolder(userId, await this.box(tv(a[0])), tv(a[1])); this.write(`${tag} OK Renamed\r\n`); return;
-      case "SUBSCRIBE": case "UNSUBSCRIBE": await store.setSubscribed(await this.box(tv(a[0])), cmd === "SUBSCRIBE"); this.write(`${tag} OK Done\r\n`); return;
+      case "SUBSCRIBE": case "UNSUBSCRIBE": await store.setSubscribed(userId, await this.box(tv(a[0])), cmd === "SUBSCRIBE"); this.write(`${tag} OK Done\r\n`); return;
       case "APPEND": return this.append(tag, a);
       case "IDLE": return this.startIdle(tag);
     }
@@ -610,9 +616,11 @@ class Session {
     for (const row of rows) {
       const seq = this.seqOf(row.uid);
       if (!seq) continue;
-      const raw = needsRaw || (needsSize && !row.rawBlobKey) ? await store.rawOf(row) : null;
+      // Stored messages never change, so their bytes and parsed tree are cached; web drafts are built afresh.
+      const cacheKey = row.rawBlobKey ? `${row.id}:${row.rawBlobKey}` : null;
+      const raw = needsRaw || (needsSize && !row.rawBlobKey) ? (cacheKey && cachedRaw(cacheKey)) || await store.rawOf(row) : null;
       let mime: MimePart | null = null;
-      const tree = () => (mime ??= parseMime(raw!));
+      const tree = () => (mime ??= cacheKey ? parseMimeCached(cacheKey, raw!) : parseMime(raw!));
       // Each item is built as one buffer, then items are joined with single spaces.
       const parts: Buffer[] = [];
       const add = (...p: (string | Buffer)[]) => parts.push(joinParts(p));
@@ -850,18 +858,33 @@ class Session {
     this.write(`${tag} OK ${uid ? `[APPENDUID ${fresh.uidValidity} ${uid}] ` : ""}APPEND completed\r\n`);
   }
 
+  private async idleSync(idle: NonNullable<Session["idle"]>) {
+    if (this.closed || this.idle !== idle || !this.sel) return;
+    if (this.busy) { setTimeout(() => void this.idleSync(idle).catch(() => undefined), 200); return; }
+    this.busy = true;
+    try {
+      if (this.idle === idle && this.sel) await this.sync();
+    } finally {
+      this.busy = false;
+    }
+    if (this.chunks.length || this.buf.length) void this.pump();
+  }
+
   private async startIdle(tag: string) {
     this.write("+ idling\r\n");
     let t: ReturnType<typeof setTimeout> | undefined;
     const mailboxId = this.sel?.box.mailboxId;
-    const kick = () => { clearTimeout(t); t = setTimeout(() => { if (this.idle && this.sel) void this.sync().catch(() => undefined); }, 300); };
+    // The look runs under the command lock, like a command: a DONE and the next command wait for it, so a stale
+    // look can't land after a later EXPUNGE (and re-add what it removed). Once this IDLE ended, it's dropped.
+    let handle: NonNullable<Session["idle"]> | null = null;
+    const kick = () => { clearTimeout(t); t = setTimeout(() => { if (handle) void this.idleSync(handle).catch(() => undefined); }, 300); };
     const unsub = await subscribe((ev: StampedEvent) => { if ("mailboxId" in ev && ev.mailboxId === mailboxId) kick(); });
     // fallback if a notification is missed; also where a long IDLE notices the sign-in was revoked
     const poll = setInterval(() => { void this.stillSignedIn(5 * 60_000).then((ok) => { if (ok) kick(); }, () => undefined); }, 120_000);
     const stop = () => { clearTimeout(t); clearInterval(poll); unsub(); };
     // The connection may have gone while subscribing: close() has run already, so nothing else would stop these.
     if (this.closed) { stop(); return; }
-    this.idle = { tag, stop };
+    this.idle = handle = { tag, stop };
     this.touch();
   }
 }

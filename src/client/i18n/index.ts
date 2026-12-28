@@ -57,9 +57,39 @@ export function setLanguage(pref: string | null | undefined) {
 
 export const language = () => current;
 
+const fill = (s: string, vars?: Record<string, string | number>) => (vars ? s.replace(/\{(\w+)\}/g, (m, k: string) => (k in vars ? String(vars[k]) : m)) : s);
+
+/**
+ * Recent translations mapped back to their English wording, so code that is handed already-translated text
+ * (askConfirm reading "Delete …?" to pick a red Delete button) can still tell what it says. Kept small: only
+ * the latest few hundred texts, which always includes one translated a moment ago.
+ */
+const ENGLISH_OF = new Map<string, string>();
+const ENGLISH_KEEP = 400;
+function remember(out: string, en: string) {
+  if (out === en) return;
+  ENGLISH_OF.delete(out);
+  ENGLISH_OF.set(out, en);
+  if (ENGLISH_OF.size > ENGLISH_KEEP) ENGLISH_OF.delete(ENGLISH_OF.keys().next().value!);
+}
+
+/**
+ * The English wording of a text translated recently, or of one that starts with such a text (a translated
+ * sentence with more appended). Undefined when the text isn't a recent translation, e.g. already English.
+ */
+export function englishOf(text: string): string | undefined {
+  const exact = ENGLISH_OF.get(text);
+  if (exact !== undefined) return exact;
+  let best = "";
+  for (const k of ENGLISH_OF.keys()) if (k.length > best.length && k.length >= 12 && text.startsWith(k)) best = k;
+  return best ? ENGLISH_OF.get(best)! + text.slice(best.length) : undefined;
+}
+
 export function translate(lang: Lang, key: string, vars?: Record<string, string | number>): string {
-  const s = lang === "en" ? key : CATALOGS[lang][key] ?? key;
-  return vars ? s.replace(/\{(\w+)\}/g, (m, k: string) => (k in vars ? String(vars[k]) : m)) : s;
+  if (lang === "en") return fill(key, vars);
+  const out = fill(CATALOGS[lang][key] ?? key, vars);
+  remember(out, fill(key, vars));
+  return out;
 }
 
 /** Text in the current language. */

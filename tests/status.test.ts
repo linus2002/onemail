@@ -48,4 +48,16 @@ describe("status page", () => {
     expect(texts).not.toContain("No worker is running");
     expect(s.deliveries).toMatchObject({ waiting: 1, waitingReasons: [{ reason: "451 4.7.1 Greylisted", n: 1 }] });
   });
+
+  it("says when incoming mail runs without TLS (its heartbeat reports it)", async () => {
+    const now = new Date();
+    await getDb().insert(schema.serviceHeartbeats).values({ instance: "smtp:b:3", kind: "smtp", host: "b", startedAt: now, lastSeenAt: now, tlsProblem: "unreadable" });
+    try {
+      const s = await systemStatus(ctx);
+      expect(s.services.find((x) => x.kind === "smtp")).toMatchObject({ running: 1, tlsProblem: "unreadable" });
+      expect(s.problems).toContainEqual(expect.objectContaining({ level: "critical", text: expect.stringContaining("Incoming mail (SMTP) is running without TLS: its certificate") }));
+    } finally {
+      await getPool().query("delete from service_heartbeats where instance = 'smtp:b:3'");
+    }
+  });
 });

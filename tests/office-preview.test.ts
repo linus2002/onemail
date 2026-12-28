@@ -320,6 +320,31 @@ describe("Office document preview: round 8 audit", () => {
     } finally { setOfficeConverterForTests(); }
   }, 120_000);
 
+  it("remembers a conversion that throws like an unreadable file, instead of converting it on every request", async () => {
+    let calls = 0;
+    setOfficeConverterForTests(() => { calls++; throw new Error("converter crashed"); });
+    try {
+      const { key } = await blobStore().put(Buffer.from(`crashing ${crypto.randomUUID()}`));
+      expect(await officePreview(key, "x.docx", "en")).toBeNull();
+      expect(await officePreview(key, "x.docx", "en")).toBeNull();
+      expect(calls).toBe(1);
+    } finally { setOfficeConverterForTests(); }
+  });
+
+  it("the test hooks refuse to work outside the tests", () => {
+    const saved = { NODE_ENV: process.env.NODE_ENV, VITEST: process.env.VITEST };
+    const env = process.env as Record<string, string | undefined>;
+    try {
+      env.NODE_ENV = "production";
+      delete env.VITEST;
+      expect(() => setOfficeConverterForTests()).toThrow(/only for the automated tests/);
+      expect(() => officePreviewState()).toThrow(/only for the automated tests/);
+    } finally {
+      env.NODE_ENV = saved.NODE_ENV;
+      if (saved.VITEST === undefined) delete env.VITEST; else env.VITEST = saved.VITEST;
+    }
+  });
+
   it("runs two conversions at once, queues sixteen more, and refuses past that", async () => {
     let open!: () => void;
     const gate = new Promise<void>((r) => { open = r; });

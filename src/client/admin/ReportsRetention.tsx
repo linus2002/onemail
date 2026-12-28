@@ -318,7 +318,7 @@ const daysText = (d: number) => (d % 365 === 0 ? tr(d === 365 ? "{n} year" : "{n
 /** Compliance journaling (mail/journal.ts): an archive address that gets a copy of the organization's mail. */
 function JournalCard() {
   const toast = useToast();
-  const [s, setS] = useState<{ address: string | null; scope: "all" | "external" } | null>(null);
+  const [s, setS] = useState<{ address: string | null; scope: "all" | "external"; canChangeAddress?: boolean } | null>(null);
   const [draft, setDraft] = useState("");
   const [loadErr, setLoadErr] = useState<string | null>(null);
   const load = useCallback(() => { void api<NonNullable<typeof s>>("admin/retention/journal").then((r) => { setS(r); setDraft(r.address ?? ""); }, (e) => setLoadErr(errText(e))); }, []);
@@ -334,16 +334,22 @@ function JournalCard() {
       <h3 style={{ margin: 0 }}>{tr("Journaling")}</h3>
       <div className="muted" style={{ fontSize: 11.5 }}>{tr("Send a copy of every message people send and receive to an archive address (an archiving service, or a mailbox here), with the real sender and all recipients, Bcc included. Some regulations require this.")}</div>
       <div className="row" style={{ flexWrap: "wrap" }}>
-        <input className="input" style={{ maxWidth: 300 }} type="email" placeholder="archive@vault.example" value={draft} onChange={(e) => setDraft(e.target.value)} aria-label={tr("Archive address")} />
+        <input className="input" style={{ maxWidth: 300 }} type="email" placeholder="archive@vault.example" value={draft} onChange={(e) => setDraft(e.target.value)} aria-label={tr("Archive address")} disabled={!s.canChangeAddress} />
         <select className="input" style={{ maxWidth: 260 }} value={s.scope} onChange={(e) => setS({ ...s, scope: e.target.value as "all" | "external" })} aria-label={tr("Which mail")}>
           <option value="all">{tr("All mail")}</option><option value="external">{tr("Only mail to or from outside")}</option>
         </select>
-        <button className="btn btn-primary" disabled={!draft.trim()} onClick={() => void save({ address: draft.trim(), scope: s.scope })}>{tr("Save")}</button>
+        <button className="btn btn-primary" disabled={!draft.trim()} onClick={async () => {
+          const address = draft.trim().toLowerCase();
+          // Starting to copy everyone's mail somewhere (or somewhere else) names where it goes before it happens.
+          if (address !== s.address && !await askConfirm(tr("Send a copy of all of the organization's mail, Bcc included, to {address}? Whoever reads that mailbox can read everyone's mail. The super admin is told about this change.", { address }), { ok: "Turn on journaling" })) return;
+          void save({ address, scope: s.scope });
+        }}>{tr("Save")}</button>
         {s.address && <button className="btn" onClick={async () => {
           if (!await askConfirm(tr("Turn off journaling? Messages will no longer be copied to {address}.", { address: s.address ?? "" }), { danger: true, ok: "Turn off" })) return;
           setDraft(""); void save({ address: null, scope: s.scope });
         }}>{tr("Turn off")}</button>}
       </div>
+      {!s.canChangeAddress && <div className="muted" style={{ fontSize: 11.5 }}>{tr("Only the super admin, or an admin role with eDiscovery, can choose the archive address, because it receives everyone's mail.")}</div>}
     </div>
   );
 }
@@ -432,7 +438,7 @@ export function RetentionSection() {
               <td><div>{h.displayName}</div><div className="muted" style={{ fontSize: 11.5 }}>{h.address}</div></td>
               <td className="muted">{h.note || tr("No reason given")}</td>
               <td className="muted">{fmtDate(h.legalHoldAt, "dateLong")}</td>
-              <td style={{ width: 1 }}><button className="btn" onClick={async () => { if (await askConfirm(tr("Release the legal hold on {address}? Retention rules and deletion apply again.", { address: h.address }), { ok: "Release" })) void run(() => api(`admin/retention/holds/${h.mailboxId}`, { method: "DELETE" }), tr("Hold released")); }}>{tr("Release")}</button></td>
+              <td style={{ width: 1 }}><button className="btn" onClick={async () => { if (await askConfirm(tr("Release the legal hold on {address}? Retention rules and deletion apply again.", { address: h.address }), { ok: "Release", danger: true })) void run(() => api(`admin/retention/holds/${h.mailboxId}`, { method: "DELETE" }), tr("Hold released")); }}>{tr("Release")}</button></td>
             </tr>
           ))}</tbody></table>
       )}

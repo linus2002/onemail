@@ -17,11 +17,11 @@ import { requireMailbox } from "../auth/authz";
 import { sanitizeEmailHtml, htmlToText } from "../mail/sanitize";
 import { expand, occurrenceZone, overrideUid, parseRRule, safeRRule } from "./recurrence";
 import { getPreferences, regionFor } from "../settings/preferences";
-import { parseCsv, parseIcs, parseVcf, toCsv, toIcs, toVcf, type CardContact, type IcsEvent, parseLdif } from "./formats";
+import { countIcsEvents, parseCsv, parseIcs, parseVcf, toCsv, toIcs, toVcf, type CardContact, type IcsEvent, parseLdif } from "./formats";
 import type { RouteRegistrar } from "../api/router";
 import { readFormLimited } from "../api/http";
 import { scheduleTaskReminder, scheduleNoteReminder } from "./task-service";
-import { createEvent, deleteEvent, getInvitation, rsvp, updateEvent, detachOccurrence, proposeTime, acceptProposal, declineProposal } from "./calendar-service";
+import { createEvent, deleteEvent, getInvitation, rsvp, updateEvent, detachOccurrence, proposeTime, acceptProposal, declineProposal, cancelCalendarInvitations } from "./calendar-service";
 import { messageToNote, messageToTask } from "./mail-to-app";
 import { parseBookmarkHtml, segment, toBookmarkHtml } from "./bookmark-html";
 import { bookmarkInput, registerBookmarkSharingRoutes, renameShares } from "./bookmark-sharing";
@@ -49,6 +49,9 @@ function importRows(events: IcsEvent[]): IcsEvent[] {
     return { ...e, uid: overrideUid(e.uid, e.recurrenceId), rrule: null };
   });
 }
+/** Page sizes of the address book, notes and bookmarks lists (the apps read page after page, see client/apps/paging.ts). */
+const CONTACTS_PAGE = 2000, NOTES_PAGE = 500, BOOKMARKS_PAGE = 2000;
+const pageOffset = (query: URLSearchParams) => Math.min(1_000_000, Math.max(0, Math.floor(Number(query.get("offset")) || 0)));
 const like = (q: string) => `%${q.replace(/[\\%_]/g, (c) => "\\" + c)}%`;
 const download = (body: string, type: string, name: string) =>
   new NextResponse(body, { headers: { "Content-Type": `${type}; charset=utf-8`, "Content-Disposition": `attachment; filename="${name}"`, "Cache-Control": "private, no-store" } });
@@ -227,6 +230,8 @@ export function registerAppRoutes(route: RouteRegistrar) {
   route("DELETE", "calendars/:id", async ({ user, params }) => {
     const c = await ownCalendar(user.userId, uuid.parse(params.id));
     if (c.isDefault) throw new AppError("invalid_input", "The default calendar cannot be deleted");
+    // Guests of events organized in it hear they're cancelled, as when an event is deleted on its own.
+    await cancelCalendarInvitations(user.userId, c.id);
     await db().delete(schema.calendars).where(eq(schema.calendars.id, c.id));
     return { ok: true };
   });
@@ -316,15 +321,19 @@ export function registerAppRoutes(route: RouteRegistrar) {
     const { text } = z.object({ text: z.string().max(MAX_IMPORT) }).parse(body);
     // Floating times (no zone in the file) are the importing person's local time.
     const region = (await regionFor(user.userId)).timeZone;
-    const parsed = parseIcs(text, region).filter((e) => { if (!e.rrule) return true; try { parseRRule(e.rrule); return true; } catch { return false; } });
+    const all = parseIcs(text, region);
+    const parsed = all.filter((e) => { if (!e.rrule) return true; try { parseRRule(e.rrule); return true; } catch { return false; } });
     if (!parsed.length) throw new AppError("invalid_input", "No events found in this file");
     // All-day dates carry no zone: they're the importer's days (busy times and reminders follow their local midnight).
     const rows = importRows(parsed).map(({ recurrenceId: _r, timeZone, ...e }) => ({ ...e, exdates: e.exdates ?? [], timezone: timeZone ?? region, calendarId: c.id }));
     // In batches: one INSERT of thousands of rows would pass Postgres's 65,535-parameter limit.
-    await db().transaction(async (tx) => {
-      for (let i = 0; i < rows.length; i += IMPORT_BATCH) await tx.insert(schema.events).values(rows.slice(i, i + IMPORT_BATCH)).onConflictDoNothing();
+    // Counted as saved: an event already in the calendar (same UID) or with a rule that can't be read is skipped.
+    const imported = await db().transaction(async (tx) => {
+      let n = 0;
+      for (let i = 0; i < rows.length; i += IMPORT_BATCH) n += (await tx.insert(schema.events).values(rows.slice(i, i + IMPORT_BATCH)).onConflictDoNothing().returning({ id: schema.events.id })).length;
+      return n;
     });
-    return { imported: parsed.length };
+    return { imported, skipped: Math.max(0, countIcsEvents(text) - imported) };
   });
 
   // ---------------- ToDo
@@ -403,16 +412,23 @@ export function registerAppRoutes(route: RouteRegistrar) {
   };
   route("GET", "notes", async ({ user, query }) => {
     const q = query.get("q")?.trim();
+    // A page at a time (?offset=); notes shared with the person come with the first page.
+    const offset = pageOffset(query);
     const mine = await db().select().from(schema.notes).where(and(eq(schema.notes.userId, user.userId), q ? or(ilike(schema.notes.title, like(q)), ilike(schema.notes.text, like(q))) : undefined))
-      .orderBy(desc(schema.notes.pinned), desc(schema.notes.updatedAt)).limit(500);
+      .orderBy(desc(schema.notes.pinned), desc(schema.notes.updatedAt), asc(schema.notes.id)).limit(NOTES_PAGE).offset(offset);
     const ql = q?.toLowerCase();
-    const shared = (await notesSharedWith(user.userId)).filter((n) => !ql || n.title.toLowerCase().includes(ql) || n.text.toLowerCase().includes(ql));
+    const shared = offset ? [] : (await notesSharedWith(user.userId)).filter((n) => !ql || n.title.toLowerCase().includes(ql) || n.text.toLowerCase().includes(ql));
     return [...mine.map((n) => ({ ...n, role: "owner" as const })), ...shared.sort((a, b) => b.updatedAt.getTime() - a.updatedAt.getTime())];
   });
   route("POST", "notes", async ({ user, body }) => {
     const [row] = await db().insert(schema.notes).values({ userId: user.userId, ...(cleanNote(noteSchema.parse(body)) as z.infer<typeof noteSchema>) }).returning();
     await scheduleNoteReminder(row!);
     return row;
+  });
+  // One note as it is now (the editor reloads it after someone else changed it).
+  route("GET", "notes/:id", async ({ user, params }) => {
+    const { note, role } = await noteFor(user.userId, uuid.parse(params.id));
+    return role === "owner" ? { ...note, role } : { ...note, remindAt: null, pinned: false, role };
   });
   route("PATCH", "notes/:id", async ({ user, params, body }) => {
     const { note, role } = await noteFor(user.userId, uuid.parse(params.id));
@@ -487,7 +503,9 @@ export function registerAppRoutes(route: RouteRegistrar) {
     const group = query.get("group");
     if (group) conds.push(sql`${schema.contacts.groups} ? ${group}`);
     if (query.get("favorite") === "1") conds.push(eq(schema.contacts.favorite, true));
-    return db().select().from(schema.contacts).where(and(...conds)).orderBy(asc(sql`lower(${schema.contacts.displayName})`)).limit(2000);
+    // A page at a time (?offset=): the address book reads on until a page comes back short.
+    return db().select().from(schema.contacts).where(and(...conds)).orderBy(asc(sql`lower(${schema.contacts.displayName})`), asc(schema.contacts.id))
+      .limit(CONTACTS_PAGE).offset(pageOffset(query));
   });
   route("POST", "contacts", async ({ user, body }) => {
     const [row] = await db().insert(schema.contacts).values({ ...contactSchema.parse(body), orgId: await orgOf(user.userId), ownerUserId: user.userId }).returning();
@@ -607,7 +625,7 @@ export function registerAppRoutes(route: RouteRegistrar) {
     const q = query.get("q")?.trim();
     return db().select().from(schema.bookmarks).where(and(eq(schema.bookmarks.userId, user.userId),
       q ? sql`(${schema.bookmarks.title} ilike ${like(q)} or ${schema.bookmarks.url} ilike ${like(q)} or ${schema.bookmarks.description} ilike ${like(q)} or ${schema.bookmarks.tags}::text ilike ${like(q)})` : undefined))
-      .orderBy(desc(schema.bookmarks.createdAt)).limit(2000);
+      .orderBy(desc(schema.bookmarks.createdAt), asc(schema.bookmarks.id)).limit(BOOKMARKS_PAGE).offset(pageOffset(query)); // a page at a time (?offset=)
   });
   route("POST", "bookmarks", async ({ user, body }) => {
     const [row] = await db().insert(schema.bookmarks).values({ userId: user.userId, ...bookmarkSchema.parse(body) }).returning();

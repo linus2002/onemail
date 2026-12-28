@@ -11,7 +11,7 @@ import { LoadError } from "./LoadError";
 type Status = {
   checkedAt: string; overall: "ok" | "warning" | "critical";
   problems: { level: "critical" | "warning"; text: string; key?: string; vars?: Record<string, string | number> }[];
-  services: { kind: string; label: string; running: number; lastSeenAt: string | null; hosts: string[] }[];
+  services: { kind: string; label: string; running: number; lastSeenAt: string | null; hosts: string[]; tlsProblem?: string | null }[];
   queue: { due: number; backlogMinutes: number; running: number; failed24h: number; failedByQueue: { queue: string; n: number; last_error: string | null }[] };
   deliveries: { sent24h: number; bounced24h: number; failed24h: number; waiting: number; oldestWaitingAt: string | null; waitingReasons: { reason: string; n: number }[]; outboundMode: string };
   storage: { usedBytes: number; quotaBytes: number; nearlyFull: number; diskFreeBytes: number | null; diskTotalBytes: number | null; databaseBytes: number };
@@ -45,7 +45,7 @@ export function StatusSection() {
         </div>
         <div style={{ display: "grid", gap: 14, gridTemplateColumns: "repeat(auto-fit, minmax(300px, 1fr))", marginTop: 14 }}>
           {card(tr("Services"), <table className="table" style={{ fontSize: 12.5 }}><tbody>{s.services.map((x) => (
-            <tr key={x.kind}><td>{tr(x.label)}</td><td>{x.running ? <span className="att-status accepted">{x.running > 1 ? tr("Running ×{n}", { n: x.running }) : tr("Running")}</span> : x.lastSeenAt ? <span className="att-status declined">{tr("Stopped")}</span> : <span className="muted">{tr("Not started")}</span>}</td>
+            <tr key={x.kind}><td>{tr(x.label)}</td><td>{x.running ? <><span className="att-status accepted">{x.running > 1 ? tr("Running ×{n}", { n: x.running }) : tr("Running")}</span>{x.tlsProblem ? <> <span className="att-status declined">{tr("Without TLS")}</span></> : null}</> : x.lastSeenAt ? <span className="att-status declined">{tr("Stopped")}</span> : <span className="muted">{tr("Not started")}</span>}</td>
               <td className="muted" style={{ fontSize: 11 }}>{x.running ? x.hosts.join(", ") : x.lastSeenAt ? tr("last seen {time}", { time: fmtDate(x.lastSeenAt) }) : ""}</td></tr>
           ))}</tbody></table>)}
           {card(tr("Outgoing mail, last 24 hours"), <>

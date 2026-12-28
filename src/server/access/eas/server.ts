@@ -149,8 +149,16 @@ export async function handleEas(req: EasRequest): Promise<EasResponse> {
   if (!(await knownDevice(user.userId, deviceId)) && (await devicesInUse(user.userId)) >= MAX_DEVICES_PER_USER) {
     return { status: 403, headers: BASE_HEADERS };
   }
-  await getDb().insert(schema.easDevices).values({ userId: user.userId, deviceId, deviceType: q.deviceType.slice(0, 64), userAgent: req.headers.get("user-agent")?.slice(0, 300) ?? null })
-    .onConflictDoUpdate({ target: [schema.easDevices.userId, schema.easDevices.deviceId], set: { lastSeenAt: new Date(), deviceType: q.deviceType.slice(0, 64) } });
+  const [device] = await getDb().insert(schema.easDevices).values({ userId: user.userId, deviceId, deviceType: q.deviceType.slice(0, 64), userAgent: req.headers.get("user-agent")?.slice(0, 300) ?? null })
+    .onConflictDoUpdate({ target: [schema.easDevices.userId, schema.easDevices.deviceId], set: { lastSeenAt: new Date(), deviceType: q.deviceType.slice(0, 64) } })
+    .returning({ status: schema.easDevices.status, policyKey: schema.easDevices.policyKey });
+  // Blocked, or wiped already: refused outright (MS-ASHTTP 403) until the person or an administrator removes it.
+  if (device!.status === "blocked" || device!.status === "wiped") return { status: 403, headers: BASE_HEADERS };
+  // A device must hold the current policy (Provision) before anything else; one to be wiped is sent to Provision,
+  // which tells it to wipe. MS-ASHTTP 449: "provision again".
+  const sentKey = req.headers.get("x-ms-policykey") ?? q.policyKey ?? "";
+  const provisioned = device!.status === "allowed" && Boolean(device!.policyKey) && sentKey === device!.policyKey;
+  if (!provisioned && q.cmd !== "Provision" && !(q.cmd === "Settings" && device!.status === "allowed")) return { status: 449, headers: BASE_HEADERS };
   const ctx: Ctx = {
     user, deviceId, version: req.headers.get("ms-asprotocolversion") ?? q.version ?? "14.1", params: q.params, signal: req.signal,
     revalidate: async () => {
@@ -299,14 +307,39 @@ async function pendingCount(ctx: Ctx, f: EasFolder): Promise<number | null> {
 
 // ================================================================ Provision
 
+/**
+ * MS-ASPROV. Phase 1: the device asks for the policy and gets it with a temporary key; phase 2: it acknowledges with
+ * that key and gets the final one, which every later request carries (X-MS-PolicyKey). A device marked to be wiped
+ * is answered with RemoteWipe instead; when it confirms (RemoteWipe Status 1) it is marked wiped and refused from then on.
+ */
 async function provision(ctx: Ctx, doc: WNode | null) {
+  const db = getDb();
+  const where = and(eq(schema.easDevices.userId, ctx.user.userId), eq(schema.easDevices.deviceId, ctx.deviceId));
+  const device = await db.query.easDevices.findFirst({ where, columns: { status: true, pendingPolicyKey: true } });
+  if (device?.status === "wipe_pending") {
+    const wipe = child(doc, "Provision:RemoteWipe");
+    if (wipe && textOf(wipe, "Provision:Status") === "1") {
+      await db.update(schema.easDevices).set({ status: "wiped", wipedAt: new Date(), policyKey: null, pendingPolicyKey: null }).where(where);
+      const { audit } = await import("../../platform/audit");
+      const { membershipOf } = await import("../../auth/security-policy");
+      await audit({ orgId: (await membershipOf(ctx.user.userId))?.orgId, actorUserId: null, action: "user.device_wiped", targetType: "user", targetId: ctx.user.userId, meta: { deviceId: ctx.deviceId } });
+    }
+    return el("Provision:Provision", [el("Provision:Status", 1), el("Provision:RemoteWipe", [])]);
+  }
   const policy = child(child(doc, "Provision:Policies"), "Provision:Policy");
   const type = textOf(policy, "Provision:PolicyType") ?? "MS-EAS-Provisioning-WBXML";
   if (child(doc, "Settings:DeviceInformation")) await saveDeviceInfo(ctx, child(doc, "Settings:DeviceInformation"));
-  // No device policy is required here: phase 1 hands out a temporary key and an empty policy, phase 2 the final key.
   const acknowledging = textOf(policy, "Provision:PolicyKey");
   const key = String(randomInt(1, 2 ** 31 - 1));
-  await getDb().update(schema.easDevices).set({ policyKey: key }).where(and(eq(schema.easDevices.userId, ctx.user.userId), eq(schema.easDevices.deviceId, ctx.deviceId)));
+  if (acknowledging) {
+    // Phase 2: only the temporary key from phase 1 earns the final one (a device can't skip receiving the policy).
+    if (!device?.pendingPolicyKey || acknowledging !== device.pendingPolicyKey) {
+      return el("Provision:Provision", [el("Provision:Status", 1), el("Provision:Policies", [el("Provision:Policy", [el("Provision:PolicyType", type), el("Provision:Status", 5)])])]);
+    }
+    await db.update(schema.easDevices).set({ policyKey: key, pendingPolicyKey: null }).where(where);
+  } else {
+    await db.update(schema.easDevices).set({ pendingPolicyKey: key }).where(where);
+  }
   return el("Provision:Provision", [
     el("Provision:Status", 1),
     child(doc, "Settings:DeviceInformation") ? el("Settings:DeviceInformation", [el("Settings:Status", 1)]) : null,
@@ -318,6 +351,48 @@ async function provision(ctx: Ctx, doc: WNode | null) {
       ])]),
     ])]),
   ]);
+}
+
+// ================================================================ the person's devices (Settings → Mail apps, admin console)
+
+export type EasDeviceInfo = { deviceId: string; deviceType: string; model: string | null; userAgent: string | null; status: string; lastSeenAt: Date; createdAt: Date; wipeRequestedAt: Date | null; wipedAt: Date | null };
+
+export async function listDevices(userId: string): Promise<EasDeviceInfo[]> {
+  const D = schema.easDevices;
+  const rows = await getDb().select().from(D).where(eq(D.userId, userId)).orderBy(sql`${D.lastSeenAt} desc`);
+  return rows.map((r) => ({
+    deviceId: r.deviceId, deviceType: r.deviceType, userAgent: r.userAgent, status: r.status, lastSeenAt: r.lastSeenAt, createdAt: r.createdAt,
+    model: r.info.FriendlyName || r.info.Model || null, wipeRequestedAt: r.wipeRequestedAt, wipedAt: r.wipedAt,
+  }));
+}
+
+/**
+ * remove: forget the device and its sync state (it starts over if it connects again, unless blocked first);
+ * block: refuse it; wipe: on its next connection it is told to erase itself, then refused.
+ */
+export async function deviceAction(userId: string, deviceId: string, action: "remove" | "block" | "wipe", actorUserId: string) {
+  const db = getDb();
+  const where = and(eq(schema.easDevices.userId, userId), eq(schema.easDevices.deviceId, deviceId));
+  const device = await db.query.easDevices.findFirst({ where, columns: { deviceId: true } });
+  if (!device) throw new AppError("not_found", "Device not found");
+  if (action === "remove") {
+    await db.transaction(async (tx) => {
+      const by = (t: typeof schema.easSyncStates | typeof schema.easItems | typeof schema.easClientIds) => and(eq(t.userId, userId), eq(t.deviceId, deviceId));
+      await tx.delete(schema.easItems).where(by(schema.easItems));
+      await tx.delete(schema.easClientIds).where(by(schema.easClientIds));
+      await tx.delete(schema.easSyncStates).where(by(schema.easSyncStates));
+      await tx.delete(schema.easDevices).where(where);
+    });
+  } else if (action === "block") {
+    await db.update(schema.easDevices).set({ status: "blocked", policyKey: null, pendingPolicyKey: null }).where(where);
+  } else {
+    await db.update(schema.easDevices).set({ status: "wipe_pending", wipeRequestedAt: new Date() }).where(where);
+  }
+  // A waiting Ping or Sync of the device ends now, so the device hears of it at once.
+  liveWaits.get(`${userId}:${deviceId}`)?.();
+  const { audit } = await import("../../platform/audit");
+  const { membershipOf } = await import("../../auth/security-policy");
+  await audit({ orgId: (await membershipOf(userId))?.orgId, actorUserId, action: `user.device_${action}`, targetType: "user", targetId: userId, meta: { deviceId } });
 }
 
 // ================================================================ folders

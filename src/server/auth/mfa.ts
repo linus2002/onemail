@@ -30,6 +30,9 @@ import { enforceSessionCap, membershipOf, mfaRequired, securityForOrg } from "./
 import { checkCurrentPassword } from "./throttle";
 import type { AdminCtx } from "../admin/admin";
 
+/** The person's organization, so their own security changes show in Admin → Audit log. */
+const orgIdOf = async (userId: string) => (await membershipOf(userId))?.orgId ?? null;
+
 export const RECOVERY_CODE_COUNT = 10;
 export const MAX_MFA_ATTEMPTS = 5;
 export const MAX_PASSKEYS = 20;
@@ -134,7 +137,7 @@ export async function regenerateRecoveryCodes(userId: string, password: string |
   if (!(await hasSecondFactor(user))) throw new AppError("invalid_input", "Turn on two-factor authentication first");
   await assertPassword(user, password);
   const codes = await issueRecoveryCodes(getDb(), userId);
-  await audit({ actorUserId: userId, action: "user.mfa_recovery_codes", targetType: "user", targetId: userId });
+  await audit({ orgId: await orgIdOf(userId), actorUserId: userId, action: "user.mfa_recovery_codes", targetType: "user", targetId: userId });
   return codes;
 }
 
@@ -160,7 +163,7 @@ export async function confirmTotp(userId: string, code: string): Promise<{ recov
     await tx.update(U).set({ totpEnabledAt: new Date() }).where(eq(U.id, userId));
     return afterFactorAdded(tx, userId, had);
   });
-  await audit({ actorUserId: userId, action: "user.mfa_enable", targetType: "user", targetId: userId, meta: { method: "totp" } });
+  await audit({ orgId: await orgIdOf(userId), actorUserId: userId, action: "user.mfa_enable", targetType: "user", targetId: userId, meta: { method: "totp" } });
   return { recoveryCodes };
 }
 
@@ -174,7 +177,7 @@ export async function removeTotp(userId: string, password: string | undefined) {
     await tx.update(U).set({ totpEnabledAt: null, totpSecretEnc: null }).where(eq(U.id, userId));
     await afterFactorRemoved(tx, userId);
   });
-  await audit({ actorUserId: userId, action: "user.mfa_disable", targetType: "user", targetId: userId, meta: { method: "totp" } });
+  await audit({ orgId: await orgIdOf(userId), actorUserId: userId, action: "user.mfa_disable", targetType: "user", targetId: userId, meta: { method: "totp" } });
 }
 
 // ================================================================ challenges
@@ -234,7 +237,7 @@ export async function addPasskey(userId: string, sessionId: string, rawName: unk
       }).returning({ id: C.id });
       return { id: row!.id, recoveryCodes: await afterFactorAdded(tx, userId, had) };
     });
-    await audit({ actorUserId: userId, action: "user.mfa_enable", targetType: "user", targetId: userId, meta: { method: "passkey", name } });
+    await audit({ orgId: await orgIdOf(userId), actorUserId: userId, action: "user.mfa_enable", targetType: "user", targetId: userId, meta: { method: "passkey", name } });
     return result;
   } catch (e) {
     if (String((e as { cause?: { code?: string } }).cause?.code ?? (e as { code?: string }).code) === "23505") throw new AppError("conflict", "This passkey is already added");
@@ -258,7 +261,7 @@ export async function removePasskey(userId: string, id: string, password: string
     await tx.delete(C).where(eq(C.id, id));
     await afterFactorRemoved(tx, userId);
   });
-  await audit({ actorUserId: userId, action: "user.mfa_disable", targetType: "user", targetId: userId, meta: { method: "passkey", name: cred.name } });
+  await audit({ orgId: await orgIdOf(userId), actorUserId: userId, action: "user.mfa_disable", targetType: "user", targetId: userId, meta: { method: "passkey", name: cred.name } });
 }
 
 // ================================================================ the second step of signing in
@@ -341,7 +344,7 @@ export async function completeWithRecoveryCode(token: string, code: string) {
   const row = res.rows[0];
   if (!row) return failed(s, used, user.email, "bad_recovery_code", "That recovery code is incorrect or already used");
   await succeeded(s, user.email, "recovery_code");
-  await audit({ actorUserId: user.id, action: "user.mfa_recovery_code_used", targetType: "user", targetId: user.id, ip: s.ip, meta: { left: row.left } });
+  await audit({ orgId: await orgIdOf(user.id), actorUserId: user.id, action: "user.mfa_recovery_code_used", targetType: "user", targetId: user.id, ip: s.ip, meta: { left: row.left } });
   const { queueAccountEmail } = await import("./recovery");
   const member = await membershipOf(user.id);
   await queueAccountEmail(member?.orgId, user.email, "A recovery code was used to sign in", [

@@ -6,7 +6,9 @@ export type TlsFiles = { key: Buffer; cert: Buffer };
  * Reads a service's TLS key and certificate. Unset paths give null (no TLS). A file that can't be read
  * (missing, or not readable by the service's user: certbot writes privkey.pem as root with mode 0600) also
  * gives null, with a loud error, instead of throwing: a crash at start-up would restart the service in a loop
- * and take inbound mail down with it, while without TLS mail still arrives (plain SMTP) and the log says why.
+ * and take inbound mail down with it, while without TLS mail from senders that don't require TLS still arrives and
+ * the log says why. Senders that do require it (MTA-STS enforce) can't deliver: smtp reports the problem with its
+ * heartbeat (Admin console → Status), and our MTA-STS policies are served as "testing" meanwhile.
  */
 export function loadTlsFiles(service: string, keyPath: string | undefined, certPath: string | undefined,
   log: (msg: string) => void = (m) => console.error(m)): TlsFiles | null {

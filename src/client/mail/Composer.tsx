@@ -338,7 +338,7 @@ function RecipientField({ label, value, onChange, autoFocus, showErrors, extra }
     <div className={`field${bad.length ? " invalid" : ""}`}>
       <label>{label}</label>
       <input
-        ref={inputRef} value={value} autoFocus={autoFocus} aria-label={label} autoComplete="off"
+        ref={inputRef} value={value} autoFocus={autoFocus} aria-label={label} autoComplete="off" dir="auto"
         role="combobox" aria-autocomplete="list" aria-expanded={open} aria-controls={listId}
         aria-activedescendant={open ? `${listId}-${hi}` : undefined}
         aria-invalid={bad.length > 0 || undefined} aria-describedby={bad.length ? errId : undefined}
@@ -1297,7 +1297,7 @@ ${tr("Send it as a download link instead? Anyone with the link can download it f
           extra={!showBcc && <button type="button" className="btn btn-ghost field-extra" onClick={() => setShowBcc(true)} title={tr("Add Bcc recipients: they get the message, and the others don't see them")}>{tr("Bcc")}</button>} />
         <RecipientField label={tr("Cc")} value={cc} onChange={setCc} showErrors={showAddrErrors} />
         {showBcc && <RecipientField label={tr("Bcc")} value={bcc} onChange={setBcc} showErrors={showAddrErrors} autoFocus={!prefs.compose.showCcBcc && !bcc} />}
-        <div className="field"><label>{tr("Subject")}</label><input value={subject} onChange={(e) => setSubject(e.target.value)} aria-label={tr("Subject")} maxLength={998} /><span /></div>
+        <div className="field"><label>{tr("Subject")}</label><input value={subject} onChange={(e) => setSubject(e.target.value)} aria-label={tr("Subject")} maxLength={998} dir="auto" /><span /></div>
       </div>
       {plain && (signatures.length > 0 || orgSig?.mode === "default") && (
         <div className="fmtbar">
@@ -1378,8 +1378,8 @@ ${tr("Send it as a download link instead? Anyone with the link can download it f
       )}
       {!plain && emojiAt && <EmojiPicker anchor={emojiAt.anchor} onPick={insertEmoji} onClose={() => { setEmojiAt(null); restoreSelection(emojiAt.range); }} />}
       {plain
-        ? <textarea className="editor" value={plainBody} onChange={(e) => setPlainBody(e.target.value)} aria-label={tr("Message body")} />
-        : <div className="editor" ref={editor} contentEditable suppressContentEditableWarning role="textbox" aria-multiline="true" aria-label={tr("Message body")}
+        ? <textarea className="editor" dir="auto" value={plainBody} onChange={(e) => setPlainBody(e.target.value)} aria-label={tr("Message body")} />
+        : <div className="editor" ref={editor} contentEditable suppressContentEditableWarning role="textbox" aria-multiline="true" aria-label={tr("Message body")} dir="auto"
             style={{ fontFamily: prefs.compose.fontFamily, fontSize: prefs.compose.fontSize }} onInput={(e) => { dirty.current = true; if (!(e.nativeEvent as InputEvent).isComposing) checkMention(); }}
             onCompositionStart={() => { composing.current = true; }}
             onCompositionEnd={() => { composing.current = false; checkMention(); }}

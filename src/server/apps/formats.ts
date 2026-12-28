@@ -2,7 +2,7 @@
  * Interchange formats (pure): iCalendar (RFC 5545) VEVENT import/export,
  * vCard 3.0 (RFC 2426) and CSV for contacts.
  */
-import { isValidTimeZone, pad2, wallOf } from "../../lib/time";
+import { addWallDays, isValidTimeZone, pad2, wallOf } from "../../lib/time";
 import { rulesFor, type TzRule } from "../access/eas/timezone";
 import { acceptedRRule, formatIcsDate, parseIcsDateTime } from "./recurrence";
 import { parseDelimited } from "../../lib/delimited";
@@ -113,6 +113,11 @@ export function parseIcs(text: string, floatingZone = "UTC"): IcsEvent[] {
   return icsVevents(text, floatingZone).filter((v) => v.complete).map((v) => v.event);
 }
 
+/** How many VEVENTs a file has, readable or not (an import reports those it couldn't use as skipped). */
+export function countIcsEvents(text: string): number {
+  return icsVevents(text).length;
+}
+
 /**
  * Every VEVENT of a file, in order: `complete` when it has a start and a SUMMARY (what parseIcs keeps); others are
  * filled in (no title, a start of 1970) for iTIP, where a REPLY may carry just UID, ATTENDEE and SEQUENCE.
@@ -121,20 +126,26 @@ function icsVevents(text: string, floatingZone = "UTC"): { event: IcsEvent; comp
   const out: { event: IcsEvent; complete: boolean; hasUid: boolean }[] = [];
   let cur: Partial<IcsEvent> | null = null;
   let depth = 0; // nested components (VALARM, ...) inside the VEVENT: their SUMMARY / DESCRIPTION are not the event's
+  let duration: IcsDuration | null = null;
   for (const raw of unfold(text)) {
     const { name, params, value } = parseLine(raw);
-    if (name === "BEGIN" && value.toUpperCase() === "VEVENT") { cur = { description: "", location: "", rrule: null, allDay: false }; depth = 0; continue; }
+    if (name === "BEGIN" && value.toUpperCase() === "VEVENT") { cur = { description: "", location: "", rrule: null, allDay: false }; depth = 0; duration = null; continue; }
     if (name === "END" && value.toUpperCase() === "VEVENT") {
       depth = 0;
       if (cur) {
         const start = cur.startsAt ?? new Date(0);
-        const end = cur.endsAt ?? new Date(start.getTime() + (cur.allDay ? 86400_000 : 3600_000));
+        const fallback = () => new Date(start.getTime() + (cur!.allDay ? 86400_000 : 3600_000));
+        // DTEND, else DTSTART + DURATION (RFC 5545 3.6.1), else an hour (a day when all-day). An end before the
+        // start (a broken export) gets the default length rather than an event that ends before it begins.
+        let end = cur.endsAt ?? (duration ? addDuration(start, duration, cur.allDay ? "UTC" : cur.timeZone ?? floatingZone) : null) ?? fallback();
+        if (end < start || (cur.allDay && end.getTime() === start.getTime())) end = fallback();
         out.push({
           event: { uid: cur.uid ?? crypto.randomUUID(), title: cur.title || "(no title)", description: cur.description ?? "", location: cur.location ?? "", startsAt: start, endsAt: end, allDay: Boolean(cur.allDay), rrule: cur.rrule ?? null, recurrenceId: cur.recurrenceId ?? null, exdates: cur.exdates ?? [], timeZone: cur.timeZone ?? null },
           complete: Boolean(cur.startsAt && cur.title !== undefined), hasUid: Boolean(cur.uid),
         });
       }
       cur = null;
+      duration = null;
       continue;
     }
     if (!cur) continue;
@@ -149,11 +160,28 @@ function icsVevents(text: string, floatingZone = "UTC"): { event: IcsEvent; comp
       else if (name === "RRULE") cur.rrule = acceptedRRule(value); // one we can't read: the event happens once
       else if (name === "DTSTART") { const d = parseIcsDateTime(value, params, floatingZone); cur.startsAt = d.date; cur.allDay = d.allDay; cur.timeZone = d.zone; }
       else if (name === "DTEND") cur.endsAt = parseIcsDateTime(value, params, floatingZone).date;
+      else if (name === "DURATION") duration = parseIcsDuration(value);
       else if (name === "RECURRENCE-ID") cur.recurrenceId = parseIcsDateTime(value, params, floatingZone).date;
       else if (name === "EXDATE") cur.exdates = [...(cur.exdates ?? []), ...value.split(",").filter(Boolean).map((v) => parseIcsDateTime(v, params, floatingZone).date.toISOString())].slice(0, 1000);
     } catch { /* skip malformed property */ }
   }
   return out;
+}
+
+/** An iCalendar DURATION (RFC 5545 3.3.6): whole days (calendar days: kept across daylight saving) and a time part. */
+export type IcsDuration = { days: number; ms: number };
+export function parseIcsDuration(v: string): IcsDuration | null {
+  const m = /^([+-])?P(?:(\d+)W)?(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?$/i.exec(v.trim());
+  if (!m || v.trim().length < 3) return null;
+  const sign = m[1] === "-" ? -1 : 1;
+  const days = (+(m[2] ?? 0) * 7 + +(m[3] ?? 0)) * sign;
+  const ms = ((+(m[4] ?? 0) * 60 + +(m[5] ?? 0)) * 60 + +(m[6] ?? 0)) * 1000 * sign;
+  return days > 36600 || ms > 1e12 ? null : { days, ms };
+}
+function addDuration(start: Date, d: IcsDuration, zone: string): Date {
+  const z = isValidTimeZone(zone) ? zone : "UTC";
+  const base = d.days ? addWallDays(start, d.days, z) : start;
+  return new Date(base.getTime() + d.ms);
 }
 
 // ---------------------------------------------------------------- vCard
@@ -178,11 +206,47 @@ export function toVcf(contacts: CardContact[]): string {
   }).join("\r\n") + "\r\n";
 }
 
+/**
+ * vCard 2.1 lines (Android, Outlook): a QUOTED-PRINTABLE value continues on the next line after a soft break ("=" at
+ * the end), not with the usual leading space.
+ */
+function vcardLines(text: string): string[] {
+  const out: string[] = [];
+  for (const line of unfold(text)) {
+    const prev = out[out.length - 1];
+    if (prev !== undefined && prev.endsWith("=") && /QUOTED-PRINTABLE/i.test(prev.slice(0, prev.indexOf(":")))) out[out.length - 1] = prev.slice(0, -1) + line;
+    else out.push(line);
+  }
+  return out;
+}
+
+/** A vCard value as text: QUOTED-PRINTABLE or BASE64 bytes read in its CHARSET (UTF-8 when none or unknown). */
+export function decodeVcardValue(value: string, params: Record<string, string>): string {
+  const enc = (params.ENCODING ?? (("QUOTED-PRINTABLE" in params) ? "QUOTED-PRINTABLE" : ("BASE64" in params) ? "BASE64" : "")).toUpperCase();
+  if (enc !== "QUOTED-PRINTABLE" && enc !== "BASE64" && enc !== "B") return value;
+  let bytes: Uint8Array;
+  if (enc === "QUOTED-PRINTABLE") {
+    const v = value.replace(/=\r?\n/g, "");
+    const out: number[] = [];
+    for (let i = 0; i < v.length; i++) {
+      const hex = v[i] === "=" ? /^[0-9A-Fa-f]{2}$/.exec(v.slice(i + 1, i + 3)) : null;
+      if (hex) { out.push(parseInt(hex[0], 16)); i += 2; }
+      else for (const b of Buffer.from(v[i]!, "utf8")) out.push(b);
+    }
+    bytes = Uint8Array.from(out);
+  } else bytes = Uint8Array.from(Buffer.from(value, "base64"));
+  const charset = (params.CHARSET ?? "utf-8").replace(/^"|"$/g, "").toLowerCase();
+  try { return new TextDecoder(charset).decode(bytes); } catch { return new TextDecoder("utf-8").decode(bytes); }
+}
+
 export function parseVcf(text: string): CardContact[] {
   const out: CardContact[] = [];
   let c: CardContact | null = null;
-  for (const raw of unfold(text)) {
-    const { name, value } = parseLine(raw);
+  for (const raw of vcardLines(text)) {
+    const line = parseLine(raw);
+    const name = line.name;
+    // PHOTO and other binary values aren't read; text in another encoding or charset is decoded first.
+    const value = name === "PHOTO" || name === "LOGO" || name === "SOUND" || name === "KEY" ? line.value : decodeVcardValue(line.value, line.params);
     if (name === "BEGIN" && value.toUpperCase() === "VCARD") { c = { firstName: "", lastName: "", displayName: "", emails: [], phones: [], company: null, jobTitle: null, address: null, birthday: null, notes: null, groups: [] }; continue; }
     if (name === "END" && value.toUpperCase() === "VCARD") {
       if (c) {
@@ -319,7 +383,11 @@ export function buildItip(method: ItipMethod, e: ItipEvent): string {
   if (e.description) lines.push(`DESCRIPTION:${esc(e.description)}`);
   if (e.location) lines.push(`LOCATION:${esc(e.location)}`);
   if (e.recurrenceId) lines.push(dateLine("RECURRENCE-ID", e.recurrenceId, e.allDay, zone));
-  else if (e.rrule) lines.push(`RRULE:${e.rrule}`);
+  else if (e.rrule) {
+    lines.push(`RRULE:${e.rrule}`);
+    // Dates taken out of the series (cancelled, or changed and sent as their own event), written like DTSTART.
+    for (const x of e.exdates ?? []) { const d = new Date(x); if (!Number.isNaN(d.getTime())) lines.push(dateLine("EXDATE", d, e.allDay, zone)); }
+  }
   if (method === "CANCEL") lines.push("STATUS:CANCELLED");
   if (e.comment) lines.push(`COMMENT:${esc(e.comment)}`);
   if (e.organizer) lines.push(`ORGANIZER${cn(e.organizer.name)}:mailto:${e.organizer.email}`);

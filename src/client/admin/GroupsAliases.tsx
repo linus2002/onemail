@@ -363,11 +363,11 @@ function GroupExtras({ groupId }: { groupId: string }) {
   useEffect(() => { void load(); void loadAll(); }, [groupId]); // eslint-disable-line react-hooks/exhaustive-deps
   const me = all.find((c) => c.id === groupId);
   const setCalendar = async (access: "off" | "view" | "edit") => {
-    if (access === "off" && !await askConfirm(t("Turn the group calendar off? Members stop seeing it; its events are kept and come back if you turn it on again."), { ok: "Turn off" })) return;
+    if (access === "off" && !await askConfirm(t("Turn the group calendar off? Members stop seeing it; its events are kept and come back if you turn it on again."), { ok: "Turn off", danger: true })) return;
     try { await api(`admin/groups/${groupId}/calendar`, { method: "PUT", body: { access } }); toast({ text: access === "off" ? t("Group calendar turned off") : t("Group calendar saved") }); await loadAll(); } catch (e) { toast({ text: errText(e), kind: "error" }); }
   };
   const setArchive = async (enabled: boolean) => {
-    if (!enabled && !await askConfirm(t("Stop keeping the archive? Members lose access to it; the mail already kept isn't deleted, and turning the archive on again brings it back."), { ok: "Turn off" })) return;
+    if (!enabled && !await askConfirm(t("Stop keeping the archive? Members lose access to it; the mail already kept isn't deleted, and turning the archive on again brings it back."), { ok: "Turn off", danger: true })) return;
     try { await api(`admin/groups/${groupId}/archive`, { method: "PUT", body: { enabled } }); toast({ text: enabled ? t("The group now keeps an archive") : t("Archive turned off") }); await loadAll(); } catch (e) { toast({ text: errText(e), kind: "error" }); }
   };
   /** Resolves true when the change was saved (errors are shown as a toast, and what was typed or picked stays). */

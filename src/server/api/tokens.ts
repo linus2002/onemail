@@ -106,7 +106,9 @@ export async function tokenUser(authorization: string, ip: string | null, route:
   const r = rows[0];
   if (!r || r.status !== "active" || r.memberStatus === "suspended") throw new AppError("unauthenticated", "Invalid or expired API token");
   if (!tokenAllowedRoute(route.pattern, route.method)) throw new AppError("forbidden", "API tokens can't be used for this; sign in on the web instead");
-  if (route.method !== "GET" && r.access !== "write") throw new AppError("forbidden", "This API token is read-only");
+  // JMAP reads are POSTs too: a read-only token may call the JMAP API, whose methods then refuse anything that
+  // changes data or sends (access/jmap.ts, readOnly).
+  if (route.method !== "GET" && r.access !== "write" && !(route.pattern === "jmap" && route.method === "POST")) throw new AppError("forbidden", "This API token is read-only");
   const security = parseSecurity((r.policies as { security?: unknown } | null)?.security);
   if (!security.integrations.apiTokens) throw new AppError("forbidden", "API tokens are turned off for your organization");
   if (!ipAllowed(security.ipRestriction, ip)) throw ipBlockedError(ip);

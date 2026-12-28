@@ -34,9 +34,11 @@ import { addToHistory, clearAllHistory, clearHistory, loadHistory, removeFromHis
 import { currentHistoryIndex, historyIndexOf, notePop, pushPlace, replacePlace } from "./history-index";
 import { mailMoveTargets, templateFolderIds } from "./folders";
 import { NotificationPanel, type Note } from "./Notifications";
+import { TagColourModal } from "./TagColour";
+import { useStable } from "./use-stable";
 import { AppLauncher } from "./AppLauncher";
 import { Logo } from "../Logo";
-import { clearOfflineMail, flushOfflineOutbox, registerServiceWorker, setOfflineUser } from "../pwa";
+import { clearOfflineMail, currentSubscription, flushOfflineOutbox, registerServiceWorker, setOfflineUser } from "../pwa";
 import { TeamStats } from "./TeamNotes";
 import { StickyNotes } from "./StickyNotes";
 import { ChatButton, ChatPanel } from "../chat/ChatPanel";
@@ -96,6 +98,9 @@ function decodeView(s: string | null): View | null {
   if (kind === "unread" || kind === "archived" || kind === "attachments" || kind === "all" || kind === "newsletters" || kind === "notifications" || kind === "files") return { kind };
   return null;
 }
+/** Waits for `p` (failures ignored), but no longer than `ms`. */
+const clearedSoon = (p: Promise<unknown>, ms = 2000) => Promise.race([p.catch(() => undefined), new Promise<void>((r) => setTimeout(r, ms))]);
+
 function readUrl(): UrlState {
   const p = new URLSearchParams(window.location.search);
   const app = p.get("app") ?? "mail";
@@ -318,9 +323,11 @@ function Workspace({ firstMe }: { firstMe: unknown }) {
   const [appItem, setAppItem] = useState<string | null>(null);
   const [recent, setRecent] = useState<{ from: string; subject: string; folderId: string; messageId?: string }[]>([]);
   const [notes, setNotes] = useState<Note[]>([]);
-  const [notifOpen, setNotifOpen] = useState(false);
+  // Opened by a clicked notification push in a new window (public/sw.js: /mail?panel=notifications).
+  const [notifOpen, setNotifOpen] = useState(() => typeof window !== "undefined" && new URLSearchParams(window.location.search).get("panel") === "notifications");
   // Folder pane → Colour… (declared with the other state: hooks must come before the loading early return).
   const [folderColor, setFolderColor] = useState<Folder | null>(null);
+  const [tagColour, setTagColour] = useState<{ id: string; name: string; color: string; mailboxId: string } | null>(null);
   // Folder sharing: folders others shared with me, the one open, and which of my folders are shared.
   const [sharedWithMe, setSharedWithMe] = useState<SharedFolder[]>([]);
   const [activeShare, setActiveShare] = useState<string | null>(null);
@@ -338,6 +345,19 @@ function Workspace({ firstMe }: { firstMe: unknown }) {
   const [teamStatsOpen, setTeamStatsOpen] = useState(false);
   // Installable app and push notifications (Settings → Notifications).
   useEffect(() => { void registerServiceWorker(); }, []);
+  // A clicked notification push (public/sw.js) opens the bell panel: in this window when it's already open (a
+  // message from the worker), or in a new one through ?panel=notifications.
+  useEffect(() => {
+    const url = new URL(window.location.href);
+    if (url.searchParams.get("panel") === "notifications") { // opened above; the address loses the parameter
+      url.searchParams.delete("panel");
+      window.history.replaceState(window.history.state, "", url.pathname + url.search + url.hash);
+    }
+    if (!("serviceWorker" in navigator)) return;
+    const onMessage = (e: MessageEvent) => { const d = e.data as { type?: string; panel?: string } | null; if (d?.type === "open-panel" && d.panel === "notifications") setNotifOpen(true); };
+    navigator.serviceWorker.addEventListener("message", onMessage);
+    return () => navigator.serviceWorker.removeEventListener("message", onMessage);
+  }, []);
   // Offline (public/sw.js): a banner while mail comes from this device, and mail queued offline goes out on reconnect.
   const [offline, setOfflineState] = useState(false);
   /** The offline notice was closed; it comes back the next time the connection changes. */
@@ -635,6 +655,21 @@ function Workspace({ firstMe }: { firstMe: unknown }) {
   const refreshRef = useRef(refresh);
   refreshRef.current = refresh;
 
+  /** Whether this browser gets push notifications (then the service worker shows them, not the tab). */
+  const pushOnRef = useRef(false);
+  useEffect(() => {
+    let live = true;
+    const check = () => { void currentSubscription().then((s) => { if (live) pushOnRef.current = !!s; }, () => undefined); };
+    check();
+    // Turned on or off in Settings meanwhile: checked again when the tab is left.
+    document.addEventListener("visibilitychange", check);
+    return () => { live = false; document.removeEventListener("visibilitychange", check); };
+  }, []);
+  /** goView (below): a "g" chord leaves a shared folder or a message tab for the folder it names. */
+  const goViewRef = useRef<(v: View) => void>(() => undefined);
+  /** Opens new mail from a desktop notification: its folder (if it's one of mine), then the message. */
+  const openNewMail = useStable((folderId: string, messageId: string) => switchApp("mail", () => { if (foldersRef.current.some((x) => x.id === folderId)) goViewRef.current({ kind: "folder", folderId }); setPendingMsg(messageId); }));
+
   // ---------------------------------------------------------------- realtime (SSE, deduped, debounced, auto-reconnect)
   useEffect(() => {
     if (!mailboxId) return;
@@ -654,8 +689,11 @@ function Workspace({ firstMe }: { firstMe: unknown }) {
       const evFolder = ev.type === "mail.new" ? foldersRef.current.find((f) => f.id === ev.folderId) : undefined;
       // Read through refs: per-folder choices and the mailbox change without reconnecting the stream.
       const p = prefsRef.current, box = mailboxRef.current;
-      if (ev.type === "mail.new" && evFolder && p && box && tabNotifies(p, box, evFolder) && document.hidden && "Notification" in window && Notification.permission === "granted") {
-        new Notification(ev.from || tr("New message"), { body: ev.subject, tag: ev.messageId });
+      // With push on in this browser the service worker shows this one (its click opens the message), so the tab
+      // doesn't put up a second notification under the same tag that would replace it.
+      if (ev.type === "mail.new" && evFolder && p && box && tabNotifies(p, box, evFolder) && !(pushOnRef.current && p.notifications.newMail) && document.hidden && "Notification" in window && Notification.permission === "granted") {
+        const n = new Notification(ev.from || tr("New message"), { body: ev.subject, tag: ev.messageId });
+        n.onclick = () => { window.focus(); openNewMail(ev.folderId, ev.messageId); n.close(); };
       }
       schedule();
     };
@@ -673,7 +711,10 @@ function Workspace({ firstMe }: { firstMe: unknown }) {
       const ev = JSON.parse(e.data) as { title: string };
       const title = translateServerMessage(ev.title); // fixed English templates from the server ("Couldn't send …")
       toast({ text: title, ttl: 10_000 });
-      if (prefsRef.current?.general.desktopNotifications && "Notification" in window && Notification.permission === "granted") new Notification(title, { tag: e.lastEventId });
+      if (prefsRef.current?.general.desktopNotifications && !(pushOnRef.current && document.hidden) && "Notification" in window && Notification.permission === "granted") {
+        const n = new Notification(title, { tag: e.lastEventId });
+        n.onclick = () => { window.focus(); setNotifOpen(true); n.close(); };
+      }
       void loadNotes();
     }) as EventListener);
     // Shared mailbox access was granted or removed: refresh the mailbox list (the server already re-filtered this stream).
@@ -683,7 +724,7 @@ function Workspace({ firstMe }: { firstMe: unknown }) {
     es.addEventListener("shared.changed", (() => { clearTimeout(sh); sh = setTimeout(() => { void loadSharedWithMe(); setSharedTick((n) => n + 1); }, 300); }) as EventListener);
     es.onopen = () => { schedule(); void loadNotes(); }; // resync after reconnect (events may have been missed)
     return () => { clearTimeout(t); clearTimeout(mt); clearTimeout(st); clearTimeout(sh); es.close(); };
-  }, [mailboxId, toast, loadNotes, reloadMe, loadSharedWithMe]);
+  }, [mailboxId, toast, loadNotes, reloadMe, loadSharedWithMe, openNewMail]);
 
   /** A conversation-view change from the toolbar is under way. */
   const convBusy = useRef(false);
@@ -1078,8 +1119,6 @@ function Workspace({ firstMe }: { firstMe: unknown }) {
   }, []);
 
   // ---------------------------------------------------------------- keyboard shortcuts
-  /** goView (below): a "g" chord leaves a shared folder or a message tab for the folder it names. */
-  const goViewRef = useRef<(v: View) => void>(() => undefined);
   // The handler is renewed after every render (it reads the current state); the listener is added once, not again on
   // every change of state. pendingG: "g" was pressed and the next key names a folder (kept across renders).
   const onKeyRef = useRef<(e: KeyboardEvent) => void>(() => undefined);
@@ -1178,6 +1217,34 @@ function Workspace({ firstMe }: { firstMe: unknown }) {
     return out;
   }, [folders]);
 
+  /* eslint-disable react-hooks/immutability -- these run the handlers declared further down, only from events after render */
+  // Handlers for the message list and the reader that keep their identity across renders (both are memoized, so
+  // typing in the search box or other shell changes don't redraw them). Each runs the latest version of the code
+  // below; they're only called from events, after it has rendered.
+  const listLoadMore = useStable(() => void loadList(true));
+  const listSelect = useStable((s: Set<string>) => setSelected(s));
+  const listOpen = useStable((item: ListItem) => openItem(item));
+  const listContextMenu = useStable((e: React.MouseEvent, item: ListItem) => listMenu(e, item));
+  const listQuickAction = useStable((item: ListItem, op: "trash" | "archive" | "delete_forever") => { if (op === "delete_forever") void deleteForever([item.id]); else void act([item.id], { op }, tr(op === "trash" ? "Moved to Trash" : "Archived")); });
+  const listToggleFlag = useStable((item: ListItem, e: React.MouseEvent) => !canOrganize ? undefined : item.flag === "none" ? menu.open(e, [
+    { label: tr("Important"), onClick: () => void act([item.id], { op: "flag", flag: "important" }, "") },
+    { label: tr("Info"), onClick: () => void act([item.id], { op: "flag", flag: "info" }, "") },
+    { label: tr("Follow-up"), onClick: () => void act([item.id], { op: "flag", flag: "followup" }, "") },
+  ]) : void act([item.id], { op: "flag", flag: "none" }, ""));
+  const readerAction = useStable((ids: string[], a: Action, l: string) => void act(ids, a, l));
+  const readerReply = useStable((id: string, mode: "reply" | "reply_all" | "forward", text?: string) => reply(id, mode, text));
+  const readerForwardAttached = useStable((ids: string[]) => void forwardAsAttachment(ids));
+  const readerEditDraft = useStable((m: MessageDetail) => openDraft(m));
+  const readerCloseOpen = useStable(() => setOpen(null));
+  const readerCloseTab = useStable(() => { const tab = tabs.find((x) => x.id === activeTab && x.kind === "message"); if (tab?.kind === "message") closeMessageTab(tab); });
+  const readerSearch = useStable((q: string) => runSearch(q));
+  const readerComposeTo = useStable((to: string) => { if (mailbox) openCompose({ from: mailbox.address, to }); });
+  /* eslint-enable react-hooks/immutability */
+  const contactActions = useMemo(() => ({ compose: canSend ? readerComposeTo : undefined, search: readerSearch, chat: true }), [canSend, readerComposeTo, readerSearch]);
+  const ownAddresses = useMemo(() => (mailbox ? [mailbox.address, ...(mailbox.aliases ?? []), ...(mailbox.domainAliasAddresses ?? [])] : []), [mailbox]);
+  const tabHighlight = tabs.find((x) => x.id === activeTab && x.kind === "message") as Extract<Tab, { kind: "message" }> | undefined;
+  const tabHl = useMemo(() => matchers(tabHighlight?.highlight), [tabHighlight?.highlight]);
+
   if (!me && bootError) return (
     <div className="auth-wrap">
       <div className="auth-card" role="alert">
@@ -1198,7 +1265,7 @@ function Workspace({ firstMe }: { firstMe: unknown }) {
   const browsingFiles = activeTab === "mail" && !activeShare && !activeQuery && view?.kind === "files";
   const goView = (v: View, nextSort: Sort = "date_desc") => { setActiveShare(null); setActiveQuery(""); setQuery(""); setSort(nextSort); setView(v); setActiveTab("mail"); if (isMobile) setPaneOpen(false); };
   goViewRef.current = goView;
-  const isView = (v: View) => !activeShare && !activeQuery && JSON.stringify(v) === JSON.stringify(view);
+  const isView =(v: View) => !activeShare && !activeQuery && JSON.stringify(v) === JSON.stringify(view);
   const runSearch = (q: string) => { setQuery(q); setActiveQuery(q); setActiveTab("mail"); if (isMobile) setPaneOpen(false); };
   // While typing, recent searches containing the text; an empty box shows them all.
   const typed = query.trim().toLowerCase();
@@ -1283,7 +1350,7 @@ function Workspace({ firstMe }: { firstMe: unknown }) {
   };
   const tagMenu = (t: Tag): MenuItem[] => [
     { label: tr("Rename…"), onClick: () => setPrompt({ title: tr("Rename tag"), label: tr("Tag name"), initial: t.name, onSubmit: async (name) => { await api(`mailboxes/${mailbox.id}/tags/${t.id}`, { method: "PATCH", body: { name } }); await loadFolders(); } }) },
-    { label: tr("Change colour…"), onClick: () => setPrompt({ title: tr("Tag colour"), label: tr("Hex colour, e.g. #2563eb"), initial: t.color, onSubmit: async (color) => { await api(`mailboxes/${mailbox.id}/tags/${t.id}`, { method: "PATCH", body: { color } }); await loadFolders(); } }) },
+    { label: tr("Change colour…"), onClick: () => setTagColour({ id: t.id, name: t.name, color: t.color, mailboxId: mailbox.id }) },
     { label: tr("Delete tag (messages are kept)"), danger: true, onClick: () => void askConfirm(tr("Delete tag \"{name}\"? Messages are kept.", { name: t.name }), { title: "Delete tag", ok: "Delete tag", danger: true }).then((yes) => { if (yes) return api(`mailboxes/${mailbox.id}/tags/${t.id}`, { method: "DELETE" }).then(refresh); }).catch(toastError) },
   ];
   const folderMenu = (f: Folder): MenuItem[] => [
@@ -1391,10 +1458,10 @@ function Workspace({ firstMe }: { firstMe: unknown }) {
     // Keyed by message: a new message starts empty, so the toolbar can never act on the previous one while this one loads.
     <Reader key={messageId}
       mailboxId={mailbox.id} shared={mailbox.kind === "shared"} userId={userId ?? null} messageId={messageId} conversationId={conversationId} conversationMode={conversationView(prefs, view, activeQuery, sort)}
-      folders={folders} tags={tags} prefs={prefs} reloadKey={reloadKey} onAction={(ids, a, l) => void act(ids, a, l)}
-      highlight={highlight} onReply={(id, mode, text) => reply(id, mode, text)} ai={Boolean(me?.ai)} onForwardAsAttachment={(ids) => void forwardAsAttachment(ids)} onEditDraft={openDraft} openMenu={menu.openAt} onClose={onClose} snoozeItems={snoozeItems} readOnly={!canOrganize} noCompose={!canSend}
-      contactActions={{ compose: canSend ? (to) => openCompose({ from: mailbox.address, to }) : undefined, search: runSearch, chat: true }}
-      ownAddresses={[mailbox.address, ...(mailbox.aliases ?? []), ...(mailbox.domainAliasAddresses ?? [])]}
+      folders={folders} tags={tags} prefs={prefs} reloadKey={reloadKey} onAction={readerAction}
+      highlight={highlight} onReply={readerReply} ai={Boolean(me?.ai)} onForwardAsAttachment={readerForwardAttached} onEditDraft={readerEditDraft} openMenu={menu.openAt} onClose={onClose} snoozeItems={snoozeItems} readOnly={!canOrganize} noCompose={!canSend}
+      contactActions={contactActions}
+      ownAddresses={ownAddresses}
     />
   );
   /** A message tab closes the message too (the address loses ?msg=, shortcuts no longer act on it), back to the list it came from. */
@@ -1629,13 +1696,14 @@ function Workspace({ firstMe }: { firstMe: unknown }) {
             { label: tr("Add another account"), onClick: () => void api("auth/accounts/add", { method: "POST" }).then(() => { window.location.href = "/login?add=1"; }, (e: unknown) => toast({ text: errText(e), kind: "error" })) },
             { label: accountList.length > 1 ? tr("Sign out of {email}", { email: me.user.email }) : tr("Sign out"), onClick: () => void leaveUnsaved().then((go) => {
               if (!go) return;
-              clearAllHistory(me.user.id); void clearOfflineMail(me.user.id);
-              void api<{ next: { email: string } | null; redirect?: string | null }>("auth/logout", { method: "POST" }).then((r) => { window.location.href = r.redirect ?? (r.next ? "/mail" : "/login"); }, (e: unknown) => { cancelLeave(); toast({ text: tr("Couldn't sign out: {error}", { error: errText(e) }), kind: "error" }); });
+              clearAllHistory(me.user.id);
+              // The saved mail is gone before the page leaves (but a stuck cache never holds up signing out).
+              void clearedSoon(clearOfflineMail(me.user.id)).then(() => api<{ next: { email: string } | null; redirect?: string | null }>("auth/logout", { method: "POST" })).then((r) => { window.location.href = r.redirect ?? (r.next ? "/mail" : "/login"); }, (e: unknown) => { cancelLeave(); toast({ text: tr("Couldn't sign out: {error}", { error: errText(e) }), kind: "error" }); });
             }) },
             ...(accountList.length > 1 ? [{ label: tr("Sign out of all accounts"), onClick: () => void leaveUnsaved().then((go) => {
               if (!go) return;
-              clearAllHistory(); void clearOfflineMail("all");
-              void api("auth/logout-all", { method: "POST" }).then(() => { window.location.href = "/login"; }, (e: unknown) => { cancelLeave(); toast({ text: tr("Couldn't sign out: {error}", { error: errText(e) }), kind: "error" }); });
+              clearAllHistory();
+              void clearedSoon(clearOfflineMail("all")).then(() => api("auth/logout-all", { method: "POST" })).then(() => { window.location.href = "/login"; }, (e: unknown) => { cancelLeave(); toast({ text: tr("Couldn't sign out: {error}", { error: errText(e) }), kind: "error" }); });
             }) }] : []),
           ])}>{initials}</button>
         </div>
@@ -1802,7 +1870,7 @@ function Workspace({ firstMe }: { firstMe: unknown }) {
         ); })}
         {/* Mounted while its tab is open (hidden on other tabs), so switching tab, folder or app keeps unsaved edits. */}
         {tabs.some((t) => t.kind === "settings") && <div style={{ flex: 1, minHeight: 0, display: activeTab === "settings" ? undefined : "none" }}><Settings key={mailbox.id} visible={activeTab === "settings" && app === "mail"} section={settingsSection} onSection={setSettingsSection} onShowFolder={(folderId) => goView({ kind: "folder", folderId }, "size_desc")} onOpenFolder={(folderId) => goView({ kind: "folder", folderId })} canWrite={canWrite} mailboxId={mailbox.id} mailboxAddress={mailbox.address} mailboxName={mailbox.displayName} mailboxKind={mailbox.kind} mailboxPermission={mailbox.permission} sharedMailbox={mailbox.permission === "owner" ? undefined : { displayName: mailbox.displayName, canChange: canSend }} prefs={prefs} folders={folders} tags={tags} onPrefs={setPrefs} /></div>}
-        {app === "mail" && messageTab && readerFor(messageTab.messageId, messageTab.conversationId, () => closeMessageTab(messageTab), matchers(messageTab.highlight))}
+        {app === "mail" && messageTab && readerFor(messageTab.messageId, messageTab.conversationId, readerCloseTab, tabHl)}
 
         {app === "mail" && activeTab === "mail" && activeShare && (() => {
           const s = sharedWithMe.find((x) => x.id === activeShare);
@@ -1905,20 +1973,15 @@ function Workspace({ firstMe }: { firstMe: unknown }) {
               )}
               {(currentFolder?.kind === "outbox" || currentFolder?.kind === "sent") && <OutboxNotice />}
               <LoadingBar active={loading && items.length > 0} />
-              {listError !== null && !loading && items.length === 0 ? <div className="list" style={{ padding: "0 24px" }}><LoadError error={listError} what="the messages" onRetry={() => void loadList(false)} /></div> : <MessageList grouped={sort.startsWith("date")} items={items} loading={loading} hasMore={Boolean(cursor)} loadMore={() => void loadList(true)} selected={selected} openId={open?.id ?? null} tags={tags} prefs={prefs}
+              {listError !== null && !loading && items.length === 0 ? <div className="list" style={{ padding: "0 24px" }}><LoadError error={listError} what="the messages" onRetry={() => void loadList(false)} /></div> : <MessageList grouped={sort.startsWith("date")} items={items} loading={loading} hasMore={Boolean(cursor)} loadMore={listLoadMore} selected={selected} openId={open?.id ?? null} tags={tags} prefs={prefs}
                 highlight={activeQuery ? hl : null}
                 emptyText={activeQuery ? tr("No messages match your search.") : tr("No messages in {name}.", { name: title })} emptyKind={activeQuery ? "search" : "inbox"}
                 resetKey={`${mailbox.id}:${JSON.stringify(view)}:${activeQuery}:${sort}`}
-                onSelect={(s) => setSelected(s)} onOpen={openItem} onContextMenu={listMenu}
+                onSelect={listSelect} onOpen={listOpen} onContextMenu={listContextMenu}
                 inTrash={deletesForeverHere} readOnly={!canOrganize}
-                onQuickAction={(item, op) => { if (op === "delete_forever") void deleteForever([item.id]); else void act([item.id], { op }, tr(op === "trash" ? "Moved to Trash" : "Archived")); }}
-                onToggleFlag={(item, e) => !canOrganize ? undefined : item.flag === "none" ? menu.open(e, [
-                  { label: tr("Important"), onClick: () => void act([item.id], { op: "flag", flag: "important" }, "") },
-                  { label: tr("Info"), onClick: () => void act([item.id], { op: "flag", flag: "info" }, "") },
-                  { label: tr("Follow-up"), onClick: () => void act([item.id], { op: "flag", flag: "followup" }, "") },
-                ]) : void act([item.id], { op: "flag", flag: "none" }, "")} />}
+                onQuickAction={listQuickAction} onToggleFlag={listToggleFlag} />}
             </div>
-            {prefs.appearance.readingPane !== "off" && (open ? readerFor(open.id, open.conversationId, () => setOpen(null), activeQuery ? hl : null)
+            {prefs.appearance.readingPane !== "off" && (open ? readerFor(open.id, open.conversationId, readerCloseOpen, activeQuery ? hl : null)
               : <div className="reader"><EmptyState kind="reader" text={tr("Select a message to read it.")} /></div>)}
           </div>
         )}
@@ -1938,6 +2001,8 @@ function Workspace({ firstMe }: { firstMe: unknown }) {
       <ChatPanel key={`chat-${me.user.id}`} />
 
       {menu.node}
+      {tagColour && <TagColourModal name={tagColour.name} initial={tagColour.color} onClose={() => setTagColour(null)}
+        onSave={async (color) => { await api(`mailboxes/${tagColour.mailboxId}/tags/${tagColour.id}`, { method: "PATCH", body: { color } }); await loadFolders(); }} />}
       {folderColor && (
         <Modal title={tr("Colour for {name}", { name: folderLabel(folderColor) })} onClose={() => setFolderColor(null)}>
           <div className="row" style={{ flexWrap: "wrap", gap: 8 }}>

@@ -32,6 +32,9 @@ x-common-env: &common-env
   # 2 = Traefik behind Cloudflare's proxy (orange cloud). Wrong values make every client look the same, or let
   # clients pick their own address.
   TRUST_PROXY: ${TRUST_PROXY:-1}
+  # dav: proxies whose X-Forwarded-For it believes (IPs / CIDRs, or "none"). Empty: private peers when DAV_PUBLIC_URL
+  # is https:// (Coolify's Traefik on this network). dav is only exposed to the proxy, never published.
+  TRUSTED_PROXIES: ${TRUSTED_PROXIES:-}
   ALLOW_PUBLIC_SIGNUP: ${ALLOW_PUBLIC_SIGNUP:-false}
   SMTP_HOSTNAME: ${SMTP_HOSTNAME:-}
   MAIL_CLIENT_HOST: ${MAIL_CLIENT_HOST:-}
@@ -77,6 +80,7 @@ x-common-env: &common-env
   DB_POOL_MAX: ${DB_POOL_MAX:-}
   DB_CONNECT_TIMEOUT_MS: ${DB_CONNECT_TIMEOUT_MS:-}
   API_TOKEN_RATE_PER_MINUTE: ${API_TOKEN_RATE_PER_MINUTE:-}
+  JMAP_MAX_STREAMS_PER_USER: ${JMAP_MAX_STREAMS_PER_USER:-}
   JOB_TIMEOUT_MINUTES: ${JOB_TIMEOUT_MINUTES:-}
   LONG_JOB_TIMEOUT_HOURS: ${LONG_JOB_TIMEOUT_HOURS:-}
   BACKUP: ${BACKUP:-}
@@ -89,11 +93,18 @@ x-common-env: &common-env
   DIRECTORY_ALLOW_PRIVATE_HOSTS: ${DIRECTORY_ALLOW_PRIVATE_HOSTS:-}
   MIGRATION_ALLOW_PRIVATE_HOSTS: ${MIGRATION_ALLOW_PRIVATE_HOSTS:-}
   MIGRATION_ALLOW_PLAINTEXT: ${MIGRATION_ALLOW_PLAINTEXT:-}
+  DIRECTORY_ALLOW_PLAINTEXT: ${DIRECTORY_ALLOW_PLAINTEXT:-}
+  # Lab setups only, never on a public server: delivery to MX hosts on private addresses ("1"), and sending from
+  # domains that aren't verified ("true").
+  ALLOW_PRIVATE_MX: ${ALLOW_PRIVATE_MX:-}
+  ALLOW_UNVERIFIED_SENDING: ${ALLOW_UNVERIFIED_SENDING:-}
 
 # The image is built once, by "web"; the other services run that same image. pull_policy: never stops compose from
 # looking for it in a registry (it only exists locally). See DEPLOYMENT.md → "One image, built once".
+# Its tag is IMAGE_TAG, else the compose project name (Coolify gives each resource its own), so two deployments on
+# one host don't overwrite each other's image. Set IMAGE_TAG yourself if your compose falls back to "latest".
 x-app-image: &app-image
-  image: bishnoi-mail:${IMAGE_TAG:-latest}
+  image: bishnoi-mail:${IMAGE_TAG:-${COMPOSE_PROJECT_NAME:-latest}}
   pull_policy: never
   restart: unless-stopped
   stop_grace_period: 15s
@@ -107,7 +118,9 @@ services:
     restart: unless-stopped
     environment:
       POSTGRES_USER: ${SERVICE_USER_POSTGRES:-bishnoi}
-      POSTGRES_PASSWORD: ${SERVICE_PASSWORD_POSTGRES}
+      # Required: Coolify generates SERVICE_PASSWORD_POSTGRES (it finds the plain reference in DATABASE_URL above);
+      # with plain Docker put SERVICE_PASSWORD_POSTGRES=<a long random password> in .env, or compose refuses to start.
+      POSTGRES_PASSWORD: "${SERVICE_PASSWORD_POSTGRES:?set SERVICE_PASSWORD_POSTGRES (Coolify generates it; with plain Docker put it in .env)}"
       POSTGRES_DB: bishnoi
       # UTF-8 so mail in every language and emoji can be stored.
       POSTGRES_INITDB_ARGS: --encoding=UTF8 --locale=C
@@ -124,7 +137,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: bishnoi-mail:${IMAGE_TAG:-latest}
+    image: bishnoi-mail:${IMAGE_TAG:-${COMPOSE_PROJECT_NAME:-latest}}
     command: ["web"]
     restart: unless-stopped
     stop_grace_period: 15s
@@ -137,6 +150,8 @@ services:
       <<: *common-env
       # false when a separate "migrate" run does it, or with more than one web replica.
       MIGRATE_ON_START: ${MIGRATE_ON_START:-true}
+      # Address the web server listens on inside the container (default 0.0.0.0).
+      BIND_HOST: ${BIND_HOST:-}
     volumes:
       - storage:/app/storage
       - backups:/app/backups
@@ -166,8 +181,10 @@ services:
     environment:
       <<: *common-env
       SMTP_INBOUND_PORT: "2525"
+      SMTP_INBOUND_HOST: ${SMTP_INBOUND_HOST:-}
       SMTP_RATE_PER_MINUTE: ${SMTP_RATE_PER_MINUTE:-}
       SMTP_MAX_CLIENTS: ${SMTP_MAX_CLIENTS:-}
+      SMTP_MAX_CLIENTS_PER_IP: ${SMTP_MAX_CLIENTS_PER_IP:-}
       SMTP_MAX_BUFFER_BYTES: ${SMTP_MAX_BUFFER_BYTES:-}
       SMTP_MAX_PROCESSING: ${SMTP_MAX_PROCESSING:-}
     volumes:
@@ -198,8 +215,12 @@ services:
       IMAPS_PORT: "1993"
       POP3S_PORT: "1995"
       MANAGESIEVE_PORT: "4190"
+      MAIL_ACCESS_HOST: ${MAIL_ACCESS_HOST:-}
+      # Development only: production refuses to start with it (passwords would travel unencrypted).
+      MAIL_ALLOW_PLAINTEXT: ${MAIL_ALLOW_PLAINTEXT:-}
       MAIL_MAX_CONNECTIONS: ${MAIL_MAX_CONNECTIONS:-}
       MAIL_MAX_CONNECTIONS_PER_IP: ${MAIL_MAX_CONNECTIONS_PER_IP:-}
+      MAIL_PREAUTH_DEADLINE_MS: ${MAIL_PREAUTH_DEADLINE_MS:-}
       SUBMISSION_MAX_CLIENTS: ${SUBMISSION_MAX_CLIENTS:-}
     volumes:
       - storage:/app/storage
@@ -218,6 +239,10 @@ services:
       # certificate (it falls back to MAIL_TLS_*), or the proxy can't reach it.
       MAIL_TLS_KEY: ""
       MAIL_TLS_CERT: ""
+      # Only when dav is reached directly over HTTPS rather than through the proxy (then mount CERTS_DIR here too).
+      DAV_TLS_KEY: ${DAV_TLS_KEY:-}
+      DAV_TLS_CERT: ${DAV_TLS_CERT:-}
+      DAV_HOST: ${DAV_HOST:-}
     volumes:
       - storage:/app/storage
 

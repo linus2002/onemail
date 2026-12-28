@@ -308,7 +308,8 @@ async function call(ctx: Ctx, name: string, args: Record<string, unknown>): Prom
   if (!NEEDS[type] || (NEEDS[type] !== CORE && !ctx.using.has(NEEDS[type]))) throw new MethodError("unknownMethod");
   if (name === "Core/echo") return [[name, args]];
   const acc = account(ctx, args.accountId);
-  const write = name.endsWith("/set") || name === "Email/import";
+  // Anything but a read (set, import, copy, a submission…) changes data: refused for read-only tokens and accounts.
+  const write = !/\/(get|changes|query|queryChanges)$/.test(name);
   if (write && (ctx.user.readOnly || !canWrite(acc))) throw new MethodError("forbidden", "This account is read-only");
   if (type === "EmailSubmission" && name.endsWith("/set") && !canSend(acc)) throw new MethodError("forbidden", "You can't send from this account");
   switch (name) {

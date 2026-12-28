@@ -11,6 +11,7 @@
 import { and, asc, desc, eq, isNull, sql } from "drizzle-orm";
 import { z } from "zod";
 import { getDb, schema } from "../db";
+import { numEnv } from "../env";
 import { AppError, notFound } from "../platform/errors";
 import { audit } from "../platform/audit";
 import { enqueue } from "../platform/jobs";
@@ -23,7 +24,7 @@ export const MERGE_QUEUE = "merge.send";
 export const MAX_MERGE_ROWS = 2000;
 export const MAX_MERGE_COLUMNS = 200;
 const MAX_MERGE_CSV_CHARS = 5 * 1024 * 1024;
-const GAP_MS = Number(process.env.MERGE_SEND_GAP_MS || 2000);
+const GAP_MS = numEnv("MERGE_SEND_GAP_MS", 2000, { min: 0 });
 const BATCH = 25;
 
 /** Reads a CSV: the header row names the fields; one column must hold the email address. */

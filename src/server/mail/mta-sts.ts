@@ -17,6 +17,7 @@ import { eq, sql } from "drizzle-orm";
 import { getDb, schema } from "../db";
 import { env } from "../env";
 import { dnsResolver } from "../platform/dns";
+import { inboundTlsMissing } from "../platform/heartbeat";
 
 export type StsMode = "enforce" | "testing" | "none";
 export type StsPolicy = { mode: StsMode; mx: string[]; maxAge: number };
@@ -87,7 +88,22 @@ export async function policyForHost(host: string | null): Promise<string | null>
   if (!name.startsWith("mta-sts.")) return null;
   const d = await getDb().query.domains.findFirst({ where: eq(schema.domains.name, name.slice("mta-sts.".length)) });
   if (!d?.mtaSts || !d.verifiedAt) return null;
-  return policyText(d.mtaSts);
+  return policyText(await servedPolicy(d.mtaSts));
+}
+
+/** How long a policy downgraded to "testing" may be cached: a day, so senders pick up "enforce" again soon after. */
+export const DOWNGRADED_MAX_AGE = 86_400;
+
+/**
+ * The policy actually served for a domain. While inbound SMTP runs without TLS (its certificate can't be read, as its
+ * heartbeat reports), "enforce" would make senders that honor MTA-STS (Gmail, Microsoft) refuse to deliver at all, so
+ * it is served as "testing" (deliver anyway, report the failure) with a short max_age until TLS works again. Senders
+ * that cached the enforce policy before keep it until it expires or the policy id changes.
+ */
+export async function servedPolicy(policy: { mode: "testing" | "enforce"; maxAge: number }, tlsMissing?: boolean): Promise<{ mode: "testing" | "enforce"; maxAge: number }> {
+  if (policy.mode !== "enforce") return policy;
+  const missing = tlsMissing ?? await inboundTlsMissing().catch(() => false);
+  return missing ? { mode: "testing", maxAge: Math.min(policy.maxAge, DOWNGRADED_MAX_AGE) } : policy;
 }
 
 // ---------------------------------------------------------------- domains we send to

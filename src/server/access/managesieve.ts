@@ -6,7 +6,7 @@
  */
 import net from "node:net";
 import tls from "node:tls";
-import { authenticateClient, type ClientUser } from "./auth";
+import { authenticateClient, clientCredentialStamp, type ClientUser } from "./auth";
 import { compileSieve, deleteScript, getScript, listScripts, MAX_SCRIPT_BYTES, putScript, renameScript, setActive, SIEVE_EXTENSIONS, SieveError } from "../mail/sieve";
 import { AppError } from "../platform/errors";
 import { limitConnections, MAX_COMMAND_LINE } from "./limits";
@@ -27,12 +27,17 @@ class SieveSession {
   private failures = 0;
   private authPending = false;
   private timer: ReturnType<typeof setTimeout> | undefined;
+  /** Sign in within this long of connecting, however much is sent meanwhile (the 30-minute idle timer only applies after). */
+  private authDeadline: ReturnType<typeof setTimeout> | undefined;
+  /** What the sign-in is re-checked against (suspension, revoked app password…), like IMAP. */
+  private cred: { appPasswordId: string | null; stamp: string | null; checkedAt: number } | null = null;
 
   constructor(private socket: net.Socket | tls.TLSSocket, private opts: ManageSieveOptions) {
     this.secure = Boolean(opts.implicitTls);
     this.listen(socket);
-    socket.on("error", () => clearTimeout(this.timer));
-    socket.on("close", () => clearTimeout(this.timer));
+    socket.on("error", () => { clearTimeout(this.timer); clearTimeout(this.authDeadline); });
+    socket.on("close", () => { clearTimeout(this.timer); clearTimeout(this.authDeadline); });
+    this.authDeadline = setTimeout(() => { if (!this.user) { this.socket.end('BYE "Sign-in took too long"\r\n'); this.socket.destroy(); } }, Number(process.env.MAIL_PREAUTH_DEADLINE_MS || 60_000));
     this.capabilities();
     this.send(`OK "${opts.hostname ?? "Bishnoi"} ManageSieve ready"`);
   }
@@ -130,12 +135,28 @@ class SieveSession {
     const parts = Buffer.from(b64, "base64").toString("utf8").split("\u0000");
     const [, login, pass] = parts.length === 3 ? parts : ["", parts[0] ?? "", parts[1] ?? ""];
     try {
-      this.user = await authenticateClient(login ?? "", pass ?? "", "imap", this.socket.remoteAddress ?? null);
+      const who = await authenticateClient(login ?? "", pass ?? "", "imap", this.socket.remoteAddress ?? null);
+      const appPasswordId = who.appPasswordId ?? null;
+      this.cred = { appPasswordId, stamp: await clientCredentialStamp(who.userId, { appPasswordId }), checkedAt: Date.now() };
+      this.user = who;
+      clearTimeout(this.authDeadline);
       this.send('OK "Signed in"');
     } catch (e) {
       this.send(`NO ${quote((e as Error).message)}`);
       if (++this.failures >= 3) this.socket.end('BYE "Too many failures"\r\n');
     }
+  }
+
+  /** False (and the connection closed) once the account or app password no longer allows this session; checked at most once a minute. */
+  private async stillSignedIn(every = 60_000): Promise<boolean> {
+    const c = this.cred;
+    if (!c || !this.user || Date.now() - c.checkedAt < every) return true;
+    c.checkedAt = Date.now();
+    const stamp = await clientCredentialStamp(this.user.userId, { appPasswordId: c.appPasswordId });
+    if (stamp !== null && stamp === c.stamp) return true;
+    this.user = null;
+    this.socket.end('BYE "Your sign-in is no longer valid; sign in again"\r\n');
+    return false;
   }
 
   private async handle([verb, ...a]: Token[]) {
@@ -166,6 +187,7 @@ class SieveSession {
       return this.send('""');
     }
     if (!this.user) return this.send('NO "Sign in first"');
+    if (!(await this.stillSignedIn())) return;
     const mb = this.user.mailboxId;
     switch (cmd) {
       case "LISTSCRIPTS":
@@ -179,7 +201,10 @@ class SieveSession {
       }
       case "PUTSCRIPT":
         if (a.length < 2) return this.send('NO "PUTSCRIPT needs a name and a script"');
-        await putScript(mb, a[0]!, a[1]!);
+        try { await putScript(mb, a[0]!, a[1]!); } catch (e) {
+          if (e instanceof AppError && e.code === "quota_exceeded") return this.send(`NO (QUOTA/MAXSCRIPTS) ${quote(e.message)}`);
+          throw e;
+        }
         return this.send('OK "Stored"');
       case "CHECKSCRIPT":
         compileSieve(a[0] ?? "");

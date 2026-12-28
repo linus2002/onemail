@@ -160,8 +160,12 @@ export async function chatAccessChanged(userIds: string[], tx?: DBOrTx) {
   // 100 ids per event keeps the NOTIFY payload well under its 8000 byte limit.
   for (let i = 0; i < ids.length; i += 100) await publish({ type: "chat.access", userIds: ids.slice(i, i + 100) }, tx);
 }
-/** Locks the conversation's row for the rest of the transaction (joins and leaves of one conversation take turns). */
-const lockConversation = (tx: DBOrTx, conversationId: string) => tx.execute(sql`select 1 from chat_conversations where id = ${conversationId} for update`);
+/**
+ * Locks the conversation's row for the rest of the transaction (joins and leaves of one conversation take turns).
+ * FOR NO KEY UPDATE: joins and leaves still take turns, but messages and reactions being added (their foreign keys
+ * take a key-share lock on this row) aren't held up behind them.
+ */
+const lockConversation = (tx: DBOrTx, conversationId: string) => tx.execute(sql`select 1 from chat_conversations where id = ${conversationId} for no key update`);
 /** Only the person's own view changed (read, pinned, muted): their other tabs refresh. */
 const changedForMe = (userId: string, conversationId: string) => publish({ type: "chat.changed", conversationId, userIds: [userId] });
 
@@ -327,8 +331,9 @@ export async function startChat(userId: string, input: { userIds: string[]; name
   const id = await getDb().transaction(async (tx) => {
     const [c] = await tx.insert(C).values({ orgId, kind: "group", name: input.name || null, createdBy: userId }).returning({ id: C.id });
     await tx.insert(M).values([{ conversationId: c!.id, userId, role: "owner" as const }, ...others.map((u) => ({ conversationId: c!.id, userId: u }))]);
-    await changed(c!.id, tx);
+    // Access first: a big conversation's change event names no one, and the new members' streams must know them by then.
     await chatAccessChanged([userId, ...others], tx);
+    await changed(c!.id, tx);
     return c!.id;
   });
   return getConversation(userId, id);
@@ -354,8 +359,9 @@ export async function createChannel(userId: string, input: { name: string; descr
   const id = await getDb().transaction(async (tx) => {
     const [c] = await tx.insert(C).values({ orgId, kind: "channel", name: input.name, description: input.description, visibility: input.visibility, createdBy: userId }).returning({ id: C.id });
     await tx.insert(M).values([{ conversationId: c!.id, userId, role: "owner" as const }, ...others.map((u) => ({ conversationId: c!.id, userId: u }))]);
-    await changed(c!.id, tx);
+    // Access first: a big conversation's change event names no one, and the new members' streams must know them by then.
     await chatAccessChanged([userId, ...others], tx);
+    await changed(c!.id, tx);
     return c!.id;
   }).catch((e: unknown) => { throw isUniqueViolation(e) ? new AppError("conflict", CHANNEL_TAKEN) : e; });
   return getConversation(userId, id);
@@ -388,8 +394,8 @@ export async function joinChannel(userId: string, conversationId: string) {
     const owned = await tx.select({ u: M.userId }).from(M).where(and(eq(M.conversationId, conversationId), eq(M.role, "owner"), activeIn(c.orgId))).limit(1);
     const [added] = await tx.insert(M).values({ conversationId, userId, role: owned.length ? "member" : "owner" }).onConflictDoNothing().returning({ u: M.userId });
     if (!added) return;
+    await chatAccessChanged([userId], tx); // before the change event (see startChat)
     await changed(conversationId, tx);
-    await chatAccessChanged([userId], tx);
   });
   return getConversation(userId, conversationId);
 }
@@ -467,8 +473,8 @@ export async function addMembers(userId: string, conversationId: string, userIds
   if (!ids.length) return getConversation(userId, conversationId);
   await getDb().transaction(async (tx) => {
     await tx.insert(M).values(ids.map((u) => ({ conversationId, userId: u }))).onConflictDoNothing();
+    await chatAccessChanged(ids, tx); // before the change event (see startChat)
     await changed(conversationId, tx);
-    await chatAccessChanged(ids, tx);
   });
   return getConversation(userId, conversationId);
 }

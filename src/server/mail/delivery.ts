@@ -9,7 +9,7 @@ import { dnsResolver } from "../platform/dns";
 import nodemailer, { type Transporter } from "nodemailer";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { getDb, schema, type DBOrTx } from "../db";
-import { env } from "../env";
+import { env, numEnv } from "../env";
 import { blobStore } from "../platform/storage";
 import { decryptSecret } from "../security/crypto";
 import { enqueue, PermanentJobError, RequeueJobError } from "../platform/jobs";
@@ -63,18 +63,22 @@ const TRANSACTION_CODES = new Set(["EAUTH", "ECONNECTION", "ETIMEDOUT", "ESOCKET
 const TRANSACTION_COMMAND = /^(CONN|API|GREETING|EHLO|HELO|LHLO|STARTTLS|AUTH|MAIL|RSET)\b/i;
 
 /**
- * Attempts after which a refusal that won't fix itself soon (giveUpEarly) is given up and the sender told, instead of
- * being retried for the whole ~15 hours of a delivery job.
+ * How long after the message was sent a refusal that won't fix itself soon (giveUpEarly) from the sender's own
+ * outgoing server (Send mail as, through their SMTP account) is given up and the sender told, instead of being retried
+ * for the whole ~15 hours of a delivery job. By time, not attempts: the first retries come within minutes.
+ * The server's own relay refusing us is never given up: that is the server's setting (deliverRemote holds the mail).
  */
-export const GIVE_UP_EARLY_AFTER = 3;
+export const GIVE_UP_EARLY_AFTER_MS = 60 * 60_000;
 
 /**
  * An SMTP error as a recipient outcome. Only a 5xx answer to a recipient (RCPT TO) or to the message (DATA) is
  * permanent; a 5xx while connecting, greeting, authenticating or at MAIL FROM (a relay refusing our login, "554 no
  * service") says nothing about the recipients, so it is temporary: retried, never bounced at once.
  * Two of those are about us and rarely pass by themselves: a login refused (535) and a sender refused at MAIL FROM
- * (5.1.x / 5.7.x, "550 5.7.1 sender not permitted"). They are marked giveUpEarly: failed (and the sender told) after
- * GIVE_UP_EARLY_AFTER attempts. Connection, greeting, TLS and timeout problems stay temporary.
+ * (5.1.x / 5.7.x, "550 5.7.1 sender not permitted"). They are marked giveUpEarly. Through the sender's own SMTP
+ * account (Send mail as) that fails the delivery (and tells the sender) GIVE_UP_EARLY_AFTER_MS after sending; through
+ * the server's relay it holds outgoing mail and tells administrators (deliverRemote). Connection, greeting, TLS and
+ * timeout problems stay temporary.
  */
 export function errInfo(err: unknown): { response: string; permanent: boolean; giveUpEarly: boolean } {
   const e = err as { responseCode?: number; response?: string; message?: string; code?: string; command?: string };
@@ -87,7 +91,7 @@ export function errInfo(err: unknown): { response: string; permanent: boolean; g
 }
 
 /** Socket timeouts for outbound SMTP: below the job engine's stale-lock threshold (running jobs also refresh their lock). */
-const SOCKET_TIMEOUT_MS = Number(process.env.SMTP_SOCKET_TIMEOUT_MS || 180_000);
+const SOCKET_TIMEOUT_MS = numEnv("SMTP_SOCKET_TIMEOUT_MS", 180_000, { min: 0 });
 const timeouts = () => ({ connectionTimeout: 60_000, greetingTimeout: 60_000, socketTimeout: SOCKET_TIMEOUT_MS, dnsTimeout: 30_000 });
 
 const isLoopbackHost = (h: string) => /^(localhost|127(\.\d{1,3}){3}|::1|\[::1\])$/i.test(h.trim());
@@ -347,15 +351,20 @@ export async function deliverRemote(payload: { messageId: string; deliveryIds: s
   // The server can't send at all until an administrator fixes its settings: held without using up attempts (so the
   // mail doesn't bounce after the retries run out), and the sender sees a plain note, not the setting names.
   const configProblem = smtp ? null : transport.paused?.() ?? null;
-  if (configProblem) {
+  /**
+   * Held by the server (its settings, or its relay refusing our login or sender): every pending delivery waits,
+   * without using attempts, the sender sees the plain note, and the administrators of the organization whose mail is
+   * held are told (once a day), as that note says.
+   */
+  const hold = async (problem: "relay" | "relay_refused", reason: string, detail?: string): Promise<never> => {
     await db.update(schema.deliveries).set({ state: "deferred", lastError: OUTGOING_PAUSED, updatedAt: new Date() }).where(inArray(schema.deliveries.id, pending.map((p) => p.id)));
     await publish({ type: "mail.changed", mailboxId: msg.mailboxId, messageIds: [msg.id] });
-    // The organization's administrators are told (once a day), as the note senders see says.
     const { alertAdminsOnce } = await import("./sending-alerts");
     const box = await db.query.mailboxes.findFirst({ where: eq(schema.mailboxes.id, msg.mailboxId), columns: { orgId: true } });
-    if (box) await alertAdminsOnce(box.orgId, "relay").catch((e: unknown) => console.error("[deliver] could not tell administrators", e));
-    throw new RequeueJobError(configProblem);
-  }
+    if (box) await alertAdminsOnce(box.orgId, problem, new Date(), detail).catch((e: unknown) => console.error("[deliver] could not tell administrators", e));
+    throw new RequeueJobError(reason);
+  };
+  if (configProblem) await hold("relay", configProblem);
   const raw = await blobStore().get(msg.rawBlobKey);
   await db.update(schema.deliveries).set({ state: "sending", attempts: ctx.attempt, updatedAt: new Date() }).where(inArray(schema.deliveries.id, pending.map((p) => p.id)));
   let result: SmtpSendResult;
@@ -366,10 +375,19 @@ export async function deliverRemote(payload: { messageId: string; deliveryIds: s
     // The whole attempt failed (connection, TLS, relay settings ...): the same outcome for every recipient.
     const info = errInfo(err);
     if (smtp) await noteSendAsError(msg.mailboxId, msg.fromAddress, `Sending through ${smtp.host} failed: ${info.response}`).catch(() => undefined);
+    // The server's relay refused our login or the sender (the transport throws only for the relay: direct delivery
+    // reports each domain's outcome): a server setting, so not a reason to bounce everyone's mail. Held like the
+    // settings above, and retried every few minutes until the relay takes it again.
+    if (!smtp && info.giveUpEarly) {
+      console.error(`[deliver] outgoing mail held: the relay refused it: ${info.response}`);
+      await hold("relay_refused", `The relay refused: ${info.response}`, info.response);
+    }
     result = { accepted: [], rejected: to.map((address) => ({ address, ...info })) };
   }
 
   const accepted = new Set(result.accepted.map((a) => a.toLowerCase()));
+  // Given up early only through the sender's own SMTP account, and only an hour after sending.
+  const giveUpEarly = Boolean(smtp) && msg.sentAt !== null && Date.now() - msg.sentAt.getTime() >= GIVE_UP_EARLY_AFTER_MS;
   const failures: Failure[] = [];
   const deferred: string[] = [];
   await db.transaction(async (tx) => {
@@ -378,7 +396,7 @@ export async function deliverRemote(payload: { messageId: string; deliveryIds: s
       const now = new Date();
       if (accepted.has(p.recipient.toLowerCase()) && !rej) {
         await tx.update(schema.deliveries).set({ state: "sent", remoteResponse: "250 accepted", lastError: null, updatedAt: now }).where(eq(schema.deliveries.id, p.id));
-      } else if (rej?.permanent || (rej?.giveUpEarly && ctx.attempt >= GIVE_UP_EARLY_AFTER)) {
+      } else if (rej?.permanent || (rej?.giveUpEarly && giveUpEarly)) {
         // Refused for good, or a login / sender refusal that kept coming back: failed, and the sender gets a bounce.
         await tx.update(schema.deliveries).set({ state: rej.permanent ? "bounced" : "failed", remoteResponse: rej.response, lastError: rej.response, updatedAt: now }).where(eq(schema.deliveries.id, p.id));
         failures.push({ address: p.recipient, response: rej.response });

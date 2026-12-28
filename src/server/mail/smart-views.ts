@@ -27,8 +27,10 @@
  *   - List-Unsubscribe, unless the list is a discussion list (List-Post with a mailto: address) — then only the
  *     signals above count. List-Id or Precedence: list alone are mailing-list traffic, not a newsletter.
  *   A Feedback-ID alone says nothing: Amazon SES stamps one on every message, password resets included.
- *   Mail that would be a newsletter but whose subject is plainly about security or an account (a password reset,
- *   a sign-in alert, a verification code: big senders put List-Unsubscribe on those too) is a notification.
+ *   Mail that would be a newsletter but whose (decoded) subject is plainly about security or an account (a password
+ *   reset, a sign-in alert, a verification code: big senders put List-Unsubscribe on those too) is a notification,
+ *   when it also looks sent to one person (a transactional Feedback-ID, X-Auto-Response-Suppress, or no one-click
+ *   unsubscribe / Precedence: bulk); marketing that mentions passwords keeps its List-Unsubscribe-Post.
  *   A list whose List-Post address is in one of the organization's own domains (an internal mailing list) is never a
  *   newsletter (categoryFor checks it, it needs the database).
  *
@@ -67,8 +69,24 @@ function headerValues(headers: HeaderPairs): Map<string, string[]> {
 const NO_REPLY_LOCAL = /^(no[-_.]?reply|do[-_.]?not[-_.]?reply|notifications?|notify|alerts?|mailer[-_.]?daemon|postmaster)([+\-_.][^@]*)?$/i;
 /** A no-reply word as one part of a longer address (account-security-noreply, billing.no-reply). */
 const NO_REPLY_PART = /(^|[-_.+])(no[-_.]?reply|do[-_.]?not[-_.]?reply)([-_.+]|$)/i;
-/** Subjects of security and account mail (English: what big senders' transactional mail says). */
-const SECURITY_SUBJECT = /\b((reset|change|changed|update|updated|forgot|new|your) password|password (reset|changed|change|updated|expir\w*)|passcode|verification code|verify your|security (alert|code|notice|notification)|sign[- ]?in (attempt|alert|code|activity)|new sign[- ]?in|log[- ]?in (attempt|alert|code)|one[- ]time (code|password|passcode)|2fa|two[- ]factor|two[- ]step|otp|confirm your (email|account|address)|unusual activity|suspicious activity)\b/i;
+/**
+ * Subjects of security and account mail (English: what big senders' transactional mail says). Whole phrases only, so
+ * marketing that merely mentions a password manager, verifying eligibility or 2FA doesn't match.
+ */
+const SECURITY_SUBJECT = new RegExp([
+  String.raw`\b(reset|change|forgot|recover) (your |my )?password\b`,
+  String.raw`\bpassword (reset|recovery|change request|changed|updated)\b`,
+  String.raw`\b(your )?password (has been|was) (changed|reset|updated)\b`,
+  String.raw`\b(verification|security|confirmation|sign[- ]?in|log[- ]?in|login|one[- ]time|2fa|authentication) (code|pin)\b`,
+  String.raw`\bone[- ]time (password|passcode)\b`,
+  String.raw`\bverify your (email|e-mail|email address|account|identity|sign[- ]?in|login)\b`,
+  String.raw`\bconfirm your (email|e-mail|email address|account|sign[- ]?in)\b`,
+  String.raw`\bsecurity (alert|notice|notification)\b`,
+  String.raw`\b(new|unusual|suspicious) (sign[- ]?in|log[- ]?in|login)\b`,
+  String.raw`\b(sign[- ]?in|log[- ]?in|login) (attempt|alert)\b`,
+  String.raw`\b(unusual|suspicious) activity (on|in|detected)\b`,
+  String.raw`\b(two[- ]factor|two[- ]step|2fa|2-step verification) (was |has been |is now )?(enabled|disabled|turned on|turned off)\b`,
+].join("|"), "i");
 const NOTIFICATION_FEEDBACK = /notif|alert|transact|security|account|receipt|order|billing|password|verif/i;
 
 /** Whether an address is a no-reply or system sender (rule 2 above). */
@@ -90,7 +108,7 @@ export function listPostDomain(headers: HeaderPairs): string | null {
  * The category of a received message, from its headers and sender (null: ordinary mail). `calendar`: the message
  * has a calendar part (text/calendar or .ics), which the headers alone don't show for a multipart message.
  */
-export function classifyMessage(headers: HeaderPairs, fromAddress: string | null | undefined, opts: { calendar?: boolean } = {}): MessageCategory | null {
+export function classifyMessage(headers: HeaderPairs, fromAddress: string | null | undefined, opts: { calendar?: boolean; subject?: string | null } = {}): MessageCategory | null {
   const h = headerValues(headers);
   const first = (n: string) => (h.get(n)?.[0] ?? "").toLowerCase();
   const has = (n: string) => (h.get(n) ?? []).some((v) => v !== "");
@@ -115,7 +133,15 @@ export function classifyMessage(headers: HeaderPairs, fromAddress: string | null
     || (has("feedback-id") && has("list-unsubscribe") && !NOTIFICATION_FEEDBACK.test(first("feedback-id")))
     || (has("list-unsubscribe") && !discussion);
   if (!bulk) return null;
-  return SECURITY_SUBJECT.test(first("subject")) ? "notification" : "newsletter";
+  // A security or account subject makes bulk-looking mail a notification only with a sign that it was sent to this one
+  // person on an event (not to a list): a transactional Feedback-ID, X-Auto-Response-Suppress, or no bulk marker
+  // beyond a plain List-Unsubscribe (no one-click unsubscribe, no Precedence: bulk).
+  const transactional = NOTIFICATION_FEEDBACK.test(first("feedback-id")) || has("x-auto-response-suppress")
+    || (!has("list-unsubscribe-post") && precedence !== "bulk" && precedence !== "junk");
+  // The decoded subject (ingest: the parsed one; backfill: messages.subject); the raw header may be RFC 2047-encoded
+  // (=?UTF-8?Q?...?=) or no longer stored (only the first headers are kept).
+  const subject = opts.subject ?? first("subject");
+  return transactional && SECURITY_SUBJECT.test(subject) ? "notification" : "newsletter";
 }
 
 /** Whether a list's posting domain is one of the mailbox's organization's domains (an internal mailing list). */
@@ -217,8 +243,8 @@ export async function backfillCategories(opts: { batch?: number; maxBatches?: nu
     // Time-bounded runs (the hourly step) stop between batches once their time is up.
     if (opts.untilMs !== undefined && batches > 0 && Date.now() >= opts.untilMs) return { scanned, categorized, after, done: false };
     batches++;
-    const { rows } = await db.execute<{ id: string; mailbox_id: string; from_address: string | null; headers: [string, string][] | null; calendar: boolean }>(sql`
-      select id, mailbox_id, from_address, headers,
+    const { rows } = await db.execute<{ id: string; mailbox_id: string; from_address: string | null; subject: string | null; headers: [string, string][] | null; calendar: boolean }>(sql`
+      select id, mailbox_id, from_address, subject, headers,
         exists (select 1 from attachments a where a.message_id = messages.id
           and (a.content_type ilike 'text/calendar%' or a.content_type ilike 'application/ics%' or a.filename ilike '%.ics')) as calendar
       from messages
@@ -230,7 +256,7 @@ export async function backfillCategories(opts: { batch?: number; maxBatches?: nu
     const byCategory = new Map<MessageCategory, string[]>();
     const sorted = rows.map((r) => {
       const headers = r.headers ?? [];
-      const c = classifyMessage(headers, r.from_address, { calendar: r.calendar });
+      const c = classifyMessage(headers, r.from_address, { calendar: r.calendar, subject: r.subject });
       return { r, c, listDomain: c === "newsletter" ? listPostDomain(headers) : null };
     });
     // Internal mailing lists: one lookup for the whole batch, not one per newsletter.
@@ -270,4 +296,58 @@ export async function backfillStep(opts: { batch?: number; maxBatches?: number; 
 /** Mark the one-time backfill finished (scripts/backfill-smart-views.ts ran it in full). */
 export async function markBackfillDone(): Promise<void> {
   await getDb().execute(sql`update smart_view_backfill set done_at = now() where id = 1`);
+}
+
+/** smart_view_backfill row of the one-off re-check of newsletters (migration 0110). */
+const RECHECK_ROW = 2;
+/** How far back the re-check looks: older newsletters stay where they are. */
+export const RECHECK_DAYS = 180;
+
+/**
+ * One-off re-check after the ninth audit's rule change (a Feedback-ID with List-Unsubscribe no longer makes a
+ * newsletter by itself; security subjects need a transactional sign): received mail of the last RECHECK_DAYS still in
+ * Newsletters is classified again from its stored headers and subject, and moved to Notifications only when the rules
+ * now say so. Never mail the user sorted (category_locked) nor from senders a mailbox took out of the views. A batch at
+ * a time in id order from `after`; `done` once the end is reached.
+ */
+export async function recheckNewsletters(opts: { batch?: number; maxBatches?: number; untilMs?: number; after?: string } = {}): Promise<{ scanned: number; moved: number; after: string; done: boolean }> {
+  const db = getDb();
+  const batch = opts.batch ?? 1000;
+  let after = opts.after ?? "00000000-0000-0000-0000-000000000000", scanned = 0, moved = 0, batches = 0;
+  for (;;) {
+    if (opts.maxBatches !== undefined && batches >= opts.maxBatches) return { scanned, moved, after, done: false };
+    if (opts.untilMs !== undefined && batches > 0 && Date.now() >= opts.untilMs) return { scanned, moved, after, done: false };
+    batches++;
+    const { rows } = await db.execute<{ id: string; from_address: string | null; subject: string | null; headers: [string, string][] | null }>(sql`
+      select id, from_address, subject, headers from messages
+      where id > ${after}::uuid and category = 'newsletter' and direction = 'inbound' and not category_locked and headers is not null
+        and received_at > now() - make_interval(days => ${RECHECK_DAYS})
+      order by id limit ${batch}`);
+    if (!rows.length) break;
+    after = rows[rows.length - 1]!.id;
+    scanned += rows.length;
+    const ids = rows.filter((r) => classifyMessage(r.headers ?? [], r.from_address, { subject: r.subject }) === "notification").map((r) => r.id);
+    if (ids.length) {
+      const r = await db.execute(sql`update messages set category = 'notification'
+        where id in (${sql.join(ids.map((id) => sql`${id}::uuid`), sql`, `)}) and category = 'newsletter' and not category_locked
+          and not exists (select 1 from smart_view_senders s where s.mailbox_id = messages.mailbox_id and s.address = lower(messages.from_address::text))`);
+      moved += r.rowCount ?? 0;
+    }
+  }
+  return { scanned, moved, after, done: true };
+}
+
+/**
+ * The hourly maintenance step for recheckNewsletters: continues where it stopped (smart_view_backfill row 2, added by
+ * migration 0110) within a time budget, until done once. Then a no-op; nothing when the migration hasn't added the row.
+ */
+export async function recheckStep(opts: { batch?: number; maxBatches?: number; budgetMs?: number } = {}): Promise<{ scanned: number; moved: number; done: boolean }> {
+  const db = getDb();
+  const { rows } = await db.execute<{ after: string; done_at: string | null }>(sql`select after::text as after, done_at from smart_view_backfill where id = ${RECHECK_ROW}`);
+  const state = rows[0];
+  if (!state || state.done_at) return { scanned: 0, moved: 0, done: true };
+  const r = await recheckNewsletters({ batch: opts.batch ?? 2000, maxBatches: opts.maxBatches ?? 50, untilMs: Date.now() + (opts.budgetMs ?? 60_000), after: state.after });
+  await db.execute(sql`update smart_view_backfill set after = ${r.after}::uuid, done_at = ${r.done ? sql`now()` : sql`null`} where id = ${RECHECK_ROW}`);
+  if (r.moved) console.log(`[smart views] re-check: ${r.moved} of ${r.scanned} newsletter(s) moved to Notifications${r.done ? ", done" : ""}`);
+  return { scanned: r.scanned, moved: r.moved, done: r.done };
 }

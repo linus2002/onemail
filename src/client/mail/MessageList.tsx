@@ -1,12 +1,13 @@
 "use client";
 import { t } from "../i18n";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { chipText } from "./colour";
 import { Archive, Clock, Flag, Mail, MailOpen, Paperclip, Trash2 } from "lucide-react";
 import { EmptyState, LoadingList } from "./ui";
 import { displayFrom, formatSize, type ListItem, type Preferences, type Tag } from "./types";
 import { highlight, type Matchers } from "./highlight";
 import { dayDiff, dayKey, fmt as fmtDate } from "../time";
-import { serverNow } from "./server-clock";
+import { onServerClock, serverNow } from "./server-clock";
 
 const ROW_H = { classic: 74, compact: 58, super_compact: 40 } as const;
 const GROUP_H = 34;
@@ -66,14 +67,14 @@ const sendOverdue = (iso: string) => Date.parse(iso) < serverNow() - OVERDUE_MS;
 function sendsLabel(iso: string): string {
   if (sendOverdue(iso)) return t("Sending overdue");
   // Separate texts for a time today and a day and time, so each language can word them ("um 14:30", "am Mo., 23. Dez. um 14:30").
-  if (dayKey(new Date(iso)) === dayKey(new Date())) return t("Sends at {time}", { time: fmtDate(iso, "time") });
+  if (dayKey(new Date(iso)) === dayKey(new Date(serverNow()))) return t("Sends at {time}", { time: fmtDate(iso, "time") });
   return t("Sends {date} at {time}", { date: `${fmtDate(iso, "weekdayShort")}, ${fmtDate(iso, "dayMonth")}`, time: fmtDate(iso, "time") });
 }
 
 type Entry = { kind: "group"; label: string; top: number; h: number } | { kind: "item"; item: ListItem; bucket: string; top: number; h: number };
 
 /** Windowed list: only rows near the viewport render, so large folders stay fast. */
-export function MessageList(p: ListProps) {
+function MessageListView(p: ListProps) {
   const ref = useRef<HTMLDivElement>(null);
   // The list element comes and goes (skeleton, empty state): a callback ref attaches the size observer whenever it appears.
   const [listEl, setListEl] = useState<HTMLDivElement | null>(null);
@@ -85,13 +86,21 @@ export function MessageList(p: ListProps) {
   const cursorId = cursor && p.items.some((i) => i.id === cursor) ? cursor : p.openId ?? p.items[0]?.id ?? null;
   const rowH = ROW_H[p.prefs.appearance.density];
   const grouped = p.grouped !== false; // date-bucket headers (Today / Yesterday / Last 7 days …); off when sorted by size
+  // Today's date (in the chosen time zone): the buckets are worked out again when it changes, so a list left open
+  // past midnight doesn't keep yesterday's mail under "Today". Checked every minute (cheap; no re-render unless the
+  // day changed), which also follows a change of time zone or the device waking from sleep.
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow((cur) => (dayKey(new Date(cur)) === dayKey(new Date()) ? cur : Date.now())), 60_000);
+    return () => window.clearInterval(timer);
+  }, []);
 
   const { entries, total } = useMemo(() => {
     const out: Entry[] = [];
     let y = 0;
     let last = "";
     for (const item of p.items) {
-      const b = bucketOf(item.receivedAt);
+      const b = bucketOf(item.receivedAt, new Date(now));
       if (grouped && b !== last) {
         out.push({ kind: "group", label: b, top: y, h: GROUP_H });
         y += GROUP_H;
@@ -101,7 +110,7 @@ export function MessageList(p: ListProps) {
       y += rowH;
     }
     return { entries: out, total: y };
-  }, [p.items, rowH, grouped]);
+  }, [p.items, rowH, grouped, now]);
 
   useEffect(() => {
     const el = listEl;
@@ -115,6 +124,16 @@ export function MessageList(p: ListProps) {
     if (el) { el.scrollTop = 0; setScroll((s) => ({ ...s, top: 0 })); }
     anchor.current = null; // a Shift+click range starts again in the new folder or search
   }, [p.resetKey]);
+  // Outbox rows ("Sends at …" / "Sending overdue") are judged by the server's clock: drawn again when its offset is
+  // learnt or changes, and every 30 seconds while any row has a send time (a row turns overdue as time passes).
+  const [, setClockTick] = useState(0);
+  const hasSendTimes = p.items.some((i) => i.scheduledSendAt);
+  useEffect(() => {
+    const redraw = () => setClockTick((n) => n + 1);
+    const off = onServerClock(redraw);
+    const timer = hasSendTimes ? window.setInterval(redraw, 30_000) : undefined;
+    return () => { off(); if (timer !== undefined) window.clearInterval(timer); };
+  }, [hasSendTimes]);
   /** Where a Shift range starts: the anchor row, if it is still listed (it may have been moved or deleted). */
   const anchorAt = () => (anchor.current ? p.items.findIndex((x) => x.id === anchor.current) : -1);
 
@@ -167,6 +186,9 @@ export function MessageList(p: ListProps) {
   };
 
   const visible = entries.filter((e) => e.top + e.h >= scroll.top - OVERSCAN_PX && e.top <= scroll.top + scroll.height + OVERSCAN_PX);
+  // The keyboard row is only named as active while it is rendered (the list is windowed): an id that isn't in the
+  // page would point assistive technology at nothing.
+  const activeRendered = cursorId !== null && visible.some((e) => e.kind === "item" && e.item.id === cursorId);
   const tagById = new Map(p.tags.map((t) => [t.id, t]));
 
   function click(e: React.MouseEvent, item: ListItem) {
@@ -204,10 +226,10 @@ export function MessageList(p: ListProps) {
 
   return (
     <div className={`list density-${p.prefs.appearance.density}`} ref={setRef} onScroll={onScroll} role="listbox" aria-multiselectable="true" aria-label={t("Messages")}
-      tabIndex={0} aria-activedescendant={cursorId ? `mrow-${cursorId}` : undefined} onKeyDown={onKeyDown}>
+      tabIndex={0} aria-activedescendant={activeRendered ? `mrow-${cursorId}` : undefined} onKeyDown={onKeyDown}>
       <div style={{ height: total, position: "relative" }}>
         {visible.map((e) => {
-          if (e.kind === "group") return <div key={`g-${e.label}-${e.top}`} className="group-head" style={{ top: e.top }}>{t(e.label)}</div>;
+          if (e.kind === "group") return <div key={`g-${e.label}-${e.top}`} className="group-head" role="presentation" style={{ top: e.top }}>{t(e.label)}</div>;
           const { item } = e;
           const sel = p.selected.has(item.id);
           const isOpen = p.openId === item.id;
@@ -228,7 +250,7 @@ export function MessageList(p: ListProps) {
               <input className="check c-check" type="checkbox" tabIndex={-1} checked={sel} onClick={(ev) => { ev.stopPropagation(); toggle(item); }} onChange={() => {}} aria-label={t("Select message")} />
               <span className="c-env" title={t(item.isRead ? "Read" : "Unread")}>{item.isRead ? <MailOpen size={17} strokeWidth={1.6} /> : <Mail size={17} strokeWidth={1.6} />}</span>
               <div className="c-from">
-                <span className="name">{highlight(displayFrom(item), p.highlight?.from)}</span>
+                <span className="name" dir="auto">{highlight(displayFrom(item), p.highlight?.from)}</span>
                 {item.threadCount > 1 && <span className="count-badge">{item.threadCount}</span>}
                 {item.hasAttachments && <Paperclip size={15} strokeWidth={1.6} className="muted" aria-label={t("Has attachments")} />}
                 {item.snoozedUntil && <span title={t("Snoozed until {date}", { date: fmtDate(item.snoozedUntil) })}><Clock size={15} strokeWidth={1.6} className="muted" /></span>}
@@ -244,9 +266,9 @@ export function MessageList(p: ListProps) {
               </button>
               <div className="c-subj">
                 {item.priority === "high" && <span title={t("High priority")} className="error">! </span>}
-                {item.tagIds.map((t) => tagById.get(t)).filter(Boolean).map((t) => <span key={t!.id} className="chip" style={{ background: t!.color }}>{t!.name}</span>)}
-                {item.subject ? highlight(item.subject, p.highlight?.subject) : t("(no subject)")}
-                {p.prefs.appearance.showSnippet && item.snippet && <span className="snip"> — {highlight(item.snippet, p.highlight?.body)}</span>}
+                {item.tagIds.map((t) => tagById.get(t)).filter(Boolean).map((t) => <span key={t!.id} className="chip" style={{ background: t!.color, color: chipText(t!.color) }}>{t!.name}</span>)}
+                <span dir="auto">{item.subject ? highlight(item.subject, p.highlight?.subject) : t("(no subject)")}</span>
+                {p.prefs.appearance.showSnippet && item.snippet && <span className="snip"> — <span dir="auto">{highlight(item.snippet, p.highlight?.body)}</span></span>}
               </div>
               <span className="c-size">{formatSize(item.sizeBytes)}</span>
               {item.scheduledSendAt
@@ -260,3 +282,6 @@ export function MessageList(p: ListProps) {
     </div>
   );
 }
+
+/** Memoized: typing in the search box and other shell changes don't redraw the list (MailApp passes stable handlers). */
+export const MessageList = memo(MessageListView);

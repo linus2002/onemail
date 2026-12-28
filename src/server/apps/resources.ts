@@ -4,7 +4,7 @@
  * twice at the same time: saving an event that would clash is refused (without saying whose booking it is), and repeating
  * events are checked over the next year. Bookings follow the event (moved with it, gone when it's deleted).
  */
-import { and, asc, eq, inArray, isNull, ne, sql } from "drizzle-orm";
+import { and, asc, eq, gt, inArray, isNotNull, isNull, lt, ne, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { getDb, schema, type DBOrTx } from "../db";
 import { AppError, notFound } from "../platform/errors";
@@ -84,7 +84,8 @@ export async function bookResources(tx: DBOrTx, orgId: string, event: Timing & {
   const mine = occupiedTimes(event, from);
   const others = await tx.select({ resourceId: B.resourceId, e: schema.events }).from(B)
     .innerJoin(schema.events, eq(schema.events.id, B.eventId))
-    .where(and(inArray(B.resourceId, ids), ne(B.eventId, event.id)));
+    // Bookings that could still clash: repeating ones, and single ones not over before the compared time (not years of history).
+    .where(and(inArray(B.resourceId, ids), ne(B.eventId, event.id), or(isNotNull(schema.events.rrule), gt(schema.events.endsAt, new Date(Math.min(from.getTime(), event.startsAt.getTime()))))));
   for (const o of others) {
     // A single booking further out than the year compared: this series' dates around it are checked too, so an
     // endless weekly meeting can't take a room someone booked for one day two years from now.
@@ -121,7 +122,9 @@ export async function resourceAvailability(orgId: string, from: Date, to: Date, 
   if (!resources.length) return [];
   const rows = await getDb().select({ resourceId: B.resourceId, e: schema.events }).from(B)
     .innerJoin(schema.events, eq(schema.events.id, B.eventId))
-    .where(and(inArray(B.resourceId, resources.map((r) => r.id)), exceptEventId ? ne(B.eventId, exceptEventId) : undefined));
+    // Only bookings that can fall in the period: repeating ones, and single ones overlapping it.
+    .where(and(inArray(B.resourceId, resources.map((r) => r.id)), exceptEventId ? ne(B.eventId, exceptEventId) : undefined,
+      or(isNotNull(schema.events.rrule), and(gt(schema.events.endsAt, from), lt(schema.events.startsAt, to)))));
   return resources.map((r) => ({
     ...r,
     busy: rows.filter((x) => x.resourceId === r.id).flatMap((x) => occupiedTimes(x.e, from))

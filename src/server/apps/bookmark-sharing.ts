@@ -14,6 +14,10 @@ import { AppError, notFound } from "../platform/errors";
 import { publish } from "../platform/realtime";
 import { segment } from "./bookmark-html";
 import type { RouteRegistrar } from "../api/router";
+import { shareStillValid } from "./share-scope";
+
+const stillColleagues = async (ownerId: string, userId: string) =>
+  Boolean((await getDb().execute(sql`select ${shareStillValid(ownerId, userId)} as ok`)).rows[0]?.ok);
 
 const B = schema.bookmarks, S = schema.bookmarkShares;
 export const MAX_BOOKMARK_SHARES = 50;
@@ -89,12 +93,13 @@ export async function renameShares(ownerId: string, from: string, to: string) {
 // ---------------------------------------------------------------- recipient side
 export async function sharedWithMe(userId: string) {
   return getDb().select({ id: S.id, collection: S.collection, canEdit: S.canEdit, ownerName: schema.users.displayName, ownerEmail: schema.users.email })
-    .from(S).innerJoin(schema.users, eq(schema.users.id, S.ownerId)).where(eq(S.userId, userId)).orderBy(schema.users.displayName, S.collection);
+    .from(S).innerJoin(schema.users, eq(schema.users.id, S.ownerId)).where(and(eq(S.userId, userId), shareStillValid(S.ownerId, S.userId))).orderBy(schema.users.displayName, S.collection);
 }
 
 async function shareFor(userId: string, shareId: string, edit = false) {
   const s = await getDb().query.bookmarkShares.findFirst({ where: and(eq(S.id, shareId), eq(S.userId, userId)) });
-  if (!s) throw notFound("Shared collection");
+  // Only while they're still colleagues (share-scope.ts).
+  if (!s || !(await stillColleagues(s.ownerId, userId))) throw notFound("Shared collection");
   if (edit && !s.canEdit) throw new AppError("forbidden", "You can only view this collection");
   return s;
 }

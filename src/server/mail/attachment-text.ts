@@ -43,16 +43,30 @@ function plainText(content: Buffer, contentType: string, filename: string): stri
 
 // ---------------------------------------------------------------- zip (Office / OpenDocument)
 
-/** Reads named parts of a zip archive (stored or deflated), within the size limits (lower ones may be given). */
+/** Central-directory entries looked at, and wanted parts unpacked, at most per archive (real documents have far fewer). */
+const MAX_ZIP_ENTRIES_SCANNED = 10_000;
+const MAX_ZIP_PARTS_TRIED = 2_000;
+
+/**
+ * Reads named parts of a zip archive (stored or deflated), within the size limits (lower ones may be given).
+ *
+ * The sizes in the central directory are the sender's word, so they only pre-filter. The real cost is bounded by a work
+ * budget: every byte inflated counts against it (kept or not; a part that hits the per-part cap counts the whole cap),
+ * and reading stops once it passes twice the total limit. A name already read isn't read again, and only so many
+ * directory entries and wanted parts are looked at. Without this, a directory listing the same small, highly
+ * compressed part thousands of times would inflate it thousands of times.
+ */
 export function readZip(buf: Buffer, want: (name: string) => boolean, limits: { maxEntry?: number; maxTotal?: number } = {}): Map<string, Buffer> {
   const MAX_ENTRY = Math.min(limits.maxEntry ?? MAX_ZIP_ENTRY, MAX_ZIP_ENTRY), MAX_TOTAL = Math.min(limits.maxTotal ?? MAX_ZIP_TOTAL, MAX_ZIP_TOTAL);
+  const MAX_WORK = 2 * MAX_TOTAL;
   const out = new Map<string, Buffer>();
+  const seen = new Set<string>();
   let eocd = -1;
   for (let i = buf.length - 22; i >= Math.max(0, buf.length - 22 - 65535); i--) if (buf.readUInt32LE(i) === 0x06054b50) { eocd = i; break; }
   if (eocd < 0) return out;
-  const count = buf.readUInt16LE(eocd + 10);
+  const count = Math.min(buf.readUInt16LE(eocd + 10), MAX_ZIP_ENTRIES_SCANNED);
   let p = buf.readUInt32LE(eocd + 16);
-  let total = 0;
+  let total = 0, work = 0, tried = 0;
   for (let n = 0; n < count && p + 46 <= buf.length && buf.readUInt32LE(p) === 0x02014b50; n++) {
     const flags = buf.readUInt16LE(p + 8), method = buf.readUInt16LE(p + 10);
     const csize = buf.readUInt32LE(p + 20), usize = buf.readUInt32LE(p + 24);
@@ -60,14 +74,23 @@ export function readZip(buf: Buffer, want: (name: string) => boolean, limits: { 
     const local = buf.readUInt32LE(p + 42);
     const name = buf.subarray(p + 46, p + 46 + nameLen).toString("utf8");
     p += 46 + nameLen + extraLen + commentLen;
-    if (!want(name) || flags & 1 /* encrypted */ || usize > MAX_ENTRY || total + usize > MAX_TOTAL) continue;
+    if (seen.has(name) || !want(name)) continue;
+    seen.add(name);
+    if (flags & 1 /* encrypted */ || usize > MAX_ENTRY || total + usize > MAX_TOTAL) continue;
+    if (++tried > MAX_ZIP_PARTS_TRIED || work >= MAX_WORK) break;
     if (local + 30 > buf.length || buf.readUInt32LE(local) !== 0x04034b50) continue;
     const start = local + 30 + buf.readUInt16LE(local + 26) + buf.readUInt16LE(local + 28);
     const data = buf.subarray(start, start + csize);
+    // Never more than what is left of the budget (or the total), whatever the entry claims.
+    const cap = Math.max(1, Math.min(MAX_ENTRY, MAX_TOTAL - total, MAX_WORK - work));
     try {
-      const body = method === 0 ? data : method === 8 ? inflateRawSync(data, { maxOutputLength: MAX_ENTRY }) : null;
+      const body = method === 0 ? data : method === 8 ? inflateRawSync(data, { maxOutputLength: cap }) : null;
+      if (body) work += body.length;
       if (body && body.length <= MAX_ENTRY && total + body.length <= MAX_TOTAL) { out.set(name, body); total += body.length; }
-    } catch { /* a damaged part is skipped */ }
+    } catch (err) {
+      // A damaged part is skipped; one that ran into the cap cost the whole cap.
+      work += (err as NodeJS.ErrnoException).code === "ERR_BUFFER_TOO_LARGE" || err instanceof RangeError ? cap : data.length;
+    }
   }
   return out;
 }

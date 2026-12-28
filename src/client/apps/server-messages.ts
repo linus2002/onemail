@@ -26,11 +26,13 @@ export const NOT_FOUND = [
   "External account not found", "Entry not found", "Deleted user not found", "Contacts not found",
   "Confidential message not found", "Comment not found", "Certificate not found", "Case not found", "Blob not found",
   "Auto-archive rule not found", "Alias not found", "Address not found", "Action not found", "Account not found",
+  "Device not found",
 ] as const;
 
 /** Server messages built from a few fixed variants (matched as they are). */
 export const FIXED = [
   "Only the super administrator can sign out another administrator",
+  "Only the super administrator can manage the devices of another administrator",
   "Only the super administrator can require a new password from another administrator",
   "Changing a group's mail policy needs the Mail policies admin permission",
   "Changing a group's two-factor requirement needs the Security policies admin permission",
@@ -47,8 +49,22 @@ export const FIXED = [
   "Mail can't be sent: the sending service (worker) isn't running",
   "Outgoing mail is paused: the server's relay settings are incomplete",
   "Check Admin console → Status for details.",
+  // Ninth audit (mail/sending-alerts.ts): the server's relay refusing its login or sender.
+  "Outgoing mail is paused: the mail relay refused the server's login or sender address",
+  "Check the relay user name and password (SMTP_RELAY_USER, SMTP_RELAY_PASS) and which sender addresses the relay allows. Held mail is tried again every few minutes.",
   "Many previews are being prepared right now. Try again in a moment.",
   "This list's position marker isn't valid. Load the list again.",
+  // Ninth audit, admin console (mail/journal.ts, admin/admin.ts, directory/sync.ts, admin/security.ts, admin/roles.ts,
+  // admin/migration.ts, admin/backups.ts, mail/sender-active.ts).
+  "Only the super admin (or an admin role with eDiscovery) can choose where journaled mail goes",
+  "Only the super admin can manage an invitation that gives eDiscovery access",
+  "Use ldaps:// or turn on StartTLS: without encryption, passwords would cross the network in clear text",
+  "Enter the service account's password again: it's needed whenever the server, the service account or StartTLS changes",
+  "Only the super admin can change the allowed IP addresses",
+  "A role limited to some domains or groups can't include eDiscovery, retention, migration, shared mailboxes, groups, spam control or backups: they act on the whole organization",
+  "Couldn't connect to the server. Check the server name, port and security setting.",
+  "Only the super admin can restore an administrator",
+  "It wasn't sent because the account that sent it is suspended or deleted.",
 ] as const;
 
 /**
@@ -163,6 +179,17 @@ export const PATTERNS = [
   "Couldn't send \"{subject}\"",
   "It is back in Drafts. {message} Details: {detail}",
   "It is back in Drafts. {message}",
+  // Ninth audit, admin console: notifications to the super admin (admin/super-alert.ts) and claiming a domain
+  // (admin/domain-dns.ts). The longer "Changed by" texts come before the short one.
+  "Journaling now sends a copy of the organization's mail to {address}",
+  "Journaling was turned off (it sent copies to {address})",
+  "Directory sync now uses the server {url}",
+  "Changed by {name}. If you didn't expect this, turn journaling off in Admin console → Retention.",
+  "Changed by {name}. People's passwords are checked against this server. If you didn't expect this, review Admin console → Directory sync.",
+  "Changed by {name}.",
+  "Another organization added {domain} but hasn't verified it. To claim it, publish a TXT record on {domain} with the value {token}, then add the domain again.",
+  // The relay's own answer after the administrators' note (mail/sending-alerts.ts relayRefusedBody).
+  "{message} The relay answered: {detail}",
 ] as const;
 
 const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");

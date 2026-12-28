@@ -85,13 +85,26 @@ export async function directoryOverview(orgId: string) {
   return { config: publicConfig(c) ?? null, managedUsers: n, presets: PRESETS };
 }
 
-/** Save settings (the bind password is kept when not re-entered). Returns the saved row. */
+/** Plain ldap:// without StartTLS: only outside production, or with DIRECTORY_ALLOW_PLAINTEXT=true. */
+export const directoryPlaintextAllowed = () => process.env.DIRECTORY_ALLOW_PLAINTEXT === "true" || process.env.NODE_ENV !== "production";
+
+/**
+ * Save settings. The bind password is kept when not re-entered, but only while the server, service account and
+ * StartTLS stay the same. Returns the saved row.
+ */
 export async function saveDirectoryConfig(orgId: string, actorUserId: string, raw: unknown) {
   const v = configInput.parse(raw);
-  parseLdapUrl(v.url);
+  const { secure } = parseLdapUrl(v.url);
+  // Without TLS the service account's password and everyone's sign-in password cross the network in clear text.
+  if (!secure && !v.startTls && !directoryPlaintextAllowed()) throw new AppError("invalid_input", "Use ldaps:// or turn on StartTLS: without encryption, passwords would cross the network in clear text");
   const db = getDb();
   const existing = await db.query.directoryConfigs.findFirst({ where: eq(D.orgId, orgId) });
   if (!v.bindPassword && !existing) throw new AppError("invalid_input", "Enter the service account's password");
+  // The saved password is only reused against the same server, account and encryption: otherwise whoever edits the
+  // settings could point them at their own server and receive it (and then everyone's sign-in passwords).
+  if (!v.bindPassword && existing && (existing.url !== v.url || existing.bindDn !== v.bindDn || (existing.startTls && !v.startTls))) {
+    throw new AppError("invalid_input", "Enter the service account's password again: it's needed whenever the server, the service account or StartTLS changes");
+  }
   const preset = v.preset === "custom" ? PRESETS.ad : PRESETS[v.preset];
   const values = {
     url: v.url, startTls: v.startTls, bindDn: v.bindDn, bindPasswordEnc: v.bindPassword ? encryptSecret(v.bindPassword) : existing!.bindPasswordEnc, baseDn: v.baseDn,
@@ -103,6 +116,11 @@ export async function saveDirectoryConfig(orgId: string, actorUserId: string, ra
     ? await db.update(D).set(values).where(eq(D.id, existing.id)).returning()
     : await db.insert(D).values({ orgId, ...values }).returning();
   await audit({ orgId, actorUserId, action: "admin.directory.update", targetType: "org", targetId: orgId, meta: { url: v.url, baseDn: v.baseDn, enabled: v.enabled, passwordChanged: Boolean(v.bindPassword) } });
+  if (!existing || existing.url !== v.url) {
+    // People's passwords are checked against this server: the super admin hears about every new one.
+    const { alertSuperAdmins, actorLabel } = await import("../admin/super-alert");
+    await alertSuperAdmins(orgId, { kind: "admin.directory_server", title: `Directory sync now uses the server ${v.url}`, body: `Changed by ${await actorLabel(actorUserId)}. People's passwords are checked against this server. If you didn't expect this, review Admin console → Directory sync.`, actorUserId });
+  }
   if (row!.enabled) await enqueue(DIRECTORY_QUEUE, { orgId }, { dedupeKey: `dir:${orgId}`, maxAttempts: 3 });
   return publicConfig(row!)!;
 }

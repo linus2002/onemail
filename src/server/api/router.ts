@@ -272,6 +272,21 @@ route("POST", "me/app-passwords", async ({ user, body }) => {
   return mailApps.createAppPassword(user.userId, b.name, { sessionId: user.sessionId, password: b.password });
 });
 route("DELETE", "me/app-passwords/:id", async ({ user, params }) => { await mailApps.revokeAppPassword(user.userId, uuid.parse(params.id)); return { ok: true }; });
+// Phones and apps syncing with Exchange ActiveSync (access/eas/server.ts): remove, block or wipe one. Wiping erases
+// the device, so it needs the password or a fresh sign-in, like creating an app password.
+route("GET", "me/devices", async ({ user }) => (await import("../access/eas/server")).listDevices(user.userId));
+route("POST", "me/devices/:id", async ({ user, params, body }) => {
+  const b = z.object({ action: z.enum(["remove", "block", "wipe"]), password: z.string().max(1024).optional() }).parse(body);
+  const deviceId = z.string().min(1).max(64).parse(params.id);
+  if (b.action === "wipe") {
+    const me = await getDb().query.users.findFirst({ where: eq(schema.users.id, user.userId) });
+    if (!me) throw notFound("User");
+    const { assertReauthenticated } = await import("../auth/service");
+    await assertReauthenticated(me, { sessionId: user.sessionId, password: b.password });
+  }
+  await (await import("../access/eas/server")).deviceAction(user.userId, deviceId, b.action, user.userId);
+  return { ok: true };
+});
 // ---------------------------------------------------------------- push notifications on this person's devices (platform/web-push.ts)
 // The person's own devices only; the browser matches its own endpoint to show "this device".
 route("GET", "me/push", async ({ user }) => ({ publicKey: (await push.vapidKeys()).publicKey.toString("base64url"), devices: await push.listSubscriptions(user.userId), allowed: (user.security ?? DEFAULT_SECURITY).integrations.push }));

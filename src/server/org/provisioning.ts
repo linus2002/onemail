@@ -2,7 +2,7 @@
  * Multi-tenant organization engine: creates organizations, domains, users and
  * mailboxes with their system folder sets, always inside one transaction.
  */
-import { and, eq } from "drizzle-orm";
+import { and, count, eq, sql } from "drizzle-orm";
 import { getDb, schema, type DBOrTx } from "../db";
 import { randomToken } from "../security/crypto";
 import { AppError } from "../platform/errors";
@@ -50,9 +50,16 @@ export async function createOrganizationWithOwner(input: {
   localPart: string;
   displayName: string;
   passwordHash: string;
-}) {
+}, opts: { onlyIfNone?: boolean } = {}) {
   const db = getDb();
   return db.transaction(async (tx) => {
+    // Organizations are created one at a time (sign-up and scripts/create-org.ts alike), so "no organization yet"
+    // checked here still holds when this one is committed.
+    await tx.execute(sql`select pg_advisory_xact_lock(hashtext('bishnoi:create-organization'))`);
+    if (opts.onlyIfNone) {
+      const [row] = await tx.select({ n: count() }).from(schema.organizations);
+      if ((row?.n ?? 0) > 0) throw new AppError("conflict", "An organization already exists; sign in as its administrator to add more (or pass --allow-more)");
+    }
     const existingDomain = await tx.query.domains.findFirst({ where: eq(schema.domains.name, input.domain) });
     if (existingDomain) throw new AppError("conflict", "This domain is already registered by another organization");
 

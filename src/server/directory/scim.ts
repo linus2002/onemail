@@ -200,6 +200,13 @@ async function setActive(orgId: string, x: Member, active: boolean) {
 
 async function applyChanges(orgId: string, x: Member, c: { displayName?: string; externalId?: string | null; active?: boolean; userName?: string }) {
   if (c.userName && c.userName.toLowerCase() !== x.u.email.toLowerCase()) throw new ScimError(400, "userName (the email address) can't be changed through SCIM", "mutability");
+  // Administrators (and custom-role holders) aren't managed through SCIM: a token a directory role made must not
+  // rename them or relink them to another directory identity. Identity providers push whole records, so their
+  // name and externalId are left as they are without failing the request (a real change of "active" still fails).
+  if (x.m.role !== "user" || x.m.customRoleId) {
+    if (c.active !== undefined) await setActive(orgId, x, c.active);
+    return;
+  }
   const patch: Partial<typeof U.$inferInsert> = { scimManaged: true };
   if (c.displayName && c.displayName !== x.u.displayName) patch.displayName = c.displayName.slice(0, 100);
   if (c.externalId !== undefined) patch.scimExternalId = c.externalId;

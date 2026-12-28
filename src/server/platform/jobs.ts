@@ -5,6 +5,7 @@
  */
 import { and, eq, inArray, lt, sql } from "drizzle-orm";
 import { getDb, schema, type DBOrTx } from "../db";
+import { numEnv } from "../env";
 
 /**
  * Return { requeueAt } to run the same job again later (periodic work). The
@@ -34,8 +35,9 @@ export function isLongQueue(queue: string): boolean {
 }
 export function jobTimeoutMs(queue: string): number {
   return LONG_QUEUES.has(queue)
-    ? Number(process.env.LONG_JOB_TIMEOUT_HOURS || 6) * 3600_000
-    : Number(process.env.JOB_TIMEOUT_MINUTES || 30) * 60_000;
+    // A limit of 0 (or less) would time every job out at once: the default then. Fractions are fine (tests use ~100 ms).
+    ? numEnv("LONG_JOB_TIMEOUT_HOURS", 6, { min: Number.MIN_VALUE }) * 3600_000
+    : numEnv("JOB_TIMEOUT_MINUTES", 30, { min: Number.MIN_VALUE }) * 60_000;
 }
 export class JobTimeoutError extends Error {}
 export type JobHandler = (payload: Record<string, unknown>, ctx: JobContext) => Promise<JobResult>;

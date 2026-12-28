@@ -14,6 +14,7 @@ import { encryptSecret, decryptSecret } from "../security/crypto";
 import { defaultOptions, MAX_ATTEMPTS, MIGRATION_QUEUE, planFolders } from "../migration/engine";
 import { HOST_RE, SourceAuthError, sourceFactory, vetHost } from "../migration/source";
 import { adminContext, type AdminCtx } from "./admin";
+import { scopedUserIds } from "./roles";
 import type { RouteRegistrar } from "../api/router";
 
 const uuid = z.string().uuid();
@@ -43,6 +44,7 @@ const accountInput = z.object({ username: z.string().trim().min(1).max(320), pas
 const ACTIVE = ["queued", "running"];
 
 const M = schema.migrations, A = schema.migrationAccounts;
+export const CONNECT_FAILED = "Couldn't connect to the server. Check the server name, port and security setting.";
 
 async function orgMigration(ctx: AdminCtx, id: string) {
   const m = await getDb().query.migrations.findFirst({ where: and(eq(M.id, id), eq(M.orgId, ctx.orgId)) });
@@ -55,6 +57,15 @@ async function assertOrgMailboxes(ctx: AdminCtx, ids: string[]) {
   if (!unique.length) return;
   const rows = await getDb().select({ id: schema.mailboxes.id }).from(schema.mailboxes).where(and(inArray(schema.mailboxes.id, unique), eq(schema.mailboxes.orgId, ctx.orgId)));
   if (rows.length !== unique.length) throw new AppError("invalid_input", "Destination mailboxes must belong to this organization");
+  if (ctx.full) return;
+  // A custom role copies mail only into mailboxes of people it could manage itself: never an administrator's (mail
+  // put there could pass for real), and only people in its scope when it has one.
+  const owners = await getDb().select({ mailboxId: schema.mailboxAccess.mailboxId, userId: schema.orgMembers.userId, role: schema.orgMembers.role, customRoleId: schema.orgMembers.customRoleId })
+    .from(schema.mailboxAccess).innerJoin(schema.orgMembers, and(eq(schema.orgMembers.userId, schema.mailboxAccess.userId), eq(schema.orgMembers.orgId, ctx.orgId)))
+    .where(and(inArray(schema.mailboxAccess.mailboxId, unique), eq(schema.mailboxAccess.permission, "owner")));
+  if (owners.some((o) => o.role !== "user" || o.customRoleId)) throw new AppError("forbidden", "Your admin role can only manage people who don't have admin access");
+  const inScope = await scopedUserIds(ctx);
+  if (inScope && unique.some((id) => !owners.some((o) => o.mailboxId === id && inScope.has(o.userId)))) throw new AppError("forbidden", "This person is outside your admin role's scope");
 }
 
 const publicAccount = (a: typeof A.$inferSelect, mb?: { address: string; displayName: string }) => ({
@@ -141,6 +152,7 @@ async function orgAccount(ctx: AdminCtx, migrationId: string, accountId: string)
 export async function updateAccount(ctx: AdminCtx, migrationId: string, accountId: string, raw: unknown) {
   const { m, a } = await orgAccount(ctx, migrationId, accountId);
   const v = z.object({ username: z.string().trim().min(1).max(320).optional(), password: z.string().min(1).max(1000).optional() }).parse(raw);
+  await assertOrgMailboxes(ctx, [a.mailboxId]); // new sign-in details are as good as a new account
   if (ACTIVE.includes(a.status)) throw new AppError("conflict", "Stop this account before changing its sign-in details");
   await getDb().update(A).set({ ...(v.username ? { username: v.username } : {}), ...(v.password ? { passwordEnc: encryptSecret(v.password) } : {}), updatedAt: new Date() }).where(eq(A.id, a.id));
   await audit({ orgId: ctx.orgId, actorUserId: ctx.userId, action: "admin.migration.account_update", targetType: "migration_account", targetId: a.id, meta: { name: m.name, username: v.username ?? a.username, password: v.password ? "changed" : undefined } });
@@ -166,7 +178,9 @@ export async function testConnection(ctx: AdminCtx, migrationId: string, raw: un
     source = await sourceFactory()({ host: m.host, port: m.port, secure: m.secure, username, password });
   } catch (e) {
     if (e instanceof AppError) throw e;
-    return { ok: false, error: e instanceof SourceAuthError ? e.message : (e as Error).message, folders: [] };
+    // The connection error itself (refused, timed out, reset…) would let the console probe which ports are open
+    // on a server: only the outcome is told.
+    return { ok: false, error: e instanceof SourceAuthError ? e.message : CONNECT_FAILED, folders: [] };
   }
   try {
     const plans = planFolders(await source.listFolders(), defaultOptions(m.options));

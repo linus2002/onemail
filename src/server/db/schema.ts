@@ -729,7 +729,14 @@ export const easDevices = pgTable("eas_devices", {
   userAgent: text("user_agent"),
   /** Settings → DeviceInformation (model, OS, friendly name), as the device reported it. */
   info: jsonb("info").$type<Record<string, string>>().notNull().default({}),
+  /** The final policy key the device acknowledged (Provision phase 2); every other command must send it (X-MS-PolicyKey). */
   policyKey: text("policy_key"),
+  /** The temporary key of Provision phase 1, until the device acknowledges the policy with it. */
+  pendingPolicyKey: text("pending_policy_key"),
+  /** allowed; blocked (403); wipe_pending (the next Provision tells it to wipe); wiped (it confirmed; then refused). */
+  status: text("status").$type<"allowed" | "blocked" | "wipe_pending" | "wiped">().notNull().default("allowed"),
+  wipeRequestedAt: ts("wipe_requested_at"),
+  wipedAt: ts("wiped_at"),
   /** The last Ping's folders and heartbeat (a Ping without a body repeats it). */
   lastPing: jsonb("last_ping").$type<{ heartbeat: number; folders: string[] } | null>(),
   lastSeenAt: ts("last_seen_at").notNull().defaultNow(),
@@ -1470,6 +1477,8 @@ export const serviceHeartbeats = pgTable("service_heartbeats", {
   lastSeenAt: ts("last_seen_at").notNull(),
   /** Worker only: outgoing mail is held by its relay settings (null: not known). */
   outgoingPaused: boolean("outgoing_paused"),
+  /** Inbound SMTP only: why it runs without TLS (no readable certificate); null when TLS is fine or not known. */
+  tlsProblem: text("tls_problem"),
 });
 
 /**
@@ -1691,6 +1700,8 @@ export const tasks = pgTable("tasks", {
   assigneeUserId: uuid("assignee_user_id").references((): AnyPgColumn => users.id, { onDelete: "set null" }),
   /** Repeating task: completing it creates the next one (daily | weekdays | weekly | monthly | yearly). */
   repeat: text("repeat"),
+  /** The next task its completion created (a repeating task completed again after reopening doesn't make another). */
+  nextTaskId: uuid("next_task_id"),
   createdAt: createdAt(),
   updatedAt: updatedAt(),
 }, (t) => [index("tasks_user_idx").on(t.userId, t.status), index("tasks_parent_idx").on(t.parentId), index("tasks_assignee_idx").on(t.assigneeUserId)]);
@@ -2050,6 +2061,8 @@ export const pgpPublicKeys = pgTable("pgp_public_keys", {
 /** Side effects of handling one message that must happen once even when it is handled again (mail/once.ts). */
 export const mailOnce = pgTable("mail_once", {
   key: text("key").primaryKey(),
+  /** What the claimed side effect produced (a send key: the message it sent), migration 0110. */
+  ref: text("ref"),
   createdAt: createdAt(),
 }, (t) => [index("mail_once_created_idx").on(t.createdAt)]);
 

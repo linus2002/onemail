@@ -10,15 +10,16 @@ import { clearEasAuthCache, handleEas, parseQuery, setPingTiming } from "@/serve
 import { createAppPassword, revokeAppPassword } from "@/server/access/auth";
 import { AppError } from "@/server/platform/errors";
 import { child, decode, el, encode, kids, textOf, type WNode } from "@/server/access/eas/wbxml";
+import { withPolicyKey } from "./eas-provision";
 
 const AUTH = `Basic ${Buffer.from("ann@eas.test:a-very-strong-password").toString("base64")}`;
 const wire: string[] = [];
 const headers = (h: Record<string, string>) => ({ get: (k: string) => h[k.toLowerCase()] ?? null });
 
 async function call(cmd: string, doc: WNode | null, opts: { auth?: string; raw?: Buffer; type?: string; extra?: string } = {}) {
-  const r = await handleEas({
+  const r = await withPolicyKey({
     method: "POST", query: `?Cmd=${cmd}&User=ann&DeviceId=PHONE1&DeviceType=iPhone${opts.extra ?? ""}`,
-    headers: headers({ authorization: opts.auth ?? AUTH, "ms-asprotocolversion": "14.1", "content-type": opts.type ?? "application/vnd.ms-sync.wbxml" }),
+    headers: { authorization: opts.auth ?? AUTH, "ms-asprotocolversion": "14.1", "content-type": opts.type ?? "application/vnd.ms-sync.wbxml" },
     body: opts.raw ?? (doc ? encode(doc) : Buffer.alloc(0)), ip: "127.0.0.1",
   });
   return { ...r, doc: r.body?.length && r.headers["Content-Type"]?.includes("wbxml") ? decode(r.body) : null };
@@ -280,7 +281,7 @@ describe("Exchange ActiveSync", () => {
     const inbox = folderId(2);
     await sync(inbox);
     const body = encode(el("Ping:Ping", [el("Ping:HeartbeatInterval", 30), el("Ping:Folders", [el("Ping:Folder", [el("Ping:Id", inbox), el("Ping:Class", "Email")])])]));
-    const ping = (signal?: AbortSignal) => handleEas({ method: "POST", query: "?Cmd=Ping&User=ann&DeviceId=PHONE1&DeviceType=iPhone", headers: headers({ authorization: AUTH, "ms-asprotocolversion": "14.1" }), body, ip: "127.0.0.1", signal });
+    const ping = (signal?: AbortSignal) => withPolicyKey({ method: "POST", query: "?Cmd=Ping&User=ann&DeviceId=PHONE1&DeviceType=iPhone", headers: { authorization: AUTH, "ms-asprotocolversion": "14.1" }, body, ip: "127.0.0.1", signal });
     const status = async (p: ReturnType<typeof ping>) => textOf(decode((await p).body!), "Ping:Status");
     const t0 = Date.now();
     const hangUp = new AbortController();

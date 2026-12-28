@@ -36,7 +36,7 @@ describe("journaling", () => {
   });
 
   it("reports sent mail once, with every recipient including Bcc, and the original attached", async () => {
-    await setJournalSettings({ orgId }, { address: "archive@vault.example", scope: "all" });
+    await setJournalSettings({ orgId, permissions: new Set(["ediscovery"]) }, { address: "archive@vault.example", scope: "all" });
     await sendMessage(ann, compose({ to: "carol@far.example", cc: "bob@jrnl.test", bcc: "dan@far.example", subject: "Quarterly figures" }), { undoSeconds: 0 });
     await drainJobs();
     const r = reports().filter((x) => x.raw.includes("Journal: Quarterly figures"));
@@ -56,7 +56,7 @@ describe("journaling", () => {
     expect(r[0]!.raw).toMatch(/Recipients: ann@jrnl\.test, bob@jrnl\.test/);
     expect(r[0]!.raw).toMatch(/Direction: received/);
     // A report arriving here (the archive is a mailbox) isn't journaled again.
-    await setJournalSettings({ orgId }, { address: "bob@jrnl.test", scope: "all" });
+    await setJournalSettings({ orgId, permissions: new Set(["ediscovery"]) }, { address: "bob@jrnl.test", scope: "all" });
     const before = wire.length;
     await ingestRaw(Buffer.from(r[0]!.raw), { mailFrom: "postmaster@jrnl.test", rcptTo: ["bob@jrnl.test"] }, { authenticator: async () => ({ spf: "pass", dkim: "pass", dmarc: "pass" }) });
     await drainJobs();
@@ -64,7 +64,7 @@ describe("journaling", () => {
   });
 
   it("with scope 'external', leaves out mail that stays inside", async () => {
-    await setJournalSettings({ orgId }, { address: "archive@vault.example", scope: "external" });
+    await setJournalSettings({ orgId, permissions: new Set(["ediscovery"]) }, { address: "archive@vault.example", scope: "external" });
     await sendMessage(ann, compose({ to: "bob@jrnl.test", subject: "Internal only" }), { undoSeconds: 0 });
     await sendMessage(ann, compose({ to: "carol@far.example", subject: "Goes outside" }), { undoSeconds: 0 });
     await drainJobs();

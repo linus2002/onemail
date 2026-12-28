@@ -7,6 +7,7 @@ import { Modal, useToast, LoadingMail } from "./ui";
 import { fmt as fmtDate } from "../time";
 import { askConfirm, errText } from "../apps/dialogs";
 import { withPassword } from "./with-password";
+import { DevicesList } from "./Devices";
 
 const I = { size: 16, strokeWidth: 1.6 } as const;
 type Server = { host: string; port: number; security: string };
@@ -91,6 +92,10 @@ export function MailApps() {
       <h3>{t("JMAP and Exchange ActiveSync")}</h3>
       <div className="muted" style={{ fontSize: 12.5 }}>{d.orgAllows.imap ? t("Turn on IMAP, JMAP and Exchange ActiveSync access above to use JMAP apps or add Bishnoi as an Exchange account on a phone.") : t("Not available: your organization has turned off IMAP, JMAP and Exchange ActiveSync access.")}</div>
       </>}
+
+      <h3>{t("Phones and tablets")}</h3>
+      <div className="muted" style={{ fontSize: 11.5 }}>{t("Devices syncing with Exchange ActiveSync. If one is lost or stolen, wipe it: the next time it connects it erases its data.")}</div>
+      <DevicesList base="me/devices" />
 
       {d.servers.dav.allowed && <>
       <h3>{t("Calendars and contacts (CalDAV, CardDAV)")}</h3>

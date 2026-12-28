@@ -3,7 +3,8 @@
  *
  * Listens on DAV_PORT (default 5232). Put it behind the same HTTPS reverse proxy as the web app, at the
  * address in DAV_PUBLIC_URL (for example https://dav.example.com/dav/), or give it DAV_TLS_KEY / DAV_TLS_CERT.
- * Passwords arrive with every request (HTTP Basic), so production needs one of the two.
+ * Passwords arrive with every request (HTTP Basic), so production needs one of the two: without TLS, requests
+ * that don't come through a trusted proxy (TRUSTED_PROXIES, src/server/access/trusted-proxies.ts) are refused.
  * Stateless: run as many instances as needed.
  */
 import "../load-env";
@@ -16,7 +17,7 @@ import { clientIp } from "../../src/server/api/http";
 import { handleDav } from "../../src/server/dav/server";
 import { guardProcess } from "../../src/server/access/process-guard";
 import { loadTlsFiles } from "../../src/server/access/tls-files";
-import { isIP } from "node:net";
+import { INSECURE_CHANNEL_MESSAGE, proxyTrust, secureChannel } from "../../src/server/access/trusted-proxies";
 
 guardProcess("dav");
 
@@ -26,18 +27,12 @@ const host = process.env.DAV_HOST || "0.0.0.0";
 const keyPath = process.env.DAV_TLS_KEY || process.env.MAIL_TLS_KEY;
 const certPath = process.env.DAV_TLS_CERT || process.env.MAIL_TLS_CERT;
 const tls = loadTlsFiles("dav", keyPath, certPath);
-if (!tls && e.NODE_ENV === "production" && !process.env.DAV_PUBLIC_URL?.startsWith("https://")) {
-  console.warn("[dav] WARNING: no TLS certificate and DAV_PUBLIC_URL isn't https://; apps would send passwords unencrypted");
+const production = e.NODE_ENV === "production";
+const proxies = proxyTrust({ tls: Boolean(tls), trustedProxies: process.env.TRUSTED_PROXIES, publicUrl: process.env.DAV_PUBLIC_URL });
+if (!tls && production && proxies.mode === "none") {
+  console.error("[dav] ERROR: no TLS certificate and no trusted HTTPS proxy (set DAV_PUBLIC_URL to the https:// address behind your proxy, or TRUSTED_PROXIES): every request is refused, since apps would send passwords unencrypted");
 }
 const MAX_BODY = 4 * 1024 * 1024 + 1;
-
-/** Loopback, private (RFC 1918 / unique local) and link-local addresses: where a reverse proxy connects from. */
-function fromPrivateNetwork(addr: string | null): boolean {
-  if (!addr) return false;
-  const a = addr.replace(/^::ffff:/i, "");
-  if (isIP(a) === 4) return /^(127\.|10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.)/.test(a);
-  return a === "::1" || /^f[cd]/i.test(a) || /^fe[89ab]/i.test(a);
-}
 
 const handler: http.RequestListener = (req, res) => {
   const chunks: Buffer[] = [];
@@ -47,12 +42,16 @@ const handler: http.RequestListener = (req, res) => {
     const headers = Object.fromEntries(Object.entries(req.headers).map(([k, v]) => [k.toLowerCase(), Array.isArray(v) ? v.join(", ") : v]));
     const forwarded = new Headers();
     if (typeof headers["x-forwarded-for"] === "string") forwarded.set("x-forwarded-for", headers["x-forwarded-for"]);
-    // Terminating TLS itself means nothing sits in front: a forwarded-for header then comes from the client
-    // and is ignored (it could otherwise dodge the allowed-IP list and sign-in throttling).
-    // Behind a proxy only when the connection comes from one (a private or loopback address): exposed directly
-    // over plain HTTP, a client's own X-Forwarded-For would otherwise be believed.
+    // X-Forwarded-For only from a trusted proxy (TRUSTED_PROXIES; see access/trusted-proxies.ts): a client's own
+    // header could otherwise dodge the allowed-IP list and sign-in throttling. With our own TLS nothing sits in front.
     const peer = req.socket.remoteAddress ?? null;
-    const ip = (tls || !fromPrivateNetwork(peer) ? null : clientIp(forwarded)) ?? peer;
+    const fromProxy = proxies.trusted(peer);
+    if (!secureChannel({ production, tls: Boolean(tls), fromProxy })) {
+      res.writeHead(403, { "Content-Type": "text/plain; charset=utf-8" });
+      res.end(`${INSECURE_CHANNEL_MESSAGE}\n`);
+      return;
+    }
+    const ip = (fromProxy ? clientIp(forwarded) : null) ?? peer;
     const body = tooBig ? Buffer.alloc(MAX_BODY) : Buffer.concat(chunks);
     handleDav({ method: req.method ?? "GET", path: req.url ?? "/", headers, body, ip }).then((r) => {
       res.writeHead(r.status, r.headers);

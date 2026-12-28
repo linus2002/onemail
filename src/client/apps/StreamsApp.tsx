@@ -236,7 +236,7 @@ export function StreamsApp({ tick, focusGroupId }: { tick: number; focusGroupId:
                 ] : []),
                 { label: tr("Post by email…"), onClick: () => setEmailing(true) },
                 { label: tr("Leave group"), danger: true, onClick: async () => {
-                  if (!await askConfirm(tr("Leave \"{name}\"?", { name: group.name }), { ok: "Leave group" })) return;
+                  if (!await askConfirm(tr("Leave \"{name}\"?", { name: group.name }), { ok: "Leave group", danger: true })) return;
                   try { await api(`streams/groups/${group.id}/members/${meId}`, { method: "DELETE" }); setGroupId(null); await loadGroups(); }
                   catch (err) { toast({ text: errText(err), kind: "error" }); }
                 } },

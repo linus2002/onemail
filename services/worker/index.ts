@@ -16,7 +16,7 @@ import pg from "pg";
 import { abandonedRuns, claimJobs, isLongQueue, recoverStaleJobs, releaseJobs, runJob, touchJobs, type ClaimedJob } from "../../src/server/platform/jobs";
 import { ensurePeriodicJobs, handlers } from "../../src/server/jobs/handlers";
 import { getPool } from "../../src/server/db";
-import { env } from "../../src/server/env";
+import { env, numEnv } from "../../src/server/env";
 import { relayConfigProblem, resumePausedDeliveries } from "../../src/server/mail/delivery";
 
 const workerId = `${hostname()}:${process.pid}`;
@@ -31,7 +31,7 @@ const quickQueues = queues.filter((q) => !isLongQueue(q));
 const longQueues = queues.filter((q) => isLongQueue(q));
 const LONG_SLOTS = CONCURRENCY === 1 ? 1 : Math.min(CONCURRENCY - 1, Math.max(1, Number(process.env.WORKER_LONG_SLOTS || Math.floor(CONCURRENCY / 2))));
 const longRunning = new Set<string>();
-const SHUTDOWN_MS = Number(process.env.WORKER_SHUTDOWN_SECONDS || 30) * 1000;
+const SHUTDOWN_MS = numEnv("WORKER_SHUTDOWN_SECONDS", 30, { min: 0 }) * 1000;
 const HEARTBEAT_MS = 60_000;
 let stopping = false;
 let wake: (() => void) | null = null;

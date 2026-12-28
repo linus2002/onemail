@@ -5,12 +5,15 @@ import { api } from "../api";
 import { Modal, useToast, pressable } from "../mail/ui";
 import { askConfirm, askPrompt, errText } from "./dialogs";
 import { useEmptyNames } from "./emptyNames";
+import { fetchPages } from "./paging";
 import { t as tr } from "../i18n";
 
 interface Bm { id: string; url: string; title: string; description: string; collection: string; tags: string[]; favorite: boolean; createdAt: string }
 type Filter = { kind: "all" } | { kind: "favorite" } | { kind: "collection"; name: string } | { kind: "shared"; id: string };
 interface SharedCollection { id: string; collection: string; canEdit: boolean; ownerName: string; ownerEmail: string }
 const I = { size: 18, strokeWidth: 1.6 } as const;
+/** Bookmarks per page from the server (apps/routes.ts). */
+const BOOKMARKS_PAGE = 2000;
 /** The default collection is named "Unsorted" on the server; show it in the interface language. */
 const collName = (c: string) => (c === "Unsorted" ? tr("Unsorted") : c);
 
@@ -38,6 +41,8 @@ export function BookmarksApp() {
   }, []);
   // Only the latest load may fill the list: a slow answer for another collection or search is dropped.
   const version = useRef(0);
+  /** More bookmarks than the app reads at once: only the first ones are listed. */
+  const [truncated, setTruncated] = useState(false);
   const load = useCallback(async () => {
     const v = ++version.current;
     try {
@@ -47,8 +52,9 @@ export function BookmarksApp() {
         const needle = q.trim().toLowerCase();
         setSharedItems(needle ? items.filter((b) => `${b.title} ${b.url} ${b.description} ${b.tags.join(" ")}`.toLowerCase().includes(needle)) : items);
       } else {
-        const items = await api<Bm[]>(`bookmarks${q ? `?q=${encodeURIComponent(q)}` : ""}`);
-        if (v === version.current) setAll(items);
+        // A page at a time (2,000 per page), up to 20,000.
+        const r = await fetchPages<Bm>(`bookmarks${q ? `?q=${encodeURIComponent(q)}` : ""}`, BOOKMARKS_PAGE, 10);
+        if (v === version.current) { setAll(r.items); setTruncated(r.truncated); }
       }
     } catch (e) { if (v === version.current) toast({ text: errText(e), kind: "error" }); }
   }, [q, toast, filter]);
@@ -161,6 +167,7 @@ export function BookmarksApp() {
               </div>
             ))}
           </div>
+          {truncated && filter.kind !== "shared" && shown.length > 0 && <div className="muted" style={{ padding: 10, fontSize: 12 }}>{tr("Showing the first {n} bookmarks. Search to find the others.", { n: (BOOKMARKS_PAGE * 10).toLocaleString() })}</div>}
           {shown.length === 0 && <div className="empty"><Bookmark size={34} strokeWidth={1.4} /><div>{q ? tr("No bookmarks match your search.") : tr("No bookmarks here yet.")}</div></div>}
         </div>
       </div>

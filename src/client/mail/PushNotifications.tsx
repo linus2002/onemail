@@ -64,7 +64,7 @@ export function PushNotifications({ prefs, update, Row }: { prefs: Preferences; 
               <td>{d.device}{d.endpoint === mine && <span className="tag-pill" style={{ marginLeft: 8 }}>{t("This device")}</span>}</td>
               <td className="muted" style={{ fontSize: 11.5 }}>{t("Added {date}", { date: fmtDate(d.createdAt, "dateLong") })}{d.lastSuccessAt ? ` · ${t("last notified {time}", { time: fmtDate(d.lastSuccessAt) })}` : ""}</td>
               <td style={{ width: 1 }}><button className="icon-btn sm" title={t("Stop notifications on this device")} aria-label={t("Stop notifications on {device}", { device: d.device })} disabled={busy}
-                onClick={async () => { if (await askConfirm(t("Stop notifications on {device}?", { device: d.device }), { ok: "Remove" })) void run(() => (d.endpoint === mine ? disablePush() : api("me/push/remove", { body: { id: d.id } })), t("Device removed")); }}><Trash2 size={15} /></button></td>
+                onClick={async () => { if (await askConfirm(t("Stop notifications on {device}?", { device: d.device }), { ok: "Remove", danger: true })) void run(() => (d.endpoint === mine ? disablePush() : api("me/push/remove", { body: { id: d.id } })), t("Device removed")); }}><Trash2 size={15} /></button></td>
             </tr>
           ))}
         </tbody></table>}

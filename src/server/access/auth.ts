@@ -18,7 +18,8 @@ import { getDb, schema } from "../db";
 import { AppError } from "../platform/errors";
 import { audit } from "../platform/audit";
 import { sha256Hex, verifyPassword } from "../security/crypto";
-import { ipAllowed, membershipOf, securityForOrg } from "../auth/security-policy";
+import { ipAllowed, membershipOf, parseSecurity, requiredActions, securityForOrg } from "../auth/security-policy";
+import { groupRequiresMfa, groupRequiresMfaSql } from "../mail/group-policy";
 import { policyForMailbox } from "../mail/policy";
 import { checkDirectoryPassword } from "../directory/sync";
 import { passwordSignInBlocked } from "../sso/saml";
@@ -36,6 +37,9 @@ const hashAppPassword = (p: string) => sha256Hex(`app:${normalizeAppPassword(p)}
 
 /** Thrown for every sign-in failure; the message is safe to show in a mail app. */
 export class ClientAuthError extends Error {}
+
+export const MFA_REQUIRED_MESSAGE = "Your organization requires two-factor authentication. Sign in on the web to turn it on, then create an app password in Settings → Mail apps and use it here.";
+export const PASSWORD_EXPIRED_MESSAGE = "Your password has expired. Sign in on the web and choose a new password first.";
 
 const recordedRecently = new Map<string, number>();
 
@@ -64,6 +68,14 @@ export async function authenticateClient(login: string, password: string, protoc
   if (!app && await passwordSignInBlocked(member.orgId, member.role)) { await record(user.id, false, "sso_required"); throw new ClientAuthError("Your organization uses single sign-on. Create an app password in Settings → Mail apps and use it here."); }
   const security = await securityForOrg(member.orgId);
   if (!ipAllowed(security.ipRestriction, ip)) { await record(user.id, false, "ip_blocked"); throw new ClientAuthError("Your organization doesn't allow sign-in from this network."); }
+  // The organization's account rules (required two-factor, password expiry) bind the account password here
+  // too, as they do API tokens. App passwords stay allowed: they are the sanctioned way in for mail apps.
+  if (!app) {
+    const actions = requiredActions(security, { role: member.role, mfaEnabled: false, groupMfa: await groupRequiresMfa(user.id),
+      mustChangePassword: user.directoryManaged ? false : user.mustChangePassword, passwordChangedAt: user.directoryManaged ? new Date() : user.passwordChangedAt ?? user.createdAt });
+    if (actions.includes("password_change")) { await record(user.id, false, "password_expired"); throw new ClientAuthError(PASSWORD_EXPIRED_MESSAGE); }
+    if (actions.includes("mfa_setup")) { await record(user.id, false, "mfa_required"); throw new ClientAuthError(MFA_REQUIRED_MESSAGE); }
+  }
   if (protocol === "dav" && !security.integrations.dav) { await record(user.id, false, "disabled"); throw new ClientAuthError("Calendar and contacts sync is turned off for your organization."); }
 
   const mb = (await db.select({ id: schema.mailboxes.id }).from(schema.mailboxAccess).innerJoin(schema.mailboxes, eq(schema.mailboxes.id, schema.mailboxAccess.mailboxId))
@@ -103,12 +115,26 @@ export async function clientCredentialStamp(userId: string, cred: string | { app
   const app = typeof cred === "string"
     ? sql`exists(select 1 from app_passwords a where a.user_id = u.id and a.password_hash = ${hashAppPassword(cred)})`
     : cred.appPasswordId ? sql`exists(select 1 from app_passwords a where a.user_id = u.id and a.id = ${cred.appPasswordId})` : sql`false`;
-  const { rows } = await getDb().execute(sql`select u.status, u.password_changed_at, u.must_change_password, u.imap_enabled,
+  const { rows } = await getDb().execute(sql`select u.status, u.password_changed_at, u.created_at, u.must_change_password, u.imap_enabled, u.directory_managed,
       (select string_agg(m.status::text, ',') from org_members m where m.user_id = u.id) as member,
+      (select m.role::text from org_members m where m.user_id = u.id limit 1) as role,
+      (select o.policies from org_members m join organizations o on o.id = m.org_id where m.user_id = u.id limit 1) as policies,
+      (u.totp_enabled_at is not null or exists (select 1 from webauthn_credentials w where w.user_id = u.id)) as mfa,
+      ${groupRequiresMfaSql(sql`u.id`)} as group_mfa,
       ${app} as app
     from users u where u.id = ${userId}`);
   const r = rows[0] as Record<string, unknown> | undefined;
-  return r ? JSON.stringify([r.status, String(r.password_changed_at), r.must_change_password, r.imap_enabled, r.member, r.app]) : null;
+  if (!r) return null;
+  // Signed in with the account password: what the organization requires of the account (two-factor, password
+  // expiry) and whether two-factor got turned on both end the sign-in, so open sessions and caches notice too.
+  let account: unknown = null;
+  if (!r.app) {
+    const security = parseSecurity((r.policies as { security?: unknown } | null)?.security);
+    const changed = r.password_changed_at ?? r.created_at;
+    account = [Boolean(r.mfa), requiredActions(security, { role: (r.role as string | null) ?? null, mfaEnabled: false, groupMfa: Boolean(r.group_mfa),
+      mustChangePassword: false, passwordChangedAt: r.directory_managed ? new Date() : new Date(changed as string | Date) })];
+  }
+  return JSON.stringify([r.status, String(r.password_changed_at), r.must_change_password, r.imap_enabled, r.member, r.app, account]);
 }
 
 const requestWindows = new Map<string, { start: number; n: number }>();

@@ -56,7 +56,8 @@ function Window() {
   useEffect(() => { document.title = `${title} · Bishnoi`; }, [title]);
   if (prefs) configureRegion(prefs as unknown as Parameters<typeof configureRegion>[0]);
 
-  const done = () => { window.close(); window.location.href = "/mail"; }; // close() is ignored for windows the browser didn't let us open
+  /** Close this window; opened directly (not by the app) the browser ignores close(), so go to Mail instead (as MessageWindow). */
+  const done = () => { window.close(); if (!window.closed) window.location.href = "/mail"; };
   // Sent with an undo delay or for later: this window stays open with the Undo (a toast would close with it).
   const [sent, setSent] = useState<{ messageId: string; sendAt: string; scheduled: boolean; deadline: number } | null>(null);
   // Rendered on the server too: useT() starts in English so hydration matches.

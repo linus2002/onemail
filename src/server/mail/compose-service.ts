@@ -169,20 +169,40 @@ export interface SendOptions {
  * Validates, applies outgoing filters, moves the draft to Outbox and enqueues the
  * send job at now+undo or the scheduled time. Returns the outbox message id.
  */
-export async function sendMessage(ctx: MailboxContext, raw: ComposeInput, opts: SendOptions) {
+export async function sendMessage(ctx: MailboxContext, raw: ComposeInput, opts: SendOptions): Promise<SendResult> {
   if (!opts.sendKey) return sendOnce(ctx, raw, opts);
-  const { claimOnce, releaseOnce } = await import("./once");
+  // The key is claimed inside the send's transaction, with the message it sent: a send that fails (or a process that
+  // dies) leaves no claim behind, and the same request again gets the first one's answer instead of an error.
   const key = `web-send:${ctx.mailboxId}:${opts.sendKey}`;
-  if (!(await claimOnce(key))) throw new AppError("conflict", "This message is already being sent or was sent");
+  const earlier = await sentWithKey(ctx, key);
+  if (earlier) return earlier;
   try {
-    return await sendOnce(ctx, raw, opts);
+    return await sendOnce(ctx, raw, opts, key);
   } catch (e) {
-    await releaseOnce(key).catch(() => undefined);
+    // Two copies of the request at once: the second waited for the first's claim, which has committed by now.
+    if (e instanceof AppError && e.code === "conflict") {
+      const first = await sentWithKey(ctx, key).catch(() => null);
+      if (first) return first;
+    }
     throw e;
   }
 }
 
-async function sendOnce(ctx: MailboxContext, raw: ComposeInput, opts: SendOptions) {
+export type SendResult = { messageId: string; sendAt: string; undoSeconds: number; repeated?: boolean };
+/** A send of this key that already happened, answered as it was (repeated: true), by the server's clock now. */
+async function sentWithKey(ctx: MailboxContext, key: string): Promise<SendResult | null> {
+  const { onceRef } = await import("./once");
+  const messageId = await onceRef(key);
+  if (!messageId) return null;
+  const msg = await getDb().query.messages.findFirst({ where: and(eq(m.id, messageId), eq(m.mailboxId, ctx.mailboxId)), columns: { scheduledSendAt: true, sentAt: true } });
+  const at = msg?.scheduledSendAt ?? msg?.sentAt ?? new Date();
+  return { messageId, sendAt: at.toISOString(), undoSeconds: Math.max(0, Math.round((at.getTime() - Date.now()) / 1000)), repeated: true };
+}
+
+/** Refused: a send of the same draft (another key, another tab) has it already. */
+export const ALREADY_SENT = "This message is already being sent or was sent";
+
+async function sendOnce(ctx: MailboxContext, raw: ComposeInput, opts: SendOptions, sendKey?: string): Promise<SendResult> {
   if (ctx.permission !== "owner" && ctx.permission !== "delegate") throw new AppError("forbidden", "You cannot send from this mailbox");
   const input = composeSchema.parse(raw);
   const { to, cc, bcc } = recipients(input);
@@ -229,13 +249,20 @@ async function sendOnce(ctx: MailboxContext, raw: ComposeInput, opts: SendOption
 
   const { id } = await saveDraft(ctx, input);
   const runAt = opts.scheduledAt ?? new Date(Date.now() + Math.max(0, Math.min(opts.undoSeconds, 120)) * 1000);
+  let keyTaken = false;
   await db.transaction(async (tx) => {
+    // The send key, with this message: a second copy of the request waits here for this transaction, then is refused
+    // (and answered with this send, sendMessage), or claims it itself if this one rolled back.
+    if (sendKey) {
+      const { claimOnce } = await import("./once");
+      if (!(await claimOnce(sendKey, tx, id))) { keyTaken = true; throw new AppError("conflict", ALREADY_SENT); }
+    }
     // Two sends of the same draft at once (a double click, two tabs) both got past saveDraft: the row lock makes the
     // second wait for the first, then find the message gone from Drafts, instead of adding the signature and
     // disclaimer twice and queueing it again (or re-sending a sent message).
     const savedIn = await folderByKind(tx, ctx.mailboxId, input.saveAsTemplate ? "templates" : "drafts");
     const [locked] = await tx.select({ folderId: m.folderId }).from(m).where(and(eq(m.id, id), eq(m.mailboxId, ctx.mailboxId))).for("update");
-    if (!locked || locked.folderId !== savedIn.id) throw new AppError("conflict", "This message is already being sent or was sent");
+    if (!locked || locked.folderId !== savedIn.id) throw new AppError("conflict", ALREADY_SENT);
     const filterRows = await tx.select().from(schema.filters)
       .where(and(eq(schema.filters.mailboxId, ctx.mailboxId), eq(schema.filters.direction, "outgoing"), eq(schema.filters.enabled, true)));
     const plan = evaluateFilters(filterRows.map((f): RuleFilter => ({
@@ -289,18 +316,41 @@ async function sendOnce(ctx: MailboxContext, raw: ComposeInput, opts: SendOption
       priority: plan.priority ?? input.priority, readReceiptRequested: input.requestReadReceipt || Boolean(plan.askReceipt),
       flag: plan.flag ?? "none",
     }).where(eq(m.id, id));
-    const queued = await enqueue("mail.send", {
+    const sendJob = () => enqueue("mail.send", {
       mailboxId: ctx.mailboxId, messageId: id, sentFolderId: plan.moveToFolderId ?? null, tagIds: plan.tagIds, archive: Boolean(plan.archive),
       replyMode: input.replyMode ?? null, parentId: input.inReplyToMessageId ?? input.forwardOfMessageId ?? null,
     }, { tx, runAt, dedupeKey: id, maxAttempts: 3 });
+    let queued = await sendJob();
+    // The previous send's job put the message back in Drafts but its worker died before marking it failed: it is
+    // finished, only not recorded yet (the stale-job sweep would take 10 minutes). Recorded now, and queued again.
+    if (!queued && await settleReturnedSend(tx, ctx.mailboxId, id)) queued = await sendJob();
     // The previous send of this message is still finishing (it failed and is settling): nothing could be queued, and
     // the message would sit in the Outbox with no job. Everything here is rolled back; it stays in Drafts.
     if (!queued) throw new AppError("conflict", SEND_STILL_SETTLING);
     for (const f of plan.matched) await tx.update(schema.filters).set({ matchCount: sql`${schema.filters.matchCount} + 1` }).where(eq(schema.filters.id, f.filterId));
     await publish({ type: "mail.changed", mailboxId: ctx.mailboxId, messageIds: [id] }, tx);
+  }).catch(async (e: unknown) => {
+    // The copy of a request that lost the key to the first: the draft it just made (none was given) is a duplicate.
+    if (keyTaken && !input.draftId) await discardDraft(ctx, id).catch(() => undefined);
+    throw e;
   });
   // undoSeconds: how long until it goes, by the server's clock, so the sender's countdown doesn't depend on their own clock.
   return { messageId: id, sendAt: runAt.toISOString(), undoSeconds: Math.max(0, Math.round((runAt.getTime() - Date.now()) / 1000)) };
+}
+
+/**
+ * A send job of this message still marked running although its run is over: on its last attempt, and the message was
+ * put back in Drafts during that run (returnToDrafts' "Couldn't send" notification for it is newer than the run's
+ * start). Marked failed; true when there was one. A run that isn't on its last attempt, or with no such notice, may
+ * still be working and is left alone (SEND_STILL_SETTLING).
+ */
+async function settleReturnedSend(tx: Tx, mailboxId: string, messageId: string): Promise<boolean> {
+  const r = await tx.execute(sql`update jobs j set status = 'failed', finished_at = now(), last_error = 'The message was put back in Drafts'
+    where j.queue = 'mail.send' and j.dedupe_key = ${messageId} and j.status = 'running' and j.attempts >= j.max_attempts
+      and exists (select 1 from notifications n where n.kind = 'mail.send_failed' and n.link = ${`message:${mailboxId}:${messageId}`}
+        and n.created_at >= coalesce(j.locked_at, j.created_at))
+    returning j.id`);
+  return r.rows.length > 0;
 }
 
 /** Sending refused because the previous send of the same message hasn't finished settling (its job is still running). */
@@ -336,8 +386,14 @@ export async function sendState(ctx: MailboxContext, messageId: string): Promise
   }
   if (folder?.kind === "drafts") return { state: "draft", overdue: false, serverTime };
   if (!msg.sentAt) return { state: "gone", overdue: false, serverTime };
-  const open = await db.select({ state: schema.deliveries.state, lastError: schema.deliveries.lastError }).from(schema.deliveries)
-    .where(and(eq(schema.deliveries.messageId, messageId), inArray(schema.deliveries.state, ["queued", "deferred", "sending"])));
+  // Local recipients' copies (their job lists the delivery) are put in their mailboxes right after sending, or by the
+  // safety-net job a minute later: only one that failed (deferred) holds the message; one not marked yet doesn't.
+  const open = await db.select({
+    state: schema.deliveries.state, lastError: schema.deliveries.lastError,
+    local: sql<boolean>`exists (select 1 from jobs j where j.queue = 'mail.deliver_local' and j.payload->'deliveryIds' @> jsonb_build_array("deliveries"."id"::text))`,
+  }).from(schema.deliveries)
+    .where(and(eq(schema.deliveries.messageId, messageId), inArray(schema.deliveries.state, ["queued", "deferred", "sending"])))
+    .then((rows) => rows.filter((d) => !d.local || d.state === "deferred"));
   if (!open.length) return { state: "sent", overdue: false, serverTime };
   const { OUTGOING_PAUSED } = await import("./delivery");
   const paused = open.some((d) => d.lastError === OUTGOING_PAUSED);

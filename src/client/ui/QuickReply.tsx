@@ -100,6 +100,11 @@ export function QuickReply({ mailboxId, m, prefs, draftKey, ownAddresses = [], o
   const who = m.direction === "inbound" ? (m.replyTo[0] ?? { name: m.fromName ?? undefined, address: m.fromAddress ?? "" }) : (m.toList[0] ?? { address: m.fromAddress ?? "" });
   const newer = target.newer;
 
+  /**
+   * One send key per reply text: pressing Send again after an error (an answer lost on the way back) repeats the same
+   * send, which the server answers as already sent instead of sending it twice. A changed text (or reply mode) is a new send.
+   */
+  const sendKey = useRef<{ text: string; key: string } | null>(null);
   const close = () => { refocus.current = true; setOpen(false); };
   const clear = () => { setText(""); close(); setStartedOn({ id: m.id, at: timeOf(m) }); setQuickDraft(mailboxId, draftKey, null); };
 
@@ -132,8 +137,11 @@ export function QuickReply({ mailboxId, m, prefs, draftKey, ownAddresses = [], o
       const html = plain
         ? quickReplyPlain({ text, quote: htmlToPlain(prep.html), signature: sig ? htmlToPlain(sig.html).trim() : null, signatureBelowQuote: below })
         : quickReplyHtml({ text, quote: prep.html, signature: sig?.html, signatureBelowQuote: below });
-      sendBody = { message: { from: prep.from, to: prep.to, cc: prep.cc, bcc: "", subject: prep.subject, html, plainText: plain, inReplyToMessageId: prep.inReplyToMessageId ?? target.id, replyMode: mode }, sendKey: crypto.randomUUID() };
+      const what = `${mode}\n${target.id}\n${text}`;
+      if (sendKey.current?.text !== what) sendKey.current = { text: what, key: crypto.randomUUID() };
+      sendBody = { message: { from: prep.from, to: prep.to, cc: prep.cc, bcc: "", subject: prep.subject, html, plainText: plain, inReplyToMessageId: prep.inReplyToMessageId ?? target.id, replyMode: mode }, sendKey: sendKey.current.key };
       const r = await api<{ messageId: string; sendAt: string }>(`mailboxes/${mailboxId}/send`, { body: sendBody });
+      sendKey.current = null;
       clear();
       announceSend(mailboxId, r, toast);
     } catch (e) {
@@ -208,7 +216,7 @@ export function QuickReply({ mailboxId, m, prefs, draftKey, ownAddresses = [], o
         {tr("To:")} {prep ? recipients.join(", ") || "—" : tr("Loading…")}
       </div>
       {newer && <div className="quick-reply-note muted" role="status">{tr("A newer message arrived; your reply will answer it.")}</div>}
-      <textarea ref={box} className="quick-reply-text" value={text} autoFocus={focusOnOpen} rows={4} aria-label={tr("Reply")}
+      <textarea ref={box} className="quick-reply-text" dir="auto" value={text} autoFocus={focusOnOpen} rows={4} aria-label={tr("Reply")}
         placeholder={tr("Write your reply…")} onChange={(e) => { if (!text.trim()) setStartedOn({ id: m.id, at: timeOf(m) }); setText(e.target.value); }}
         onKeyDown={(e) => {
           if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); void send(); }

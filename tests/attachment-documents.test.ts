@@ -99,6 +99,33 @@ describe("document text for search and content rules", () => {
     expect(readZip(bomb, () => true).size).toBe(0); // declared size over the per-part limit: skipped, never inflated
     expect(xmlText("<a:t>&#x41;&#66;&lt;&unknown;</a:t>")).toBe("AB<&unknown;");
   });
+
+  it("bounds the work of a directory that lists one small bomb thousands of times with usize 0", () => {
+    // One deflate stream that expands to 30 MB, and 65,535 central-directory entries pointing at it: the same wanted
+    // name over and over, then many different wanted names (header1.xml, header2.xml, ...), all claiming 0 bytes.
+    const stream = deflateRawSync(Buffer.alloc(30 * 1024 * 1024, 0x61));
+    const local = Buffer.alloc(30);
+    local.writeUInt32LE(0x04034b50, 0); local.writeUInt16LE(20, 4); local.writeUInt16LE(8, 8); local.writeUInt32LE(stream.length, 18);
+    const centrals: Buffer[] = [];
+    const COUNT = 65_535;
+    for (let i = 0; i < COUNT; i++) {
+      const n = Buffer.from(i < 30_000 ? "content.xml" : `word/header${i}.xml`, "utf8");
+      const c = Buffer.alloc(46);
+      c.writeUInt32LE(0x02014b50, 0); c.writeUInt16LE(20, 6); c.writeUInt16LE(8, 10);
+      c.writeUInt32LE(stream.length, 20); c.writeUInt32LE(0, 24); c.writeUInt16LE(n.length, 28); c.writeUInt32LE(0, 42);
+      centrals.push(c, n);
+    }
+    const cd = Buffer.concat(centrals);
+    const end = Buffer.alloc(22);
+    end.writeUInt32LE(0x06054b50, 0); end.writeUInt16LE(COUNT, 8); end.writeUInt16LE(COUNT, 10);
+    end.writeUInt32LE(cd.length, 12); end.writeUInt32LE(30 + stream.length, 16);
+    const bomb = Buffer.concat([local, stream, cd, end]);
+    const started = Date.now();
+    const parts = readZip(bomb, (n) => n === "content.xml" || /^word\/header\d+\.xml$/.test(n));
+    // Unbounded, this inflated up to 65,535 × 20 MB; with the work budget it stops after about 2 × 40 MB.
+    expect(Date.now() - started).toBeLessThan(5_000);
+    expect(parts.size).toBe(0);
+  });
 });
 
 describe("backfill for older attachments", () => {

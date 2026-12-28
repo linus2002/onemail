@@ -19,6 +19,7 @@ export const can = (perm: string) => access.permissions.includes(perm);
 export const accessNow = () => access;
 
 type Perm = { key: string; label: string; help: string; sensitive?: boolean };
+const WHOLE_ORG = ["ediscovery", "retention", "migration", "shared", "groups", "spam", "backups"];
 interface Role { id: string; name: string; description: string; permissions: string[]; readOnly?: string[]; scopeDomainIds?: string[]; scopeGroupIds?: string[]; members: number }
 
 export function RolesSection() {
@@ -78,6 +79,8 @@ function RoleModal({ catalog, role, onClose, onSaved }: { catalog: Perm[]; role:
   const [busy, setBusy] = useState(false);
   const isSuper = accessNow().isSuper;
   const [start] = useState(() => snapshot([f, perms, readOnly, scopeDomains, scopeGroups]));
+  // Areas that act on the whole organization can't go with a domain or group scope (server: roles.ts WHOLE_ORG_PERMISSIONS).
+  const wholeOrgConflict = (scopeDomains.size + scopeGroups.size) > 0 && WHOLE_ORG.some((p) => perms.has(p));
   useAdminDirty(snapshot([f, perms, readOnly, scopeDomains, scopeGroups]) !== start && !busy);
   return (
     <Modal title={role ? t("Edit admin role") : t("Create admin role")} onClose={onClose} dirty={snapshot([f, perms, readOnly, scopeDomains, scopeGroups]) !== start && !busy}>
@@ -114,8 +117,9 @@ function RoleModal({ catalog, role, onClose, onSaved }: { catalog: Perm[]; role:
           {domains.map((d) => <label key={d.id} className="row" style={{ display: "flex" }}><input type="checkbox" className="check" checked={scopeDomains.has(d.id)} onChange={() => toggle(setScopeDomains, d.id)} />{t("People on {domain}", { domain: d.name })}</label>)}
           {groups.map((g) => <label key={g.id} className="row" style={{ display: "flex" }}><input type="checkbox" className="check" checked={scopeGroups.has(g.id)} onChange={() => toggle(setScopeGroups, g.id)} />{t("Members of {group}", { group: g.name })} <span className="muted" style={{ fontSize: 11.5 }}>{g.address}</span></label>)}
         </div>
+        {wholeOrgConflict && <div className="error" style={{ fontSize: 11.5 }}>{t("A role limited to some domains or groups can't include eDiscovery, retention, migration, shared mailboxes, groups, spam control or backups: they act on the whole organization")}</div>}
         {error && <div className="error">{error}</div>}
-        <div className="row" style={{ justifyContent: "flex-end" }}><button type="button" className="btn" onClick={onClose}>{t("Cancel")}</button><button className="btn btn-primary" disabled={busy || !perms.size}>{role ? t("Save") : t("Create role")}</button></div>
+        <div className="row" style={{ justifyContent: "flex-end" }}><button type="button" className="btn" onClick={onClose}>{t("Cancel")}</button><button className="btn btn-primary" disabled={busy || !perms.size || wholeOrgConflict}>{role ? t("Save") : t("Create role")}</button></div>
       </form>
     </Modal>
   );

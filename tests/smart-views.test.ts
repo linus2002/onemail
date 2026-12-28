@@ -7,7 +7,7 @@ import { createSession, register } from "@/server/auth/service";
 import { listAccessibleMailboxes } from "@/server/auth/authz";
 import { ingestRaw } from "@/server/mail/ingest";
 import { listMessages, listQuerySchema } from "@/server/mail/mailbox-service";
-import { backfillCategories, backfillStep, classifyMessage, isNoReplyAddress, listPostDomain } from "@/server/mail/smart-views";
+import { backfillCategories, backfillStep, classifyMessage, isNoReplyAddress, listPostDomain, recheckStep, RECHECK_DAYS } from "@/server/mail/smart-views";
 import { dispatch } from "@/server/api/router";
 import { folderByKind } from "@/server/org/provisioning";
 import { getDb, getPool, schema } from "@/server/db";
@@ -98,9 +98,11 @@ describe("smart view classifier", () => {
     expect(classifyMessage(H("From: Shop <news@shop.example>", "Subject: December deals", ses, "List-Unsubscribe: <https://shop.example/u/1>"), "news@shop.example")).toBe("newsletter");
     // Feedback-ID with List-Unsubscribe counts even on a discussion list.
     expect(classifyMessage(H("Subject: Weekly", "List-Post: <mailto:dev@lists.example>", "List-Unsubscribe: <mailto:leave@lists.example>", "Feedback-ID: 9:campaign-7:esp"), "editor@lists.example")).toBe("newsletter");
-    // Big senders put List-Unsubscribe (even one-click) on security mail: a security subject makes it a notification.
+    // Big senders put List-Unsubscribe on security mail: a security subject makes it a notification, when the message
+    // also looks sent to one person (ninth audit: no one-click unsubscribe, or a transactional Feedback-ID).
     for (const subject of ["Security alert", "New sign-in to your account", "Your verification code", "Password changed", "Confirm your email address", "Unusual activity on your account"]) {
-      expect(classifyMessage(H(`Subject: ${subject}`, "List-Unsubscribe: <https://big.example/u>", "List-Unsubscribe-Post: List-Unsubscribe=One-Click", ses), "account@big.example"), subject).toBe("notification");
+      expect(classifyMessage(H(`Subject: ${subject}`, "List-Unsubscribe: <https://big.example/u>", ses), "account@big.example"), subject).toBe("notification");
+      expect(classifyMessage(H(`Subject: ${subject}`, "List-Unsubscribe: <https://big.example/u>", "List-Unsubscribe-Post: List-Unsubscribe=One-Click", "Feedback-ID: 1:account-security:big"), "account@big.example"), subject).toBe("notification");
     }
     // A newsletter that only mentions a word in passing stays one (whole words, security phrases only).
     expect(classifyMessage(H("Subject: Passwords are dead: our new podcast", "List-Unsubscribe: <https://big.example/u>"), "news@big.example")).toBe("newsletter");
@@ -108,6 +110,27 @@ describe("smart view classifier", () => {
     // No-reply as one part of a longer address.
     expect(isNoReplyAddress("account-security-noreply@accountprotection.example")).toBe(true);
     expect(isNoReplyAddress("billing.no-reply@x.example")).toBe(true);
+  });
+
+  it("needs a whole security phrase and a transactional sign to take bulk mail out of Newsletters (audit round 9)", () => {
+    const ses = "Feedback-ID: 1.us-east-1.abc=:AmazonSES";
+    const bulk = ["List-Unsubscribe: <https://vendor.example/u>", "List-Unsubscribe-Post: List-Unsubscribe=One-Click"];
+    // A password reset through SES with List-Unsubscribe (no one-click): a notification.
+    expect(classifyMessage(H("Subject: Reset your password", ses, "List-Unsubscribe: <mailto:u@shop.example>"), "support@shop.example")).toBe("notification");
+    // Marketing that mentions security words: a newsletter, with or without one-click unsubscribe.
+    for (const subject of ["Your password manager — 50% off", "Verify your eligibility for our offer", "Why 2FA matters: our December newsletter",
+      "New password manager features", "Get your OTP token today", "Your new password vault is here"]) {
+      expect(classifyMessage(H(`Subject: ${subject}`, ...bulk, ses), "news@vendor.example"), subject).toBe("newsletter");
+      expect(classifyMessage(H(`Subject: ${subject}`, "List-Unsubscribe: <https://vendor.example/u>"), "news@vendor.example"), subject).toBe("newsletter");
+    }
+    // A security subject on a one-click-unsubscribe mailing without a transactional sign: still a newsletter.
+    expect(classifyMessage(H("Subject: Security alert: our webinar on phishing", ...bulk, "Precedence: bulk"), "news@vendor.example")).toBe("newsletter");
+    // The decoded subject is used when given (ingest passes the parsed one; the raw header may be RFC 2047-encoded).
+    const encoded = H("Subject: =?UTF-8?Q?Security_alert?=", "List-Unsubscribe: <https://big.example/u>", ses);
+    expect(classifyMessage(encoded, "account@big.example")).toBe("newsletter");
+    expect(classifyMessage(encoded, "account@big.example", { subject: "Security alert" })).toBe("notification");
+    // No Subject header stored at all (only the first headers are kept): the subject passed in decides.
+    expect(classifyMessage(H("List-Unsubscribe: <https://big.example/u>", ses), "account@big.example", { subject: "Your verification code is 123456" })).toBe("notification");
   });
 
   it("recognizes no-reply senders without catching look-alike names", () => {
@@ -291,6 +314,34 @@ describe("smart views in the mailbox", () => {
     expect(await backfillStep()).toEqual({ scanned: 0, categorized: 0, done: true });
     // The invitation's .ics isn't one of the files the attachments browser tests below expect.
     await getPool().query(`delete from messages where mailbox_id = $1 and subject = 'Invitation: planning'`, [mailboxId]);
+  });
+
+  it("sorts by the decoded subject at delivery, and re-checks recent Newsletters once (audit round 9)", async () => {
+    const ses = "Feedback-ID: 1.us-east-1.abc=:AmazonSES";
+    const reset = await deliver(mime("Shop <support@shop.example>", "=?UTF-8?Q?Reset_your_password?=", [ses, "List-Unsubscribe: <mailto:u@shop.example>"]), "bounce@ses.example");
+    const subjects = async (view: string) => (await list(view)).items.map((i) => i.subject);
+    expect(await subjects("notifications")).toContain("Reset your password");
+    // As the older rules sorted such mail: three in Newsletters. One recent, one the user locked, one too old.
+    const r1 = await deliver(mime("Shop <support@shop.example>", "Your verification code is 4411", [ses, "List-Unsubscribe: <mailto:u@shop.example>"]), "bounce@ses.example");
+    const r2 = await deliver(mime("Shop <support@shop.example>", "Password changed", [ses, "List-Unsubscribe: <mailto:u@shop.example>"]), "bounce@ses.example");
+    const r3 = await deliver(mime("Shop <support@shop.example>", "Security alert", [ses, "List-Unsubscribe: <mailto:u@shop.example>"]), "bounce@ses.example");
+    const promo = await deliver(mime("Vendor <news@vendor.example>", "Your password manager — 50% off", [ses, "List-Unsubscribe: <https://vendor.example/u>", "List-Unsubscribe-Post: List-Unsubscribe=One-Click"]), "bounce@ses.example");
+    const ids = [r1, r2, r3, promo].map((r) => (r as { messageId: string }).messageId);
+    expect(ids.every(Boolean)).toBe(true);
+    await getPool().query(`update messages set category = 'newsletter' where id = any($1::uuid[])`, [ids]);
+    await getPool().query(`update messages set category_locked = true where id = $1`, [ids[1]]);
+    await getPool().query(`update messages set received_at = now() - make_interval(days => $2) where id = $1`, [ids[2], RECHECK_DAYS + 5]);
+    await getPool().query(`update smart_view_backfill set after = '00000000-0000-0000-0000-000000000000', done_at = null where id = 2`);
+    let r = await recheckStep({ batch: 1, maxBatches: 1 });
+    for (let i = 0; i < 20 && !r.done; i++) r = await recheckStep({ batch: 1, maxBatches: 2 });
+    expect(r.done).toBe(true);
+    const cat = async (id: string) => (await getPool().query(`select category from messages where id = $1`, [id])).rows[0].category;
+    expect(await cat(ids[0]!)).toBe("notification");
+    expect(await cat(ids[1]!)).toBe("newsletter"); // the user's choice stays
+    expect(await cat(ids[2]!)).toBe("newsletter"); // older than the re-check looks
+    expect(await cat(ids[3]!)).toBe("newsletter"); // marketing stays
+    expect(await recheckStep()).toEqual({ scanned: 0, moved: 0, done: true });
+    await getPool().query(`delete from messages where id = any($1::uuid[])`, [[...ids, (reset as { messageId: string }).messageId]]);
   });
 
   it("names smart_view_senders' primary key as the schema does (migration 0106)", async () => {

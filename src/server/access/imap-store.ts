@@ -424,8 +424,16 @@ export async function renameFolder(userId: string, box: Box, newPath: string) {
   await updateFolder(box.mailboxId, box.folderId, { name: p.name, parentId: p.parentId });
 }
 
-export async function setSubscribed(box: Box, subscribed: boolean) {
-  if (box.folderId) await getDb().update(F).set({ subscribed }).where(eq(F.id, box.folderId));
+/**
+ * Subscription is a property of the folder, which everyone with access to the mailbox sees: only the mailbox's
+ * owner changes it. For anyone else (a delegate or a read-only sharee) it's accepted and changes nothing.
+ */
+export async function setSubscribed(userId: string, box: Box, subscribed: boolean) {
+  if (!box.folderId) return;
+  const own = await getDb().select({ id: schema.mailboxAccess.mailboxId }).from(schema.mailboxAccess)
+    .where(and(eq(schema.mailboxAccess.userId, userId), eq(schema.mailboxAccess.mailboxId, box.mailboxId), eq(schema.mailboxAccess.permission, "owner"))).limit(1);
+  if (!own.length) return;
+  await getDb().update(F).set({ subscribed }).where(eq(F.id, box.folderId));
 }
 
 // ---------------------------------------------------------------- search

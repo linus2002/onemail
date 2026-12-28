@@ -38,6 +38,17 @@ export function NotificationPanel({ notes, recent, onReload, onOpenNote, onOpenM
     window.addEventListener("keydown", esc, true);
     return () => { window.removeEventListener("mousedown", away); window.removeEventListener("keydown", esc, true); };
   }, [onClose]);
+  // Focus moves into the panel when it opens (its heading, so the first press of Tab reaches the filters), and back
+  // to the bell when it closes, unless the person has meanwhile moved on to something else.
+  const headRef = useRef<HTMLHeadingElement>(null);
+  useEffect(() => {
+    headRef.current?.focus();
+    const panel = ref.current;
+    return () => {
+      const a = document.activeElement;
+      if (!a || a === document.body || panel?.contains(a)) document.querySelector<HTMLElement>("[data-notif-toggle]")?.focus();
+    };
+  }, []);
 
   const all = [...notes, ...older.filter((o) => !notes.some((n) => n.id === o.id))];
   const shown = filter === "unread" ? all.filter((n) => !n.readAt) : all;
@@ -65,9 +76,9 @@ export function NotificationPanel({ notes, recent, onReload, onOpenNote, onOpenM
   };
 
   return (
-    <div ref={ref} className="notif-panel" role="dialog" aria-label={tr("Notifications")}>
+    <div ref={ref} className="notif-panel" role="dialog" aria-labelledby="notif-panel-head">
       <div className="notif-head">
-        <strong>{tr("Notifications")}</strong>
+        <h2 id="notif-panel-head" ref={headRef} tabIndex={-1} style={{ font: "inherit", fontWeight: 600, margin: 0, outline: "none" }}>{tr("Notifications")}</h2>
         <div className="row" style={{ gap: 4 }}>
           {(["all", "unread"] as const).map((f) => <button key={f} className={`btn btn-ghost${filter === f ? " active" : ""}`} aria-pressed={filter === f} onClick={() => setFilter(f)}>{f === "all" ? tr("All") : unread ? tr("Unread ({n})", { n: unread }) : tr("Unread")}</button>)}
         </div>

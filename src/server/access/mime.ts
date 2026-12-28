@@ -87,12 +87,13 @@ export interface MimePart {
   message: MimePart | null;  // message/rfc822
 }
 
+const CRLFCRLF = Buffer.from("\r\n\r\n"), LFLF = Buffer.from("\n\n");
+/** Finds the blank line by byte search: no copy of the (possibly huge) body. */
 function splitHeader(buf: Buffer): { header: Buffer; body: Buffer } {
-  const s = buf.toString("latin1");
-  let i = s.indexOf("\r\n\r\n"), sep = 4;
-  const j = s.indexOf("\n\n");
+  if (buf[0] === 13 && buf[1] === 10) return { header: buf.subarray(0, 2), body: buf.subarray(2) };
+  let i = buf.indexOf(CRLFCRLF), sep = 4;
+  const j = buf.indexOf(LFLF);
   if (i < 0 || (j >= 0 && j < i)) { i = j; sep = 2; }
-  if (s.startsWith("\r\n")) return { header: buf.subarray(0, 2), body: buf.subarray(2) };
   if (i < 0) return { header: buf, body: Buffer.alloc(0) };
   return { header: buf.subarray(0, i + sep), body: buf.subarray(i + sep) };
 }
@@ -124,13 +125,18 @@ export function parseParams(v: string): { value: string; params: Record<string, 
   return { value: parts[0]!.trim().toLowerCase(), params };
 }
 
-export function parseMime(buf: Buffer, defaultType = "text/plain"): MimePart {
+/** Parts nested deeper than this are treated as opaque leaves, so a message nested thousands deep can't stall the server. */
+export const MAX_MIME_DEPTH = 50;
+
+export function parseMime(buf: Buffer, defaultType = "text/plain", depth = 0): MimePart {
   const { header, body } = splitHeader(buf);
   const headers = parseHeaders(header);
   const get = (n: string) => headers.find(([k]) => k === n)?.[1];
   const ct = parseParams(get("content-type") ?? defaultType);
   let [type, subtype] = ct.value.split("/") as [string, string | undefined];
   if (!type || !subtype) { type = "text"; subtype = "plain"; }
+  // Too deep: keep the type but don't look inside (a multipart without children, a message without a parsed body).
+  if (depth >= MAX_MIME_DEPTH && (type === "multipart" || type === "message")) { type = "application"; subtype = "octet-stream"; }
   const disp = get("content-disposition");
   const part: MimePart = {
     header, body, headers, type, subtype, params: ct.params,
@@ -139,27 +145,53 @@ export function parseMime(buf: Buffer, defaultType = "text/plain"): MimePart {
     children: [], message: null,
   };
   if (type === "multipart" && ct.params.boundary) {
-    const b = ct.params.boundary;
-    const s = body.toString("latin1");
-    const marker = `--${b}`;
+    // Byte search on the body itself (Buffer.indexOf), never a string copy of it per level.
+    const marker = Buffer.from(`--${ct.params.boundary}`, "latin1");
+    const nlMarker = Buffer.concat([Buffer.from("\n"), marker]);
     const pieces: Buffer[] = [];
-    let pos = s.indexOf(marker);
+    let pos = body.indexOf(marker);
     while (pos >= 0) {
-      let start = s.indexOf("\n", pos);
+      let start = body.indexOf(10, pos);
       if (start < 0) break;
       start += 1;
-      if (s.startsWith(`${marker}--`, pos)) break;
-      let next = s.indexOf(`\n${marker}`, start);
-      if (next < 0) next = s.length;
-      const end = next > start && s[next - 1] === "\r" ? next - 1 : next;
+      if (body[pos + marker.length] === 45 && body[pos + marker.length + 1] === 45) break; // closing "--boundary--"
+      let next = body.indexOf(nlMarker, start);
+      if (next < 0) next = body.length;
+      const end = next > start && body[next - 1] === 13 ? next - 1 : next;
       pieces.push(body.subarray(start, end));
-      pos = next < s.length ? next + 1 : -1;
+      pos = next < body.length ? next + 1 : -1;
     }
-    part.children = pieces.map((p) => parseMime(p, subtype === "digest" ? "message/rfc822" : "text/plain"));
+    part.children = pieces.map((p) => parseMime(p, subtype === "digest" ? "message/rfc822" : "text/plain", depth + 1));
   } else if (type === "message" && subtype === "rfc822") {
-    part.message = parseMime(body);
+    part.message = parseMime(body, "text/plain", depth + 1);
   }
   return part;
+}
+
+/**
+ * A few recently parsed messages, so a client fetching BODYSTRUCTURE and then each section doesn't load and
+ * parse the same message again per command. Bounded by count and by total bytes held.
+ */
+const treeCache = new Map<string, { raw: Buffer; tree: MimePart | null }>();
+const TREE_CACHE_ENTRIES = 16, TREE_CACHE_BYTES = 64 * 1024 * 1024;
+export function cachedRaw(key: string): Buffer | null {
+  const hit = treeCache.get(key);
+  if (!hit) return null;
+  treeCache.delete(key); treeCache.set(key, hit); // most recently used last
+  return hit.raw;
+}
+export function parseMimeCached(key: string, raw: Buffer): MimePart {
+  let hit = treeCache.get(key);
+  if (!hit || hit.raw !== raw) hit = { raw, tree: null };
+  hit.tree ??= parseMime(raw);
+  treeCache.delete(key); treeCache.set(key, hit);
+  let bytes = 0;
+  for (const v of treeCache.values()) bytes += v.raw.length;
+  for (const [k, v] of treeCache) {
+    if (treeCache.size <= 1 || (treeCache.size <= TREE_CACHE_ENTRIES && bytes <= TREE_CACHE_BYTES)) break;
+    treeCache.delete(k); bytes -= v.raw.length;
+  }
+  return hit.tree;
 }
 
 /** Find a numeric section ("1", "2.3") the way IMAP numbers parts. */
@@ -179,7 +211,7 @@ export function findPart(root: MimePart, path: number[]): MimePart | null {
   return cur;
 }
 
-const lineCount = (b: Buffer) => { let n = 0; for (const c of b) if (c === 10) n++; return n; };
+const lineCount = (b: Buffer) => { let n = 0; for (let i = b.indexOf(10); i >= 0; i = b.indexOf(10, i + 1)) n++; return n; };
 const plist = (p: Record<string, string>): (string | Buffer)[] => {
   const keys = Object.keys(p);
   if (!keys.length) return ["NIL"];

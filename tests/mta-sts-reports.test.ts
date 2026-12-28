@@ -147,6 +147,31 @@ describe("our domains' MTA-STS and TLS-RPT records", () => {
     await setMtaSts(admin, domainId, "off");
     expect(await policyForHost("mta-sts.acme.test")).toBeNull();
   });
+
+  it("serves an enforce policy as testing (short max_age) while inbound SMTP reports it has no TLS", async () => {
+    await setMtaSts(admin, domainId, "enforce");
+    const now = new Date();
+    try {
+      await getDb().insert(schema.serviceHeartbeats).values({ instance: "smtp:sts:1", kind: "smtp", host: "sts", startedAt: now, lastSeenAt: now, tlsProblem: null });
+      expect(parsePolicy((await policyForHost("mta-sts.acme.test"))!)).toMatchObject({ mode: "enforce", maxAge: 604800 });
+      await getDb().update(schema.serviceHeartbeats).set({ tlsProblem: "unreadable" }).where(eq(schema.serviceHeartbeats.instance, "smtp:sts:1"));
+      expect(parsePolicy((await policyForHost("mta-sts.acme.test"))!)).toEqual({ mode: "testing", mx: ["mx.test"], maxAge: 86400 });
+      // The DNS check explains the downgrade instead of calling the policy someone else's.
+      const d = (await getDb().query.domains.findFirst({ where: eq(schema.domains.id, domainId) }))!;
+      const c = await checkDomainDns(d, {
+        txt: async (name) => (name === "_mta-sts.acme.test" ? [[`v=STSv1; id=${d.mtaSts!.id}`]] : []),
+        mx: async () => [{ exchange: "mx.test", priority: 10 }],
+        policy: async (name) => (await policyForHost(`mta-sts.${name}`)) ?? "",
+      });
+      expect(c.details.mtaStsHost).toMatchObject({ status: "warning", note: expect.stringContaining("without a TLS certificate") });
+      // A stopped service (no fresh heartbeat) doesn't count.
+      await getDb().update(schema.serviceHeartbeats).set({ lastSeenAt: new Date(now.getTime() - 10 * 60_000) }).where(eq(schema.serviceHeartbeats.instance, "smtp:sts:1"));
+      expect(parsePolicy((await policyForHost("mta-sts.acme.test"))!)).toMatchObject({ mode: "enforce" });
+    } finally {
+      await getDb().delete(schema.serviceHeartbeats).where(eq(schema.serviceHeartbeats.instance, "smtp:sts:1"));
+      await setMtaSts(admin, domainId, "off");
+    }
+  });
 });
 
 const dmarcXml = (opts: { id: string; domain?: string; rows: { ip: string; count: number; dkim: string; spf: string; disposition?: string }[] }) => `<?xml version="1.0" encoding="UTF-8" ?>

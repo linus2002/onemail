@@ -55,7 +55,7 @@ export function PgpSettings({ address }: { address: string }) {
       <div className="row">
         {hasKey
           ? <button className="btn" disabled={busy} onClick={async () => {
-            if (await askConfirm(t("Replace your key for {address} with a new one? People will need your new public key; mail encrypted to the old key can still be opened here.", { address }), { ok: t("Create a new key") })) {
+            if (await askConfirm(t("Replace your key for {address} with a new one? People will need your new public key; mail encrypted to the old key can still be opened here.", { address }), { ok: "Create a new key", danger: true })) {
               await run(() => api("me/pgp/generate", { body: { emails: [address], replace: true } }), t("Key created"));
             }
           }}>{t("Replace with a new key")}</button>

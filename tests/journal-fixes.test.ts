@@ -32,7 +32,7 @@ beforeAll(async () => {
     if (failWith) throw Object.assign(new Error(failWith.message), failWith);
     wire.push({ raw: raw.toString("latin1"), to: env.to }); return { accepted: env.to, rejected: [] };
   } });
-  await setJournalSettings({ orgId }, { address: "archive@vault.example", scope: "all" });
+  await setJournalSettings({ orgId, permissions: new Set(["ediscovery"]) }, { address: "archive@vault.example", scope: "all" });
 });
 
 describe("journaling fixes", () => {

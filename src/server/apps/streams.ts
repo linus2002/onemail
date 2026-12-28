@@ -251,6 +251,12 @@ export function registerStreamRoutes(route: RouteRegistrar) {
     await requireModerator(user.userId, id);
     const { emails, role } = z.object({ emails: z.array(z.string()).min(1).max(500), role: z.enum(["member", "moderator"]).default("member") }).parse(body);
     const { found, missing } = await resolveOrgUsers(await orgOf(user.userId), emails);
+    if (role === "member") {
+      // Made a member again: someone must still be able to moderate the group (as when the last moderator leaves).
+      const demoted = new Set(found.map((u) => u.id));
+      const mods = await db().select({ userId: schema.streamMembers.userId }).from(schema.streamMembers).where(and(eq(schema.streamMembers.groupId, id), eq(schema.streamMembers.role, "moderator")));
+      if (mods.length && mods.every((m) => demoted.has(m.userId))) throw new AppError("invalid_input", "Make another member a moderator before the last moderator steps down");
+    }
     if (found.length) await db().insert(schema.streamMembers).values(found.map((u) => ({ groupId: id, userId: u.id, role }))).onConflictDoUpdate({ target: [schema.streamMembers.groupId, schema.streamMembers.userId], set: { role } });
     const g = await db().query.streamGroups.findFirst({ where: eq(schema.streamGroups.id, id) });
     await notify(db(), found.map((u) => u.id).filter((x) => x !== user.userId), `You were added to "${g?.name}"`, null, `streams:${id}`);

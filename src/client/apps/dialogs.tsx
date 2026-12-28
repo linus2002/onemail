@@ -12,6 +12,7 @@ import { hasUnsavedWork, registerUnsavedWork } from "../api";
 import { createRoot } from "react-dom/client";
 import { Modal } from "../mail/ui";
 import { translateServerMessage } from "./server-messages";
+import { confirmButton } from "./confirm-verb";
 
 type Choice = { value: string; label: string; primary?: boolean; danger?: boolean };
 type Req =
@@ -41,18 +42,15 @@ function open(r: Req) {
   else { queue.push(r); ensureHost(); }
 }
 
-const VERBS = ["Delete", "Move", "Make", "Remove", "Permanently delete", "Empty", "Revoke", "Disconnect", "Stop", "Turn off", "Turn the", "Suspend", "Close", "Reset", "Release", "Leave", "Cancel the", "Clear", "Sign out", "Run"];
-const DANGER = /^(Delete|Remove|Permanently|Empty|Revoke|Disconnect|Suspend|Reset|Clear)\b/;
-
 /**
- * Ask a yes/no question. The OK button is named after the leading verb ("Delete …?" → "Delete") unless `ok` is given.
- * The verb is only recognised in an English message: callers that pass a translated message should give `ok` and,
- * for anything destructive, `danger: true` (a danger confirm is red and starts with Cancel focused).
+ * Ask a yes/no question (already translated). The OK button is named after the question's leading verb
+ * ("Delete …?" → "Delete") and is red for destructive verbs, read from the English wording the translation came
+ * from, so it works in every language (see confirm-verb.ts). `ok` / `danger` override that; give them when the
+ * question doesn't start with its verb. A danger confirm is red and starts with Cancel focused.
  */
 export function askConfirm(message: string, opts: { title?: string; ok?: string; danger?: boolean } = {}): Promise<boolean> {
-  const verb = VERBS.find((v) => message.startsWith(v + " "));
-  const ok = t(opts.ok ?? (verb && !verb.endsWith(" the") ? verb : "OK"));
-  return new Promise((resolve) => open({ kind: "confirm", title: t(opts.title ?? "Please confirm"), message, ok, danger: opts.danger ?? DANGER.test(message), resolve }));
+  const b = confirmButton(message, opts);
+  return new Promise((resolve) => open({ kind: "confirm", title: t(opts.title ?? "Please confirm"), message, ok: t(b.ok), danger: b.danger, resolve }));
 }
 
 /** Ask for a line of text; resolves null when cancelled. */

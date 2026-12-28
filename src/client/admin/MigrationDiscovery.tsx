@@ -12,6 +12,7 @@ import { LoadError } from "./LoadError";
 import { snapshot, useAdminDirty } from "./dirty";
 import { useUrlParam } from "./urlParam";
 import { t as tr } from "../i18n";
+import { translateServerMessage } from "../apps/server-messages";
 import { EmptyState } from "./EmptyState";
 
 const I = { size: 16, strokeWidth: 1.6 } as const;
@@ -209,7 +210,7 @@ function MigrationDetailView({ id, onBack }: { id: string; onBack: () => void })
       {editing && <MigrationModal existing={d} onClose={() => setEditing(false)} onSaved={() => { setEditing(false); load(); }} />}
       {test && (
         <Modal title={`${tr("Test connection")} · ${test.title}`} onClose={() => setTest(null)}>
-          {!test.r ? <div className="muted">{tr("Signing in to {host}…", { host: d.host })}</div> : !test.r.ok ? <div className="error">{test.r.error}</div> : (
+          {!test.r ? <div className="muted">{tr("Signing in to {host}…", { host: d.host })}</div> : !test.r.ok ? <div className="error">{translateServerMessage(test.r.error ?? "")}</div> : (
             <>
               <div>{tr("Signed in. These folders would be copied:")}</div>
               <div className="picker-list">{test.r.folders.map((f) => <div key={f.path} className="picker-row" style={f.copy ? undefined : { opacity: 0.55 }}><span>{f.path}<span className="muted" style={{ fontSize: 11.5 }}> · {f.copy ? tr("into {folder}", { folder: f.note }) : f.note}</span></span></div>)}</div>

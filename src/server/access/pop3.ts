@@ -12,7 +12,7 @@ import { and, eq, inArray } from "drizzle-orm";
 import { getDb, schema } from "../db";
 import { publish } from "../platform/realtime";
 import { folderByKind } from "../org/provisioning";
-import { authenticateClient, type ClientUser } from "./auth";
+import { authenticateClient, clientCredentialStamp, type ClientUser } from "./auth";
 import { popMessages, rawOf } from "./imap-store";
 
 export interface Pop3Options { tls?: { key: Buffer; cert: Buffer }; implicitTls?: boolean; allowPlaintext?: boolean; hostname?: string }
@@ -34,11 +34,16 @@ class PopSession {
   private failures = 0;
   private authWait = false;
   private timer: ReturnType<typeof setTimeout> | undefined;
+  /** Sign in within this long of connecting, however much is sent meanwhile. */
+  private authDeadline: ReturnType<typeof setTimeout> | undefined;
+  /** What the sign-in is re-checked against (suspension, revoked app password…), like IMAP. */
+  private cred: { appPasswordId: string | null; stamp: string | null; checkedAt: number } | null = null;
 
   constructor(private socket: net.Socket | tls.TLSSocket, private opts: Pop3Options) {
     this.secure = Boolean(opts.implicitTls);
     this.listen(socket);
     this.touch();
+    this.authDeadline = setTimeout(() => { if (!this.user) { this.socket.end("-ERR Sign-in took too long\r\n"); this.socket.destroy(); } }, Number(process.env.MAIL_PREAUTH_DEADLINE_MS || 60_000));
     this.send(`+OK ${opts.hostname ?? "Bishnoi"} POP3 ready`);
   }
   /** Data, errors and close for the connection (again on the TLS socket after STLS: an unhandled "error" would end the process). */
@@ -49,8 +54,8 @@ class PopSession {
       if (this.buf.length > 64 * 1024) { this.buf = ""; socket.destroy(); return; }
       this.touch(); void this.pump();
     });
-    socket.on("error", () => clearTimeout(this.timer));
-    socket.on("close", () => clearTimeout(this.timer));
+    socket.on("error", () => { clearTimeout(this.timer); clearTimeout(this.authDeadline); });
+    socket.on("close", () => { clearTimeout(this.timer); clearTimeout(this.authDeadline); });
   }
   private touch() { clearTimeout(this.timer); this.timer = setTimeout(() => this.socket.end("-ERR Timed out\r\n"), 10 * 60_000); }
   private send(line: string | Buffer) { this.socket.write(typeof line === "string" ? `${line}\r\n` : line); }
@@ -73,7 +78,11 @@ class PopSession {
 
   private async signIn(user: string, pass: string) {
     try {
-      this.user = await authenticateClient(user, pass, "pop", this.socket.remoteAddress ?? null);
+      const who = await authenticateClient(user, pass, "pop", this.socket.remoteAddress ?? null);
+      const appPasswordId = who.appPasswordId ?? null;
+      this.cred = { appPasswordId, stamp: await clientCredentialStamp(who.userId, { appPasswordId }), checkedAt: Date.now() };
+      this.user = who;
+      clearTimeout(this.authDeadline);
       const { rows } = await popMessages(this.user.mailboxId);
       this.items = rows.map((r) => ({ id: r.id, rawBlobKey: r.rawBlobKey, size: r.sizeBytes, deleted: false }));
       this.send(`+OK ${this.items.length} messages`);
@@ -81,6 +90,21 @@ class PopSession {
       this.send(`-ERR [AUTH] ${(e as Error).message}`);
       if (++this.failures >= 3) this.socket.end();
     }
+  }
+
+  /**
+   * False (and the connection closed) once the account or app password no longer allows this session: checked
+   * before commands at most once a minute, and always before QUIT applies deletions.
+   */
+  private async stillSignedIn(every = 60_000): Promise<boolean> {
+    const c = this.cred;
+    if (!c || !this.user || Date.now() - c.checkedAt < every) return true;
+    c.checkedAt = Date.now();
+    const stamp = await clientCredentialStamp(this.user.userId, { appPasswordId: c.appPasswordId });
+    if (stamp !== null && stamp === c.stamp) return true;
+    this.user = null;
+    this.socket.end("-ERR Your sign-in is no longer valid; sign in again\r\n");
+    return false;
   }
 
   private item(arg: string | undefined) {
@@ -97,6 +121,7 @@ class PopSession {
     }
     const [cmdRaw, ...args] = line.split(" ");
     const cmd = (cmdRaw ?? "").toUpperCase();
+    if (this.user && !(await this.stillSignedIn(cmd === "QUIT" ? 0 : 60_000))) return;
     if (cmd === "QUIT") return this.quit();
     if (cmd === "CAPA") return this.send(["+OK", "USER", "UIDL", "TOP", "RESP-CODES", "AUTH-RESP-CODE", ...(this.canAuth() ? ["SASL PLAIN"] : []), ...(!this.secure && this.opts.tls ? ["STLS"] : []), "IMPLEMENTATION Bishnoi", "."].join("\r\n"));
     if (!this.user) {

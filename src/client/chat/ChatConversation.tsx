@@ -253,7 +253,7 @@ export function ChatConversation({ id, initialThread, onBack, announce }: {
               </div>
             ) : (
               <>
-                {(m.body || m.editedAt) && <p className="chat-msg-body"><MessageText body={m.body} names={names} />{m.editedAt && <span className="muted chat-edited"> ({t("edited")})</span>}</p>}
+                {(m.body || m.editedAt) && <p className="chat-msg-body" dir="auto"><MessageText body={m.body} names={names} />{m.editedAt && <span className="muted chat-edited"> ({t("edited")})</span>}</p>}
                 <MessageFiles messageId={m.id} files={m.files} />
               </>
             )}

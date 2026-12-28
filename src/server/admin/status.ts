@@ -35,7 +35,9 @@ export async function systemStatus(ctx: AdminCtx, now = new Date()) {
     const mine = beats.filter((b) => b.kind === kind);
     const live = mine.filter((b) => now.getTime() - b.lastSeenAt.getTime() < STALE_MS);
     const lastSeenAt = mine.reduce<Date | null>((a, b) => (!a || b.lastSeenAt > a ? b.lastSeenAt : a), null);
-    return { kind, label: SERVICE_LABEL[kind]!, running: live.length, lastSeenAt, hosts: [...new Set(live.map((b) => b.host))] };
+    // Inbound SMTP running without TLS (its certificate can't be read): "unreadable" or "not-configured".
+    const tlsProblem = live.find((b) => b.tlsProblem)?.tlsProblem ?? null;
+    return { kind, label: SERVICE_LABEL[kind]!, running: live.length, lastSeenAt, hosts: [...new Set(live.map((b) => b.host))], tlsProblem };
   });
   const worker = services.find((s) => s.kind === "worker")!;
   if (!worker.running) {
@@ -44,6 +46,11 @@ export async function systemStatus(ctx: AdminCtx, now = new Date()) {
   }
   const smtp = services.find((s) => s.kind === "smtp")!;
   if (!smtp.running && smtp.lastSeenAt) problems.push({ level: "critical", text: "The incoming mail service stopped: senders' servers will retry for a while, then bounce." });
+  if (smtp.tlsProblem) {
+    problems.push({ level: "critical", text: smtp.tlsProblem === "unreadable"
+      ? "Incoming mail (SMTP) is running without TLS: its certificate (SMTP_TLS_KEY / SMTP_TLS_CERT) can't be read. Senders that require TLS can't deliver; MTA-STS policies are served as \"testing\" until it's fixed. See the smtp log and DEPLOYMENT.md → TLS certificates."
+      : "Incoming mail (SMTP) is running without TLS: no certificate is set (SMTP_TLS_KEY / SMTP_TLS_CERT). Senders that require TLS can't deliver; MTA-STS policies are served as \"testing\" until it's fixed. See DEPLOYMENT.md → TLS certificates." });
+  }
 
   // ---------------- job queue (platform)
   const [q] = (await db.execute<{ due: number; oldest: string | null; running: number; failed24: number }>(sql`

@@ -109,7 +109,10 @@ export const imapSource: SourceFactory = async (cfg) => {
   } catch (e) {
     const err = e as { authenticationFailed?: boolean; responseText?: string; message?: string; code?: string };
     if (err.authenticationFailed) throw new SourceAuthError("The server rejected the username or password");
-    throw new Error(`Could not connect to ${cfg.host}:${cfg.port} (${err.code ?? err.responseText ?? err.message ?? "connection failed"})`);
+    // The reason stays in the server log: shown in the console (refused, timed out, reset…), it would tell which
+    // ports are open on the server named.
+    console.warn(`[imap-source] could not connect to ${cfg.host}:${cfg.port}: ${err.code ?? err.responseText ?? err.message ?? "connection failed"}`);
+    throw new Error(`Could not connect to ${cfg.host}:${cfg.port}`);
   }
   return {
     async listFolders() {

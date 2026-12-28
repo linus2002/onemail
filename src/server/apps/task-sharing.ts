@@ -10,6 +10,8 @@ import { getDb, schema } from "../db";
 import { AppError, notFound } from "../platform/errors";
 import { publish } from "../platform/realtime";
 import { scheduleTaskReminder } from "./task-service";
+import { regionFor } from "../settings/preferences";
+import { fromWall, isValidTimeZone, wallOf } from "../../lib/time";
 
 type Task = typeof schema.tasks.$inferSelect;
 export const TASK_REPEATS = ["daily", "weekdays", "weekly", "monthly", "yearly"] as const;
@@ -47,8 +49,15 @@ export async function taskFor(userId: string, id: string): Promise<{ task: Task;
   return { task: t, role: t.userId === userId ? "owner" : "assignee" };
 }
 
-export function nextDue(from: Date, repeat: TaskRepeat): Date {
-  const d = new Date(from);
+/**
+ * The next due date of a repeating task, counted on the owner's calendar in `timeZone`: "weekdays" skips their
+ * Saturday and Sunday (not UTC's), and the time of day stays the same across a daylight-saving change.
+ */
+export function nextDue(from: Date, repeat: TaskRepeat, timeZone = "UTC"): Date {
+  const zone = isValidTimeZone(timeZone) ? timeZone : "UTC";
+  const w = wallOf(from, zone);
+  // The wall date as a UTC date, stepped by calendar days / months, then read back in the zone.
+  const d = new Date(Date.UTC(w.y, w.mo - 1, w.d));
   if (repeat === "daily") d.setUTCDate(d.getUTCDate() + 1);
   else if (repeat === "weekly") d.setUTCDate(d.getUTCDate() + 7);
   else if (repeat === "weekdays") { do d.setUTCDate(d.getUTCDate() + 1); while (d.getUTCDay() === 0 || d.getUTCDay() === 6); }
@@ -56,20 +65,37 @@ export function nextDue(from: Date, repeat: TaskRepeat): Date {
     const day = d.getUTCDate();
     d.setUTCDate(1); d.setUTCMonth(d.getUTCMonth() + 1);
     d.setUTCDate(Math.min(day, new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 0)).getUTCDate()));
-  } else d.setUTCFullYear(d.getUTCFullYear() + 1);
-  return d;
+  } else {
+    const day = d.getUTCDate();
+    d.setUTCDate(1); d.setUTCFullYear(d.getUTCFullYear() + 1);
+    d.setUTCDate(Math.min(day, new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 0)).getUTCDate())); // 29 February → 28th
+  }
+  return fromWall(zone, d.getUTCFullYear(), d.getUTCMonth() + 1, d.getUTCDate(), w.h, w.mi, w.s);
 }
 
-/** After a repeating task is completed: the next one (subtasks aren't copied). Returns it, or null. */
+/**
+ * After a repeating task is completed: the next one (subtasks aren't copied). Returns it, or null. Once only: the
+ * task remembers the one it created, so reopening and completing it again doesn't line up another while that one
+ * is still there. Dates are counted in the owner's time zone.
+ */
 export async function spawnNext(t: Task): Promise<Task | null> {
   if (!t.repeat || t.parentId || !(TASK_REPEATS as readonly string[]).includes(t.repeat)) return null;
-  const base = t.dueAt ?? new Date();
-  const due = nextDue(base, t.repeat as TaskRepeat);
-  const shift = due.getTime() - base.getTime();
-  const { id: _i, createdAt: _c, updatedAt: _u, completedAt: _d, ...rest } = t;
-  const [row] = await getDb().insert(schema.tasks).values({ ...rest, status: "open", dueAt: t.dueAt ? due : null, reminderAt: t.reminderAt ? new Date(t.reminderAt.getTime() + shift) : null }).returning();
-  await scheduleTaskReminder(row!);
-  return row!;
+  const zone = (await regionFor(t.userId)).timeZone;
+  const row = await getDb().transaction(async (tx) => {
+    // Locked, so two completions at the same moment can't both create one.
+    const [cur] = await tx.select().from(schema.tasks).where(eq(schema.tasks.id, t.id)).for("update");
+    if (!cur) return null;
+    if (cur.nextTaskId && (await tx.select({ id: schema.tasks.id }).from(schema.tasks).where(eq(schema.tasks.id, cur.nextTaskId))).length) return null;
+    const base = cur.dueAt ?? new Date();
+    const due = nextDue(base, cur.repeat as TaskRepeat, zone);
+    const shift = due.getTime() - base.getTime();
+    const { id: _i, createdAt: _c, updatedAt: _u, completedAt: _d, nextTaskId: _n, ...rest } = cur;
+    const [next] = await tx.insert(schema.tasks).values({ ...rest, status: "open", dueAt: cur.dueAt ? due : null, reminderAt: cur.reminderAt ? new Date(cur.reminderAt.getTime() + shift) : null }).returning();
+    await tx.update(schema.tasks).set({ nextTaskId: next!.id }).where(eq(schema.tasks.id, cur.id));
+    return next!;
+  });
+  if (row) await scheduleTaskReminder(row);
+  return row;
 }
 
 /** Tasks I created, tasks assigned to me, and their subtasks. */

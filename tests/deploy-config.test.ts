@@ -1,6 +1,6 @@
 import "./helpers";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { resetDb } from "./helpers";
@@ -150,5 +150,121 @@ describe("create-org (first organization from the command line)", () => {
       .rejects.toThrow(/already exists/);
     const more = await createFirstOrganization({ orgName: "Other", domain: "other.test", localPart: "admin", displayName: "Admin", password: "a-very-strong-password" }, { allowMore: true });
     expect(more.email).toBe("admin@other.test");
+  });
+});
+
+describe("docker-compose.yml passes every setting the code reads", () => {
+  const root = path.resolve(import.meta.dirname, "..");
+  const compose = readFileSync(path.join(root, "docker-compose.yml"), "utf8");
+  /** Set by the image (Dockerfile ENV) or by tooling, never by an operator: STORAGE_LOCAL_DIR / BACKUP_DIR / PORT point at the mounted volumes and the exposed port. */
+  const NOT_FOR_COMPOSE = new Set(["VITEST", "NEXT_PHASE", "NEXT_RUNTIME", "DEV_PG_PORT", "PORT", "STORAGE_LOCAL_DIR", "BACKUP_DIR", "STORAGE_DRIVER", "TEST_DATABASE_URL"]);
+
+  function namesReadByCode(): Set<string> {
+    const files: string[] = [];
+    const walk = (d: string) => {
+      for (const n of readdirSync(d)) {
+        const p = path.join(d, n);
+        if (statSync(p).isDirectory()) { if (n !== "node_modules") walk(p); } else if (/\.(ts|tsx|mjs|js|sh)$/.test(n)) files.push(p);
+      }
+    };
+    for (const d of ["src", "services", "scripts", "docker"]) walk(path.join(root, d));
+    const names = new Set<string>();
+    for (const f of files) {
+      const text = readFileSync(f, "utf8");
+      for (const m of text.matchAll(/process\.env\.([A-Z_][A-Z0-9_]*)|process\.env\[["']([A-Z_][A-Z0-9_]*)["']\]|numEnv\(["']([A-Z_][A-Z0-9_]*)["']/g)) names.add((m[1] ?? m[2] ?? m[3])!);
+      if (f.endsWith(".sh")) for (const m of text.matchAll(/\$\{([A-Z_][A-Z0-9_]*)/g)) names.add(m[1]!);
+    }
+    // The validated settings (env.ts schema) are read through env(), not process.env.X.
+    const envTs = readFileSync(path.join(root, "src/server/env.ts"), "utf8");
+    for (const m of envTs.matchAll(/^\s+([A-Z_][A-Z0-9_]*): (?:z\.|bool)/gm)) names.add(m[1]!);
+    return names;
+  }
+
+  it("lists each variable (or allowlists it as image- or test-only)", () => {
+    const keys = new Set([...compose.matchAll(/^\s+([A-Z_][A-Z0-9_]*):/gm)].map((m) => m[1]!));
+    const names = namesReadByCode();
+    expect(names.size).toBeGreaterThan(50);
+    for (const n of ["MAIL_ALLOW_PLAINTEXT", "ALLOW_UNVERIFIED_SENDING", "ALLOW_PRIVATE_MX", "DAV_TLS_KEY", "BIND_HOST", "MERGE_SEND_GAP_MS"]) expect(names).toContain(n);
+    const missing = [...names].filter((n) => !keys.has(n) && !NOT_FOR_COMPOSE.has(n)).sort();
+    expect(missing).toEqual([]);
+  });
+
+  it("no mapping lists a key twice (compose refuses duplicate keys)", () => {
+    // Keys at the same indentation inside one block: a new block starts at any line indented less.
+    const lines = compose.split(/\r?\n/);
+    const stack: { indent: number; keys: Set<string> }[] = [];
+    const dupes: string[] = [];
+    for (const line of lines) {
+      const m = /^( *)([A-Za-z_][\w.-]*|"[^"]+"|<<):(\s|$)/.exec(line);
+      if (!m || /^\s*#/.test(line)) continue;
+      const indent = m[1]!.length;
+      while (stack.length && stack[stack.length - 1]!.indent > indent) stack.pop();
+      let top = stack[stack.length - 1];
+      if (!top || top.indent < indent) { top = { indent, keys: new Set() }; stack.push(top); }
+      if (m[2] !== "<<" && top.keys.has(m[2]!)) dupes.push(m[2]!);
+      top.keys.add(m[2]!);
+    }
+    expect(dupes).toEqual([]);
+  });
+
+  it("requires the database password, and tags the image per compose project", () => {
+    expect(compose).toMatch(/^\s+POSTGRES_PASSWORD: "\$\{SERVICE_PASSWORD_POSTGRES:\?[^}]+\}"$/m);
+    // Coolify generates SERVICE_PASSWORD_* when it finds a plain reference to it.
+    expect(compose).toContain(":${SERVICE_PASSWORD_POSTGRES}@postgres:5432/");
+    const images = [...compose.matchAll(/^\s+image: (bishnoi-mail:.*)$/gm)].map((m) => m[1]);
+    expect(images).toHaveLength(2);
+    for (const i of images) expect(i).toBe("bishnoi-mail:${IMAGE_TAG:-${COMPOSE_PROJECT_NAME:-latest}}");
+  });
+});
+
+describe("numEnv: numeric settings where 0 is a value", () => {
+  const saved = { ...process.env };
+  afterEach(() => {
+    for (const k of Object.keys(process.env)) if (!(k in saved)) delete process.env[k];
+    Object.assign(process.env, saved);
+  });
+
+  it("unset or empty: the default; 0 and other numbers as given; junk or below min: the default with a warning", async () => {
+    const { numEnv } = await import("@/server/env");
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      delete process.env.RM_TEST_NUM;
+      expect(numEnv("RM_TEST_NUM", 2000)).toBe(2000);
+      process.env.RM_TEST_NUM = "";
+      expect(numEnv("RM_TEST_NUM", 2000)).toBe(2000);
+      process.env.RM_TEST_NUM = "0";
+      expect(numEnv("RM_TEST_NUM", 2000, { min: 0 })).toBe(0);
+      process.env.RM_TEST_NUM = " 1.5 ";
+      expect(numEnv("RM_TEST_NUM", 2000)).toBe(1.5);
+      expect(warn).not.toHaveBeenCalled();
+      process.env.RM_TEST_NUM = "abc";
+      expect(numEnv("RM_TEST_NUM", 2000)).toBe(2000);
+      expect(warn).toHaveBeenCalledOnce();
+      process.env.RM_TEST_NUM_MIN = "0";
+      expect(numEnv("RM_TEST_NUM_MIN", 30, { min: 1 })).toBe(30);
+      expect(warn).toHaveBeenCalledTimes(2);
+    } finally { warn.mockRestore(); }
+  });
+
+  it("MERGE_SEND_GAP_MS, WORKER_SHUTDOWN_SECONDS, DB_CONNECT_TIMEOUT_MS... go through it, and job time limits never reach 0", async () => {
+    const root = path.resolve(import.meta.dirname, "..");
+    const read = (f: string) => readFileSync(path.join(root, f), "utf8");
+    expect(read("src/server/mail/mail-merge.ts")).toContain('numEnv("MERGE_SEND_GAP_MS", 2000');
+    expect(read("services/worker/index.ts")).toContain('numEnv("WORKER_SHUTDOWN_SECONDS", 30');
+    expect(read("src/server/db/index.ts")).toContain('numEnv("DB_CONNECT_TIMEOUT_MS", 15_000');
+    expect(read("src/server/mail/delivery.ts")).toContain('numEnv("SMTP_SOCKET_TIMEOUT_MS", 180_000');
+    expect(read("src/server/platform/blob-gc.ts")).toContain('numEnv("BLOB_GC_GRACE_HOURS", 24');
+    const { jobTimeoutMs } = await import("@/server/platform/jobs");
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      process.env.JOB_TIMEOUT_MINUTES = "0";
+      expect(jobTimeoutMs("mail.deliver")).toBe(30 * 60_000);
+      process.env.JOB_TIMEOUT_MINUTES = "5";
+      expect(jobTimeoutMs("mail.deliver")).toBe(5 * 60_000);
+      process.env.JOB_TIMEOUT_MINUTES = "0.002";
+      expect(jobTimeoutMs("mail.deliver")).toBeCloseTo(120);
+      process.env.LONG_JOB_TIMEOUT_HOURS = "";
+      expect(jobTimeoutMs("backup.run")).toBe(6 * 3600_000);
+    } finally { warn.mockRestore(); }
   });
 });

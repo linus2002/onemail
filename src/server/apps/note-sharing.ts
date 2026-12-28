@@ -9,6 +9,7 @@ import { and, eq } from "drizzle-orm";
 import { getDb, schema } from "../db";
 import { AppError, notFound } from "../platform/errors";
 import { publish } from "../platform/realtime";
+import { shareStillValid } from "./share-scope";
 
 type Note = typeof schema.notes.$inferSelect;
 export type NoteRole = "owner" | "editor" | "viewer";
@@ -23,7 +24,8 @@ export async function noteFor(userId: string, id: string): Promise<{ note: Note;
   const note = await getDb().query.notes.findFirst({ where: eq(schema.notes.id, id) });
   if (!note) throw notFound("Note");
   if (note.userId === userId) return { note, role: "owner" };
-  const share = await getDb().query.noteShares.findFirst({ where: and(eq(schema.noteShares.noteId, id), eq(schema.noteShares.userId, userId)) });
+  // Only while they're still colleagues (share-scope.ts).
+  const share = await getDb().query.noteShares.findFirst({ where: and(eq(schema.noteShares.noteId, id), eq(schema.noteShares.userId, userId), shareStillValid(note.userId, userId)) });
   if (!share) throw notFound("Note");
   return { note, role: share.canEdit ? "editor" : "viewer" };
 }
@@ -34,7 +36,7 @@ export async function notesSharedWith(userId: string) {
     .from(schema.noteShares)
     .innerJoin(schema.notes, eq(schema.notes.id, schema.noteShares.noteId))
     .innerJoin(schema.users, eq(schema.users.id, schema.notes.userId))
-    .where(eq(schema.noteShares.userId, userId));
+    .where(and(eq(schema.noteShares.userId, userId), shareStillValid(schema.notes.userId, schema.noteShares.userId)));
   return rows.map((r) => ({
     ...r.note, remindAt: null, pinned: false, // the owner's own settings
     role: (r.canEdit ? "editor" : "viewer") as NoteRole, owner: { name: r.ownerName, email: r.ownerEmail },

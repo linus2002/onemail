@@ -19,6 +19,8 @@ import { env } from "../env";
 import { decryptSecret, encryptSecret } from "../security/crypto";
 import { AppError } from "./errors";
 import type { RealtimeEvent } from "./realtime";
+import type { Lang } from "../../lib/languages";
+import { pushLanguage, pushText } from "./push-text";
 
 const b64u = (b: Buffer) => b.toString("base64url");
 const hmac = (key: Buffer, data: Buffer) => createHmac("sha256", key).update(data).digest();
@@ -207,7 +209,7 @@ export async function pushJob(p: Record<string, unknown>) {
   const { getPreferencesMany, folderNotifies, NOTIFIABLE_FOLDER_KINDS } = await import("../settings/preferences");
   if (event.type === "notification") {
     // Same tag as the open tab's notification for this event (its SSE id), so a device shows it once.
-    await sendPush([event.userId], { title: "Bishnoi", body: event.title, url: "/mail", tag: event.eventId ?? `n-${Date.now()}` });
+    await sendPush([event.userId], { title: "Bishnoi", body: event.title, url: "/mail?panel=notifications", tag: event.eventId ?? `n-${Date.now()}` });
     return;
   }
   if (event.type !== "mail.new") return;
@@ -220,16 +222,22 @@ export async function pushJob(p: Record<string, unknown>) {
     .where(and(eq(schema.mailboxAccess.mailboxId, event.mailboxId), shared ? undefined : eq(schema.mailboxAccess.permission, "owner")));
   // Everyone's preferences in one query, then one push per kind of message (with or without the preview).
   const allPrefs = await getPreferencesMany(people.map((x) => x.userId));
-  const withPreview: string[] = [], withoutPreview: string[] = [];
+  // Grouped by language too: the words the push writes itself are in each person's interface language.
+  const groups = new Map<string, { lang: Lang; preview: boolean; userIds: string[] }>();
   for (const { userId } of people) {
     const all = allPrefs.get(userId)!;
     const prefs = all.notifications;
     if (!prefs.newMail || (shared && !prefs.sharedMailboxes.includes(event.mailboxId)) || !folderNotifies(all, folder)) continue;
-    (prefs.preview ? withPreview : withoutPreview).push(userId);
+    const lang = pushLanguage(all.region);
+    const key = `${lang}:${prefs.preview}`;
+    const g = groups.get(key) ?? groups.set(key, { lang, preview: prefs.preview, userIds: [] }).get(key)!;
+    g.userIds.push(userId);
   }
   const url = `/mail/message?mb=${encodeURIComponent(event.mailboxId)}&id=${encodeURIComponent(event.messageId)}`;
-  await Promise.all([
-    withPreview.length ? sendPush(withPreview, { title: shared ? `${event.from || "New message"} → ${mailbox!.displayName}` : event.from || "New message", body: event.subject || "(no subject)", url, tag: event.messageId }, { urgency: "high" }) : 0,
-    withoutPreview.length ? sendPush(withoutPreview, { title: "Bishnoi", body: "New message", url, tag: event.messageId }, { urgency: "high" }) : 0,
-  ]);
+  await Promise.all([...groups.values()].map(({ lang, preview, userIds }) => {
+    const newMessage = pushText(lang, "New message");
+    return preview
+      ? sendPush(userIds, { title: shared ? `${event.from || newMessage} → ${mailbox!.displayName}` : event.from || newMessage, body: event.subject || pushText(lang, "(no subject)"), url, tag: event.messageId }, { urgency: "high" })
+      : sendPush(userIds, { title: "Bishnoi", body: newMessage, url, tag: event.messageId }, { urgency: "high" });
+  }));
 }

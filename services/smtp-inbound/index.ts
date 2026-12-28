@@ -15,12 +15,15 @@ import { ingestRaw, resolveRecipient } from "../../src/server/mail/ingest";
 import { dataAnswer } from "../../src/server/mail/smtp-answer";
 import { enqueue } from "../../src/server/platform/jobs";
 import { INBOUND_DSN_QUEUE } from "../../src/server/mail/delivery";
+import { perIpConcurrency } from "../../src/server/access/limits";
 
 const e = env();
 const MAX_RCPT = 100;
 const RATE_WINDOW_MS = 60_000;
 const RATE_MAX = Number(process.env.SMTP_RATE_PER_MINUTE || 120);
 const MAX_CLIENTS = Number(process.env.SMTP_MAX_CLIENTS || 300);
+/** Open connections from one address at once (SMTP_MAX_CLIENTS_PER_IP): one sender can't hold every slot open. */
+const perIp = perIpConcurrency(Number(process.env.SMTP_MAX_CLIENTS_PER_IP || 20));
 const hits = new Map<string, number[]>();
 /**
  * Memory for messages being received, all sessions together (SMTP_MAX_BUFFER_BYTES, 512 MB by default): each DATA
@@ -74,9 +77,18 @@ function rateLimited(ip: string): boolean {
   return list.length > RATE_MAX;
 }
 
-// An unreadable certificate logs an error and runs without STARTTLS rather than crash-looping (inbound mail keeps arriving).
-const tls = loadTlsFiles("smtp", e.SMTP_TLS_KEY, e.SMTP_TLS_CERT);
-if (!tls && e.NODE_ENV === "production") console.warn("[smtp] WARNING: STARTTLS disabled (no readable SMTP_TLS_KEY / SMTP_TLS_CERT)");
+/**
+ * An unreadable certificate logs an error and runs without STARTTLS rather than crash-looping: senders that don't
+ * require TLS still deliver. Senders that do (MTA-STS enforce, which Gmail and Microsoft honor) can't, so the problem
+ * is reported with the heartbeat: Admin console → Status shows it, and our MTA-STS policies are served as "testing"
+ * meanwhile (mail/mta-sts.ts). Outside production a missing certificate is normal and isn't reported.
+ */
+let tlsProblem: string | null = null;
+const tls = loadTlsFiles("smtp", e.SMTP_TLS_KEY, e.SMTP_TLS_CERT, (m) => { console.error(m); tlsProblem = "unreadable"; });
+if (!tls && e.NODE_ENV === "production") {
+  tlsProblem ??= "not-configured";
+  console.warn("[smtp] WARNING: STARTTLS disabled (no readable SMTP_TLS_KEY / SMTP_TLS_CERT)");
+}
 if (e.NODE_ENV === "production" && (!process.env.SMTP_HOSTNAME || /(^|\.)localhost$/i.test(e.SMTP_HOSTNAME))) {
   console.warn(`[smtp] WARNING: SMTP_HOSTNAME is "${e.SMTP_HOSTNAME}"; set it to this server's public host name (its MX / reverse-DNS name)`);
 }
@@ -103,8 +115,10 @@ const server = new SMTPServer({
   logger: false,
   onConnect(session, cb) {
     if (rateLimited(session.remoteAddress)) return cb(Object.assign(new Error("Too many connections, slow down"), { responseCode: 421 }));
+    if (!perIp.take(session.id, session.remoteAddress)) return cb(Object.assign(new Error("4.7.0 Too many connections from your address, try again later"), { responseCode: 421 }));
     cb();
   },
+  onClose(session) { perIp.release(session.id); },
   onRcptTo(address, session, cb) {
     if (session.envelope.rcptTo.length >= MAX_RCPT) return cb(Object.assign(new Error("Too many recipients"), { responseCode: 452 }));
     const args = session.envelope.mailFrom ? (session.envelope.mailFrom.args as Record<string, string> | false) : false;
@@ -182,4 +196,4 @@ process.on("SIGINT", stop);
 process.on("SIGTERM", stop);
 
 // Admin console → Status sees this process (src/server/platform/heartbeat.ts).
-startHeartbeat("smtp");
+startHeartbeat("smtp", () => ({ tlsProblem }));

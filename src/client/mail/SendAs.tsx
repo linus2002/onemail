@@ -45,7 +45,7 @@ export function SendAs({ mailboxId, defaultName, canChange }: { mailboxId: strin
                 {canChange && <div className="row" style={{ flexWrap: "wrap" }}>
                   <button className="btn" onClick={async () => { const name = await askPrompt(t("Name shown to recipients"), a.displayName); if (name?.trim()) void run(() => api(`${base}/${a.id}`, { method: "PATCH", body: { displayName: name.trim() } }), t("Saved")); }}>{t("Rename")}</button>
                   <button className="btn" onClick={() => setSmtpFor(a)}>{a.via === "smtp" ? t("SMTP settings") : t("Use its SMTP server")}</button>
-                  <button className="icon-btn sm" title={t("Remove")} aria-label={t("Remove {name}", { name: a.address })} onClick={async () => { if (await askConfirm(t("Stop sending as {address}?", { address: a.address }))) void run(() => api(`${base}/${a.id}`, { method: "DELETE" }), t("Removed")); }}><Trash2 size={15} /></button>
+                  <button className="icon-btn sm" title={t("Remove")} aria-label={t("Remove {name}", { name: a.address })} onClick={async () => { if (await askConfirm(t("Stop sending as {address}?", { address: a.address }), { ok: "Remove", danger: true })) void run(() => api(`${base}/${a.id}`, { method: "DELETE" }), t("Removed")); }}><Trash2 size={15} /></button>
                 </div>}
               </div>
               {!a.verified && canChange && (

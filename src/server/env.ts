@@ -146,3 +146,22 @@ export function assertProductionMailSafety(): void {
     throw new Error("MAIL_ALLOW_PLAINTEXT=true is not allowed in production: mail apps would send passwords without encryption. Set MAIL_TLS_KEY / MAIL_TLS_CERT instead.");
   }
 }
+
+const warnedNumbers = new Set<string>();
+/**
+ * A numeric setting read live from the environment. Unset or empty: the default. 0 is a value like any other (so
+ * MERGE_SEND_GAP_MS=0 means no gap, not the default). Something that isn't a number, or is below `min`, logs a
+ * warning (once per name) and uses the default.
+ */
+export function numEnv(name: string, fallback: number, opts: { min?: number } = {}): number {
+  const raw = process.env[name];
+  if (raw === undefined || raw.trim() === "") return fallback;
+  const n = Number(raw.trim());
+  if (Number.isFinite(n) && n >= (opts.min ?? -Infinity)) return n;
+  if (!warnedNumbers.has(name)) {
+    warnedNumbers.add(name);
+    const want = opts.min === undefined ? "a number" : opts.min === Number.MIN_VALUE ? "a number above 0" : `a number of at least ${opts.min}`;
+    console.warn(`[env] ${name}=${JSON.stringify(raw)} is not ${want}; using ${fallback}`);
+  }
+  return fallback;
+}

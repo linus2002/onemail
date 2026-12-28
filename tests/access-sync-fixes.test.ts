@@ -8,9 +8,10 @@ import { ingestRaw } from "@/server/mail/ingest";
 import { applyAction } from "@/server/mail/mailbox-service";
 import { getDb, getPool, schema } from "@/server/db";
 import { blobBytes, clearJmapAuthCache, handleRequest, jmapAuth, statesChanged, states, upload, type JmapUser } from "@/server/access/jmap";
-import { clearEasAuthCache, handleEas } from "@/server/access/eas/server";
+import { clearEasAuthCache } from "@/server/access/eas/server";
 import { encodeTimeZone } from "@/server/access/eas/timezone";
 import { child, decode, el, encode, kids, textOf, type WNode } from "@/server/access/eas/wbxml";
+import { withPolicyKey } from "./eas-provision";
 
 const PASSWORD = "a-very-strong-password";
 const USING = ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail", "urn:ietf:params:jmap:submission"];
@@ -23,9 +24,9 @@ const deliver = (subject: string, thread?: string) => ingestRaw(Buffer.from(`Fro
 // ---------------------------------------------------------------- ActiveSync helpers
 const AUTH = `Basic ${Buffer.from(`ann@fix.test:${PASSWORD}`).toString("base64")}`;
 async function eas(cmd: string, doc: WNode | null) {
-  const r = await handleEas({
+  const r = await withPolicyKey({
     method: "POST", query: `?Cmd=${cmd}&User=ann&DeviceId=FIXPHONE&DeviceType=iPhone`,
-    headers: { get: (k: string) => ({ authorization: AUTH, "ms-asprotocolversion": "14.1", "content-type": "application/vnd.ms-sync.wbxml" } as Record<string, string>)[k.toLowerCase()] ?? null },
+    headers: { authorization: AUTH, "ms-asprotocolversion": "14.1", "content-type": "application/vnd.ms-sync.wbxml" },
     body: doc ? encode(doc) : Buffer.alloc(0), ip: "127.0.0.1",
   });
   return r.body?.length ? decode(r.body) : null;

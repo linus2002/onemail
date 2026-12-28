@@ -1,5 +1,7 @@
 "use client";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { decodeTextFile } from "../../lib/decode-text";
+import { fetchPages } from "./paging";
 import { Download, Mail, Merge, Search, Star, Trash2, Upload, UserPlus, Users, X } from "lucide-react";
 import { api } from "../api";
 import { Modal, useMenu, useToast, LoadingMail, pressable } from "../mail/ui";
@@ -20,6 +22,8 @@ function Avatar({ c }: { c: { id?: string; displayName: string; photoKey?: strin
     : <div className="initials">{initials(c)}</div>;
 }
 const I = { size: 18, strokeWidth: 1.6 } as const;
+/** Contacts per page from the server (apps/routes.ts). */
+const CONTACTS_PAGE = 2000;
 const blank = (): Omit<Contact, "id"> => ({ firstName: "", lastName: "", displayName: "", emails: [""], phones: [""], company: "", jobTitle: "", address: "", birthday: "", notes: "", groups: [], favorite: false });
 /** A contact as the editor holds it (at least one email and phone field). */
 const forEdit = (c: Contact) => ({ ...c, emails: c.emails.length ? c.emails : [""], phones: c.phones.length ? c.phones : [""] });
@@ -61,14 +65,17 @@ export function ContactsApp({ onCompose, openItemId, onOpenedItem }: { onCompose
   /** The search the list was last loaded for (null until the first load succeeds). */
   const [loadedFor, setLoadedFor] = useState<string | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
+  /** More contacts than the app reads at once: only the first ones are listed. */
+  const [truncated, setTruncated] = useState(false);
   // Only the latest search may fill the list: a slow answer for an earlier search is dropped.
   const version = useRef(0);
   const load = useCallback(() => {
     const v = ++version.current;
+    // Read a page at a time (the server sends 2,000 per page), up to 20,000.
     return Promise.all([
-      api<Contact[]>(`contacts${q ? `?q=${encodeURIComponent(q)}` : ""}`),
-      api<Contact[]>(`contacts?trash=1${q ? `&q=${encodeURIComponent(q)}` : ""}`),
-    ]).then(([a, tr]) => { if (v !== version.current) return; setAll(a); setTrash(tr); setLoadedFor(q); setLoadError(null); },
+      fetchPages<Contact>(`contacts${q ? `?q=${encodeURIComponent(q)}` : ""}`, CONTACTS_PAGE, 10),
+      fetchPages<Contact>(`contacts?trash=1${q ? `&q=${encodeURIComponent(q)}` : ""}`, CONTACTS_PAGE, 10),
+    ]).then(([a, tr]) => { if (v !== version.current) return; setAll(a.items); setTrash(tr.items); setTruncated(a.truncated || tr.truncated); setLoadedFor(q); setLoadError(null); },
       (e: Error) => { if (v !== version.current) return; setLoadError(e.message); toast({ text: e.message, kind: "error" }); });
   }, [q, toast]);
   const inTrash = filter.kind === "trash";
@@ -131,7 +138,7 @@ export function ContactsApp({ onCompose, openItemId, onOpenedItem }: { onCompose
   async function importFile(file: File) {
     try {
       const format = /\.csv$/i.test(file.name) ? "csv" : /\.ldif?$/i.test(file.name) ? "ldif" : "vcf";
-      const r = await api<{ imported: number; skipped: number }>("contacts/import", { body: { text: await file.text(), format } });
+      const r = await api<{ imported: number; skipped: number }>("contacts/import", { body: { text: decodeTextFile(await file.arrayBuffer()), format } });
       toast({ text: r.skipped ? t("Imported {n} contacts ({skipped} skipped)", { n: r.imported, skipped: r.skipped }) : t(r.imported === 1 ? "Imported {n} contact" : "Imported {n} contacts", { n: r.imported }) });
       await load();
     } catch (e) { toast({ text: errText(e), kind: "error" }); }
@@ -201,6 +208,7 @@ export function ContactsApp({ onCompose, openItemId, onOpenedItem }: { onCompose
                 </button>}
               </div>
             ))}
+            {truncated && shown.length > 0 && <div className="muted" style={{ padding: 10, fontSize: 12 }}>{t("Showing the first {n} contacts. Search to find the others.", { n: (CONTACTS_PAGE * 10).toLocaleString() })}</div>}
             {shown.length === 0 && loadError && <div className="empty"><Users size={34} strokeWidth={1.4} /><div>{t("Couldn't load your contacts: {error}", { error: loadError })}</div><button className="btn" onClick={() => void load()}>{t("Try again")}</button></div>}
             {shown.length === 0 && !loadError && loadedFor === null && <LoadingMail compact />}
             {shown.length === 0 && !loadError && loadedFor !== null && <div className="empty"><Users size={34} strokeWidth={1.4} /><div>{inTrash ? t("Trash is empty. Deleted contacts stay here for 30 days.") : q ? t("No contacts match your search.") : t("No contacts yet. Create one or import a vCard/CSV file.")}</div></div>}

@@ -47,6 +47,13 @@ export type Permission = (typeof PERMISSIONS)[number]["key"];
 export const PERMISSION_KEYS = PERMISSIONS.map((p) => p.key) as Permission[];
 const ADMIN_PERMISSIONS = PERMISSION_KEYS.filter((p) => p !== "ediscovery");
 
+/**
+ * Areas that act on the whole organization whatever the role's scope (anyone's mail, every mailbox, org-wide
+ * lists): a role limited to some domains or groups can't include them.
+ */
+export const WHOLE_ORG_PERMISSIONS: Permission[] = ["ediscovery", "retention", "migration", "shared", "groups", "spam", "backups"];
+export const SCOPED_WHOLE_ORG_ERROR = "A role limited to some domains or groups can't include eDiscovery, retention, migration, shared mailboxes, groups, spam control or backups: they act on the whole organization";
+
 export type RoleScope = { domainIds: string[]; groupIds: string[] };
 export type Access = { full: boolean; permissions: Set<Permission>; readOnly: Set<Permission>; scope: RoleScope | null; customRoleId: string | null; customRoleName: string | null };
 
@@ -59,8 +66,10 @@ export async function accessFor(m: { orgId: string; role: string; customRoleId: 
   const r = await getDb().query.adminRoles.findFirst({ where: and(eq(schema.adminRoles.id, m.customRoleId), eq(schema.adminRoles.orgId, m.orgId)) });
   const valid = (list: string[] | undefined) => (list ?? []).filter((p): p is Permission => (PERMISSION_KEYS as string[]).includes(p));
   const scoped = Boolean(r && (r.scopeDomainIds.length || r.scopeGroupIds.length));
+  // A scoped role saved before whole-organization areas were refused for it simply doesn't get them.
+  const allowed = (p: Permission) => !scoped || !WHOLE_ORG_PERMISSIONS.includes(p);
   return {
-    full: false, permissions: new Set(valid(r?.permissions)), readOnly: new Set(valid(r?.readOnly)),
+    full: false, permissions: new Set(valid(r?.permissions).filter(allowed)), readOnly: new Set(valid(r?.readOnly)),
     scope: scoped ? { domainIds: r!.scopeDomainIds, groupIds: r!.scopeGroupIds } : null,
     customRoleId: r?.id ?? null, customRoleName: r?.name ?? null,
   };
@@ -179,9 +188,11 @@ const roleInput = z.object({
 const rolePatch = z.object({ name: z.string().trim().min(1).max(60), description: z.string().trim().max(300), permissions: roleInput.shape.permissions, readOnly: permList, scopeDomainIds: idList, scopeGroupIds: idList }).partial();
 
 /** Read-only entries must be among the role's permissions; scope ids must be this organization's. */
-async function checkRoleShape(ctx: AdminCtx, v: { permissions?: string[]; readOnly?: string[]; scopeDomainIds?: string[]; scopeGroupIds?: string[] }, current?: { permissions: string[] }) {
+async function checkRoleShape(ctx: AdminCtx, v: { permissions?: string[]; readOnly?: string[]; scopeDomainIds?: string[]; scopeGroupIds?: string[] }, current?: { permissions: string[]; scopeDomainIds: string[]; scopeGroupIds: string[] }) {
   const perms = v.permissions ?? current?.permissions ?? [];
   if (v.readOnly?.some((p) => !perms.includes(p))) throw new AppError("invalid_input", "Read-only areas must be among the role's areas");
+  const scoped = (v.scopeDomainIds ?? current?.scopeDomainIds ?? []).length + (v.scopeGroupIds ?? current?.scopeGroupIds ?? []).length > 0;
+  if (scoped && perms.some((p) => (WHOLE_ORG_PERMISSIONS as string[]).includes(p))) throw new AppError("invalid_input", SCOPED_WHOLE_ORG_ERROR);
   const db = getDb();
   if (v.scopeDomainIds?.length) {
     const n = (await db.select({ id: schema.domains.id }).from(schema.domains).where(and(eq(schema.domains.orgId, ctx.orgId), inArray(schema.domains.id, v.scopeDomainIds)))).length;

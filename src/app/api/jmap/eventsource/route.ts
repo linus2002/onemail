@@ -13,6 +13,9 @@ export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 const REVALIDATE_MS = 5 * 60_000;
+/** Open event streams per person in this process (JMAP_MAX_STREAMS_PER_USER): each holds a subscription and timers. */
+const MAX_STREAMS_PER_USER = Number(process.env.JMAP_MAX_STREAMS_PER_USER || 10);
+const openStreams = new Map<string, number>();
 
 export async function GET(req: NextRequest) {
   let user;
@@ -25,15 +28,30 @@ export async function GET(req: NextRequest) {
     if (!browserNavigation(req)) res.headers.set("WWW-Authenticate", 'Basic realm="Relaymail", charset="UTF-8"' /* kept after the rename: saved logins are per realm */);
     return res;
   }
+  const streamsOpen = openStreams.get(user.userId) ?? 0;
+  if (streamsOpen >= MAX_STREAMS_PER_USER) {
+    return Response.json({ type: "about:blank", status: 429, detail: `Too many open event streams (at most ${MAX_STREAMS_PER_USER}); close one first` }, { status: 429, headers: { "Retry-After": "60" } });
+  }
+  openStreams.set(user.userId, streamsOpen + 1);
+  let released = false;
+  const release = () => {
+    if (released) return;
+    released = true;
+    const left = (openStreams.get(user.userId) ?? 1) - 1;
+    if (left > 0) openStreams.set(user.userId, left); else openStreams.delete(user.userId);
+  };
   const q = req.nextUrl.searchParams;
   const types = (q.get("types") ?? "*").split(",").map((t) => t.trim()).filter(Boolean);
   const wants = (t: string) => types.includes("*") || types.includes(t);
   const closeAfterState = q.get("closeafter") === "state";
   const pingSeconds = Math.min(Math.max(Number(q.get("ping") ?? 0) || 0, 0), 300);
-  let accounts = new Set((await listAccessibleMailboxes(user.userId)).map((m) => m.id));
+  let accounts: Set<string>;
+  try { accounts = new Set((await listAccessibleMailboxes(user.userId)).map((m) => m.id)); } catch (e) { release(); throw e; }
   const last = new Map<string, Record<string, string>>();
   const enc = new TextEncoder();
-  let cleanup = () => {};
+  let cleanup = () => release();
+  // Until the stream is set up, a client going away still gives its slot back (cleanup is replaced once it is).
+  req.signal.addEventListener("abort", () => cleanup());
 
   const stream = new ReadableStream<Uint8Array>({
     async start(controller) {
@@ -89,6 +107,7 @@ export async function GET(req: NextRequest) {
       cleanup = () => {
         if (closed) return;
         closed = true;
+        release();
         clearInterval(recheck);
         clearInterval(ping);
         if (timer) clearTimeout(timer);

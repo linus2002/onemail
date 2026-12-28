@@ -423,7 +423,7 @@ function Signatures({ address, mailboxId }: { address: string; mailboxId: string
             </td>
             <td style={{ whiteSpace: "nowrap" }}>
               <button className="btn" aria-pressed={edit?.id === s.id} onClick={() => void open(s)}>{t("Edit")}</button>{" "}
-              <button className="btn btn-danger" onClick={async () => { if (!await askConfirm(t("Delete the signature \"{name}\"?", { name: s.name }))) return; try { await api(`signatures/${s.id}`, { method: "DELETE" }); if (edit?.id === s.id) { setEdit(null); setOrig(""); } await load(); toast({ text: t("Signature deleted") }); } catch (e) { toast({ text: t("Couldn't delete the signature: {error}", { error: errText(e) }), kind: "error" }); } }}>{t("Delete")}</button>
+              <button className="btn btn-danger" onClick={async () => { if (!await askConfirm(t("Delete the signature \"{name}\"?", { name: s.name }), { ok: "Delete", danger: true })) return; try { await api(`signatures/${s.id}`, { method: "DELETE" }); if (edit?.id === s.id) { setEdit(null); setOrig(""); } await load(); toast({ text: t("Signature deleted") }); } catch (e) { toast({ text: t("Couldn't delete the signature: {error}", { error: errText(e) }), kind: "error" }); } }}>{t("Delete")}</button>
             </td>
           </tr>
         ))}
@@ -623,14 +623,14 @@ function Filters({ mailboxId, folders, tags }: { mailboxId: string; folders: Fol
             <td><strong>{r.name}</strong>{r.sieveScriptId && <span className="tag-pill" style={{ marginLeft: 6 }} title={t("Made from the Sieve script your mail app manages; changing the script there replaces it")}>Sieve</span>}
               <div className="muted">{r.match === "always" ? t("All messages") : t(r.match === "any" ? "{n} condition(s), match any" : r.match === "pattern" ? "{n} condition(s), advanced pattern" : "{n} condition(s), match all", { n: r.conditions.length })} · {r.actions.map((a) => actionLabel(a.type)).join(", ")}{r.stopProcessing ? ` · ${t("then stop")}` : ""}</div></td>
             <td className="muted" style={{ whiteSpace: "nowrap" }}>{t(r.matchCount === 1 ? "{n} match" : "{n} matches", { n: r.matchCount })}
-              {r.matchCount > 0 && <button className="btn btn-ghost" style={{ fontSize: 11.5, padding: "0 6px" }} title={t("Start counting again from zero")} onClick={async () => { if (await askConfirm(t("Reset the match count of \"{name}\" to 0?", { name: r.name }))) await attempt(async () => { await api(`mailboxes/${mailboxId}/filters/${r.id}/reset-count`, { method: "POST" }); await load(); }); }}>{t("Reset")}</button>}
+              {r.matchCount > 0 && <button className="btn btn-ghost" style={{ fontSize: 11.5, padding: "0 6px" }} title={t("Start counting again from zero")} onClick={async () => { if (await askConfirm(t("Reset the match count of \"{name}\" to 0?", { name: r.name }), { ok: "Reset", danger: true })) await attempt(async () => { await api(`mailboxes/${mailboxId}/filters/${r.id}/reset-count`, { method: "POST" }); await load(); }); }}>{t("Reset")}</button>}
             </td>
             <td style={{ whiteSpace: "nowrap" }}>
               <button className="btn btn-ghost" onClick={() => void move(i, -1)} aria-label={t("Move up")}><ArrowUp size={16} /></button>
               <button className="btn btn-ghost" onClick={() => void move(i, 1)} aria-label={t("Move down")}><ArrowDown size={16} /></button>
               {r.direction === "incoming" && <button className="btn" title={t("Apply this filter to mail you already have")} onClick={() => setRunFor({ id: r.id, name: r.name, folderId: folders.find((f) => f.kind === "inbox")?.id ?? "", busy: false })}>{t("Run now")}</button>}{" "}
               <button className="btn" aria-pressed={edit?.id === r.id} onClick={() => void open({ ...r, actions: r.actions.map((a) => (a.type === "snooze" ? { ...a, hours: Number(a.minutes) / 60 } : a)) })}>{t("Edit")}</button>{" "}
-              <button className="btn btn-danger" onClick={async () => { if (await askConfirm(t("Delete filter \"{name}\"?", { name: r.name }))) await attempt(async () => { await api(`mailboxes/${mailboxId}/filters/${r.id}`, { method: "DELETE" }); await load(); }, `${t("Couldn't delete the filter:")} `); }}>{t("Delete")}</button>
+              <button className="btn btn-danger" onClick={async () => { if (await askConfirm(t("Delete filter \"{name}\"?", { name: r.name }), { ok: "Delete", danger: true })) await attempt(async () => { await api(`mailboxes/${mailboxId}/filters/${r.id}`, { method: "DELETE" }); await load(); }, `${t("Couldn't delete the filter:")} `); }}>{t("Delete")}</button>
             </td>
           </tr>
         ))}
@@ -962,7 +962,7 @@ function Security() {
       <div className="row" style={{ marginTop: 20, justifyContent: "space-between", flexWrap: "wrap" }}>
         <h3 style={{ margin: 0 }}>{t("Where you're signed in")}</h3>
         {sessions && sessions.sessions.length > 1 && (
-          <button className="btn" onClick={async () => { if (await askConfirm(t("Sign out of every other device and browser? This one stays signed in."))) void run(() => api("me/sessions/sign-out-others", { method: "POST" }), t("Signed out everywhere else")); }}>{t("Sign out all other devices")}</button>
+          <button className="btn" onClick={async () => { if (await askConfirm(t("Sign out of every other device and browser? This one stays signed in."), { ok: "Sign out", danger: true })) void run(() => api("me/sessions/sign-out-others", { method: "POST" }), t("Signed out everywhere else")); }}>{t("Sign out all other devices")}</button>
         )}
       </div>
       <div className="table-scroll">
@@ -970,7 +970,7 @@ function Security() {
         {sessions?.sessions.map((s) => (
           <tr key={s.id}>
             <td title={s.userAgent ?? undefined}>{deviceName(s.userAgent)}<div className="muted">{t("{ip} · signed in {signedIn} · last active {lastActive}", { ip: s.ip ?? t("unknown IP"), signedIn: fmtDate(s.createdAt), lastActive: fmtDate(s.lastSeenAt) })}</div></td>
-            <td>{s.id === sessions.current ? <span className="muted">{t("This device")}</span> : <button className="btn" onClick={() => void askConfirm(t("Sign out this device? It will need to sign in again."), { title: "Sign out device", ok: "Sign out" }).then((yes) => { if (yes) void run(() => api(`me/sessions/${s.id}`, { method: "DELETE" }), t("Session signed out")); })}>{t("Sign out")}</button>}</td>
+            <td>{s.id === sessions.current ? <span className="muted">{t("This device")}</span> : <button className="btn" onClick={() => void askConfirm(t("Sign out this device? It will need to sign in again."), { title: "Sign out device", ok: "Sign out", danger: true }).then((yes) => { if (yes) void run(() => api(`me/sessions/${s.id}`, { method: "DELETE" }), t("Session signed out")); })}>{t("Sign out")}</button>}</td>
           </tr>
         ))}
       </tbody></table>
@@ -1072,7 +1072,7 @@ function AutoArchive({ mailboxId, folders }: { mailboxId: string; folders: Folde
             <td className="muted">{r.lastRunAt ? t("Last run {date}", { date: fmtDate(r.lastRunAt) }) : t("Not run yet")}</td>
             <td style={{ whiteSpace: "nowrap" }}>
               <button className="btn" onClick={() => void edit({ folderId: r.folderId, olderThanDays: r.olderThanDays, skipUnread: r.skipUnread, skipFlagged: r.skipFlagged })}>{t("Edit")}</button>{" "}
-              <button className="btn btn-danger" onClick={async () => { if (await askConfirm(t("Stop auto-archiving {folder}?", { folder: r.folderName }))) await attempt(async () => { await api(`mailboxes/${mailboxId}/auto-archive/${r.id}`, { method: "DELETE" }); await load(); }); }}>{t("Remove")}</button>
+              <button className="btn btn-danger" onClick={async () => { if (await askConfirm(t("Stop auto-archiving {folder}?", { folder: r.folderName }), { ok: "Remove", danger: true })) await attempt(async () => { await api(`mailboxes/${mailboxId}/auto-archive/${r.id}`, { method: "DELETE" }); await load(); }); }}>{t("Remove")}</button>
             </td>
           </tr>
         ))}

@@ -21,5 +21,31 @@ export function limitConnections<S extends net.Server>(server: S, opts: { max?: 
   return server;
 }
 
+/**
+ * Open connections per address for servers that don't hand over sockets (smtp-server): take() a slot when a
+ * session starts (false: over the cap, refuse it), release() when it ends. Keyed by session so a release for a
+ * session that never got a slot (refused) changes nothing.
+ */
+export function perIpConcurrency(perIp: number) {
+  const open = new Map<string, number>();
+  const holders = new Map<string, string>();
+  return {
+    take(sessionId: string, ip: string): boolean {
+      const n = (open.get(ip) ?? 0) + 1;
+      if (n > perIp) return false;
+      open.set(ip, n); holders.set(sessionId, ip);
+      return true;
+    },
+    release(sessionId: string) {
+      const ip = holders.get(sessionId);
+      if (ip === undefined) return;
+      holders.delete(sessionId);
+      const left = (open.get(ip) ?? 1) - 1;
+      if (left > 0) open.set(ip, left); else open.delete(ip);
+    },
+    count: (ip: string) => open.get(ip) ?? 0,
+  };
+}
+
 /** The longest command line any of these servers accepts before the connection is closed. */
 export const MAX_COMMAND_LINE = 64 * 1024;

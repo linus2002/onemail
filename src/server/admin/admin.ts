@@ -4,7 +4,7 @@
  * (built-in super_admin / admin, or a custom admin role);
  * every mutation is written to the audit log.
  */
-import { journalSettings, setJournalSettings } from "../mail/journal";
+import { journalSettings, mayChangeJournalAddress, setJournalSettings } from "../mail/journal";
 import { aiAdminStatus, setAiSettings } from "../mail/ai";
 import * as resources from "../apps/resources";
 import { NextResponse } from "next/server";
@@ -39,7 +39,7 @@ import { adminResetLink, adoptInvitationEmail } from "../auth/recovery";
 import { accessFor, assertAllowed, assertCustomRoleTarget, registerRoleRoutes, ruleFor, scopedUserIds, unlinkFromDirectory } from "./roles";
 import { previewImport, runImport } from "./user-import";
 import { exportUsers } from "./user-export";
-import { cancelDkimRotation, dkimState, generateDkim, recordsFor, setMtaSts, verifyDomain } from "./domain-dns";
+import { cancelDkimRotation, claimUnverifiedDomain, dkimState, generateDkim, recordsFor, setMtaSts, verifyDomain } from "./domain-dns";
 import { reportSummary } from "./mail-reports";
 import * as backups from "./backups";
 import { systemStatus } from "./status";
@@ -112,6 +112,33 @@ function inviteUrl(token: string) {
   return `${env().APP_ORIGIN.replace(/\/$/, "")}/invite/${token}`;
 }
 
+/**
+ * Resending (which hands out a fresh link) or revoking an invitation that gives a custom admin role: only someone
+ * who could give that role today. Otherwise an administrator could resend the super admin's invitation for an
+ * eDiscovery role, take the new link and accept it as someone they control. (Custom-role holders are kept off any
+ * invitation with admin access in roles.ts assertCustomRoleTarget.)
+ */
+export async function assertMayManageInvitation(ctx: AdminCtx, meta: InviteMeta) {
+  if (ctx.role === "super_admin" || !meta.customRoleId) return;
+  const role = await getDb().query.adminRoles.findFirst({ where: and(eq(schema.adminRoles.id, meta.customRoleId), eq(schema.adminRoles.orgId, ctx.orgId)) });
+  if (role?.permissions.some((p) => !(ctx.permissions as ReadonlySet<string>).has(p))) throw new AppError("forbidden", "Only the super admin can manage an invitation that gives eDiscovery access");
+}
+
+/**
+ * At acceptance: the custom role an invitation carries still applies only if whoever made the invitation could give
+ * it now (the role may have gained eDiscovery since, or the inviter may have lost admin access). Otherwise the
+ * person joins without it, and an administrator can give them a role afterwards.
+ */
+async function grantableRole(tx: Pick<ReturnType<typeof getDb>, "query">, orgId: string, meta: InviteMeta) {
+  if (!meta.customRoleId) return null;
+  const role = await tx.query.adminRoles.findFirst({ where: and(eq(schema.adminRoles.id, meta.customRoleId), eq(schema.adminRoles.orgId, orgId)) });
+  if (!role) return null;
+  const inviter = meta.invitedBy ? await tx.query.orgMembers.findFirst({ where: and(eq(schema.orgMembers.orgId, orgId), eq(schema.orgMembers.userId, meta.invitedBy), eq(schema.orgMembers.status, "active")) }) : null;
+  if (inviter?.role === "super_admin") return role;
+  if (inviter?.role === "admin" && !role.permissions.includes("ediscovery")) return role;
+  return null;
+}
+
 async function sendInviteEmail(ctx: AdminCtx, to: string, orgName: string, address: string, url: string) {
   const mb = await primaryMailbox(ctx.userId);
   if (!mb) return false;
@@ -164,8 +191,9 @@ export async function acceptInvitation(token: string, input: { password: string;
     if (await tx.query.users.findFirst({ where: eq(schema.users.email, row.email) })) throw new AppError("conflict", "This address is already in use");
     const displayName = input.displayName?.trim() || meta.displayName;
     const [user] = await tx.insert(schema.users).values({ email: row.email, passwordHash, displayName, emailVerifiedAt: new Date() }).returning();
-    // An admin role chosen at import time still applies only if it exists when the invitation is accepted.
-    const customRole = meta.customRoleId ? await tx.query.adminRoles.findFirst({ where: and(eq(schema.adminRoles.id, meta.customRoleId), eq(schema.adminRoles.orgId, org.id)) }) : null;
+    // An admin role chosen at import time still applies only if it exists when the invitation is accepted, and
+    // whoever invited could still give it (grantableRole).
+    const customRole = await grantableRole(tx, org.id, meta);
     await tx.insert(schema.orgMembers).values({ orgId: org.id, userId: user!.id, role: meta.role, customRoleId: customRole?.id ?? null });
     const mailbox = await createMailbox(tx, { orgId: org.id, domainId: meta.domainId, address: row.email, displayName, quotaBytes: meta.quotaBytes ?? org.defaultQuotaBytes, ownerUserId: user!.id });
     await audit({ orgId: org.id, actorUserId: user!.id, action: "user.invite_accept", targetType: "user", targetId: user!.id, meta: { address: row.email } }, tx);
@@ -278,12 +306,13 @@ export function registerAdminRoutes(baseRoute: RouteRegistrar) {
   });
 
   // Compliance journaling (mail/journal.ts).
-  route("GET", "admin/retention/journal", async ({ user }) => journalSettings((await adminContext(user.userId)).orgId));
+  // canChangeAddress: whether this administrator may choose the archive address (mayChangeJournalAddress).
+  route("GET", "admin/retention/journal", async ({ user }) => { const ctx = await adminContext(user.userId); return { ...(await journalSettings(ctx.orgId)), canChangeAddress: mayChangeJournalAddress(ctx) }; });
   route("PUT", "admin/retention/journal", async ({ user, body }) => {
     const ctx = await adminContext(user.userId);
     const v = await setJournalSettings(ctx, body);
     await audit({ orgId: ctx.orgId, actorUserId: ctx.userId, action: "admin.journal.update", targetType: "org", targetId: ctx.orgId, meta: v });
-    return v;
+    return { ...v, canChangeAddress: mayChangeJournalAddress(ctx) };
   });
   // AI help (mail/ai.ts): the server's provider, and the organization's switch.
   route("GET", "admin/security/ai", async ({ user }) => aiAdminStatus((await adminContext(user.userId)).orgId));
@@ -333,7 +362,16 @@ export function registerAdminRoutes(baseRoute: RouteRegistrar) {
       order by (u.status = 'deleted'), lower(u.display_name)`);
     // A scoped admin role sees only the people it covers.
     const inScope = await scopedUserIds(ctx);
-    return rows.rows.filter((r) => !inScope || inScope.has(r.id as string)).map((r) => ({
+    const visible = rows.rows.filter((r) => !inScope || inScope.has(r.id as string));
+    // The list also feeds the people pickers of every admin area; a role without the Users permission gets only
+    // what a picker needs, not phone numbers, two-factor, recovery or forwarding details.
+    if (!ctx.permissions.has("users")) {
+      return visible.map((r) => ({
+        id: r.id, email: r.email, displayName: r.display_name, role: r.role, status: r.user_status === "deleted" ? "deleted" : r.status,
+        mailboxId: r.mailbox_id, isSelf: r.id === ctx.userId, aliases: (r.aliases as string[] | null) ?? [],
+      }));
+    }
+    return visible.map((r) => ({
       id: r.id, email: r.email, displayName: r.display_name, role: r.role, customRoleId: r.custom_role_id ?? null, customRoleName: r.custom_role_name ?? null, status: r.user_status === "deleted" ? "deleted" : r.status, mfa: r.mfa,
       createdAt: r.created_at, lastLogin: r.last_login, mailboxId: r.mailbox_id, usedBytes: Number(r.used_bytes ?? 0), quotaBytes: Number(r.quota_bytes ?? 0), isSelf: r.id === ctx.userId,
       aliases: (r.aliases as string[] | null) ?? [], recovery: Boolean(r.recovery), forwarding: Boolean(r.forwarding), directory: Boolean(r.directory_managed),
@@ -363,6 +401,21 @@ export function registerAdminRoutes(baseRoute: RouteRegistrar) {
     await audit({ orgId: ctx.orgId, actorUserId: ctx.userId, action: "admin.user.sign_out", targetType: "user", targetId: id });
     return { ok: true };
   });
+  // The person's phones and apps syncing with Exchange ActiveSync: list, remove, block or wipe (access/eas/server.ts).
+  route("GET", "admin/users/:id/devices", async ({ user, params }) => {
+    const ctx = await adminContext(user.userId);
+    const id = uuid.parse(params.id);
+    await memberOf(ctx, id);
+    return (await import("../access/eas/server")).listDevices(id);
+  });
+  route("POST", "admin/users/:id/devices/:device", async ({ user, params, body }) => {
+    const ctx = await adminContext(user.userId);
+    const id = uuid.parse(params.id);
+    assertMayActOnAdmin(ctx, { userId: id, role: (await memberOf(ctx, id)).role }, "manage the devices of");
+    const { action } = z.object({ action: z.enum(["remove", "block", "wipe"]) }).parse(body);
+    await (await import("../access/eas/server")).deviceAction(id, z.string().min(1).max(64).parse(params.device), action, ctx.userId);
+    return { ok: true };
+  });
   route("POST", "admin/users/:id/reset-mfa", async ({ user, params }) => {
     const { adminResetMfa } = await import("../auth/mfa");
     await adminResetMfa(await adminContext(user.userId), uuid.parse(params.id));
@@ -386,6 +439,7 @@ export function registerAdminRoutes(baseRoute: RouteRegistrar) {
     const ctx = await adminContext(user.userId);
     const row = await db().query.authTokens.findFirst({ where: and(eq(schema.authTokens.id, uuid.parse(params.id)), eq(schema.authTokens.orgId, ctx.orgId), eq(schema.authTokens.kind, "org_invite"), isNull(schema.authTokens.usedAt)) });
     if (!row) throw notFound("Invitation");
+    await assertMayManageInvitation(ctx, row.meta as InviteMeta);
     const token = randomToken(32); // rotate: the previous link stops working
     await db().update(schema.authTokens).set({ tokenHash: hashToken(token), expiresAt: new Date(Date.now() + INVITE_TTL_MS) }).where(eq(schema.authTokens.id, row.id));
     const meta = row.meta as InviteMeta;
@@ -396,7 +450,10 @@ export function registerAdminRoutes(baseRoute: RouteRegistrar) {
   });
   route("DELETE", "admin/invitations/:id", async ({ user, params }) => {
     const ctx = await adminContext(user.userId);
-    const res = await db().delete(schema.authTokens).where(and(eq(schema.authTokens.id, uuid.parse(params.id)), eq(schema.authTokens.orgId, ctx.orgId), eq(schema.authTokens.kind, "org_invite"))).returning();
+    const where = and(eq(schema.authTokens.id, uuid.parse(params.id)), eq(schema.authTokens.orgId, ctx.orgId), eq(schema.authTokens.kind, "org_invite"));
+    const inv = await db().query.authTokens.findFirst({ where });
+    if (inv) await assertMayManageInvitation(ctx, inv.meta as InviteMeta);
+    const res = await db().delete(schema.authTokens).where(where).returning();
     if (!res.length) throw notFound("Invitation");
     await audit({ orgId: ctx.orgId, actorUserId: ctx.userId, action: "admin.user.invite_revoke", targetType: "invitation", targetId: res[0]!.id, meta: { address: res[0]!.email } });
     return { ok: true };
@@ -440,7 +497,10 @@ export function registerAdminRoutes(baseRoute: RouteRegistrar) {
   route("POST", "admin/domains", async ({ user, body }) => {
     const ctx = await adminContext(user.userId);
     const { name } = z.object({ name: z.string().trim().toLowerCase().regex(/^(?!-)[a-z0-9-]{1,63}(?:\.[a-z0-9-]{1,63})+$/, "Enter a valid domain such as example.com") }).parse(body);
-    if (await db().query.domains.findFirst({ where: eq(schema.domains.name, name) })) throw new AppError("conflict", "This domain is already registered");
+    const held = await db().query.domains.findFirst({ where: eq(schema.domains.name, name) });
+    // Held by another organization that never verified it: proving ownership in DNS takes it over (domain-dns.ts).
+    if (held && held.orgId !== ctx.orgId && !held.verifiedAt) return claimUnverifiedDomain(ctx, name);
+    if (held) throw new AppError("conflict", "This domain is already registered");
     // The check above can race another request adding the same name: the unique index decides, as a conflict.
     const [d] = await db().insert(schema.domains).values({ orgId: ctx.orgId, name, verificationToken: `bishnoi-verify=${randomToken(16)}` }).returning().catch((e: unknown) => {
       const code = (e as { code?: string; cause?: { code?: string } }).cause?.code ?? (e as { code?: string }).code;

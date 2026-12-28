@@ -31,6 +31,7 @@ import { TableScroll, usePaged } from "./listTools";
 import { clearAllHistory } from "../mail/search-history";
 import { t as tr } from "../i18n";
 import { EmptyState } from "./EmptyState";
+import { DevicesList } from "../mail/Devices";
 
 type Section = "signatures" | "resources" | "status" | "backups" | "directory" | "sso" | "roles" | "dashboard" | "users" | "groups" | "shared" | "aliases" | "policies" | "spam" | "security" | "reports" | "retention" | "ediscovery" | "migration" | "domains" | "audit" | "org";
 interface UserRow { id: string; email: string; displayName: string; role: "super_admin" | "admin" | "user"; customRoleId: string | null; customRoleName: string | null; status: "active" | "suspended" | "deleted"; mfa: boolean; lastLogin: string | null; usedBytes: number; quotaBytes: number; isSelf: boolean; mailboxId: string | null; aliases: string[]; recovery: boolean; forwarding: boolean; directory: boolean; jobTitle: string | null; department: string | null; mobilePhone: string | null; officePhone: string | null }
@@ -335,6 +336,7 @@ function UsersSection() {
   const [inviting, setInviting] = useState(false);
   const [link, setLink] = useState<{ address: string; url: string; emailed: boolean } | null>(null);
   const [aliasUser, setAliasUser] = useState<UserRow | null>(null);
+  const [devicesUser, setDevicesUser] = useState<UserRow | null>(null);
   const [roleUser, setRoleUser] = useState<UserRow | null>(null);
   const [workUser, setWorkUser] = useState<UserRow | null>(null);
   const [importing, setImporting] = useState(false);
@@ -398,7 +400,8 @@ function UsersSection() {
                 ...(u.mailboxId ? [{ label: tr("Email aliases…"), onClick: () => setAliasUser(u) }] : []),
                 { label: tr("Create password reset link…"), onClick: () => void api<{ url: string; emailedTo: string | null }>(`admin/users/${u.id}/password-reset`, { method: "POST" }).then((r) => setResetLink({ address: u.email, ...r }), (e: Error) => toast({ text: e.message, kind: "error" })) },
                 { label: tr("Require password change"), onClick: () => void run(() => api(`admin/users/${u.id}/require-password-change`, { method: "POST" }), tr("They will choose a new password next time they open Mail")) },
-                { label: tr("Sign out of all devices"), onClick: async () => { if (await askConfirm(tr("Sign {name} out of all devices? They will have to sign in again everywhere.", { name: u.displayName }), { ok: "Sign out" })) void run(() => api(`admin/users/${u.id}/sign-out`, { method: "POST" }), tr("Signed out everywhere")); } },
+                { label: tr("Phones and tablets…"), onClick: () => setDevicesUser(u) },
+                { label: tr("Sign out of all devices"), onClick: async () => { if (await askConfirm(tr("Sign {name} out of all devices? They will have to sign in again everywhere.", { name: u.displayName }), { ok: "Sign out", danger: true })) void run(() => api(`admin/users/${u.id}/sign-out`, { method: "POST" }), tr("Signed out everywhere")); } },
                 { label: tr("Reset two-factor…"), onClick: async () => { if (await askConfirm(tr("Reset two-factor for {name}? Their authenticator app, passkeys and recovery codes are removed and they are signed out everywhere. Only do this after confirming who is asking (for example by phone): anyone with their password could then sign in with it alone.", { name: u.displayName }), { ok: "Reset", danger: true })) void run(() => api(`admin/users/${u.id}/reset-mfa`, { method: "POST" }), tr("Two-factor reset. They were emailed and can set it up again.")); } },
                 { label: tr("Edit work details…"), onClick: () => setWorkUser(u) },
                 { label: tr("Change storage quota…"), onClick: async () => { const gb = await askPrompt(tr("Mailbox quota in GB"), String(Math.round(u.quotaBytes / 1024 ** 3)), { title: tr("Storage quota for {name}", { name: u.displayName }) }); if (gb && !(Number(gb) > 0)) { toast({ text: tr("Enter a number of GB greater than 0"), kind: "error" }); return; } if (gb && Number(gb) > 0) void run(() => api(`admin/users/${u.id}`, { method: "PATCH", body: { quotaBytes: Math.round(Number(gb) * 1024 ** 3) } }), tr("Quota updated")); } },
@@ -434,6 +437,13 @@ function UsersSection() {
       {resetLink && <ResetLinkModal {...resetLink} onClose={() => setResetLink(null)} />}
       {workUser && <WorkDetailsModal user={workUser} onClose={() => setWorkUser(null)} onSaved={() => { setWorkUser(null); load(); }} />}
       {aliasUser && <AliasesModal user={aliasUser} onClose={() => setAliasUser(null)} onChanged={load} />}
+      {devicesUser && (
+        <Modal title={tr("Phones and tablets of {name}", { name: devicesUser.displayName })} onClose={() => setDevicesUser(null)}>
+          <div className="muted" style={{ fontSize: 11.5 }}>{tr("Devices syncing with Exchange ActiveSync. If one is lost or stolen, wipe it: the next time it connects it erases its data.")}</div>
+          <DevicesList base={`admin/users/${devicesUser.id}/devices`} admin />
+          <div className="row" style={{ justifyContent: "flex-end" }}><button className="btn" onClick={() => setDevicesUser(null)}>{tr("Close")}</button></div>
+        </Modal>
+      )}
       {menu.node}
     </div>
   );

@@ -11,12 +11,16 @@ export const SERVICE_KINDS: ServiceKind[] = ["worker", "smtp", "mail-access", "d
 /** A service not heard from for this long counts as stopped. */
 export const STALE_MS = 3 * 60_000;
 
-/** state: what the service reports with each beat (the worker: whether its relay settings hold outgoing mail). */
-export function startHeartbeat(kind: ServiceKind, state?: () => { outgoingPaused?: boolean }): () => void {
+/**
+ * state: what the service reports with each beat (the worker: whether its relay settings hold outgoing mail; inbound
+ * SMTP: why it runs without TLS, if it does).
+ */
+export function startHeartbeat(kind: ServiceKind, state?: () => { outgoingPaused?: boolean; tlsProblem?: string | null }): () => void {
   const instance = `${kind}:${hostname()}:${process.pid}`;
   const startedAt = new Date();
   const beat = () => {
-    const extra = { outgoingPaused: state?.().outgoingPaused ?? null };
+    const s = state?.();
+    const extra = { outgoingPaused: s?.outgoingPaused ?? null, tlsProblem: s?.tlsProblem ?? null };
     return getDb().insert(schema.serviceHeartbeats).values({ instance, kind, host: hostname(), startedAt, lastSeenAt: new Date(), ...extra })
       .onConflictDoUpdate({ target: schema.serviceHeartbeats.instance, set: { lastSeenAt: new Date(), ...extra } })
       .catch((e: unknown) => console.error(`[${kind}] heartbeat failed`, e));
@@ -43,6 +47,17 @@ export async function workerOutgoingPaused(): Promise<boolean | null> {
     select bool_or(outgoing_paused) as paused from service_heartbeats
     where kind = 'worker' and outgoing_paused is not null and last_seen_at > now() - make_interval(secs => ${STALE_MS / 1000})`);
   return rows[0]?.paused ?? null;
+}
+
+/**
+ * Whether a running inbound SMTP process reports that it has no TLS (no readable certificate): senders that require
+ * TLS (an MTA-STS policy in enforce mode) can't deliver to it.
+ */
+export async function inboundTlsMissing(): Promise<boolean> {
+  const { rows } = await getDb().execute<{ missing: boolean | null }>(sql`
+    select bool_or(tls_problem is not null) as missing from service_heartbeats
+    where kind = 'smtp' and last_seen_at > now() - make_interval(secs => ${STALE_MS / 1000})`);
+  return Boolean(rows[0]?.missing);
 }
 
 /** Maintenance: forget processes not seen for a day. */

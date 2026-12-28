@@ -48,14 +48,21 @@ const cost = (e: Entry) => (e.html?.length ?? 0) + ENTRY_CHARS;
 
 type Converter = (data: Buffer, lang: string) => string | null | Promise<string | null>;
 let convert: Converter = officePreviewPage;
-/** Tests only: replaces the converter (none: the real one) and empties the cache. */
+const testsOnly = (what: string) => {
+  if (process.env.NODE_ENV !== "test" && !process.env.VITEST) throw new Error(`${what} is only for the automated tests`);
+};
+/** Tests only (throws elsewhere): replaces the converter (none: the real one) and empties the cache. */
 export function setOfficeConverterForTests(fn?: Converter) {
+  testsOnly("setOfficeConverterForTests");
   convert = fn ?? officePreviewPage;
   cache.clear();
   cached = 0;
 }
-/** Tests only: the cache's and limiter's state. */
-export const officePreviewState = () => ({ entries: cache.size, chars: cached, running, waiting: waiting.length });
+/** Tests only (throws elsewhere): the cache's and limiter's state. */
+export const officePreviewState = () => {
+  testsOnly("officePreviewState");
+  return { entries: cache.size, chars: cached, running, waiting: waiting.length };
+};
 
 function forget(key: string) {
   const e = cache.get(key);
@@ -107,7 +114,13 @@ async function officePreviewUntitled(blobKey: string, lang: string): Promise<str
     try {
       const data = await blobStore().get(blobKey);
       await new Promise((r) => setImmediate(r)); // let waiting requests run between conversions
-      const html = await convert(data, lang);
+      // A conversion that throws counts as unreadable too, and is remembered like one (FAILED_TTL_MS): a broken
+      // file isn't converted again on every request.
+      let html: string | null;
+      try { html = await convert(data, lang); } catch (err) {
+        console.warn(`[preview] converting a document failed: ${(err as Error).message}`);
+        html = null;
+      }
       remember(key, html);
       return html;
     } finally {

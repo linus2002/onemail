@@ -11,7 +11,7 @@ import { drainJobs, resetDb, verifyDomains } from "./helpers";
 import { register } from "@/server/auth/service";
 import { listAccessibleMailboxes, requireMailbox, type MailboxContext } from "@/server/auth/authz";
 import { SendCryptoError, sendMessage, sendState, sendingStatus, SEND_STILL_SETTLING, type ComposeInput } from "@/server/mail/compose-service";
-import { errInfo, GIVE_UP_EARLY_AFTER, resumePausedDeliveries, setTransport, type SmtpSendResult, type Transport } from "@/server/mail/delivery";
+import { errInfo, OUTGOING_PAUSED, resumePausedDeliveries, setTransport, type SmtpSendResult, type Transport } from "@/server/mail/delivery";
 import { claimJobs, enqueue, MAX_FREE_RELEASES, recoverStaleJobs, releaseJobs, RequeueJobError, runJob } from "@/server/platform/jobs";
 import { handlers, returnStuckOutbox, SEND_CRYPTO_FAILED, SEND_FAILED, SEND_STOPPED, sendFailedTitle, sendFailureReason } from "@/server/jobs/handlers";
 import { ADMIN_SEE_STATUS, ADMIN_WORKER_DOWN, alertAdminsOnce } from "@/server/mail/sending-alerts";
@@ -103,15 +103,17 @@ describe("refusals that won't pass by themselves", () => {
     expect(errInfo({ code: "ETLS", message: "TLS failed" }).giveUpEarly).toBe(false);
   });
 
-  it(`a relay refusing our login fails the delivery after ${GIVE_UP_EARLY_AFTER} attempts and the sender gets a bounce`, async () => {
+  // Ninth audit: the server's relay refusing our login is the server's setting: held (never bounced), see r9-send.test.ts.
+  it("a relay refusing our login holds the delivery without using attempts, and nobody gets a bounce", async () => {
     behaviour = () => { throw Object.assign(new Error("Invalid login"), { code: "EAUTH", responseCode: 535, response: "535 5.7.8 Authentication failed", command: "AUTH PLAIN" }); };
     const { messageId } = await sendMessage(alice.ctx, compose({ to: "a@remote.example", subject: "Bad login" }), { undoSeconds: 0 });
     await runQueue("mail.send");
     const outcomes = await runQueue("mail.deliver", 10);
-    expect(outcomes).toEqual([...Array(GIVE_UP_EARLY_AFTER - 1).fill("retry"), "done"]);
+    expect(outcomes.every((o) => o === "retry")).toBe(true);
     const [d] = await deliveriesOf(messageId);
-    expect(d).toMatchObject({ state: "failed", lastError: "535 5.7.8 Authentication failed" });
-    expect((await getPool().query("select count(*)::int as n from jobs where queue = 'mail.bounce'")).rows[0].n).toBe(1);
+    expect(d).toMatchObject({ state: "deferred", lastError: OUTGOING_PAUSED });
+    expect((await getPool().query("select count(*)::int as n from jobs where queue = 'mail.bounce'")).rows[0].n).toBe(0);
+    expect((await getPool().query("select attempts from jobs where queue = 'mail.deliver'")).rows[0].attempts).toBe(0);
   });
 });
 
@@ -233,7 +235,8 @@ describe("one press of Send", () => {
   it("the same send key twice sends once; a send that failed gives its key back", async () => {
     const key = crypto.randomUUID();
     const first = await sendMessage(alice.ctx, compose({ to: "x@remote.example", subject: "Once" }), { undoSeconds: 30, sendKey: key });
-    await expect(sendMessage(alice.ctx, compose({ to: "x@remote.example", subject: "Once" }), { undoSeconds: 30, sendKey: key })).rejects.toMatchObject({ code: "conflict" });
+    // Ninth audit: the repeat is answered with the first send (not refused).
+    expect(await sendMessage(alice.ctx, compose({ to: "x@remote.example", subject: "Once" }), { undoSeconds: 30, sendKey: key })).toMatchObject({ messageId: first.messageId, repeated: true });
     expect((await getPool().query("select count(*)::int as n from messages where subject = 'Once'")).rows[0].n).toBe(1);
     expect(first.messageId).toBeTruthy();
 

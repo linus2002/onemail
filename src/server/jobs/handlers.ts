@@ -64,7 +64,8 @@ import { messageSummary, pruneDeliveries, queueWebhooks, WEBHOOK_QUEUE, webhookJ
 import { purgeExpiredTokens } from "../api/tokens";
 import { pruneHeartbeats } from "../platform/heartbeat";
 import { sweepChatFiles } from "../chat/service";
-import { backfillStep as smartViewBackfillStep } from "../mail/smart-views";
+import { backfillStep as smartViewBackfillStep, recheckStep as smartViewRecheckStep } from "../mail/smart-views";
+import { SEND_SENDER_INACTIVE, senderStillActive } from "../mail/sender-active";
 
 const m = schema.messages;
 const str = (v: unknown) => (typeof v === "string" ? v : "");
@@ -138,6 +139,8 @@ async function sendFromOutbox(p: Record<string, unknown>, mailboxId: string, mes
   const outbox = await folderByKind(db, mailboxId, "outbox");
   const msg = await db.query.messages.findFirst({ where: and(eq(m.id, messageId), eq(m.mailboxId, mailboxId)) });
   if (!msg || msg.folderId !== outbox.id) return; // cancelled (undo) or already processed
+  // Scheduled by someone since suspended or deleted (or the mailbox disabled): back to Drafts, not sent.
+  if (!(await senderStillActive(mailboxId, msg.sentByUserId))) { await returnToDrafts(mailboxId, messageId, SEND_SENDER_INACTIVE); return; }
   const { raw, messageIdHeader, envelope } = await buildMime(messageId);
   const { key } = await blobStore().put(raw);
 
@@ -557,6 +560,7 @@ const maintenance: JobHandler = async (_p, ctx) => {
   await step("chat file drafts sweep", () => sweepChatFiles());
   await step("stuck Outbox messages", () => returnStuckOutbox());
   await step("smart views backfill", () => smartViewBackfillStep()); // older mail, a few batches per run until done once
+  await step("smart views re-check", () => smartViewRecheckStep()); // newsletters sorted by older rules (migration 0110), once
   return { requeueAt: new Date(Date.now() + 3600_000) };
 };
 

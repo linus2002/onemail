@@ -11,6 +11,7 @@ import { getDb, schema } from "../db";
 import { AppError, notFound } from "../platform/errors";
 import { busySpan, expand, occurrenceZone, safeRRule } from "./recurrence";
 import { groupCalendarLevel, groupCalendarsFor, setGroupCalendarHidden } from "./group-calendar";
+import { shareStillValid } from "./share-scope";
 
 export type CalendarLevel = "owner" | "edit" | "view" | "free_busy";
 const S = schema.calendarShares;
@@ -26,7 +27,8 @@ export async function calendarAccess(userId: string, calendarId: string): Promis
     return { calendar, level };
   }
   if (calendar.userId === userId) return { calendar, level: "owner" };
-  const share = await db.query.calendarShares.findFirst({ where: and(eq(S.calendarId, calendarId), eq(S.userId, userId)) });
+  // Only while they're still colleagues (share-scope.ts).
+  const share = calendar.userId ? await db.query.calendarShares.findFirst({ where: and(eq(S.calendarId, calendarId), eq(S.userId, userId), shareStillValid(calendar.userId, userId)) }) : undefined;
   if (!share) throw notFound("Calendar");
   return { calendar, level: share.permission as CalendarLevel };
 }
@@ -77,7 +79,7 @@ export async function calendarSharesOf(ownerId: string, calendarId: string) {
 export async function sharedWithMe(userId: string) {
   const shared = await getDb().select({ calendar: schema.calendars, permission: S.permission, visible: S.visible, ownerName: schema.users.displayName, ownerEmail: schema.users.email })
     .from(S).innerJoin(schema.calendars, eq(schema.calendars.id, S.calendarId)).innerJoin(schema.users, eq(schema.users.id, schema.calendars.userId))
-    .where(eq(S.userId, userId));
+    .where(and(eq(S.userId, userId), shareStillValid(schema.calendars.userId, S.userId)));
   return [...shared, ...(await groupCalendarsFor(userId)).map((g) => ({ ...g, group: true }))];
 }
 
@@ -99,15 +101,21 @@ export async function freeBusy(viewerId: string, emails: string[], from: Date, t
   const people = emails.length ? await db.select({ id: schema.users.id, email: schema.users.email }).from(schema.users).where(inArray(schema.users.email, emails.slice(0, 20))) : [];
   const out: Record<string, { start: string; end: string }[] | null> = {};
   for (const e of emails.slice(0, 20)) out[e] = null; // null = not someone we can look up (outside the organization)
-  for (const p of people) {
-    if (!org || (await orgOf(p.id)) !== org) continue;
-    const cals = await db.select({ id: schema.calendars.id }).from(schema.calendars).where(eq(schema.calendars.userId, p.id));
-    if (!cals.length) { out[p.email] = []; continue; }
-    // A day wider than asked: an all-day event's UTC dates can lie up to a day from the local day it covers (busySpan trims).
-    const rows = await db.select().from(schema.events).where(and(inArray(schema.events.calendarId, cals.map((c) => c.id)),
-      or(sql`${schema.events.rrule} is not null`, and(lt(schema.events.startsAt, new Date(to.getTime() + 86_400_000)), gte(schema.events.endsAt, new Date(from.getTime() - 86_400_000))))));
+  if (!org || !people.length) return out;
+  // Everyone's organization, calendars and events in three queries, whatever the number of people.
+  const inOrg = new Set((await db.select({ userId: schema.orgMembers.userId }).from(schema.orgMembers)
+    .where(and(eq(schema.orgMembers.orgId, org), inArray(schema.orgMembers.userId, people.map((p) => p.id))))).map((m) => m.userId));
+  const colleagues = people.filter((p) => inOrg.has(p.id));
+  if (!colleagues.length) return out;
+  const cals = await db.select({ id: schema.calendars.id, userId: schema.calendars.userId }).from(schema.calendars).where(inArray(schema.calendars.userId, colleagues.map((p) => p.id)));
+  const ownerOf = new Map(cals.map((c) => [c.id, c.userId]));
+  // A day wider than asked: an all-day event's UTC dates can lie up to a day from the local day it covers (busySpan trims).
+  const rows = cals.length ? await db.select().from(schema.events).where(and(inArray(schema.events.calendarId, cals.map((c) => c.id)),
+    or(sql`${schema.events.rrule} is not null`, and(lt(schema.events.startsAt, new Date(to.getTime() + 86_400_000)), gte(schema.events.endsAt, new Date(from.getTime() - 86_400_000)))))) : [];
+  for (const p of colleagues) {
     const busy: { start: string; end: string }[] = [];
     for (const ev of rows) {
+      if (ownerOf.get(ev.calendarId) !== p.id) continue;
       // Invitations they declined don't make them busy.
       if (ev.organizer && ev.attendees.find((a) => a.email.toLowerCase() === p.email.toLowerCase())?.status === "declined") continue;
       // Shown as free (transparent) doesn't make them busy, as on booking pages.

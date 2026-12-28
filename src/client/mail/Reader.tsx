@@ -1,5 +1,6 @@
 "use client";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
+import { chipText } from "./colour";
 import { CalendarDays, Check, CircleHelp, MapPin, UserRound, Users } from "lucide-react";
 import { AlarmClock, AlertTriangle, Archive, ArchiveRestore, ChevronDown, Clock, CornerUpLeft, CornerUpRight, ExternalLink, FolderInput, Link2, ListChecks, OctagonAlert, Pencil, Printer, ReplyAll, RotateCcw, ShieldCheck, Tag as TagIcon, Trash2, X } from "lucide-react";
 import { api } from "../api";
@@ -87,7 +88,7 @@ function buildSrcDoc(html: string, allowRemote: boolean): string {
   html = html.replace(/<\s*(meta|base)\b[^>]*>/gi, "");
   return `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${csp}"><base target="_blank">
 <style>body{margin:0;font:13px/1.5 "Segoe UI",system-ui,Arial,sans-serif;color:#1d2330;word-wrap:break-word;overflow-wrap:anywhere}img{max-width:100%;height:auto}blockquote{border-left:2px solid #ccc;margin:0 0 0 4px;padding-left:10px;color:#555}pre{white-space:pre-wrap}mark.rm-hit{background:#ffe58a;color:inherit;border-radius:2px}</style>
-</head><body>${html}</body></html>`;
+</head><body dir="auto">${html}</body></html>`;
 }
 
 export function InvitationCard({ mailboxId, messageId }: { mailboxId: string; messageId: string }) {
@@ -282,7 +283,7 @@ function RecallBanner({ at, r }: { at: string; r: RecallResult }) {
   );
 }
 
-export function Reader(p: Props) {
+function ReaderView(p: Props) {
   const toast = useToast();
   const [messages, setMessages] = useState<MessageDetail[] | null>(null);
   const [shareOpen, setShareOpen] = useState(false);
@@ -486,7 +487,7 @@ export function Reader(p: Props) {
       </div>
       {muted && !isDraft && <div className="banner" style={{ margin: "8px 16px 0" }}><BellOff {...I} />{tr("This conversation is muted. New replies skip your Inbox unless they are sent to you alone.")} <button className="btn" onClick={() => void toggleMute()}>{tr("Unmute")}</button></div>}
       <div className="msg" style={{ borderBottom: 0, paddingBottom: 0 }}>
-        <h2>{primary.subject ? highlight(primary.subject, p.highlight?.subject) : tr("(no subject)")} {primary.tagIds.map((t) => tagById.get(t)).filter(Boolean).map((t) => <span key={t!.id} className="chip" style={{ background: t!.color }}>{t!.name}</span>)}</h2>
+        <h2><span dir="auto">{primary.subject ? highlight(primary.subject, p.highlight?.subject) : tr("(no subject)")}</span> {primary.tagIds.map((t) => tagById.get(t)).filter(Boolean).map((t) => <span key={t!.id} className="chip" style={{ background: t!.color, color: chipText(t!.color) }}>{t!.name}</span>)}</h2>
       </div>
       {p.ai && !isDraft && !isProtectedMessage(primary) && <AiReaderPanel key={`${primary.id}:${aiReplyTo?.id ?? ""}`} mailboxId={p.mailboxId} messageId={primary.id} replyToId={aiReplyTo?.id}
         onReply={p.noCompose || !aiReplyTo ? undefined : (text) => p.onReply(aiReplyTo.id, "reply", text)} />}
@@ -503,8 +504,8 @@ export function Reader(p: Props) {
               <SenderAvatar m={m} />
               <div style={{ flex: 1, minWidth: 0 }}>
                 <div>{open && m.fromAddress
-                  ? <button type="button" className="contact-link" {...contactCard.trigger({ address: m.fromAddress, name: m.fromName ?? undefined, self: m.direction === "outbound" })}><strong>{displayFrom(m)}</strong></button>
-                  : <strong>{displayFrom(m)}</strong>} {m.fromName && <span className="muted">&lt;{m.fromAddress}&gt;</span>}
+                  ? <button type="button" className="contact-link" {...contactCard.trigger({ address: m.fromAddress, name: m.fromName ?? undefined, self: m.direction === "outbound" })}><strong dir="auto">{displayFrom(m)}</strong></button>
+                  : <strong dir="auto">{displayFrom(m)}</strong>} {m.fromName && <span className="muted">&lt;{m.fromAddress}&gt;</span>}
                   {open && !ro && canUnsubscribe(m) && <button type="button" className="unsub-link" onClick={(e) => { e.stopPropagation(); setUnsubscribing(m); }}><MailMinus size={13} />{tr("Unsubscribe")}</button>}
                   {open && m.unsubscribe?.doneAt && !inSpam && <span className="muted" style={{ fontSize: 11, marginLeft: 8 }} title={tr("Unsubscribed {time}", { time: fmtDate(m.unsubscribe.doneAt) })}>{tr("Unsubscribed")}</span>}
                 </div>
@@ -580,6 +581,9 @@ export function Reader(p: Props) {
     </div>
   );
 }
+
+/** Memoized: the mail shell re-renders often (search typing, live updates); the message only when its props change. */
+export const Reader = memo(ReaderView);
 
 /** What a quick reply's unsent text is kept under: the conversation in conversation view, else the message. */
 const quickKey = (conversationMode: boolean, m: MessageDetail) => (conversationMode && m.conversationId) || m.id;

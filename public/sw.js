@@ -214,10 +214,20 @@ self.addEventListener("notificationclick", (event) => {
   if (target.origin !== self.location.origin) return;
   event.waitUntil((async () => {
     const windows = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
-    // A message opens in its own window; anything else brings an open Bishnoi window forward.
+    // "/mail?panel=notifications": the bell panel is opened in the window that comes forward.
+    const panel = target.searchParams.get("panel");
+    const show = async (w) => {
+      const focused = await w.focus().catch(() => w);
+      if (panel) (focused || w).postMessage({ type: "open-panel", panel });
+      return focused;
+    };
+    // This page is already open (the message's own window, clicked twice): bring it forward instead of another.
+    const same = windows.find((w) => { const u = new URL(w.url); return u.pathname === target.pathname && u.search === target.search; });
+    if (same) return show(same);
+    // A message opens in its own window; anything else brings an open Bishnoi mail window forward.
     if (target.pathname === "/mail") {
-      const open = windows.find((w) => new URL(w.url).pathname.startsWith("/mail"));
-      if (open) return open.focus();
+      const open = windows.find((w) => new URL(w.url).pathname === "/mail") || windows.find((w) => new URL(w.url).pathname.startsWith("/mail"));
+      if (open) return show(open);
     }
     return self.clients.openWindow(target.href);
   })());

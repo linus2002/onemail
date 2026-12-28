@@ -1,7 +1,7 @@
 import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres";
 import pg from "pg";
 import * as schema from "./schema";
-import { env } from "../env";
+import { env, numEnv } from "../env";
 
 export type DB = NodePgDatabase<typeof schema>;
 export type Tx = Parameters<Parameters<DB["transaction"]>[0]>[0];
@@ -18,7 +18,7 @@ export function getPool(): pg.Pool {
     // then fails, instead of hanging forever (and taking the app down with it).
     const pool = new pg.Pool({
       connectionString: env().DATABASE_URL, max: Number(process.env.DB_POOL_MAX || 10),
-      connectionTimeoutMillis: Number(process.env.DB_CONNECT_TIMEOUT_MS || 15_000),
+      connectionTimeoutMillis: numEnv("DB_CONNECT_TIMEOUT_MS", 15_000, { min: 0 }),
     });
     // An idle connection dropped by the server (restart, network reset) emits 'error' on the pool.
     // Without a listener Node treats it as fatal and the process exits; pg already discards the

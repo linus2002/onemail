@@ -551,6 +551,10 @@ describe("chat: audit round 8", () => {
     expect(changes.find((e) => e.members && e.left?.includes(cat))).toBeTruthy();
     const access = seen.filter((e): e is Extract<typeof e, { type: "chat.access" }> => e.type === "chat.access");
     expect(access.filter((e) => e.userIds.includes(cat))).toHaveLength(2); // added, then left
+    // Access before the change event when people are added, so their streams know the conversation by then.
+    const accessAt = seen.findIndex((e) => e.type === "chat.access" && e.userIds.includes(cat));
+    const addedAt = seen.findIndex((e) => e.type === "chat.changed" && e.conversationId === g.id && e.members && e.userIds?.includes(cat) && !e.left);
+    expect(accessAt).toBeLessThan(addedAt);
   });
 
   it("deleting a user hands their groups on and deletes the ones they leave empty; suspension tells their streams", async () => {
@@ -640,6 +644,20 @@ describe("events stream: the chat filter", () => {
     await s.f.handle(stamp({ type: "chat.access", userIds: ["me"] }));
     expect(await s.f.handle(changedIn("big"))).toBeNull();
     s.tick(SCOPE_TTL_MS + 1);
+  });
+
+  it("someone added to a big conversation whose change event was dropped is told after the access reload", async () => {
+    const s = setup({ orgs: ["org"], conversations: [] });
+    await s.f.isMember("other");
+    // The change event raced the reload: checked against the old list, dropped (and remembered as a miss).
+    expect(await s.f.handle(changedIn("big"))).toBeNull();
+    s.scope.conversations = ["big"];
+    const out = await s.f.handle(stamp({ type: "chat.access", userIds: ["me"] }));
+    expect(out).toContain("event: chat.changed");
+    expect(out).toContain('"conversationId":"big"');
+    expect(await s.f.handle(changedIn("big"))).not.toBeNull();
+    // Nothing new: nothing sent.
+    expect(await s.f.handle(stamp({ type: "chat.access", userIds: ["me"] }))).toBeNull();
   });
 });
 

@@ -8,7 +8,8 @@
  *    Personal events (one person's own view: read, pinned, muted) are only addressed to that person and change
  *    nothing in the cache of anyone else's connection.
  *  - "chat.access" (joined, added, left, removed, suspended, deleted) reloads the list at once, so people taken out
- *    of a big conversation stop receiving its changes and typing straight away, and people added to one start.
+ *    of a big conversation stop receiving its changes and typing straight away, and people added to one start; the
+ *    client gets a chat.changed for each conversation the reload added (services publish access before the change).
  *  - A conversation that isn't in the list (a big public channel the person isn't in) is looked up again at most
  *    once per MISS_TTL_MS, not on every event.
  */
@@ -49,8 +50,17 @@ export function chatEventFilter(userId: string, loadScope: (userId: string) => P
   /** The text to send for a chat event (null: not for this person, or nothing to pass on). */
   async function handle(ev: ChatEvent): Promise<string | null> {
     if (ev.type === "chat.access") {
-      if (ev.userIds.includes(userId)) await reload().catch(() => { chat = null; });
-      return null;
+      if (!ev.userIds.includes(userId)) return null;
+      const before: Set<string> | null = chat ? new Set((chat as { conversations: Set<string> }).conversations) : null;
+      await reload().catch(() => { chat = null; });
+      // Conversations the person was just added to: their client is told, as a big conversation's own change event
+      // (which names no one) may have been checked against the list before this reload and dropped.
+      const after = chat ? (chat as { conversations: Set<string> }).conversations : null;
+      if (!before || !after) return null;
+      const added = [...after].filter((id) => !before.has(id));
+      return added.length
+        ? added.map((conversationId) => `event: chat.changed\ndata: ${JSON.stringify({ type: "chat.changed", conversationId, eventId: ev.eventId, at: ev.at })}\n\n`).join("")
+        : null;
     }
     if (ev.type === "chat.changed") {
       const named = ev.userIds?.includes(userId) ?? false;

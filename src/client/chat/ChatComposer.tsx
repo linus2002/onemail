@@ -162,7 +162,7 @@ export function ChatComposer({ conversationId, members, placeholder, onSend, onT
           ))}
         </ul>
       )}
-      <textarea ref={box} value={text} rows={1} maxLength={MAX} placeholder={placeholder} aria-label={placeholder}
+      <textarea ref={box} dir="auto" value={text} rows={1} maxLength={MAX} placeholder={placeholder} aria-label={placeholder}
         role="combobox" aria-expanded={listOpen} aria-controls={listOpen ? listId : undefined} aria-autocomplete="list"
         aria-activedescendant={listOpen ? `${listId}-${active}` : undefined}
         onChange={(e) => {

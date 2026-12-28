@@ -59,7 +59,7 @@ export function Forwarding({ mailboxId, canChange, visible = true }: { mailboxId
                 {a.blocked && <div className="muted" style={{ fontSize: 11 }}>{a.blocked}</div>}</td>
               <td style={{ whiteSpace: "nowrap", width: 1 }}>
                 {canChange && !a.verified && <button className="btn" disabled={busy} onClick={() => void run(() => api(`${base}/addresses/${a.id}/resend`, { method: "POST" }), t("Sent a new confirmation to {address}", { address: a.address }))}>{t("Resend")}</button>}{" "}
-                {canChange && <button className="icon-btn sm" title={t("Remove")} aria-label={t("Remove {name}", { name: a.address })} onClick={async () => { if (await askConfirm(t("Stop forwarding to {address}?", { address: a.address }))) void run(() => api(`${base}/addresses/${a.id}`, { method: "DELETE" }), t("Address removed")); }}><Trash2 size={15} /></button>}
+                {canChange && <button className="icon-btn sm" title={t("Remove")} aria-label={t("Remove {name}", { name: a.address })} onClick={async () => { if (await askConfirm(t("Stop forwarding to {address}?", { address: a.address }), { ok: "Remove", danger: true })) void run(() => api(`${base}/addresses/${a.id}`, { method: "DELETE" }), t("Address removed")); }}><Trash2 size={15} /></button>}
               </td>
             </tr>
           ))}

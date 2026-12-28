@@ -24,6 +24,10 @@ export class SieveError extends Error {
   constructor(message: string, readonly line?: number) { super(line ? `line ${line}: ${message}` : message); }
 }
 export const MAX_SCRIPT_BYTES = 64 * 1024;
+/** Most scripts one mailbox may keep (ManageSieve PUTSCRIPT). */
+export const MAX_SIEVE_SCRIPTS = 20;
+/** "fileinto" creates missing folders only while the mailbox has fewer folders than this. */
+export const MAX_SIEVE_FOLDERS = 1000;
 export const SIEVE_EXTENSIONS = ["fileinto", "imap4flags"];
 
 // ---------------------------------------------------------------- lexer
@@ -321,6 +325,10 @@ export async function putScript(mailboxId: string, name: string, content: string
   validName(name);
   compileSieve(content); // throws SieveError for anything unsupported
   const db = getDb();
+  if (!(await getScript(mailboxId, name))) {
+    const [{ n }] = await db.select({ n: sql<number>`count(*)::int` }).from(S).where(eq(S.mailboxId, mailboxId)) as [{ n: number }];
+    if (n >= MAX_SIEVE_SCRIPTS) throw new AppError("quota_exceeded", `A mailbox can keep at most ${MAX_SIEVE_SCRIPTS} scripts. Delete one you no longer use.`);
+  }
   const [row] = await db.insert(S).values({ mailboxId, name, content }).onConflictDoUpdate({ target: [S.mailboxId, S.name], set: { content, updatedAt: new Date() } }).returning();
   if (row!.active) await materialize(mailboxId, row!);
   return row!;
@@ -360,6 +368,10 @@ async function folderFor(mailboxId: string, path: string): Promise<string> {
   let parent: string | null = null;
   for (const part of parts) {
     const found: { id: string } | undefined = await db.query.folders.findFirst({ where: and(eq(schema.folders.mailboxId, mailboxId), parent ? eq(schema.folders.parentId, parent) : isNull(schema.folders.parentId), sql`lower(${schema.folders.name}) = lower(${part})`), columns: { id: true } });
+    if (!found) {
+      const [{ n }] = await db.select({ n: sql<number>`count(*)::int` }).from(schema.folders).where(eq(schema.folders.mailboxId, mailboxId)) as [{ n: number }];
+      if (n >= MAX_SIEVE_FOLDERS) throw new AppError("quota_exceeded", `The script files mail into a folder that doesn't exist, and this mailbox already has ${MAX_SIEVE_FOLDERS} folders. Create the folder first or use an existing one.`);
+    }
     parent = found ? found.id : (await db.insert(schema.folders).values({ mailboxId, parentId: parent, name: part.slice(0, 200), kind: "custom", position: 1000 }).returning({ id: schema.folders.id }))[0]!.id;
   }
   return parent ?? (await folderByKind(db, mailboxId, "inbox")).id;

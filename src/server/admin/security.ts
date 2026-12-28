@@ -23,7 +23,7 @@ export async function securityOverview(ctx: AdminCtx, currentIp: string | null) 
   }).from(schema.orgMembers).innerJoin(schema.users, eq(schema.users.id, schema.orgMembers.userId))
     .where(and(eq(schema.orgMembers.orgId, ctx.orgId), eq(schema.users.status, "active"))).orderBy(schema.users.displayName);
   return {
-    settings, currentIp,
+    settings, currentIp, canChangeIp: ctx.role === "super_admin",
     people: people.map((p) => ({
       ...p, passwordChangedAt: new Date(p.passwordChangedAt),
       mfaRequired: mfaRequired(settings, p.role),
@@ -35,6 +35,12 @@ export async function securityOverview(ctx: AdminCtx, currentIp: string | null) 
 export async function updateSecurity(ctx: AdminCtx, raw: unknown, currentIp: string | null): Promise<SecuritySettings> {
   const next = securitySchema.parse(raw);
   next.ipRestriction.allowed = [...new Set(next.ipRestriction.allowed.map((s) => s.trim().toLowerCase()))];
+  // The allowed-IP list applies to everyone, the super admin included: only the super admin changes it, so no other
+  // administrator can lock them out (the check below only covers the address of whoever saves).
+  const current = (await securityForOrg(ctx.orgId)).ipRestriction;
+  const ipChanged = current.enabled !== next.ipRestriction.enabled
+    || (next.ipRestriction.enabled && [...current.allowed].sort().join("\n") !== [...next.ipRestriction.allowed].sort().join("\n"));
+  if (ipChanged && ctx.role !== "super_admin") throw new AppError("forbidden", "Only the super admin can change the allowed IP addresses");
   if (next.ipRestriction.enabled) {
     if (!next.ipRestriction.allowed.length) throw new AppError("invalid_input", "Add at least one allowed IP address or range before turning on the restriction");
     // Lock-out guard: the admin saving the policy must still be able to reach the app.

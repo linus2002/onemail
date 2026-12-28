@@ -6,17 +6,18 @@ import { register } from "@/server/auth/service";
 import { getDb, schema } from "@/server/db";
 import { createEvent, meaningfulChange } from "@/server/apps/calendar-service";
 import { sameRecurrence } from "@/server/apps/recurrence";
-import { clearEasAuthCache, handleEas } from "@/server/access/eas/server";
+import { clearEasAuthCache } from "@/server/access/eas/server";
 import { easCanRepeat, eventFromData } from "@/server/access/eas/items";
 import { encodeTimeZone, rulesFor } from "@/server/access/eas/timezone";
 import { child, decode, el, encode, kids, textOf, type WNode } from "@/server/access/eas/wbxml";
+import { withPolicyKey } from "./eas-provision";
 
 const PASSWORD = "a-very-strong-password";
 const AUTH = `Basic ${Buffer.from(`ann@eas2.test:${PASSWORD}`).toString("base64")}`;
 async function eas(cmd: string, doc: WNode | null) {
-  const r = await handleEas({
+  const r = await withPolicyKey({
     method: "POST", query: `?Cmd=${cmd}&User=ann&DeviceId=R2PHONE&DeviceType=iPhone`,
-    headers: { get: (k: string) => ({ authorization: AUTH, "ms-asprotocolversion": "14.1", "content-type": "application/vnd.ms-sync.wbxml" } as Record<string, string>)[k.toLowerCase()] ?? null },
+    headers: { authorization: AUTH, "ms-asprotocolversion": "14.1", "content-type": "application/vnd.ms-sync.wbxml" },
     body: doc ? encode(doc) : Buffer.alloc(0), ip: "127.0.0.1",
   });
   return r.body?.length ? decode(r.body) : null;

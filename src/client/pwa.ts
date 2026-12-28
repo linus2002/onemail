@@ -147,6 +147,9 @@ async function exclusive<T>(name: string, fn: () => Promise<T>): Promise<T | nul
   }
 }
 
+/** The server's refusal of a message that has already gone (compose-service.ts ALREADY_SENT). */
+const ALREADY_SENT = "This message is already being sent or was sent";
+
 export type OutboxResult = { sent: number; failed: { subject: string; error: string; savedToDrafts: boolean }[] };
 /**
  * Sends what `userId` queued. Each message leaves the queue once it's sent or saved to Drafts; it stays on a
@@ -174,6 +177,9 @@ export async function flushOfflineOutbox(userId: string): Promise<OutboxResult |
         catch (e) {
           const err = e as { code?: string; status?: number; message?: string };
           if (err.code === "offline" || err.status === 401) break; // try again with a connection / after signing in
+          // Already sent (an earlier try got through, its answer was lost; a repeat of the same send key is normally
+          // answered as sent): it leaves the queue, nothing is saved again as a new draft.
+          if (err.code === "conflict" && err.message === ALREADY_SENT) { done(); result.sent++; continue; }
           refusal = err.message ?? String(e);
         }
       }

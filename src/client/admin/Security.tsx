@@ -113,7 +113,7 @@ function AiCard() {
 
 export function SecuritySection() {
   const toast = useToast();
-  const [data, setData] = useState<{ settings: Settings; currentIp: string | null; people: Person[] } | null>(null);
+  const [data, setData] = useState<{ settings: Settings; currentIp: string | null; canChangeIp?: boolean; people: Person[] } | null>(null);
   const [s, setS] = useState<Settings | null>(null);
   const [ipText, setIpText] = useState("");
   const [busy, setBusy] = useState(false);
@@ -183,15 +183,16 @@ export function SecuritySection() {
 
         <div className="admin-card">
           <h3 style={{ margin: 0 }}>{tr("Allowed IP addresses")}</h3>
-          <label className="row" style={{ display: "flex" }}><input type="checkbox" className="check" checked={s.ipRestriction.enabled} onChange={(e) => setS({ ...s, ipRestriction: { ...s.ipRestriction, enabled: e.target.checked } })} />{tr("Only allow sign-in and access from these addresses")}</label>
+          <label className="row" style={{ display: "flex" }}><input type="checkbox" className="check" checked={s.ipRestriction.enabled} disabled={!data.canChangeIp} onChange={(e) => setS({ ...s, ipRestriction: { ...s.ipRestriction, enabled: e.target.checked } })} />{tr("Only allow sign-in and access from these addresses")}</label>
           <label className="muted">{tr("One address or range per line, such as 203.0.113.5 or 203.0.113.0/24")}
-            <textarea className="input" rows={4} value={ipText} onChange={(e) => setIpText(e.target.value)} placeholder={"203.0.113.0/24\n2001:db8::/32"} style={{ fontFamily: "inherit", resize: "vertical" }} />
+            <textarea className="input" rows={4} value={ipText} disabled={!data.canChangeIp} onChange={(e) => setIpText(e.target.value)} placeholder={"203.0.113.0/24\n2001:db8::/32"} style={{ fontFamily: "inherit", resize: "vertical" }} />
           </label>
           <div className="row" style={{ flexWrap: "wrap" }}>
             <span className="muted" style={{ fontSize: 11.5 }}>{tr("Your current IP address: {ip}", { ip: data.currentIp ?? tr("unknown") })}</span>
-            {data.currentIp && !ipList.includes(data.currentIp) && <button type="button" className="btn" onClick={() => setIpText((t) => `${t.trim() ? `${t.trim()}\n` : ""}${data.currentIp}`)}><Plus {...I} />{tr("Add my address")}</button>}
+            {data.canChangeIp && data.currentIp && !ipList.includes(data.currentIp) && <button type="button" className="btn" onClick={() => setIpText((t) => `${t.trim() ? `${t.trim()}\n` : ""}${data.currentIp}`)}><Plus {...I} />{tr("Add my address")}</button>}
           </div>
           <div className="muted" style={{ fontSize: 11.5 }}>{tr("To keep you from locking yourself out, the restriction can only be turned on when your current address is in the list. Mail delivery is not affected.")}</div>
+          {!data.canChangeIp && <div className="muted" style={{ fontSize: 11.5 }}>{tr("Only the super admin can change the allowed IP addresses")}</div>}
         </div>
 
         <div className="admin-card">

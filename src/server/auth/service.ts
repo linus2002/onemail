@@ -202,7 +202,7 @@ export async function revokeSession(userId: string, sessionId: string): Promise<
 export async function revokeOtherSessions(userId: string, keepSessionId: string): Promise<number> {
   const rows = await getDb().update(schema.sessions).set({ revokedAt: new Date() })
     .where(and(eq(schema.sessions.userId, userId), ne(schema.sessions.id, keepSessionId), isNull(schema.sessions.revokedAt))).returning({ id: schema.sessions.id });
-  if (rows.length) await audit({ actorUserId: userId, action: "user.sessions_sign_out_others", targetType: "user", targetId: userId, meta: { count: rows.length } });
+  if (rows.length) await audit({ orgId: (await membershipOf(userId))?.orgId ?? null, actorUserId: userId, action: "user.sessions_sign_out_others", targetType: "user", targetId: userId, meta: { count: rows.length } });
   return rows.length;
 }
 
@@ -216,7 +216,8 @@ export async function changePassword(userId: string, current: string, next: stri
   if (user?.directoryManaged) throw new AppError("invalid_input", "Your password is managed by your organization's directory. Change it there.");
   if (!user || !(await checkCurrentPassword(user, () => verifyPassword(current, user.passwordHash)))) throw new AppError("invalid_input", "Current password is incorrect");
   passwordSchema.parse(next);
-  const security = await securityForOrg((await membershipOf(userId))?.orgId);
+  const orgId = (await membershipOf(userId))?.orgId ?? null;
+  const security = await securityForOrg(orgId);
   await assertPasswordAllowed(security, next, [user.passwordHash, ...user.passwordHistory]);
   const passwordHash = await hashPassword(next);
   await db.transaction(async (tx) => {
@@ -231,7 +232,7 @@ export async function changePassword(userId: string, current: string, next: stri
     // API tokens) stops too, as after a reset.
     await tx.delete(schema.appPasswords).where(eq(schema.appPasswords.userId, userId));
     await tx.delete(schema.apiTokens).where(eq(schema.apiTokens.userId, userId));
-    await audit({ actorUserId: userId, action: "user.password_change", targetType: "user", targetId: userId }, tx);
+    await audit({ orgId, actorUserId: userId, action: "user.password_change", targetType: "user", targetId: userId }, tx);
   });
 }
 

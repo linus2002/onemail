@@ -1,18 +1,21 @@
 "use client";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Bell, Bold, Pencil, Share2, UserMinus, Italic, Link2, List, ListOrdered, NotebookPen, Pin, PinOff, Plus, Search, Trash2, Underline, X } from "lucide-react";
-import { api } from "../api";
+import { api, ApiError } from "../api";
 import { AppFiles } from "./AppFiles";
 import { useDialogFocus, useToast, pressable } from "../mail/ui";
 import { fmt as fmtDate, fromInput, toInput } from "../time";
 import { askConfirm, askPrompt, errText, useUnsavedGuard } from "./dialogs";
 import { useEmptyNames } from "./emptyNames";
+import { fetchPages } from "./paging";
 import { t } from "../i18n";
 
 interface Note { id: string; title: string; html: string; text: string; color: string; pinned: boolean; notebook: string; remindAt?: string | null; sourceMessageId: string | null; updatedAt: string; role?: "owner" | "editor" | "viewer"; owner?: { name: string; email: string } }
 const COLORS: [string, string][] = [["default", "var(--bg)"], ["yellow", "#fff8d6"], ["green", "#e6f6ea"], ["blue", "#e7f0ff"], ["pink", "#fde8ef"], ["purple", "#f1e9fe"]];
 const COLOR_NAME: Record<string, string> = { default: "Default", yellow: "Yellow", green: "Green", blue: "Blue", pink: "Pink", purple: "Purple" };
 const I = { size: 18, strokeWidth: 1.6 } as const;
+/** The person's own notes per page from the server (apps/routes.ts). */
+const NOTES_PAGE = 500;
 /** The default notebook is named "Notes" on the server; show it in the interface language. */
 const bookName = (b: string) => (b === "Notes" ? t("Notes") : b);
 
@@ -34,9 +37,13 @@ export function NotesApp({ openItemId, onOpenedItem }: { openItemId?: string | n
   /** The search the list was last loaded for (null until the first load succeeds). */
   const [loadedFor, setLoadedFor] = useState<string | null>(null);
   const version = useRef(0); // a slow answer for an earlier search is dropped
+  /** More notes than the app reads at once: only the first ones are listed. */
+  const [truncated, setTruncated] = useState(false);
   const load = useCallback(() => {
     const v = ++version.current;
-    return api<Note[]>(`notes${q ? `?q=${encodeURIComponent(q)}` : ""}`).then((r) => { if (v === version.current) { setNotes(r); setLoadedFor(q); } }, (e: Error) => { if (v === version.current) toast({ text: e.message, kind: "error" }); });
+    // A page at a time (500 of the person's own notes per page), up to 5,000.
+    return fetchPages<Note>(`notes${q ? `?q=${encodeURIComponent(q)}` : ""}`, NOTES_PAGE, 10, (n) => (n.role ?? "owner") === "owner")
+      .then((r) => { if (v === version.current) { setNotes(r.items); setTruncated(r.truncated); setLoadedFor(q); } }, (e: Error) => { if (v === version.current) toast({ text: e.message, kind: "error" }); });
   }, [q, toast]);
   useEffect(() => { const t = setTimeout(() => void load(), 200); return () => clearTimeout(t); }, [load]);
   // Open a given note (e.g. a search result) once the unsearched list is in.
@@ -114,6 +121,7 @@ export function NotesApp({ openItemId, onOpenedItem }: { openItemId?: string | n
               </div>
             ))}
           </div>
+          {truncated && shown.length > 0 && <div className="muted" style={{ padding: 10, fontSize: 12 }}>{t("Showing the first {n} notes. Search to find the others.", { n: (NOTES_PAGE * 10).toLocaleString() })}</div>}
           {shown.length === 0 && <div className="empty"><NotebookPen size={34} strokeWidth={1.4} /><div>{q ? t("No notes match your search.") : t("No notes yet.")}</div></div>}
         </div>
       </div>
@@ -155,19 +163,63 @@ function NoteEditor({ note, fresh, allBooks, onClose, onDeleted }: { note: Note;
   // The autosave timer runs a save made several keystrokes earlier, so it reads the fields from here, not from its closure.
   const latest = useRef({ title, color, pinned });
   useEffect(() => { latest.current = { title, color, pinned }; });
-  /** True when saved (or nothing to save). */
-  const save = useCallback(async (extra: Record<string, unknown> = {}): Promise<boolean> => {
-    if (ro) return true;
-    setStatus(t("Saving…"));
-    const { title, color, pinned } = latest.current;
-    const body = html.current;
-    dirty.current = false;
-    try {
-      await api(`notes/${note.id}`, { method: "PATCH", body: owner ? { title, html: body, color, pinned, ...extra } : { title, html: body } });
-      setStatus(t("Saved"));
-      return true;
-    } catch (e) { dirty.current = true; setStatus(t("Not saved: {error}", { error: errText(e) })); return false; }
+  /**
+   * The version this editor last loaded or saved: a save says so, and the server refuses it when someone else changed
+   * the note since (a shared note open in two places), instead of the last save silently winning.
+   */
+  const base = useRef(note.updatedAt);
+  /** Someone else changed the note since: nothing is saved until the person reloads it or keeps their own version. */
+  const [conflict, setConflict] = useState(false);
+  const conflicted = useRef(false);
+  /** Saves run one after another, so this editor's own saves never look like someone else's change. */
+  const queue = useRef<Promise<unknown>>(Promise.resolve());
+  /** True when saved (or nothing to save). `force`: overwrite whatever changed elsewhere (the person chose to keep theirs). */
+  const save = useCallback((extra: Record<string, unknown> = {}, force = false): Promise<boolean> => {
+    const run = async (): Promise<boolean> => {
+      if (ro) return true;
+      if (conflicted.current && !force) { dirty.current = true; return false; }
+      setStatus(t("Saving…"));
+      const { title, color, pinned } = latest.current;
+      const body = html.current;
+      dirty.current = false;
+      try {
+        const fields = owner ? { title, html: body, color, pinned, ...extra } : { title, html: body };
+        const saved = await api<Note>(`notes/${note.id}`, { method: "PATCH", body: force ? fields : { ...fields, baseUpdatedAt: base.current } });
+        base.current = saved.updatedAt;
+        conflicted.current = false;
+        setConflict(false);
+        setStatus(t("Saved"));
+        return true;
+      } catch (e) {
+        dirty.current = true;
+        if (e instanceof ApiError && e.status === 409) { conflicted.current = true; setConflict(true); setStatus(t("Not saved")); }
+        else setStatus(t("Not saved: {error}", { error: errText(e) }));
+        return false;
+      }
+    };
+    const next = queue.current.then(run, run);
+    queue.current = next;
+    return next;
   }, [note.id, owner, ro]);
+  /** Shows the version saved elsewhere (the person's own text is left on the clipboard first, when the browser allows). */
+  const reloadLatest = async () => {
+    try {
+      const mine = ed.current?.innerText ?? "";
+      if (mine.trim()) await navigator.clipboard?.writeText(`${latest.current.title}\n\n${mine}`).catch(() => undefined);
+      const fresh = await api<Note>(`notes/${note.id}`);
+      clearTimeout(timer.current);
+      base.current = fresh.updatedAt;
+      html.current = fresh.html;
+      if (ed.current) ed.current.innerHTML = fresh.html;
+      setTitle(fresh.title);
+      latest.current = { ...latest.current, title: fresh.title };
+      if (owner) { setColor(fresh.color); setPinned(fresh.pinned); latest.current = { title: fresh.title, color: fresh.color, pinned: fresh.pinned }; }
+      dirty.current = false;
+      conflicted.current = false;
+      setConflict(false);
+      setStatus(mine.trim() ? t("Latest version loaded. Your text was copied to the clipboard.") : t("Latest version loaded."));
+    } catch (e) { setStatus(errText(e)); }
+  };
   const schedule = () => { edited(); clearTimeout(timer.current); timer.current = setTimeout(() => void save(), 800); };
   const exec = (c: string, v?: string) => { ed.current?.focus(); document.execCommand(c, false, v); schedule(); };
   /** A note made with "New Note" and closed without anything in it. */
@@ -215,6 +267,13 @@ function NoteEditor({ note, fresh, allBooks, onClose, onDeleted }: { note: Note;
         </div>
         {!owner && note.owner && <div className="muted" style={{ fontSize: 12 }}>{t(ro ? "{name} shared this note with you to view." : "{name} shared this note with you to edit.", { name: note.owner.name || note.owner.email })}</div>}
         {sharing && <NoteSharing noteId={note.id} />}
+        {conflict && <div className="banner" role="alert">
+          {t("This note was changed elsewhere. Reload to see the latest version, or keep your version to replace it.")}
+          <div className="row" style={{ marginTop: 6 }}>
+            <button className="btn" onClick={() => void reloadLatest()}>{t("Reload latest version")}</button>
+            <button className="btn" onClick={() => void save({}, true)}>{t("Keep my version")}</button>
+          </div>
+        </div>}
         {!ro && <div className="fmtbar" style={{ padding: 0, border: 0 }}>
           <button title={t("Bold")} onClick={() => exec("bold")}><Bold {...I} /></button>
           <button title={t("Italic")} onClick={() => exec("italic")}><Italic {...I} /></button>

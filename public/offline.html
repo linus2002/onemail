@@ -17,10 +17,39 @@
 <body>
 <main>
   <img src="/icon.svg" alt="">
-  <h1>You're offline</h1>
-  <p>Bishnoi needs a connection to show your mail. It will load again once you're back online.</p>
-  <button onclick="location.reload()">Try again</button>
+  <h1 id="h">You're offline</h1>
+  <p id="p">Bishnoi needs a connection to show your mail. It will load again once you're back online.</p>
+  <button id="b" onclick="location.reload()">Try again</button>
 </main>
-<script>window.addEventListener("online", () => location.reload());</script>
+<script>
+  window.addEventListener("online", () => location.reload());
+  // In the interface language chosen in Bishnoi (client/i18n: "rm.lang", "auto" = the browser's).
+  (function () {
+    var T = {
+      es: ["Sin conexión", "No tienes conexión", "Bishnoi necesita una conexión para mostrar tu correo. Se volverá a cargar cuando vuelvas a estar en línea.", "Reintentar"],
+      fr: ["Hors ligne", "Vous êtes hors ligne", "Bishnoi a besoin d'une connexion pour afficher vos messages. La page se rechargera dès que vous serez de nouveau en ligne.", "Réessayer"],
+      de: ["Offline", "Sie sind offline", "Bishnoi benötigt eine Verbindung, um Ihre E-Mails anzuzeigen. Die Seite wird neu geladen, sobald Sie wieder online sind.", "Erneut versuchen"],
+      pt: ["Offline", "Você está offline", "O Bishnoi precisa de uma conexão para mostrar seus e-mails. A página será recarregada quando você estiver online de novo.", "Tentar novamente"],
+      fil: ["Offline", "Offline ka", "Kailangan ng Bishnoi ng koneksyon para maipakita ang iyong mail. Maglo-load itong muli kapag online ka na ulit.", "Subukan ulit"]
+    };
+    var pref = null;
+    try { pref = localStorage.getItem("rm.lang"); } catch (e) { /* storage unavailable */ }
+    var tags = pref && pref !== "auto" ? [pref] : (navigator.languages || []).concat(navigator.language || []);
+    var lang = null;
+    for (var i = 0; i < tags.length && !lang; i++) {
+      var base = String(tags[i]).toLowerCase().split(/[-_]/)[0];
+      if (base === "tl") base = "fil";
+      if (base === "en") break;
+      if (T[base]) lang = base;
+    }
+    if (!lang) return;
+    var t = T[lang];
+    document.documentElement.lang = lang;
+    document.title = t[0] + " · Bishnoi";
+    document.getElementById("h").textContent = t[1];
+    document.getElementById("p").textContent = t[2];
+    document.getElementById("b").textContent = t[3];
+  })();
+</script>
 </body>
 </html>

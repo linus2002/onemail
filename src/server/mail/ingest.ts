@@ -573,7 +573,8 @@ export async function ingestRaw(raw: Buffer, envelope: Envelope, opts: IngestOpt
   const headerMap = new Map(parsed.headerLines.map((h) => [h.key.toLowerCase(), h.line]));
   // Smart views (smart-views.ts): newsletter / notification, decided from the headers once per message.
   // Calendar invitations / replies (a text/calendar part) never are.
-  const smartCategory = classifyMessage(headerPairs, from.address, { calendar: storedAttachments.some((a) => /^(text\/calendar|application\/ics)/i.test(a.contentType) || /\.ics$/i.test(a.filename)) });
+  // The subject as parsed (RFC 2047 decoded): the raw header may be encoded, or past the headers kept.
+  const smartCategory = classifyMessage(headerPairs, from.address, { subject: parsed.subject ?? "", calendar: storedAttachments.some((a) => /^(text\/calendar|application\/ics)/i.test(a.contentType) || /\.ics$/i.test(a.filename)) });
   const smartListDomain = listPostDomain(headerPairs);
   const subject = (parsed.subject ?? "").slice(0, 998);
   // The message for side effects that must happen once (stream post, held copy, relay): by its Message-ID with its

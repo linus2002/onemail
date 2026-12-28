@@ -18,6 +18,7 @@ import { enqueue } from "../platform/jobs";
 import { orgDomainNames } from "./policy";
 import { domainOf } from "./address";
 import { env } from "../env";
+import { AppError } from "../platform/errors";
 
 export const JOURNAL_QUEUE = "mail.journal";
 /** A sent message whose journaling failed inside the send transaction (jobs/handlers.ts send). */
@@ -38,10 +39,31 @@ export async function journalSettings(orgId: string): Promise<JournalSettings> {
   return r.success ? r.data : journalSettingsSchema.parse({});
 }
 
-export async function setJournalSettings(ctx: { orgId: string }, raw: unknown) {
+/**
+ * Whoever sets the archive address reads all of the organization's mail (Bcc included), as with eDiscovery: so
+ * choosing or changing it needs the eDiscovery permission (the super admin, or a role the super admin gave it to).
+ * Turning journaling off and changing which mail is copied need only Retention. The super admin is told about
+ * every change of address.
+ */
+export const mayChangeJournalAddress = (ctx: { permissions?: ReadonlySet<string> }) => Boolean(ctx.permissions?.has("ediscovery"));
+export const JOURNAL_ADDRESS_FORBIDDEN = "Only the super admin (or an admin role with eDiscovery) can choose where journaled mail goes";
+
+export async function setJournalSettings(ctx: { orgId: string; userId?: string; permissions?: ReadonlySet<string> }, raw: unknown) {
   const v = journalSettingsSchema.parse(raw);
   const org = (await getDb().query.organizations.findFirst({ where: eq(schema.organizations.id, ctx.orgId) }))!;
+  const before = journalSettingsSchema.safeParse((org.policies as { journal?: unknown }).journal ?? {});
+  const previous = before.success ? before.data.address : null;
+  if (v.address && v.address !== previous && !mayChangeJournalAddress(ctx)) {
+    throw new AppError("forbidden", JOURNAL_ADDRESS_FORBIDDEN);
+  }
   await getDb().update(schema.organizations).set({ policies: { ...org.policies, journal: v }, updatedAt: new Date() }).where(eq(schema.organizations.id, ctx.orgId));
+  if (v.address !== previous) {
+    const { alertSuperAdmins, actorLabel } = await import("../admin/super-alert");
+    const by = ctx.userId ? await actorLabel(ctx.userId) : "an administrator";
+    await alertSuperAdmins(ctx.orgId, v.address
+      ? { kind: "admin.journal_changed", title: `Journaling now sends a copy of the organization's mail to ${v.address}`, body: `Changed by ${by}. If you didn't expect this, turn journaling off in Admin console → Retention.`, actorUserId: ctx.userId }
+      : { kind: "admin.journal_changed", title: `Journaling was turned off (it sent copies to ${previous})`, body: `Changed by ${by}.`, actorUserId: ctx.userId });
+  }
   return v;
 }
 

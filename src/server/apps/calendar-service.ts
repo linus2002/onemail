@@ -1,8 +1,8 @@
 /**
  * Calendar scheduling engine: event writes, reminders and iTIP invitations.
  *
- * Reminders: one delayed job per upcoming occurrence (versioned by updated_at so
- * edits/deletes make stale jobs no-ops). Firing creates an in-app notification
+ * Reminders: one delayed job per upcoming occurrence (versioned by the event's time, rule and reminder,
+ * see reminderVersion, so moves/deletes make stale jobs no-ops). Firing creates an in-app notification
  * (real-time via NOTIFY/SSE) and a reminder email, then arms the next occurrence.
  *
  * Invitations (RFC 5546 iTIP over email, interoperable with other providers):
@@ -12,6 +12,7 @@
  *  - incoming REPLY/CANCEL/updated REQUEST are applied automatically (job calendar.itip),
  *    only when the sender is the matching attendee/organizer.
  */
+import { createHash } from "node:crypto";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { getDb, schema, type Tx } from "../db";
 import type { Attendee } from "../db/schema";
@@ -28,7 +29,7 @@ import { formatForUser, regionFor } from "../settings/preferences";
 import { writableCalendar } from "./calendar-sharing";
 import { bookResources } from "./resources";
 import { requireMailbox } from "../auth/authz";
-import { fromWall, isValidTimeZone } from "../../lib/time";
+import { fromWall, isValidTimeZone, wallOf } from "../../lib/time";
 
 type EventRow = typeof schema.events.$inferSelect;
 export interface EventInput {
@@ -68,12 +69,14 @@ export async function primaryMailbox(userId: string) {
 /** An invitation's start and end as stored (all-day: UTC midnights, see allDayUtc). */
 const allDayDates = (e: ItipEvent) => { const t = allDayUtc(e, e.timeZone); return { startsAt: t.startsAt, endsAt: t.endsAt }; };
 
+const mergeExdates = (...lists: (string[] | undefined)[]) => [...new Set(lists.flatMap((l) => l ?? []))].slice(0, 1000);
+
 const dedupeAttendees =(list: Attendee[], organizer?: string) =>
   [...new Map(list.filter((a) => a.email.toLowerCase() !== organizer?.toLowerCase()).map((a) => [a.email.toLowerCase(), { ...a, email: a.email.toLowerCase() }])).values()];
 
 function toItip(e: EventRow, organizer: { email: string; name?: string } | null, recurrenceId: Date | null = null): ItipEvent {
   return {
-    uid: e.uid, title: e.title, description: e.description, location: e.location, startsAt: e.startsAt, endsAt: e.endsAt, allDay: e.allDay, rrule: e.rrule, recurrenceId, timeZone: e.timezone,
+    uid: e.uid, title: e.title, description: e.description, location: e.location, startsAt: e.startsAt, endsAt: e.endsAt, allDay: e.allDay, rrule: e.rrule, recurrenceId, timeZone: e.timezone, exdates: e.exdates ?? [],
     sequence: e.sequence, organizer, attendees: e.attendees.map((a) => ({ email: a.email, name: a.name, partstat: STATUS_TO_PARTSTAT[a.status] })),
   };
 }
@@ -183,8 +186,16 @@ export async function updateEvent(userId: string, id: string, given: EventInput)
   // A reminder, colour, calendar or "show as" change is personal: no new SEQUENCE, no mail to everyone.
   const changed = meaningfulChange(event, input);
   const { resourceIds, ...fields } = input;
+  // Cancelled and changed dates follow the series when it moves (and go when they're no longer one of its dates).
+  const carried = remapExceptions(event, fields);
   const row = await db.transaction(async (tx) => {
-    const [r] = await tx.update(schema.events).set({ ...fields, attendees, sequence: changed || removed.length ? event.sequence + 1 : event.sequence, updatedAt: new Date() }).where(eq(schema.events.id, id)).returning();
+    const [r] = await tx.update(schema.events).set({ ...fields, exdates: carried.exdates, attendees, sequence: changed || removed.length ? event.sequence + 1 : event.sequence, updatedAt: new Date() }).where(eq(schema.events.id, id)).returning();
+    // Changed dates kept as their own events (from a device: uid#recurrence-id) now stand for the moved date.
+    // In two steps, so a date moving onto another one's old place (a move by exactly a week) never meets it.
+    const renames = [...carried.moved].map(([from, to]) => ({ from: overrideUid(event.uid, new Date(from)), to: overrideUid(event.uid, new Date(to)), tmp: `${crypto.randomUUID()}#moving` }));
+    for (const step of [["from", "tmp"], ["tmp", "to"]] as const) {
+      for (const r of renames) await tx.update(schema.events).set({ uid: r[step[1]], updatedAt: new Date() }).where(and(eq(schema.events.calendarId, event.calendarId), eq(schema.events.uid, r[step[0]])));
+    }
     // Bookings move with the event; a new time that clashes refuses the change.
     const keep = resourceIds ?? (await tx.select({ id: schema.resourceBookings.resourceId }).from(schema.resourceBookings).where(eq(schema.resourceBookings.eventId, id))).map((b) => b.id);
     if (keep.length || resourceIds) await bookResources(tx, await orgOf(userId), r!, keep);
@@ -196,6 +207,43 @@ export async function updateEvent(userId: string, id: string, given: EventInput)
   if (to.length) await enqueue("calendar.invite", { eventId: id, method: "REQUEST", to });
   if (removed.length) await enqueue("calendar.invite", { method: "CANCEL", to: removed, snapshot: snapshot(row!), ownerId: userId });
   return row!;
+}
+
+type Timing = Pick<EventRow, "startsAt" | "rrule" | "allDay"> & { timezone?: string | null };
+/** Whether `t` is one of the dates of a series (repeated in `zone`). */
+function isOccurrence(series: Timing, t: Date): boolean {
+  const rule = safeRRule(series.rrule);
+  if (!rule) return false;
+  try { return expand(series.startsAt, rule, new Date(t.getTime() - 1), new Date(t.getTime() + 1), 0, [], 1, occurrenceZone(series)).some((d) => d.getTime() === t.getTime()); }
+  catch { return false; }
+}
+
+/**
+ * A series' cancelled dates (EXDATE: exact instants) after it is moved or its rule changes. When the first date moves,
+ * every date moves by the same wall-clock step in the event's zone (10:00 → 11:00 stays 11:00 across a daylight-saving
+ * change), so a cancelled date moves with it; one that is no longer a date of the series (the rule changed) is dropped
+ * rather than left to hide nothing, or to hide a date it never meant. `moved` maps each kept date that changed.
+ */
+export function remapExceptions(prev: Timing & { exdates: string[] }, next: Timing): { exdates: string[]; moved: Map<string, string> } {
+  const moved = new Map<string, string>();
+  if (!next.rrule || !prev.exdates.length) return { exdates: next.rrule ? prev.exdates : [], moved };
+  const fromZone = occurrenceZone(prev), toZone = occurrenceZone(next);
+  const wallMs = (d: Date, z: string) => { const w = wallOf(d, z); return Date.UTC(w.y, w.mo - 1, w.d, w.h, w.mi, w.s); };
+  const step = wallMs(next.startsAt, toZone) - wallMs(prev.startsAt, fromZone);
+  const same = step === 0 && fromZone === toZone && prev.rrule === next.rrule;
+  const out: string[] = [];
+  for (const x of prev.exdates) {
+    const d = new Date(x);
+    if (Number.isNaN(d.getTime())) continue;
+    if (same) { out.push(x); continue; }
+    const w = new Date(wallMs(d, fromZone) + step);
+    const shifted = fromWall(toZone, w.getUTCFullYear(), w.getUTCMonth() + 1, w.getUTCDate(), w.getUTCHours(), w.getUTCMinutes(), w.getUTCSeconds());
+    const keep = isOccurrence(next, shifted) ? shifted : isOccurrence(next, d) ? d : null;
+    if (!keep) continue;
+    out.push(keep.toISOString());
+    if (keep.getTime() !== d.getTime()) moved.set(d.toISOString(), keep.toISOString());
+  }
+  return { exdates: [...new Set(out)], moved };
 }
 
 /** Whether an edit changes what guests were invited to (so it needs a new SEQUENCE and an updated invitation). */
@@ -230,6 +278,20 @@ export async function deleteEvent(userId: string, id: string, occurrence: string
   }
 }
 
+/**
+ * A calendar is about to be deleted: guests of the events its owner organized there are told they're cancelled, as
+ * when each is deleted on its own. Only events still to come (a series with a date ahead); past ones stay quiet.
+ */
+export async function cancelCalendarInvitations(userId: string, calendarId: string, now = new Date()) {
+  const rows = await getDb().select().from(schema.events).where(and(eq(schema.events.calendarId, calendarId), sql`${schema.events.organizer} is null`, sql`jsonb_array_length(${schema.events.attendees}) > 0`));
+  for (const e of rows) {
+    const rule = safeRRule(e.rrule);
+    const ahead = rule ? expand(e.startsAt, rule, now, new Date(8.64e15), e.endsAt.getTime() - e.startsAt.getTime(), e.exdates, 1, occurrenceZone(e)).length > 0 : e.endsAt > now;
+    if (!ahead) continue;
+    await enqueue("calendar.invite", { method: "CANCEL", to: e.attendees.map((a) => a.email), snapshot: snapshot({ ...e, sequence: e.sequence + 1 }), ownerId: userId });
+  }
+}
+
 // ================================================================ reminders
 export function nextReminderOccurrence(e: Pick<EventRow, "startsAt" | "endsAt" | "rrule" | "exdates" | "reminderMinutes"> & { timezone?: string; allDay?: boolean | null }, after: Date): Date | null {
   if (e.reminderMinutes === null) return null;
@@ -253,13 +315,26 @@ function reminderStart(e: { allDay?: boolean | null; timezone?: string | null },
   return fromWall(zone, occ.getUTCFullYear(), occ.getUTCMonth() + 1, occ.getUTCDate());
 }
 
+/**
+ * What a pending reminder depends on: when the event happens and how long before it reminds. A reminder job carries
+ * it and does nothing once it no longer matches (the time or rule changed, and that change armed a new reminder).
+ * Other changes (a title, guests' answers, a date cancelled, the device text refreshed) leave it valid, so a write
+ * that touches the event without re-arming the reminder can't silently stop it. Cancelled dates are checked when
+ * the job runs (it skips to the next date).
+ */
+export function reminderVersion(e: Pick<EventRow, "startsAt" | "endsAt" | "rrule" | "reminderMinutes" | "allDay" | "timezone">): string {
+  const key = [e.startsAt.toISOString(), e.endsAt.toISOString(), e.rrule ?? "", e.reminderMinutes ?? "", e.allDay ? 1 : 0, e.timezone ?? ""].join("|");
+  return `v2:${createHash("sha256").update(key).digest("hex").slice(0, 24)}`;
+}
+
 export async function scheduleReminder(e: EventRow, after = new Date()) {
   const occ = nextReminderOccurrence(e, after);
   if (!occ) return;
   const startsAt = reminderStart(e, occ);
   const runAt = new Date(Math.max(Date.now(), startsAt.getTime() - e.reminderMinutes! * 60_000));
-  await enqueue("calendar.reminder", { eventId: e.id, occurrence: occ.toISOString(), version: e.updatedAt.toISOString() },
-    { runAt, dedupeKey: `rem:${e.id}:${occ.toISOString()}:${e.updatedAt.toISOString()}`, maxAttempts: 5 });
+  const version = reminderVersion(e);
+  await enqueue("calendar.reminder", { eventId: e.id, occurrence: occ.toISOString(), version },
+    { runAt, dedupeKey: `rem:${e.id}:${occ.toISOString()}:${version}`, maxAttempts: 5 });
 }
 
 const fmtWhen = (start: Date, end: Date, allDay: boolean, tz: string) => {
@@ -276,7 +351,9 @@ const fmtWhen = (start: Date, end: Date, allDay: boolean, tz: string) => {
 export const reminderJob: JobHandler = async (p) => {
   const db = getDb();
   const e = await db.query.events.findFirst({ where: eq(schema.events.id, String(p.eventId)) });
-  if (!e || e.updatedAt.toISOString() !== p.version || e.reminderMinutes === null) return; // deleted or edited since scheduling
+  // Deleted, or its time / rule / reminder changed since scheduling (that change armed a new one). Jobs queued before
+  // versions were content-based carry the row's updated_at.
+  if (!e || e.reminderMinutes === null || (p.version !== reminderVersion(e) && p.version !== e.updatedAt.toISOString())) return;
   const occurrence = new Date(String(p.occurrence));
   if (e.exdates.includes(occurrence.toISOString())) { await scheduleReminder(e, occurrence); return; }
   const cal = await db.query.calendars.findFirst({ where: eq(schema.calendars.id, e.calendarId) });
@@ -399,6 +476,14 @@ async function userZone(userId: string | null | undefined) {
   const z = (await regionFor(userId)).timeZone;
   return z && isValidTimeZone(z) ? z : "UTC";
 }
+/** The zone of whoever owns an address here (their region setting), else `fallback` when it's a zone, else UTC. */
+async function addressZone(address: string, fallback?: string | null) {
+  const [owner] = await getDb().select({ userId: schema.mailboxAccess.userId }).from(schema.mailboxes)
+    .innerJoin(schema.mailboxAccess, and(eq(schema.mailboxAccess.mailboxId, schema.mailboxes.id), eq(schema.mailboxAccess.permission, "owner")))
+    .where(eq(schema.mailboxes.address, address.toLowerCase())).limit(1);
+  if (owner) return userZone(owner.userId);
+  return fallback && isValidTimeZone(fallback) ? fallback : "UTC";
+}
 async function calendarOwnerZone(calendarId: string) {
   const cal = await getDb().query.calendars.findFirst({ where: eq(schema.calendars.id, calendarId), columns: { userId: true } });
   return userZone(cal?.userId);
@@ -465,8 +550,11 @@ export async function rsvp(userId: string, mailboxId: string, messageId: string,
     if (existing) await db.delete(schema.events).where(eq(schema.events.id, existing.id));
     for (const o of (await userOverrides(userId, ev.uid)).filter((e) => e.organizer)) await db.delete(schema.events).where(eq(schema.events.id, o.id));
   } else {
+    const rrule = acceptedRRule(ev.rrule);
     const fields = {
-      title: ev.title, description: ev.description, location: ev.location, ...allDayDates(ev), allDay: ev.allDay, rrule: acceptedRRule(ev.rrule),
+      title: ev.title, description: ev.description, location: ev.location, ...allDayDates(ev), allDay: ev.allDay, rrule,
+      // The organizer's cancelled dates, and those this person declined on their own (moved along if the series moved).
+      exdates: rrule ? mergeExdates(ev.exdates, existing ? remapExceptions(existing, { ...allDayDates(ev), rrule, allDay: ev.allDay, timezone: ev.timeZone ?? existing.timezone }).exdates : []) : [],
       // All-day dates carry no zone: they're this person's days (busy times and reminders follow their local midnight).
       timezone: ev.timeZone ?? (ev.allDay ? await userZone(userId) : existing?.timezone) ?? "UTC", attendees, organizer: ev.organizer.email, sequence: ev.sequence, updatedAt: new Date(),
     };
@@ -540,7 +628,8 @@ export async function proposeTime(userId: string, mailboxId: string, messageId: 
   const me = await getDb().query.mailboxes.findFirst({ where: eq(schema.mailboxes.id, mailboxId) });
   const comment = input.comment?.trim().slice(0, 1000) || undefined;
   const ics = buildItip("COUNTER", { ...ev, startsAt: input.startsAt, endsAt: input.endsAt, rrule: null, comment, attendees: [{ email: myEmail, name: me?.displayName, partstat: "TENTATIVE" }] });
-  const when = fmtWhen(input.startsAt, input.endsAt, ev.allDay, "UTC");
+  // In the organizer's time (theirs when they're on this server, else the zone the invitation was written in), named.
+  const when = fmtWhen(input.startsAt, input.endsAt, ev.allDay, await addressZone(ev.organizer!.email, ev.timeZone));
   const raw = await composeMime({
     from: { name: me?.displayName ?? myEmail, address: myEmail }, to: ev.organizer!.email, subject: `New time proposed: ${ev.title}`,
     text: [`${me?.displayName ?? myEmail} proposes a new time for "${ev.title}": ${when}.`, comment ? `\n${comment}` : ""].filter(Boolean).join("\n"),
@@ -662,9 +751,11 @@ export const itipJob: JobHandler = async (p) => {
     const master = itip.event.recurrenceId ? null : itip.event;
     if (master) {
       for (const e of copies.filter((x) => master.sequence > x.sequence)) {
+        const rrule = acceptedRRule(master.rrule), timezone = master.timeZone ?? e.timezone;
         const [row] = await db.update(schema.events).set({
           title: master.title, description: master.description, location: master.location, ...allDayDates(master),
-          allDay: master.allDay, rrule: acceptedRRule(master.rrule), timezone: master.timeZone ?? e.timezone, sequence: master.sequence, updatedAt: new Date(),
+          allDay: master.allDay, rrule, timezone, sequence: master.sequence, updatedAt: new Date(),
+          exdates: rrule ? mergeExdates(master.exdates, remapExceptions(e, { ...allDayDates(master), rrule, allDay: master.allDay, timezone }).exdates) : [],
           attendees: withMyStatus(master, e.attendees),
         }).where(eq(schema.events.id, e.id)).returning();
         await scheduleReminder(row!);

@@ -7,6 +7,7 @@ import { fmt as fmtDate, fromInput, fromWallDate, hourLabel, overrideZone, ownZo
 import { askChoice, askConfirm, askPrompt, errText, useUnsavedGuard } from "./dialogs";
 import { addAllDays, addWallDays, allDayDiff, allDayInput, allDayInstant, allDayWall, fromAllDayInput, wallDayDiff, wallMinutes, wallToAllDay } from "./allDay";
 import { t as tr } from "../i18n";
+import { decodeTextFile } from "../../lib/decode-text";
 
 interface Calendar { id: string; name: string; color: string; isDefault: boolean; visible: boolean; access?: "owner" | "edit" | "view" | "free_busy"; owner?: { name: string; email: string }; group?: boolean; feed?: { detail: "full" | "busy" } | null }
 interface Occ {
@@ -188,8 +189,8 @@ export function CalendarApp({ openEventId, openAt, onOpenedEvent }: { openEventI
 
   async function onImport(file: File) {
     try {
-      const r = await api<{ imported: number }>(`calendars/${importTarget.current}/import`, { body: { text: await file.text() } });
-      toast({ text: tr(r.imported === 1 ? "Imported {n} event" : "Imported {n} events", { n: r.imported }) });
+      const r = await api<{ imported: number; skipped?: number }>(`calendars/${importTarget.current}/import`, { body: { text: decodeTextFile(await file.arrayBuffer()) } });
+      toast({ text: r.skipped ? tr("Imported {n} events ({skipped} skipped: already in this calendar or unreadable)", { n: r.imported, skipped: r.skipped }) : tr(r.imported === 1 ? "Imported {n} event" : "Imported {n} events", { n: r.imported }) });
       load();
     } catch (e) { toast({ text: errText(e), kind: "error" }); }
   }
@@ -236,7 +237,7 @@ export function CalendarApp({ openEventId, openAt, onOpenedEvent }: { openEventI
               <input type="checkbox" className="check" checked={c.visible} style={{ accentColor: c.color }} onChange={async (e) => { try { await api(`calendars/${c.id}/shared-visibility`, { method: "PATCH", body: { visible: e.target.checked } }); await loadCalendars(); } catch (err) { toast({ text: errText(err), kind: "error" }); } }} />
               <span className="grow ellipsis" style={{ flex: 1 }}>{c.owner?.name}: {c.name}</span>
               <button className="icon-btn sm" title={tr("Options")} onClick={(e) => { e.preventDefault(); menu.openAt(e.currentTarget, [
-                { label: tr("Remove from my list"), onClick: async () => { if (await askConfirm(tr("Stop seeing \"{name}\"?", { name: c.name }), { ok: "Remove from my list" })) { await api(`calendars/${c.id}/shares/me`, { method: "DELETE" }).catch((err) => toast({ text: errText(err), kind: "error" })); await loadCalendars(); } } },
+                { label: tr("Remove from my list"), onClick: async () => { if (await askConfirm(tr("Stop seeing \"{name}\"?", { name: c.name }), { ok: "Remove from my list", danger: true })) { await api(`calendars/${c.id}/shares/me`, { method: "DELETE" }).catch((err) => toast({ text: errText(err), kind: "error" })); await loadCalendars(); } } },
               ]); }}><MoreVertical size={17} strokeWidth={1.6} /></button>
             </label>
           ))}
@@ -437,7 +438,8 @@ function EventEditor({ calendars, initial, onClose, onSaved }: { calendars: Cale
     };
     // A repeating event: change only this date, or the whole series?
     let onlyThis = false;
-    if (!isNew && initial.rrule && initial.occurrence) {
+    // An invitation copy: only personal settings (calendar, reminder, show as) can change, and they're for the whole series.
+    if (!isNew && initial.rrule && initial.occurrence && !initial.organizer) {
       const which = await askChoice(tr("This event repeats. Which events do you want to change?"), [
         { value: "one", label: tr("Only this event") },
         { value: "all", label: tr("All events in the series"), primary: true },
@@ -508,7 +510,7 @@ function EventEditor({ calendars, initial, onClose, onSaved }: { calendars: Cale
   return (
     <Modal title={isNew ? tr("New event") : tr("Edit event")} onClose={onClose} dirty={dirty && !busy}>
       <form style={{ display: "grid", gap: 10 }} onSubmit={(e) => { e.preventDefault(); void save(); }}>
-        {ro && <div className="banner">{tr("Invitation from {organizer}. You can change the calendar and your reminder; to change your response, use the invitation email.", { organizer: initial.organizer ?? "" })}</div>}
+        {ro && <div className="banner">{tr("Invitation from {organizer}. You can change the calendar and your reminder; to change your response, use the invitation email.", { organizer: initial.organizer ?? "" })}{initial.organizer && initial.rrule ? ` ${tr("Your reminder and calendar apply to every date of this repeating event.")}` : ""}</div>}
         <input className="input" disabled={ro} placeholder={tr("Add title")} value={f.title} onChange={(e) => setF({ ...f, title: e.target.value })} autoFocus style={{ fontSize: 14 }} />
         <label className="row muted"><input type="checkbox" disabled={ro} className="check" checked={f.allDay} onChange={(e) => setAllDay(e.target.checked)} /> {tr("All day")}</label>
         <div className="row" style={{ flexWrap: "wrap" }}>
@@ -516,7 +518,7 @@ function EventEditor({ calendars, initial, onClose, onSaved }: { calendars: Cale
           <span className="muted">{tr("to")}</span>
           <input className="input" disabled={ro} type={f.allDay ? "date" : "datetime-local"} value={dateValue(shownEnd)} min={f.allDay ? allDayInput(f.start) : undefined} onChange={(e) => setDate("end", e.target.value)} />
         </div>
-        {!isNew && initial.rrule && <div className="muted" style={{ fontSize: 11 }}>{tr("This event repeats. The dates shown are this occurrence; when you save, you choose whether to change only it or the whole series.")}</div>}
+        {!isNew && initial.rrule && !initial.organizer && <div className="muted" style={{ fontSize: 11 }}>{tr("This event repeats. The dates shown are this occurrence; when you save, you choose whether to change only it or the whole series.")}</div>}
         <div className="row" style={{ flexWrap: "wrap" }}>
           <select className="input" disabled={ro} value={f.rrule} onChange={(e) => setF({ ...f, rrule: e.target.value })}>
             {REPEAT.map(([v, l]) => <option key={v} value={v}>{tr(l)}</option>)}
@@ -649,7 +651,7 @@ function ShareCalendar({ calendar, onClose }: { calendar: Calendar; onClose: () 
               <select className="input" style={{ width: "auto" }} value={s.permission} onChange={async (e) => { try { await api(`calendars/${calendar.id}/shares`, { body: { email: s.email, permission: e.target.value } }); await load(); } catch (err) { toast({ text: errText(err), kind: "error" }); } }}>
                 {(Object.keys(LABEL) as (keyof typeof LABEL)[]).map((k) => <option key={k} value={k}>{tr(LABEL[k])}</option>)}
               </select>
-              <button className="btn btn-ghost" onClick={async () => { if (!await askConfirm(tr("Stop sharing \"{name}\" with {person}?", { name: calendar.name, person: s.displayName }), { ok: tr("Stop sharing") })) return; try { await api(`calendars/${calendar.id}/shares/${s.userId}`, { method: "DELETE" }); await load(); } catch (err) { toast({ text: errText(err), kind: "error" }); } }}>{tr("Remove")}</button>
+              <button className="btn btn-ghost" onClick={async () => { if (!await askConfirm(tr("Stop sharing \"{name}\" with {person}?", { name: calendar.name, person: s.displayName }), { ok: "Stop sharing", danger: true })) return; try { await api(`calendars/${calendar.id}/shares/${s.userId}`, { method: "DELETE" }); await load(); } catch (err) { toast({ text: errText(err), kind: "error" }); } }}>{tr("Remove")}</button>
             </span>
           </div>
         ))}
