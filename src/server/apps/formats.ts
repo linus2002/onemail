@@ -374,26 +374,44 @@ const mailto = (v: string) => v.replace(/^mailto:/i, "").trim().toLowerCase();
 // Quotes, backslashes, line breaks and the separators can't appear in the quoted name (the letter r can).
 const cn = (name?: string) => (name ? `;CN="${name.replace(/["\\\r\n;:]/g, "")}"` : "");
 
-export function buildItip(method: ItipMethod, e: ItipEvent): string {
+/**
+ * An iTIP message for `e`. `overrides`: changed dates of the series (each with recurrenceId), sent along as VEVENTs
+ * of their own (RFC 5545 3.8.4.4), so guests see those dates where they are now. A changed date is a modification,
+ * not a removal: it's no EXDATE of the series, even when the series' exdates list it (that's how it's stored here).
+ */
+export function buildItip(method: ItipMethod, e: ItipEvent, overrides: ItipEvent[] = []): string {
   const zone = icsZone(e);
-  const lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Bishnoi//Calendar//EN", "CALSCALE:GREGORIAN", `METHOD:${method}`, ...vtimezones([zone], Math.max(new Date().getUTCFullYear(), e.startsAt.getUTCFullYear())), "BEGIN:VEVENT",
+  const ovs = e.recurrenceId || !e.rrule ? [] : overrides.filter((o) => o.recurrenceId);
+  const zones = [...new Set([zone, ...ovs.map((o) => icsZone(o))])];
+  const changed = new Set(ovs.map((o) => o.recurrenceId!.getTime()));
+  const lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Bishnoi//Calendar//EN", "CALSCALE:GREGORIAN", `METHOD:${method}`, ...vtimezones(zones, Math.max(new Date().getUTCFullYear(), e.startsAt.getUTCFullYear())),
+    ...itipVevent(method, e, zone, changed)];
+  // A changed date names the series' date (RECURRENCE-ID) the way the series writes its dates.
+  for (const o of ovs) lines.push(...itipVevent(method, { ...o, uid: e.uid, rrule: null }, icsZone(o), changed, { at: o.recurrenceId!, allDay: e.allDay, zone }));
+  lines.push("END:VCALENDAR");
+  return lines.map(fold).join("\r\n") + "\r\n";
+}
+
+function itipVevent(method: ItipMethod, e: ItipEvent, zone: string | null, changed: Set<number>, rid?: { at: Date; allDay: boolean; zone: string | null }): string[] {
+  const lines = ["BEGIN:VEVENT",
     `UID:${e.uid}`, `SEQUENCE:${e.sequence}`, `DTSTAMP:${formatIcsDate(new Date())}`,
     dateLine("DTSTART", e.startsAt, e.allDay, zone), dateLine("DTEND", e.endsAt, e.allDay, zone),
     `SUMMARY:${esc(e.title)}`];
   if (e.description) lines.push(`DESCRIPTION:${esc(e.description)}`);
   if (e.location) lines.push(`LOCATION:${esc(e.location)}`);
-  if (e.recurrenceId) lines.push(dateLine("RECURRENCE-ID", e.recurrenceId, e.allDay, zone));
+  if (rid) lines.push(dateLine("RECURRENCE-ID", rid.at, rid.allDay, rid.zone));
+  else if (e.recurrenceId) lines.push(dateLine("RECURRENCE-ID", e.recurrenceId, e.allDay, zone));
   else if (e.rrule) {
     lines.push(`RRULE:${e.rrule}`);
-    // Dates taken out of the series (cancelled, or changed and sent as their own event), written like DTSTART.
-    for (const x of e.exdates ?? []) { const d = new Date(x); if (!Number.isNaN(d.getTime())) lines.push(dateLine("EXDATE", d, e.allDay, zone)); }
+    // Dates taken out of the series (cancelled), written like DTSTART. Changed dates go as their own VEVENT instead.
+    for (const x of e.exdates ?? []) { const d = new Date(x); if (!Number.isNaN(d.getTime()) && !changed.has(d.getTime())) lines.push(dateLine("EXDATE", d, e.allDay, zone)); }
   }
   if (method === "CANCEL") lines.push("STATUS:CANCELLED");
   if (e.comment) lines.push(`COMMENT:${esc(e.comment)}`);
   if (e.organizer) lines.push(`ORGANIZER${cn(e.organizer.name)}:mailto:${e.organizer.email}`);
   for (const a of e.attendees) lines.push(`ATTENDEE${cn(a.name)};ROLE=REQ-PARTICIPANT;PARTSTAT=${a.partstat}${method === "REQUEST" ? ";RSVP=TRUE" : ""}:mailto:${a.email}`);
-  lines.push("END:VEVENT", "END:VCALENDAR");
-  return lines.map(fold).join("\r\n") + "\r\n";
+  lines.push("END:VEVENT");
+  return lines;
 }
 
 export function parseItip(text: string): ItipMessage {

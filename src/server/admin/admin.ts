@@ -16,7 +16,7 @@ import { audit } from "../platform/audit";
 import { env } from "../env";
 import { hashPassword, hashToken, randomToken } from "../security/crypto";
 import { passwordSchema, createSession } from "../auth/service";
-import { createMailbox } from "../org/provisioning";
+import { assertDomainUsable, createMailbox } from "../org/provisioning";
 import { composeMime, sendSystemMessage } from "../mail/system-send";
 import { primaryMailbox } from "../apps/calendar-service";
 import { clientInfo, readFormLimited, setSessionCookie } from "../api/http";
@@ -36,7 +36,7 @@ import { registerSharedRoutes } from "./shared";
 import { registerEdiscoveryRoutes } from "./ediscovery";
 import { assertPasswordAllowed, passwordRules, securityForOrg } from "../auth/security-policy";
 import { adminResetLink, adoptInvitationEmail } from "../auth/recovery";
-import { accessFor, assertAllowed, assertCustomRoleTarget, registerRoleRoutes, ruleFor, scopedUserIds, unlinkFromDirectory } from "./roles";
+import { accessFor, assertAllowed, assertCustomRoleTarget, assertMayActOnAccount, registerRoleRoutes, roleBeyondActor, ROLE_BEYOND_ACTOR_ERROR, ruleFor, scopedUserIds, unlinkFromDirectory } from "./roles";
 import { previewImport, runImport } from "./user-import";
 import { exportUsers } from "./user-export";
 import { cancelDkimRotation, claimUnverifiedDomain, dkimState, generateDkim, recordsFor, setMtaSts, verifyDomain } from "./domain-dns";
@@ -67,11 +67,20 @@ export type AdminCtx = Awaited<ReturnType<typeof adminContext>>;
 
 /**
  * Actions on another administrator's account (signing them out, forcing a password change, …) are for the super
- * administrator only; the super administrator's own account is off limits to everyone else.
+ * administrator only; the super administrator's own account is off limits to everyone else; so is the account of
+ * someone whose custom admin role reaches beyond the actor's own access (roles.ts assertMayActOnAccount).
  */
-export function assertMayActOnAdmin(ctx: AdminCtx, target: { userId: string; role: string }, what: string) {
-  if (target.userId === ctx.userId) return;
-  if (target.role === "super_admin" || (target.role === "admin" && ctx.role !== "super_admin")) throw new AppError("forbidden", `Only the super administrator can ${what} another administrator`);
+export async function assertMayActOnAdmin(ctx: AdminCtx, target: { userId: string; role: string; customRoleId?: string | null }, what: string) {
+  await assertMayActOnAccount(ctx, target, what);
+}
+
+/**
+ * Pending invitations that give admin access (an administrator, or a custom role) made by someone who just lost
+ * admin access (demoted, suspended, deleted): revoked, so they don't hand out access their maker no longer has.
+ */
+async function revokeAdminInvitationsBy(tx: Pick<ReturnType<typeof getDb>, "execute">, orgId: string, inviterId: string) {
+  await tx.execute(sql`delete from auth_tokens where kind = 'org_invite' and org_id = ${orgId} and used_at is null
+    and meta->>'invitedBy' = ${inviterId} and (meta->>'role' = 'admin' or meta->>'customRoleId' is not null)`);
 }
 
 export async function memberOf(ctx: AdminCtx, userId: string) {
@@ -119,9 +128,7 @@ function inviteUrl(token: string) {
  * invitation with admin access in roles.ts assertCustomRoleTarget.)
  */
 export async function assertMayManageInvitation(ctx: AdminCtx, meta: InviteMeta) {
-  if (ctx.role === "super_admin" || !meta.customRoleId) return;
-  const role = await getDb().query.adminRoles.findFirst({ where: and(eq(schema.adminRoles.id, meta.customRoleId), eq(schema.adminRoles.orgId, ctx.orgId)) });
-  if (role?.permissions.some((p) => !(ctx.permissions as ReadonlySet<string>).has(p))) throw new AppError("forbidden", "Only the super admin can manage an invitation that gives eDiscovery access");
+  if (await roleBeyondActor(ctx, meta.customRoleId)) throw new AppError("forbidden", "Only the super admin can manage an invitation that gives eDiscovery access");
 }
 
 /**
@@ -155,6 +162,7 @@ export async function createInvitation(ctx: AdminCtx, input: z.infer<typeof invi
   const db = getDb();
   const domain = await db.query.domains.findFirst({ where: and(eq(schema.domains.id, input.domainId), eq(schema.domains.orgId, ctx.orgId)) });
   if (!domain) throw notFound("Domain");
+  await assertDomainUsable(db, domain.id);
   const address = `${input.localPart}@${domain.name}`.toLowerCase();
   await assertAddressFree(address);
   const token = randomToken(32);
@@ -194,7 +202,11 @@ export async function acceptInvitation(token: string, input: { password: string;
     // An admin role chosen at import time still applies only if it exists when the invitation is accepted, and
     // whoever invited could still give it (grantableRole).
     const customRole = await grantableRole(tx, org.id, meta);
-    await tx.insert(schema.orgMembers).values({ orgId: org.id, userId: user!.id, role: meta.role, customRoleId: customRole?.id ?? null });
+    // An administrator invitation still makes an administrator only if whoever made it is still an active
+    // administrator; otherwise the person joins as a regular user.
+    const inviter = meta.role === "admin" && meta.invitedBy ? await tx.query.orgMembers.findFirst({ where: and(eq(schema.orgMembers.orgId, org.id), eq(schema.orgMembers.userId, meta.invitedBy), eq(schema.orgMembers.status, "active")) }) : null;
+    const role = meta.role === "admin" && (inviter?.role === "admin" || inviter?.role === "super_admin") ? "admin" as const : "user" as const;
+    await tx.insert(schema.orgMembers).values({ orgId: org.id, userId: user!.id, role, customRoleId: role === "user" ? customRole?.id ?? null : null });
     const mailbox = await createMailbox(tx, { orgId: org.id, domainId: meta.domainId, address: row.email, displayName, quotaBytes: meta.quotaBytes ?? org.defaultQuotaBytes, ownerUserId: user!.id });
     await audit({ orgId: org.id, actorUserId: user!.id, action: "user.invite_accept", targetType: "user", targetId: user!.id, meta: { address: row.email } }, tx);
     return { user: user!, mailbox };
@@ -214,7 +226,11 @@ export async function updateUser(ctx: AdminCtx, targetId: string, patch: { role?
   // A demoted or suspended administrator could then have their password or two-factor reset by any admin, so
   // only the super admin changes another administrator's role or status.
   if (member.role === "admin" && ctx.role !== "super_admin" && (patch.role || patch.status)) throw new AppError("forbidden", "Only the super administrator can change another administrator's role or status");
+  // Someone whose admin role reaches beyond the actor's own access (eDiscovery): only the super admin.
+  if (targetId !== ctx.userId && await roleBeyondActor(ctx, member.customRoleId)) throw new AppError("forbidden", ROLE_BEYOND_ACTOR_ERROR);
   await db.transaction(async (tx) => {
+    // Losing admin access (demoted or suspended): their pending invitations that give admin access go too.
+    if ((patch.role === "user" && member.role !== "user") || (patch.status === "suspended" && (member.role !== "user" || member.customRoleId))) await revokeAdminInvitationsBy(tx, ctx.orgId, targetId);
     if (patch.role) await tx.update(schema.orgMembers).set({ role: patch.role, ...(patch.role === "admin" ? { customRoleId: null } : {}) }).where(and(eq(schema.orgMembers.orgId, ctx.orgId), eq(schema.orgMembers.userId, targetId)));
     // An administrator signs in with a Bishnoi password, never the directory's (see checkDirectoryPassword).
     if (patch.role === "admin") await unlinkFromDirectory(targetId, tx);
@@ -225,6 +241,8 @@ export async function updateUser(ctx: AdminCtx, targetId: string, patch: { role?
         await tx.update(schema.sessions).set({ revokedAt: new Date() }).where(and(eq(schema.sessions.userId, targetId), isNull(schema.sessions.revokedAt)));
         // No more mail leaving shared mailboxes on their behalf while suspended.
         await dropDelegatedForwardingForUser(tx, targetId);
+        // Calendar subscription links end too (apps/calendar-feed.ts also refuses them while suspended).
+        await tx.update(schema.calendars).set({ feedTokenHash: null, feedDetail: null }).where(eq(schema.calendars.userId, targetId));
       }
       // Their open events streams reload what chats they may follow (suspended: none of this organization's).
       await chatAccessChanged([targetId], tx);
@@ -247,10 +265,13 @@ export async function deleteUser(ctx: AdminCtx, targetId: string) {
   if (targetId === ctx.userId) throw new AppError("invalid_input", "You cannot delete your own account");
   if (member.role === "super_admin") throw new AppError("invalid_input", "The super administrator cannot be deleted");
   if (member.role === "admin" && ctx.role !== "super_admin") throw new AppError("forbidden", "Only the super administrator can delete another administrator");
+  if (await roleBeyondActor(ctx, member.customRoleId)) throw new AppError("forbidden", ROLE_BEYOND_ACTOR_ERROR);
   await db.transaction(async (tx) => {
+    await revokeAdminInvitationsBy(tx, ctx.orgId, targetId);
     await tx.update(schema.users).set({ status: "deleted" }).where(eq(schema.users.id, targetId));
     await tx.update(schema.orgMembers).set({ status: "suspended" }).where(and(eq(schema.orgMembers.orgId, ctx.orgId), eq(schema.orgMembers.userId, targetId)));
     await tx.update(schema.sessions).set({ revokedAt: new Date() }).where(and(eq(schema.sessions.userId, targetId), isNull(schema.sessions.revokedAt)));
+    await tx.update(schema.calendars).set({ feedTokenHash: null, feedDetail: null }).where(eq(schema.calendars.userId, targetId));
     const owned = await tx.select({ id: schema.mailboxAccess.mailboxId }).from(schema.mailboxAccess).where(and(eq(schema.mailboxAccess.userId, targetId), eq(schema.mailboxAccess.permission, "owner")));
     if (owned.length) await tx.update(schema.mailboxes).set({ disabledAt: new Date() }).where(inArray(schema.mailboxes.id, owned.map((o) => o.id)));
     await tx.delete(schema.streamMembers).where(eq(schema.streamMembers.userId, targetId));
@@ -281,6 +302,12 @@ export function registerAdminRoutes(baseRoute: RouteRegistrar) {
     const ctx = await adminContext(c.user.userId);
     assertAllowed(ctx, ruleFor(method, pattern), method);
     await assertCustomRoleTarget(ctx, method, pattern, c.params, c.body);
+    // Every change to someone's account (aliases, devices, admin role, …): never someone whose admin role reaches
+    // beyond the actor's own access, unless the actor is the super admin.
+    if (method !== "GET" && /^admin\/users\/:id(\/|$)/.test(pattern) && c.params.id && uuid.safeParse(c.params.id).success && c.params.id !== ctx.userId) {
+      const target = await getDb().query.orgMembers.findFirst({ where: and(eq(schema.orgMembers.orgId, ctx.orgId), eq(schema.orgMembers.userId, c.params.id)) });
+      if (target && await roleBeyondActor(ctx, target.customRoleId)) throw new AppError("forbidden", ROLE_BEYOND_ACTOR_ERROR);
+    }
     return handler(c);
   }, opts);
 
@@ -310,8 +337,8 @@ export function registerAdminRoutes(baseRoute: RouteRegistrar) {
   route("GET", "admin/retention/journal", async ({ user }) => { const ctx = await adminContext(user.userId); return { ...(await journalSettings(ctx.orgId)), canChangeAddress: mayChangeJournalAddress(ctx) }; });
   route("PUT", "admin/retention/journal", async ({ user, body }) => {
     const ctx = await adminContext(user.userId);
+    // Audited inside, with the change and before the super admin is told (mail/journal.ts).
     const v = await setJournalSettings(ctx, body);
-    await audit({ orgId: ctx.orgId, actorUserId: ctx.userId, action: "admin.journal.update", targetType: "org", targetId: ctx.orgId, meta: v });
     return { ...v, canChangeAddress: mayChangeJournalAddress(ctx) };
   });
   // AI help (mail/ai.ts): the server's provider, and the organization's switch.
@@ -391,7 +418,7 @@ export function registerAdminRoutes(baseRoute: RouteRegistrar) {
   route("POST", "admin/users/:id/sign-out", async ({ user, params }) => {
     const ctx = await adminContext(user.userId);
     const id = uuid.parse(params.id);
-    assertMayActOnAdmin(ctx, { userId: id, role: (await memberOf(ctx, id)).role }, "sign out");
+    await assertMayActOnAdmin(ctx, await memberOf(ctx, id), "sign out");
     // "Signed out everywhere" includes mail apps and scripts: app passwords and API tokens stop working too.
     await db().transaction(async (tx) => {
       await tx.update(schema.sessions).set({ revokedAt: new Date() }).where(and(eq(schema.sessions.userId, id), isNull(schema.sessions.revokedAt)));
@@ -411,7 +438,7 @@ export function registerAdminRoutes(baseRoute: RouteRegistrar) {
   route("POST", "admin/users/:id/devices/:device", async ({ user, params, body }) => {
     const ctx = await adminContext(user.userId);
     const id = uuid.parse(params.id);
-    assertMayActOnAdmin(ctx, { userId: id, role: (await memberOf(ctx, id)).role }, "manage the devices of");
+    await assertMayActOnAdmin(ctx, await memberOf(ctx, id), "manage the devices of");
     const { action } = z.object({ action: z.enum(["remove", "block", "wipe"]) }).parse(body);
     await (await import("../access/eas/server")).deviceAction(id, z.string().min(1).max(64).parse(params.device), action, ctx.userId);
     return { ok: true };
@@ -451,8 +478,7 @@ export function registerAdminRoutes(baseRoute: RouteRegistrar) {
   route("DELETE", "admin/invitations/:id", async ({ user, params }) => {
     const ctx = await adminContext(user.userId);
     const where = and(eq(schema.authTokens.id, uuid.parse(params.id)), eq(schema.authTokens.orgId, ctx.orgId), eq(schema.authTokens.kind, "org_invite"));
-    const inv = await db().query.authTokens.findFirst({ where });
-    if (inv) await assertMayManageInvitation(ctx, inv.meta as InviteMeta);
+    // Revoking only takes access away, so any administrator may (resending, which hands out a new link, is checked).
     const res = await db().delete(schema.authTokens).where(where).returning();
     if (!res.length) throw notFound("Invitation");
     await audit({ orgId: ctx.orgId, actorUserId: ctx.userId, action: "admin.user.invite_revoke", targetType: "invitation", targetId: res[0]!.id, meta: { address: res[0]!.email } });

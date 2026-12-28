@@ -17,6 +17,9 @@
  *   with an old password doesn't lock its owner out of the web, and the reverse. A signed-in person confirming
  *   their password has a channel of its own ("confirm"): only their own sessions add to it, so anonymous wrong
  *   passwords (whose client address may be unknown too) can't block their password change or security setup.
+ * - A mail app refused by a rule after giving the right password (two-factor or password expiry required by the
+ *   organization, app password needed, suspended, mail-app access off, ...) is logged but not counted: phones retry
+ *   such refusals constantly, and counting them locked a whole office behind one NAT address out (POLICY_REFUSAL).
  * - The delay runs after the attempt has left the address's queue, and the queue is short (MAX_QUEUED_PER_ADDRESS):
  *   a flood on one address is refused at once instead of piling up requests that each wait for the ones before.
  */
@@ -38,6 +41,13 @@ export const TOO_MANY_SIGNIN_ATTEMPTS = "Too many failed sign-in attempts. Try a
 
 /** In-flight attempts are recorded with this reason until they finish. */
 const PENDING = "pending";
+
+/**
+ * Mail-app refusals that come after the password was checked and found right (reasons are "<protocol>:<reason>",
+ * access/auth.ts): kept in the sign-in history, left out of the failure counts.
+ */
+export const POLICY_REFUSAL = /^[a-z]+:(app_password_required|mfa_required|password_expired|password_change_required|sso_required|ip_blocked|disabled|no_mailbox|status_[a-z_]+)$/;
+const failed = sql`not l.success and coalesce(l.reason, '') !~ ${POLICY_REFUSAL.source}`;
 
 export interface SignInAttempt {
   /** False when a limit is reached: refuse without checking the password. The attempt is not kept. */
@@ -121,10 +131,10 @@ async function recordSignInAttempt(a: AttemptInput): Promise<{ attempt: SignInAt
       select greatest(${window}, coalesce((select max(created_at) from login_events where email = ${a.email} and success), '-infinity'::timestamptz)) as since
     )
     select
-      (select count(*)::int from login_events l, s where l.email = ${a.email} and l.channel = ${a.channel} and not l.success and l.created_at > s.since
+      (select count(*)::int from login_events l, s where l.email = ${a.email} and l.channel = ${a.channel} and ${failed} and l.created_at > s.since
          and l.ip is not distinct from ${a.ip}) as pair,
-      (select count(*)::int from login_events l, s where l.email = ${a.email} and l.channel = ${a.channel} and not l.success and l.created_at > s.since) as account,
-      (select count(*)::int from login_events l where ${a.ip}::text is not null and l.ip = ${a.ip} and l.channel = ${a.channel} and not l.success
+      (select count(*)::int from login_events l, s where l.email = ${a.email} and l.channel = ${a.channel} and ${failed} and l.created_at > s.since) as account,
+      (select count(*)::int from login_events l where ${a.ip}::text is not null and l.ip = ${a.ip} and l.channel = ${a.channel} and ${failed}
          and l.created_at > ${window}) as per_ip`);
     const c0 = counted.rows[0] ?? { pair: 0, account: 0, per_ip: 0 };
     const ok = withinLimits(c0, a);

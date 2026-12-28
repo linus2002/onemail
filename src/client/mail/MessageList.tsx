@@ -1,12 +1,12 @@
 "use client";
-import { t } from "../i18n";
+import { language, t } from "../i18n";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { chipText } from "./colour";
 import { Archive, Clock, Flag, Mail, MailOpen, Paperclip, Trash2 } from "lucide-react";
 import { EmptyState, LoadingList } from "./ui";
 import { displayFrom, formatSize, type ListItem, type Preferences, type Tag } from "./types";
 import { highlight, type Matchers } from "./highlight";
-import { dayDiff, dayKey, fmt as fmtDate } from "../time";
+import { dayDiff, dayKey, fmt as fmtDate, regionNow, zone } from "../time";
 import { onServerClock, serverNow } from "./server-clock";
 
 const ROW_H = { classic: 74, compact: 58, super_compact: 40 } as const;
@@ -95,7 +95,11 @@ function MessageListView(p: ListProps) {
     return () => window.clearInterval(timer);
   }, []);
 
+  // The zone and date format the buckets are worked out in (Settings → Language & region): a change regroups the
+  // list straight away rather than at the next day change.
+  const regionKey = `${zone()}|${regionNow().locale ?? ""}|${language()}`;
   const { entries, total } = useMemo(() => {
+    void regionKey; // recomputed when it changes (bucketOf reads the zone and language itself)
     const out: Entry[] = [];
     let y = 0;
     let last = "";
@@ -110,7 +114,7 @@ function MessageListView(p: ListProps) {
       y += rowH;
     }
     return { entries: out, total: y };
-  }, [p.items, rowH, grouped, now]);
+  }, [p.items, rowH, grouped, now, regionKey]);
 
   useEffect(() => {
     const el = listEl;

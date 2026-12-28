@@ -157,7 +157,7 @@ describe("docker-compose.yml passes every setting the code reads", () => {
   const root = path.resolve(import.meta.dirname, "..");
   const compose = readFileSync(path.join(root, "docker-compose.yml"), "utf8");
   /** Set by the image (Dockerfile ENV) or by tooling, never by an operator: STORAGE_LOCAL_DIR / BACKUP_DIR / PORT point at the mounted volumes and the exposed port. */
-  const NOT_FOR_COMPOSE = new Set(["VITEST", "NEXT_PHASE", "NEXT_RUNTIME", "DEV_PG_PORT", "PORT", "STORAGE_LOCAL_DIR", "BACKUP_DIR", "STORAGE_DRIVER", "TEST_DATABASE_URL"]);
+  const NOT_FOR_COMPOSE = new Set(["VITEST", "NEXT_PHASE", "NEXT_RUNTIME", "DEV_PG_PORT", "PORT", "STORAGE_LOCAL_DIR", "BACKUP_DIR", "STORAGE_DRIVER", "TEST_DATABASE_URL", "BISHNOI_ROLE_FILE"]);
 
   function namesReadByCode(): Set<string> {
     const files: string[] = [];
@@ -254,6 +254,11 @@ describe("numEnv: numeric settings where 0 is a value", () => {
     expect(read("src/server/db/index.ts")).toContain('numEnv("DB_CONNECT_TIMEOUT_MS", 15_000');
     expect(read("src/server/mail/delivery.ts")).toContain('numEnv("SMTP_SOCKET_TIMEOUT_MS", 180_000');
     expect(read("src/server/platform/blob-gc.ts")).toContain('numEnv("BLOB_GC_GRACE_HOURS", 24');
+    // Tenth audit: 0 would mean "no timeout" / "collect new files at once": refused (the default is used).
+    expect(read("src/server/db/index.ts")).toContain('numEnv("DB_CONNECT_TIMEOUT_MS", 15_000, { min: 1000 })');
+    expect(read("src/server/mail/delivery.ts")).toContain('numEnv("SMTP_SOCKET_TIMEOUT_MS", 180_000, { min: 1000 })');
+    expect(read("src/server/platform/blob-gc.ts")).toContain('numEnv("BLOB_GC_GRACE_HOURS", 24, { min: 1 })');
+    expect(read("services/smtp-inbound/index.ts")).toContain('numEnv("SMTP_MAX_CLIENTS_PER_IP", 20, { min: 1 })');
     const { jobTimeoutMs } = await import("@/server/platform/jobs");
     const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
     try {
@@ -266,5 +271,29 @@ describe("numEnv: numeric settings where 0 is a value", () => {
       process.env.LONG_JOB_TIMEOUT_HOURS = "";
       expect(jobTimeoutMs("backup.run")).toBe(6 * 3600_000);
     } finally { warn.mockRestore(); }
+  });
+});
+
+describe("the container's role for the healthcheck (docker/entrypoint.sh)", () => {
+  const root = path.resolve(import.meta.dirname, "..");
+  const script = readFileSync(path.join(root, "docker/entrypoint.sh"), "utf8");
+
+  it("is written only for long-running services started as the container's command", () => {
+    expect(script).toMatch(/web\|worker\|smtp\|mail-access\|dav\)\s*\n\s*if \[ "\$PPID" = 1 \] \|\| \[ "\$\$" = 1 \]; then echo "\$role" > "\$role_file"; fi/);
+    expect(script).not.toMatch(/^if \[ "\$role" != create-org \]/m);
+  });
+
+  it("a one-off run (docker exec ... migrate / web) doesn't overwrite it", async () => {
+    const { spawnSync } = await import("node:child_process");
+    const dir = mkdtempSync(path.join(tmpdir(), "rm-role-"));
+    const roleFile = path.join(dir, "role");
+    writeFileSync(roleFile, "web\n");
+    for (const role of ["migrate", "web", "worker"]) {
+      // Not PID 1's child: as with docker exec. No DATABASE_URL, so it stops right after the role step.
+      const r = spawnSync("sh", [path.join(root, "docker/entrypoint.sh"), role], { env: { PATH: process.env.PATH ?? "", BISHNOI_ROLE_FILE: roleFile } as unknown as NodeJS.ProcessEnv, encoding: "utf8" });
+      if (r.error) return; // no POSIX shell on this machine
+      expect(r.status).toBe(1);
+      expect(readFileSync(roleFile, "utf8")).toBe("web\n");
+    }
   });
 });

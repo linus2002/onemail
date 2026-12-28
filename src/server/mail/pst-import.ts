@@ -12,11 +12,12 @@
  *    Mail-only: calendar, contacts, tasks, notes, Deleted Items, Junk, Drafts and Outbox are skipped.
  * 3. The temporary file is deleted when the import ends (done, failed or stopped).
  */
-import { mkdir, open, rm, stat } from "node:fs/promises";
+import { mkdir, open, rm, stat, statfs } from "node:fs/promises";
 import path from "node:path";
 import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import { PSTFile, type PSTFolder, type PSTMessage } from "pst-extractor";
 import { getDb, schema } from "../db";
+import { numEnv } from "../env";
 import type { MailboxContext } from "../auth/authz";
 import { AppError, notFound } from "../platform/errors";
 import { enqueue, PermanentJobError, type JobHandler } from "../platform/jobs";
@@ -54,9 +55,12 @@ export async function createPstImport(ctx: MailboxContext, userId: string, input
   if (!/\.pst$/i.test(fileName)) throw new AppError("invalid_input", "Choose an Outlook data file (.pst)");
   if (!Number.isInteger(input.sizeBytes) || input.sizeBytes < 512) throw new AppError("invalid_input", "This file is empty or too small to be a .pst");
   if (input.sizeBytes > MAX_PST_BYTES) throw new AppError("invalid_input", "PST files up to 50 GB can be imported");
+  // PST_IMPORT_MAX_BYTES: a smaller limit for this server (read live; unset: 50 GB).
+  if (input.sizeBytes > numEnv("PST_IMPORT_MAX_BYTES", MAX_PST_BYTES, { min: 1 })) throw new AppError("quota_exceeded", "This .pst file is larger than this server allows for imports. Split it in Outlook, or ask your administrator.");
   const db = getDb();
   const running = await db.select({ n: sql<number>`count(*)::int` }).from(T).where(and(eq(T.mailboxId, ctx.mailboxId), inArray(T.status, ["uploading", "queued", "running"])));
   if ((running[0]?.n ?? 0) >= 2) throw new AppError("invalid_input", "Two imports are already in progress for this mailbox. Wait for one to finish.");
+  await assertRoomForPst(ctx.mailboxId, input.sizeBytes);
   // Destination: a chosen folder, or a new folder named after the file.
   const folderId = input.folderId
     ? (await importTarget(ctx.mailboxId, input.folderId)).id
@@ -67,6 +71,28 @@ export async function createPstImport(ctx: MailboxContext, userId: string, input
   return publicRow(row!);
 }
 
+/** Free disk space kept for everything else on the server: 2 GB or 5% of the disk, whichever is more. */
+const diskHeadroom = (total: number) => Math.max(2 * 1024 ** 3, total * 0.05);
+
+/**
+ * The mail in a .pst takes about as much space as the file, so the file must fit in the mailbox's free space,
+ * and its temporary copy (with the other uploads still coming in) on the server's disk.
+ */
+async function assertRoomForPst(mailboxId: string, sizeBytes: number) {
+  const box = await getDb().query.mailboxes.findFirst({ where: eq(schema.mailboxes.id, mailboxId), columns: { quotaBytes: true, usedBytes: true } });
+  if (box && sizeBytes > Math.max(0, box.quotaBytes - box.usedBytes)) {
+    throw new AppError("quota_exceeded", "This .pst file is larger than the free space in your mailbox. Free up space or ask your administrator for more storage.");
+  }
+  await mkdir(importDir(), { recursive: true });
+  const fs = await statfs(importDir()).catch(() => null);
+  if (!fs) return;
+  const available = Number(fs.bavail) * Number(fs.bsize), total = Number(fs.blocks) * Number(fs.bsize);
+  const [pending] = await getDb().select({ n: sql<string>`coalesce(sum(${T.sizeBytes} - ${T.receivedBytes}), 0)` }).from(T).where(eq(T.status, "uploading"));
+  if (sizeBytes + Number(pending?.n ?? 0) + diskHeadroom(total) > available) {
+    throw new AppError("quota_exceeded", "The server doesn't have enough free disk space for this import right now. Try again later or contact your administrator.");
+  }
+}
+
 async function ownImport(ctx: MailboxContext, id: string) {
   const row = await getDb().query.mailImports.findFirst({ where: and(eq(T.id, id), eq(T.mailboxId, ctx.mailboxId)) });
   if (!row) throw notFound("Import");
@@ -75,19 +101,24 @@ async function ownImport(ctx: MailboxContext, id: string) {
 
 /** Appends a chunk at `offset`, which must be the current end; otherwise answers where the upload stands. */
 export async function appendChunk(ctx: MailboxContext, id: string, offset: number, chunk: Buffer) {
-  const row = await ownImport(ctx, id);
-  if (row.status !== "uploading") throw new AppError("invalid_input", "This upload is already complete");
+  await ownImport(ctx, id);
   if (chunk.length > MAX_CHUNK_BYTES) throw new AppError("invalid_input", "Chunk too large");
-  const file = tempPath(id);
-  const onDisk = await stat(file).then((s) => s.size, () => -1);
-  if (onDisk < 0) throw new AppError("invalid_input", "The upload expired. Start it again.");
-  if (offset !== onDisk) return { receivedBytes: onDisk }; // resume from here
-  if (onDisk + chunk.length > row.sizeBytes) throw new AppError("invalid_input", "More data than the file size given");
-  const fh = await open(file, "a");
-  try { await fh.write(chunk); } finally { await fh.close(); }
-  const receivedBytes = onDisk + chunk.length;
-  await getDb().update(T).set({ receivedBytes, updatedAt: new Date() }).where(eq(T.id, id));
-  return { receivedBytes };
+  // The import's row stays locked while the file's end is read and the chunk written: two requests with the same
+  // offset (a retry racing the original) can't both append, and the file never grows past the size given.
+  return getDb().transaction(async (tx) => {
+    const [row] = await tx.select().from(T).where(eq(T.id, id)).for("update");
+    if (!row || row.status !== "uploading") throw new AppError("invalid_input", "This upload is already complete");
+    const file = tempPath(id);
+    const onDisk = await stat(file).then((s) => s.size, () => -1);
+    if (onDisk < 0) throw new AppError("invalid_input", "The upload expired. Start it again.");
+    if (offset !== onDisk) return { receivedBytes: onDisk }; // resume from here
+    if (onDisk + chunk.length > row.sizeBytes) throw new AppError("invalid_input", "More data than the file size given");
+    const fh = await open(file, "a");
+    try { await fh.write(chunk); } finally { await fh.close(); }
+    const receivedBytes = onDisk + chunk.length;
+    await tx.update(T).set({ receivedBytes, updatedAt: new Date() }).where(eq(T.id, id));
+    return { receivedBytes };
+  });
 }
 
 export async function finishUpload(ctx: MailboxContext, userId: string, id: string) {

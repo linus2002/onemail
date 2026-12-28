@@ -76,6 +76,7 @@ import { attachmentPreview } from "../mail/attachment-preview";
 import { adminContext } from "../admin/admin";
 import * as groupDelivery from "../mail/group-delivery";
 import { SlidingWindow } from "../platform/rate-limit";
+import { takeShared } from "../platform/shared-rate-limit";
 import { createHash } from "node:crypto";
 
 type Ctx = { req: NextRequest; params: Record<string, string>; user: SessionUser; body: unknown; query: URLSearchParams };
@@ -124,11 +125,11 @@ route("POST", "auth/login", async ({ req, body }) => {
 }, { public: true });
 
 // Passwordless: sign in with a passkey alone (see auth/passkey-login.ts).
-// Each call stores a challenge row: limited per client address (a generous shared allowance when it's unknown).
-const passkeyOptionHits = new SlidingWindow(60_000);
+// Each call stores a challenge row: limited per client address (a generous shared allowance when it's unknown),
+// counted across app instances (platform/shared-rate-limit.ts).
 route("POST", "auth/passkey/options", async ({ req }) => {
   const ip = clientInfo(req).ip;
-  if (!passkeyOptionHits.take(ip ?? "?", ip ? 30 : 600)) throw new AppError("rate_limited", "Too many sign-in attempts. Wait a minute and try again.");
+  if (!(await takeShared("passkey-options", ip ?? "?", ip ? 30 : 600, 60_000))) throw new AppError("rate_limited", "Too many sign-in attempts. Wait a minute and try again.");
   const { options, challengeId } = await passkeyLogin.passkeyLoginOptions();
   const res = NextResponse.json(options, { headers: { "Cache-Control": "private, no-store" } });
   res.cookies.set(passkeyLogin.PASSKEY_CHALLENGE_COOKIE, challengeId, { httpOnly: true, sameSite: "strict", secure: env().NODE_ENV === "production", path: "/api/auth/passkey", maxAge: 300 });
@@ -149,17 +150,23 @@ const pendingToken = (req: NextRequest) => {
   if (!token) throw new AppError("unauthenticated", "Sign in again");
   return token;
 };
+// Completing the second step issues a new session token: the cookie is replaced with it.
+const signedInWith = (token: string, body: Record<string, unknown> = {}) => {
+  const res = NextResponse.json({ ok: true, ...body }, { headers: { "Cache-Control": "private, no-store" } });
+  setSessionCookie(res, token);
+  return res;
+};
 route("POST", "auth/mfa", async ({ req, body }) => {
   const v = z.union([z.object({ code: z.string().min(6).max(8) }), z.object({ recoveryCode: z.string().min(1).max(40) })]).parse(body);
-  if ("code" in v) { await auth.completeMfa(pendingToken(req), v.code); return { ok: true }; }
-  return { ok: true, ...(await mfa.completeWithRecoveryCode(pendingToken(req), v.recoveryCode)) };
+  if ("code" in v) return signedInWith(await auth.completeMfa(pendingToken(req), v.code));
+  const { token, recoveryCodesLeft } = await mfa.completeWithRecoveryCode(pendingToken(req), v.recoveryCode);
+  return signedInWith(token, { recoveryCodesLeft });
 }, { public: true });
 route("GET", "auth/mfa/methods", async ({ req }) => mfa.pendingMethods(pendingToken(req)), { public: true });
 route("POST", "auth/mfa/passkey/options", async ({ req }) => mfa.passkeySignInOptions(pendingToken(req)), { public: true });
 route("POST", "auth/mfa/passkey", async ({ req, body }) => {
   const { response } = z.object({ response: z.object({ id: z.string().max(1024) }).passthrough() }).parse(body);
-  await mfa.completeWithPasskey(pendingToken(req), response as never);
-  return { ok: true };
+  return signedInWith((await mfa.completeWithPasskey(pendingToken(req), response as never)).token);
 }, { public: true });
 
 // Signing out of one account switches to the next account signed in on this browser, if any.
@@ -387,12 +394,12 @@ route("POST", "me/passkeys", async ({ user, body }) => {
 }, { restricted: true });
 route("PATCH", "me/passkeys/:id", async ({ user, params, body }) => { await mfa.renamePasskey(user.userId, uuid.parse(params.id), z.object({ name: z.string() }).parse(body).name); return { ok: true }; });
 route("DELETE", "me/passkeys/:id", async ({ user, params, body }) => {
-  await mfa.removePasskey(user.userId, uuid.parse(params.id), z.object({ password: z.string().max(256).optional() }).parse(body ?? {}).password);
+  await mfa.removePasskey(user.userId, uuid.parse(params.id), z.object({ password: z.string().max(256).optional() }).parse(body ?? {}).password, user.sessionId);
   return { ok: true };
 });
-route("POST", "me/recovery-codes", async ({ user, body }) => ({ recoveryCodes: await mfa.regenerateRecoveryCodes(user.userId, z.object({ password: z.string().max(256).optional() }).parse(body ?? {}).password) }));
+route("POST", "me/recovery-codes", async ({ user, body }) => ({ recoveryCodes: await mfa.regenerateRecoveryCodes(user.userId, z.object({ password: z.string().max(256).optional() }).parse(body ?? {}).password, user.sessionId) }));
 route("POST", "me/sessions/sign-out-others", async ({ user }) => ({ signedOut: await auth.revokeOtherSessions(user.userId, user.sessionId) }));
-route("POST", "me/mfa/disable", async ({ user, body }) => { await auth.disableTotp(user.userId, z.object({ password: z.string().max(256).optional() }).parse(body ?? {}).password ?? ""); return { ok: true }; });
+route("POST", "me/mfa/disable", async ({ user, body }) => { await auth.disableTotp(user.userId, z.object({ password: z.string().max(256).optional() }).parse(body ?? {}).password ?? "", user.sessionId); return { ok: true }; });
 
 // ---------------------------------------------------------------- folders & tags
 route("GET", "mailboxes/:mb/folders", async (c) => {
@@ -663,28 +670,29 @@ route("GET", "mta-sts/policy", async ({ req }) => {
  * confirms by email). Limited per address and page; when the address isn't known (TRUST_PROXY off behind a
  * proxy) per page instead, with a larger allowance, so one page's visitors can't use up everyone's.
  */
-const bookingHits = { view: new SlidingWindow(600_000), book: new SlidingWindow(3600_000), confirm: new SlidingWindow(3600_000) };
-function bookingRateLimit(kind: "view" | "book" | "confirm", ip: string | null, slug: string) {
+const BOOKING_WINDOW_MS = { view: 600_000, book: 3600_000, confirm: 3600_000 } as const;
+/** Counted across app instances (platform/shared-rate-limit.ts). */
+async function bookingRateLimit(kind: "view" | "book" | "confirm", ip: string | null, slug: string) {
   const s = slug.toLowerCase().slice(0, 60);
   const [perIp, perPage] = { view: [120, 600], book: [10, 30], confirm: [30, 120] }[kind] as [number, number];
   const key = ip ? `${ip}:${s}` : `?:${s}`, limit = ip ? perIp : perPage;
-  if (!bookingHits[kind].take(key, limit)) throw new AppError("rate_limited", kind === "view" ? "Too many requests. Wait a few minutes." : "Too many bookings from this address. Try again later.");
+  if (!(await takeShared(`booking-${kind}`, key, limit, BOOKING_WINDOW_MS[kind]))) throw new AppError("rate_limited", kind === "view" ? "Too many requests. Wait a few minutes." : "Too many bookings from this address. Try again later.");
 }
 route("GET", "book/:slug", async ({ req, params, query }) => {
-  bookingRateLimit("view", clientInfo(req).ip, params.slug!);
+  await bookingRateLimit("view", clientInfo(req).ip, params.slug!);
   const from = new Date(query.get("from") ?? Date.now());
   return bookingPagesApi.publicPage(params.slug!, Number.isNaN(from.getTime()) ? new Date() : from, Math.max(1, Math.min(31, Math.trunc(Number(query.get("days") ?? 14)) || 14)));
 }, { public: true });
 route("POST", "book/:slug", async ({ req, params, body }) => {
-  bookingRateLimit("book", clientInfo(req).ip, params.slug!);
+  await bookingRateLimit("book", clientInfo(req).ip, params.slug!);
   return bookingPagesApi.requestBooking(params.slug!, body);
 }, { public: true });
 route("GET", "book/:slug/confirm", async ({ req, params, query }) => {
-  bookingRateLimit("confirm", clientInfo(req).ip, params.slug!);
+  await bookingRateLimit("confirm", clientInfo(req).ip, params.slug!);
   return bookingPagesApi.previewBooking(params.slug!, query.get("token") ?? "");
 }, { public: true });
 route("POST", "book/:slug/confirm", async ({ req, params, body }) => {
-  bookingRateLimit("confirm", clientInfo(req).ip, params.slug!);
+  await bookingRateLimit("confirm", clientInfo(req).ip, params.slug!);
   return bookingPagesApi.confirmBooking(params.slug!, z.object({ token: z.string().max(8000) }).parse(body).token);
 }, { public: true });
 
@@ -693,21 +701,22 @@ route("POST", "book/:slug/confirm", async ({ req, params, body }) => {
  * Limited per link and client address (so guessing one link's code is slow, and one script can't make every
  * recipient's links unreadable), plus per address across links when the address is known.
  */
-const secureHits = { view: new SlidingWindow(600_000), code: new SlidingWindow(600_000), verify: new SlidingWindow(600_000), ip: new SlidingWindow(600_000) };
+
 const SECURE_LIMITS = { view: 120, code: 20, verify: 30 } as const;
-function secureRateLimit(kind: keyof typeof SECURE_LIMITS, ip: string | null, token: string) {
+/** Counted across app instances (platform/shared-rate-limit.ts), in 10-minute windows. */
+async function secureRateLimit(kind: keyof typeof SECURE_LIMITS, ip: string | null, token: string) {
   const link = createHash("sha256").update(token).digest("base64url").slice(0, 22);
-  const ok = secureHits[kind].take(`${link}:${ip ?? "?"}`, SECURE_LIMITS[kind]) && (!ip || secureHits.ip.take(`${kind}:${ip}`, SECURE_LIMITS[kind] * 5));
+  const ok = (await takeShared(`secure-${kind}`, `${link}:${ip ?? "?"}`, SECURE_LIMITS[kind], 600_000)) && (!ip || (await takeShared("secure-ip", `${kind}:${ip}`, SECURE_LIMITS[kind] * 5, 600_000)));
   if (!ok) throw new AppError("rate_limited", "Too many attempts. Wait a few minutes.");
 }
 route("GET", "secure/:token", async ({ req, params }) => {
-  secureRateLimit("view", clientInfo(req).ip, params.token!);
+  await secureRateLimit("view", clientInfo(req).ip, params.token!);
   const r = await confidential.viewSecure(params.token!, req.headers.get("x-secure-access"));
   return NextResponse.json(r, { headers: { "Cache-Control": "no-store", "X-Robots-Tag": "noindex" } });
 }, { public: true, raw: true });
-route("POST", "secure/:token/code", async ({ req, params }) => { secureRateLimit("code", clientInfo(req).ip, params.token!); return confidential.sendCode(params.token!); }, { public: true });
+route("POST", "secure/:token/code", async ({ req, params }) => { await secureRateLimit("code", clientInfo(req).ip, params.token!); return confidential.sendCode(params.token!); }, { public: true });
 route("POST", "secure/:token/verify", async ({ req, params, body }) => {
-  secureRateLimit("verify", clientInfo(req).ip, params.token!);
+  await secureRateLimit("verify", clientInfo(req).ip, params.token!);
   return confidential.verifyCode(params.token!, z.object({ code: z.string().max(20) }).parse(body).code);
 }, { public: true });
 /** The sender's view: which recipients have opened a confidential message. */
@@ -907,6 +916,7 @@ route("POST", "mailboxes/:mb/attachments", async (c) => {
   const file = form.get("file");
   if (!(file instanceof File)) throw new AppError("invalid_input", "No file uploaded");
   if (file.size > MAX_UPLOAD_BYTES) throw new AppError("quota_exceeded", `Attachments are limited to ${MAX_UPLOAD_BYTES / 1024 / 1024} MB`);
+  await (await import("../mail/pending-uploads")).assertUploadRoom(x.mailboxId, file.size); // unsent uploads: at most min(1 GB, free space)
   const buf = Buffer.from(await file.arrayBuffer());
   const filename = (file.name || "file").replace(/[\r\n"\\/]/g, "_").slice(0, 255);
   const scanStatus = await scanUpload(buf, filename, { orgId: x.orgId, mailboxId: x.mailboxId, source: "upload" }); // throws for a virus or an unreachable scanner, before anything is stored
@@ -1005,7 +1015,8 @@ route("POST", "mailboxes/:mb/send", async (c) => {
   const repeat = body.repeat && body.scheduledAt ? repeatRule(body.repeat, body.scheduledAt, (await regionFor(c.user.userId)).timeZone) : undefined;
   if (body.remindIfNoReplyAt && body.remindIfNoReplyAt.getTime() < (body.scheduledAt ?? new Date()).getTime() + 60_000) throw new AppError("invalid_input", "The reply reminder must be after the message is sent");
   const sent = await compose.sendMessage(x, body.message, { undoSeconds: body.scheduledAt ? 0 : prefs.compose.undoSendSeconds, scheduledAt: body.scheduledAt, repeat, actorUserId: c.user.userId, sendKey: body.sendKey });
-  if (body.remindIfNoReplyAt) await replyReminders.setReplyReminder(x, c.user.userId, sent.messageId, body.remindIfNoReplyAt);
+  // A repeated request (same send key) was answered with the first send: its reminder was set then.
+  if (body.remindIfNoReplyAt && !sent.repeated) await replyReminders.setReplyReminder(x, c.user.userId, sent.messageId, body.remindIfNoReplyAt);
   return sent;
 });
 // ---------------------------------------------------------------- reply reminders, unsubscribe, mute

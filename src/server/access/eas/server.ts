@@ -15,8 +15,8 @@ import { simpleParser, type AddressObject, type ParsedMail } from "mailparser";
 import { getDb, schema } from "../../db";
 import { AppError } from "../../platform/errors";
 import { blobStore } from "../../platform/storage";
-import { subscribe } from "../../platform/realtime";
-import { authenticateClient, ClientAuthError, clientCredentialStamp, clientRequestAllowed } from "../auth";
+import { publish, subscribe, type StampedEvent } from "../../platform/realtime";
+import { authenticateClient, ClientAuthError, clientCredentialStamp, clientRequestAllowed, revokeAppPassword } from "../auth";
 import { submitRaw } from "../submission";
 import { composeMime } from "../../mail/system-send";
 import { applyAction, createFolder, deleteFolder, emptyFolder, searchConditions, updateFolder } from "../../mail/mailbox-service";
@@ -120,6 +120,33 @@ const UNAUTHORIZED: EasResponse = { status: 401, headers: { "WWW-Authenticate": 
 /** A long wait found the sign-in no longer valid. */
 class SignInRevoked extends Error {}
 
+/** EAS_REQUIRE_PROVISIONING (default true): false lets devices that can't provision sync without a policy key. */
+export function requireProvisioning(): boolean {
+  return !/^(false|0|no|off)$/i.test(process.env.EAS_REQUIRE_PROVISIONING?.trim() ?? "");
+}
+
+/** Each command's top-level element and its Status element, for the "provision first" answer of protocol 14. */
+const STATUS_OF: Record<string, [string, string]> = {
+  FolderSync: ["FolderHierarchy:FolderSync", "FolderHierarchy:Status"], FolderCreate: ["FolderHierarchy:FolderCreate", "FolderHierarchy:Status"],
+  FolderUpdate: ["FolderHierarchy:FolderUpdate", "FolderHierarchy:Status"], FolderDelete: ["FolderHierarchy:FolderDelete", "FolderHierarchy:Status"],
+  Sync: ["AirSync:Sync", "AirSync:Status"], Ping: ["Ping:Ping", "Ping:Status"], GetItemEstimate: ["GetItemEstimate:GetItemEstimate", "GetItemEstimate:Status"],
+  Search: ["Search:Search", "Search:Status"], ItemOperations: ["ItemOperations:ItemOperations", "ItemOperations:Status"], MoveItems: ["Move:MoveItems", "Move:Status"],
+  MeetingResponse: ["MeetingResponse:MeetingResponse", "MeetingResponse:Status"], Settings: ["Settings:Settings", "Settings:Status"],
+  SendMail: ["ComposeMail:SendMail", "ComposeMail:Status"], SmartReply: ["ComposeMail:SmartReply", "ComposeMail:Status"], SmartForward: ["ComposeMail:SmartForward", "ComposeMail:Status"],
+};
+
+/**
+ * The device must Provision first. Protocol 12.1 and older: HTTP 449. Protocol 14.0 and newer (MS-ASCMD 2.2.4,
+ * MS-ASPROV 3.2.5.1.2): HTTP 200 with the command's own element and a Status of 140 (remote wipe requested),
+ * 142 (not provisioned: no policy key), 143 (the policy changed: provision again) or 144 (wrong policy key).
+ * GetAttachment has no WBXML answer and keeps 449.
+ */
+export function provisionFirst(cmd: string, version: string, status: 140 | 142 | 143 | 144): EasResponse {
+  const root = STATUS_OF[cmd];
+  if (root && Number.parseFloat(version) >= 14) return wbxml(el(root[0], [el(root[1], status)]));
+  return { status: 449, headers: BASE_HEADERS };
+}
+
 export async function handleEas(req: EasRequest): Promise<EasResponse> {
   if (req.method === "OPTIONS") {
     return { status: 200, headers: { ...BASE_HEADERS, "MS-ASProtocolVersions": VERSIONS, "MS-ASProtocolCommands": COMMANDS, Allow: "OPTIONS,POST", Public: "OPTIONS,POST" } };
@@ -144,23 +171,34 @@ export async function handleEas(req: EasRequest): Promise<EasResponse> {
     throw e;
   }
   const deviceId = q.deviceId.slice(0, 64);
+  watchDeviceActions();
   // Device ids are the device's own choice: a new one is refused once the person has many in use, so one account
   // can't open endless device "slots" (each with its own waiting Ping and sync state).
   if (!(await knownDevice(user.userId, deviceId)) && (await devicesInUse(user.userId)) >= MAX_DEVICES_PER_USER) {
     return { status: 403, headers: BASE_HEADERS };
   }
-  const [device] = await getDb().insert(schema.easDevices).values({ userId: user.userId, deviceId, deviceType: q.deviceType.slice(0, 64), userAgent: req.headers.get("user-agent")?.slice(0, 300) ?? null })
-    .onConflictDoUpdate({ target: [schema.easDevices.userId, schema.easDevices.deviceId], set: { lastSeenAt: new Date(), deviceType: q.deviceType.slice(0, 64) } })
+  // How it signed in, so Block (and a finished wipe) can revoke the app password it uses, and the person is told
+  // when it used the account password instead.
+  const signedIn = { appPasswordId: user.appPasswordId ?? null, signedInWith: user.appPasswordId ? "app_password" as const : "password" as const };
+  const [device] = await getDb().insert(schema.easDevices).values({ userId: user.userId, deviceId, deviceType: q.deviceType.slice(0, 64), userAgent: req.headers.get("user-agent")?.slice(0, 300) ?? null, ...signedIn })
+    .onConflictDoUpdate({ target: [schema.easDevices.userId, schema.easDevices.deviceId], set: { lastSeenAt: new Date(), deviceType: q.deviceType.slice(0, 64), ...signedIn } })
     .returning({ status: schema.easDevices.status, policyKey: schema.easDevices.policyKey });
   // Blocked, or wiped already: refused outright (MS-ASHTTP 403) until the person or an administrator removes it.
   if (device!.status === "blocked" || device!.status === "wiped") return { status: 403, headers: BASE_HEADERS };
+  const version = req.headers.get("ms-asprotocolversion") ?? q.version ?? "14.1";
   // A device must hold the current policy (Provision) before anything else; one to be wiped is sent to Provision,
-  // which tells it to wipe. MS-ASHTTP 449: "provision again".
-  const sentKey = req.headers.get("x-ms-policykey") ?? q.policyKey ?? "";
-  const provisioned = device!.status === "allowed" && Boolean(device!.policyKey) && sentKey === device!.policyKey;
-  if (!provisioned && q.cmd !== "Provision" && !(q.cmd === "Settings" && device!.status === "allowed")) return { status: 449, headers: BASE_HEADERS };
+  // which tells it to wipe. With EAS_REQUIRE_PROVISIONING=false only the wipe is enforced (for devices that can't
+  // provision). Settings may come first (devices send their details before provisioning).
+  if (q.cmd !== "Provision" && !(q.cmd === "Settings" && device!.status === "allowed")) {
+    const sentKey = (req.headers.get("x-ms-policykey") ?? q.policyKey ?? "").trim();
+    const hasKey = sentKey !== "" && sentKey !== "0";
+    const provisioned = device!.status === "allowed" && (!requireProvisioning() || (Boolean(device!.policyKey) && sentKey === device!.policyKey));
+    if (!provisioned) {
+      return provisionFirst(q.cmd, version, device!.status === "wipe_pending" ? 140 : !hasKey ? 142 : device!.policyKey ? 144 : 143);
+    }
+  }
   const ctx: Ctx = {
-    user, deviceId, version: req.headers.get("ms-asprotocolversion") ?? q.version ?? "14.1", params: q.params, signal: req.signal,
+    user, deviceId, version, params: q.params, signal: req.signal,
     revalidate: async () => {
       try { return (await signIn(authorization, req.ip)).userId === user.userId; }
       catch (e) { if (e instanceof AppError && e.code === "unauthenticated") return false; throw e; }
@@ -307,19 +345,45 @@ async function pendingCount(ctx: Ctx, f: EasFolder): Promise<number | null> {
 
 // ================================================================ Provision
 
+/** A repeated phase 1 within this long gets the same temporary key (two at once mustn't overwrite each other's). */
+const PENDING_KEY_REUSE_MS = 10 * 60_000;
+/** Provisions per device and hour before its keys stop being rewritten (a device stuck re-provisioning). */
+export const MAX_PROVISIONS_PER_HOUR = 20;
+const provisionRounds = new Map<string, { start: number; n: number; warned: boolean }>();
+/** Counts this Provision; true once the device has provisioned more than MAX_PROVISIONS_PER_HOUR times this hour. */
+function provisioningLoop(ctx: Ctx): boolean {
+  const slot = `${ctx.user.userId}:${ctx.deviceId}`, now = Date.now();
+  let r = provisionRounds.get(slot);
+  if (!r || now - r.start >= 3600_000) {
+    provisionRounds.set(slot, (r = { start: now, n: 0, warned: false }));
+    if (provisionRounds.size > 20_000) for (const [k, v] of provisionRounds) if (now - v.start >= 3600_000) provisionRounds.delete(k);
+  }
+  r.n++;
+  if (r.n <= MAX_PROVISIONS_PER_HOUR) return false;
+  if (!r.warned) {
+    r.warned = true;
+    console.warn(`[eas] device ${ctx.deviceId} of user ${ctx.user.userId} provisioned more than ${MAX_PROVISIONS_PER_HOUR} times this hour: its policy keys are reused instead of rewritten (if it never sends the key, EAS_REQUIRE_PROVISIONING=false lets such devices sync)`);
+  }
+  return true;
+}
+const newPolicyKey = () => String(randomInt(1, 2 ** 31 - 1));
+
 /**
  * MS-ASPROV. Phase 1: the device asks for the policy and gets it with a temporary key; phase 2: it acknowledges with
  * that key and gets the final one, which every later request carries (X-MS-PolicyKey). A device marked to be wiped
  * is answered with RemoteWipe instead; when it confirms (RemoteWipe Status 1) it is marked wiped and refused from then on.
  */
+
 async function provision(ctx: Ctx, doc: WNode | null) {
   const db = getDb();
   const where = and(eq(schema.easDevices.userId, ctx.user.userId), eq(schema.easDevices.deviceId, ctx.deviceId));
-  const device = await db.query.easDevices.findFirst({ where, columns: { status: true, pendingPolicyKey: true } });
+  const device = await db.query.easDevices.findFirst({ where, columns: { status: true, pendingPolicyKey: true, policyKey: true, appPasswordId: true } });
   if (device?.status === "wipe_pending") {
     const wipe = child(doc, "Provision:RemoteWipe");
     if (wipe && textOf(wipe, "Provision:Status") === "1") {
-      await db.update(schema.easDevices).set({ status: "wiped", wipedAt: new Date(), policyKey: null, pendingPolicyKey: null }).where(where);
+      await db.update(schema.easDevices).set({ status: "wiped", wipedAt: new Date(), policyKey: null, pendingPolicyKey: null, pendingPolicyKeyAt: null }).where(where);
+      // Wiped: the app password it used goes too (kept until now, or the device couldn't have heard the wipe).
+      if (device.appPasswordId) await revokeAppPassword(ctx.user.userId, device.appPasswordId).catch(() => undefined);
       const { audit } = await import("../../platform/audit");
       const { membershipOf } = await import("../../auth/security-policy");
       await audit({ orgId: (await membershipOf(ctx.user.userId))?.orgId, actorUserId: null, action: "user.device_wiped", targetType: "user", targetId: ctx.user.userId, meta: { deviceId: ctx.deviceId } });
@@ -330,15 +394,29 @@ async function provision(ctx: Ctx, doc: WNode | null) {
   const type = textOf(policy, "Provision:PolicyType") ?? "MS-EAS-Provisioning-WBXML";
   if (child(doc, "Settings:DeviceInformation")) await saveDeviceInfo(ctx, child(doc, "Settings:DeviceInformation"));
   const acknowledging = textOf(policy, "Provision:PolicyKey");
-  const key = String(randomInt(1, 2 ** 31 - 1));
+  const looping = provisioningLoop(ctx);
+  let key: string;
   if (acknowledging) {
     // Phase 2: only the temporary key from phase 1 earns the final one (a device can't skip receiving the policy).
     if (!device?.pendingPolicyKey || acknowledging !== device.pendingPolicyKey) {
       return el("Provision:Provision", [el("Provision:Status", 1), el("Provision:Policies", [el("Provision:Policy", [el("Provision:PolicyType", type), el("Provision:Status", 5)])])]);
     }
-    await db.update(schema.easDevices).set({ policyKey: key, pendingPolicyKey: null }).where(where);
+    if (looping && device.policyKey) key = device.policyKey; // nothing rewritten; the temporary key stays valid too
+    else {
+      key = newPolicyKey();
+      await db.update(schema.easDevices).set({ policyKey: key, pendingPolicyKey: null, pendingPolicyKeyAt: null }).where(where);
+    }
+  } else if (looping && device?.pendingPolicyKey) {
+    key = device.pendingPolicyKey;
   } else {
-    await db.update(schema.easDevices).set({ pendingPolicyKey: key }).where(where);
+    // A temporary key handed out in the last minutes is handed out again: decided in the row update itself, so two
+    // phase-1 requests at once both get the key that is stored.
+    const fresh = newPolicyKey();
+    const { rows } = await db.execute<{ k: string }>(sql`update eas_devices set
+        pending_policy_key = case when pending_policy_key is not null and pending_policy_key_at > now() - make_interval(secs => ${PENDING_KEY_REUSE_MS / 1000}) then pending_policy_key else ${fresh} end,
+        pending_policy_key_at = case when pending_policy_key is not null and pending_policy_key_at > now() - make_interval(secs => ${PENDING_KEY_REUSE_MS / 1000}) then pending_policy_key_at else now() end
+      where user_id = ${ctx.user.userId} and device_id = ${ctx.deviceId} returning pending_policy_key as k`);
+    key = rows[0]?.k ?? fresh;
   }
   return el("Provision:Provision", [
     el("Provision:Status", 1),
@@ -355,25 +433,47 @@ async function provision(ctx: Ctx, doc: WNode | null) {
 
 // ================================================================ the person's devices (Settings → Mail apps, admin console)
 
-export type EasDeviceInfo = { deviceId: string; deviceType: string; model: string | null; userAgent: string | null; status: string; lastSeenAt: Date; createdAt: Date; wipeRequestedAt: Date | null; wipedAt: Date | null };
+export type EasDeviceInfo = {
+  deviceId: string; deviceType: string; model: string | null; userAgent: string | null; status: string; lastSeenAt: Date; createdAt: Date; wipeRequestedAt: Date | null; wipedAt: Date | null;
+  /** How it last signed in (null: not known, before this was recorded), and the app password's name while it exists. */
+  signedInWith: "app_password" | "password" | null; appPasswordName: string | null;
+};
 
 export async function listDevices(userId: string): Promise<EasDeviceInfo[]> {
-  const D = schema.easDevices;
-  const rows = await getDb().select().from(D).where(eq(D.userId, userId)).orderBy(sql`${D.lastSeenAt} desc`);
-  return rows.map((r) => ({
+  const D = schema.easDevices, A = schema.appPasswords;
+  const rows = await getDb().select({ d: D, appPasswordName: A.name }).from(D).leftJoin(A, and(eq(A.id, D.appPasswordId), eq(A.userId, D.userId)))
+    .where(eq(D.userId, userId)).orderBy(sql`${D.lastSeenAt} desc`);
+  return rows.map(({ d: r, appPasswordName }) => ({
     deviceId: r.deviceId, deviceType: r.deviceType, userAgent: r.userAgent, status: r.status, lastSeenAt: r.lastSeenAt, createdAt: r.createdAt,
     model: r.info.FriendlyName || r.info.Model || null, wipeRequestedAt: r.wipeRequestedAt, wipedAt: r.wipedAt,
+    signedInWith: r.signedInWith ?? null, appPasswordName: appPasswordName ?? null,
   }));
+}
+
+/**
+ * Other web processes hear of a device being removed, blocked or wiped (deviceAction publishes it): a Ping or Sync
+ * of the device waiting there ends at once, and a removed device is forgotten from the known-devices memo.
+ */
+let watchingDevices = false;
+function watchDeviceActions() {
+  if (watchingDevices) return;
+  watchingDevices = true;
+  subscribe((ev: StampedEvent) => {
+    if (ev.type !== "eas.device") return;
+    const slot = `${ev.userId}:${ev.deviceId}`;
+    if (ev.action === "remove") knownDevices.delete(slot);
+    liveWaits.get(slot)?.();
+  }).catch((e: unknown) => { watchingDevices = false; console.warn("[eas] listening for device actions failed", e); });
 }
 
 /**
  * remove: forget the device and its sync state (it starts over if it connects again, unless blocked first);
  * block: refuse it; wipe: on its next connection it is told to erase itself, then refused.
  */
-export async function deviceAction(userId: string, deviceId: string, action: "remove" | "block" | "wipe", actorUserId: string) {
+export async function deviceAction(userId: string, deviceId: string, action: "remove" | "block" | "wipe", actorUserId: string): Promise<{ revokedAppPassword: boolean; accountPassword: boolean }> {
   const db = getDb();
   const where = and(eq(schema.easDevices.userId, userId), eq(schema.easDevices.deviceId, deviceId));
-  const device = await db.query.easDevices.findFirst({ where, columns: { deviceId: true } });
+  const device = await db.query.easDevices.findFirst({ where, columns: { deviceId: true, appPasswordId: true, signedInWith: true } });
   if (!device) throw new AppError("not_found", "Device not found");
   if (action === "remove") {
     await db.transaction(async (tx) => {
@@ -384,15 +484,24 @@ export async function deviceAction(userId: string, deviceId: string, action: "re
       await tx.delete(schema.easDevices).where(where);
     });
   } else if (action === "block") {
-    await db.update(schema.easDevices).set({ status: "blocked", policyKey: null, pendingPolicyKey: null }).where(where);
+    await db.update(schema.easDevices).set({ status: "blocked", policyKey: null, pendingPolicyKey: null, pendingPolicyKeyAt: null }).where(where);
   } else {
     await db.update(schema.easDevices).set({ status: "wipe_pending", wipeRequestedAt: new Date() }).where(where);
   }
-  // A waiting Ping or Sync of the device ends now, so the device hears of it at once.
-  liveWaits.get(`${userId}:${deviceId}`)?.();
+  // The device id is the device's own choice: blocking only that id leaves its password working under another one.
+  // Its app password is revoked with Block (with a wipe, once the device has confirmed it: until then it must still
+  // sign in to hear of the wipe). Signed in with the account password: the person is told to change it (Devices.tsx).
+  let revokedAppPassword = false;
+  if (action === "block" && device.appPasswordId) revokedAppPassword = await revokeAppPassword(userId, device.appPasswordId).then(() => true, () => false);
+  // A waiting Ping or Sync of the device ends now, in this process and (through the event) every other one.
+  const slot = `${userId}:${deviceId}`;
+  liveWaits.get(slot)?.();
+  if (action === "remove") knownDevices.delete(slot);
+  await publish({ type: "eas.device", userId, deviceId, action }).catch((e: unknown) => console.warn("[eas] announcing the device action failed", e));
   const { audit } = await import("../../platform/audit");
   const { membershipOf } = await import("../../auth/security-policy");
-  await audit({ orgId: (await membershipOf(userId))?.orgId, actorUserId, action: `user.device_${action}`, targetType: "user", targetId: userId, meta: { deviceId } });
+  await audit({ orgId: (await membershipOf(userId))?.orgId, actorUserId, action: `user.device_${action}`, targetType: "user", targetId: userId, meta: { deviceId, ...(revokedAppPassword ? { appPasswordRevoked: true } : {}) } });
+  return { revokedAppPassword, accountPassword: device.signedInWith === "password" };
 }
 
 // ================================================================ folders

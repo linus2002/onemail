@@ -11,6 +11,15 @@ export async function resetDb() {
   const { getPool } = await import("@/server/db");
   await getPool().query(`
     truncate table organizations, users, jobs, audit_logs, login_events, auth_tokens, bimi_logos restart identity cascade`);
+  // Shared rate limits (migration 0116), when the test database has the table.
+  await getPool().query(`do $$ begin if to_regclass('rate_limit_counters') is not null then truncate table rate_limit_counters; end if; end $$`);
+  await resetRelayBreaker();
+}
+
+/** The relay's "refusing our login" pause (mail/relay-breaker.ts, migration 0114) is server-wide: a test that trips it mustn't hold the next one's mail. */
+export async function resetRelayBreaker() {
+  const { getPool } = await import("@/server/db");
+  await getPool().query(`do $$ begin if to_regclass('relay_breaker') is not null then delete from relay_breaker; end if; end $$`);
 }
 
 /** Runs all due jobs until the queue is drained (deterministic stand-in for the worker process). */
@@ -18,6 +27,7 @@ export async function drainJobs(maxRounds = 20) {
   const { claimJobs, runJob } = await import("@/server/platform/jobs");
   const { handlers } = await import("@/server/jobs/handlers");
   const { getPool } = await import("@/server/db");
+  await resetRelayBreaker();
   for (let i = 0; i < maxRounds; i++) {
     // Make delayed jobs (undo-send window, snooze) due immediately — except maintenance.
     await getPool().query(`update jobs set run_at = now() where status = 'pending' and queue <> 'maintenance'`);

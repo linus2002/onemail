@@ -4,7 +4,7 @@ import { Bell, Bold, Pencil, Share2, UserMinus, Italic, Link2, List, ListOrdered
 import { api, ApiError } from "../api";
 import { AppFiles } from "./AppFiles";
 import { useDialogFocus, useToast, pressable } from "../mail/ui";
-import { fmt as fmtDate, fromInput, toInput } from "../time";
+import { fmt as fmtDate, fromInput, num, toInput } from "../time";
 import { askConfirm, askPrompt, errText, useUnsavedGuard } from "./dialogs";
 import { useEmptyNames } from "./emptyNames";
 import { fetchPages } from "./paging";
@@ -121,7 +121,7 @@ export function NotesApp({ openItemId, onOpenedItem }: { openItemId?: string | n
               </div>
             ))}
           </div>
-          {truncated && shown.length > 0 && <div className="muted" style={{ padding: 10, fontSize: 12 }}>{t("Showing the first {n} notes. Search to find the others.", { n: (NOTES_PAGE * 10).toLocaleString() })}</div>}
+          {truncated && shown.length > 0 && <div className="muted" style={{ padding: 10, fontSize: 12 }}>{t("Showing the first {n} notes. Search to find the others.", { n: num(NOTES_PAGE * 10) })}</div>}
           {shown.length === 0 && <div className="empty"><NotebookPen size={34} strokeWidth={1.4} /><div>{q ? t("No notes match your search.") : t("No notes yet.")}</div></div>}
         </div>
       </div>
@@ -136,6 +136,18 @@ export function NotesApp({ openItemId, onOpenedItem }: { openItemId?: string | n
  * it is showing.
  */
 const pendingDelete = new Map<string, ReturnType<typeof setTimeout>>();
+
+/**
+ * Text that couldn't be saved because the note was changed elsewhere, kept in this browser so it isn't lost when the
+ * editor goes away (Back, switching app) before the person chose: offered again the next time the note opens.
+ */
+type Unsaved = { title: string; html: string; at: string };
+const unsavedKey = (id: string) => `rm.note-unsaved.${id}`;
+const readUnsaved = (id: string): Unsaved | null => {
+  try { const v = JSON.parse(localStorage.getItem(unsavedKey(id)) ?? "null") as Unsaved | null; return v && typeof v.html === "string" && typeof v.title === "string" ? v : null; } catch { return null; }
+};
+const keepUnsaved = (id: string, v: Omit<Unsaved, "at">) => { try { localStorage.setItem(unsavedKey(id), JSON.stringify({ ...v, at: new Date().toISOString() })); } catch { /* storage full or blocked */ } };
+const dropUnsaved = (id: string) => { try { localStorage.removeItem(unsavedKey(id)); } catch { /* storage unavailable */ } };
 
 function NoteEditor({ note, fresh, allBooks, onClose, onDeleted }: { note: Note; fresh: boolean; allBooks: string[]; onClose: () => void; onDeleted: () => void }) {
   const [title, setTitle] = useState(note.title);
@@ -171,13 +183,18 @@ function NoteEditor({ note, fresh, allBooks, onClose, onDeleted }: { note: Note;
   /** Someone else changed the note since: nothing is saved until the person reloads it or keeps their own version. */
   const [conflict, setConflict] = useState(false);
   const conflicted = useRef(false);
+  /** Text from an earlier visit that couldn't be saved (see readUnsaved), when it differs from the note now. */
+  const [recovered, setRecovered] = useState<Unsaved | null>(() => {
+    const v = ro ? null : readUnsaved(note.id);
+    return v && (v.html !== note.html || v.title !== note.title) ? v : null;
+  });
   /** Saves run one after another, so this editor's own saves never look like someone else's change. */
   const queue = useRef<Promise<unknown>>(Promise.resolve());
   /** True when saved (or nothing to save). `force`: overwrite whatever changed elsewhere (the person chose to keep theirs). */
   const save = useCallback((extra: Record<string, unknown> = {}, force = false): Promise<boolean> => {
     const run = async (): Promise<boolean> => {
       if (ro) return true;
-      if (conflicted.current && !force) { dirty.current = true; return false; }
+      if (conflicted.current && !force) { dirty.current = true; keepUnsaved(note.id, { title: latest.current.title, html: html.current }); return false; }
       setStatus(t("Saving…"));
       const { title, color, pinned } = latest.current;
       const body = html.current;
@@ -188,11 +205,12 @@ function NoteEditor({ note, fresh, allBooks, onClose, onDeleted }: { note: Note;
         base.current = saved.updatedAt;
         conflicted.current = false;
         setConflict(false);
+        if (!dirty.current) dropUnsaved(note.id);
         setStatus(t("Saved"));
         return true;
       } catch (e) {
         dirty.current = true;
-        if (e instanceof ApiError && e.status === 409) { conflicted.current = true; setConflict(true); setStatus(t("Not saved")); }
+        if (e instanceof ApiError && e.status === 409) { conflicted.current = true; setConflict(true); setStatus(t("Not saved")); keepUnsaved(note.id, { title, html: body }); }
         else setStatus(t("Not saved: {error}", { error: errText(e) }));
         return false;
       }
@@ -206,6 +224,8 @@ function NoteEditor({ note, fresh, allBooks, onClose, onDeleted }: { note: Note;
     try {
       const mine = ed.current?.innerText ?? "";
       if (mine.trim()) await navigator.clipboard?.writeText(`${latest.current.title}\n\n${mine}`).catch(() => undefined);
+      // Also kept here, offered back below the latest version (the clipboard may be refused or overwritten).
+      if (dirty.current) keepUnsaved(note.id, { title: latest.current.title, html: html.current });
       const fresh = await api<Note>(`notes/${note.id}`);
       clearTimeout(timer.current);
       base.current = fresh.updatedAt;
@@ -217,6 +237,8 @@ function NoteEditor({ note, fresh, allBooks, onClose, onDeleted }: { note: Note;
       dirty.current = false;
       conflicted.current = false;
       setConflict(false);
+      const kept = readUnsaved(note.id);
+      setRecovered(kept && (kept.html !== fresh.html || kept.title !== fresh.title) ? kept : null);
       setStatus(mine.trim() ? t("Latest version loaded. Your text was copied to the clipboard.") : t("Latest version loaded."));
     } catch (e) { setStatus(errText(e)); }
   };
@@ -272,6 +294,22 @@ function NoteEditor({ note, fresh, allBooks, onClose, onDeleted }: { note: Note;
           <div className="row" style={{ marginTop: 6 }}>
             <button className="btn" onClick={() => void reloadLatest()}>{t("Reload latest version")}</button>
             <button className="btn" onClick={() => void save({}, true)}>{t("Keep my version")}</button>
+          </div>
+        </div>}
+        {recovered && !conflict && <div className="banner" role="status">
+          {t("You have text from {when} that wasn't saved because this note was changed elsewhere.", { when: fmtDate(recovered.at) })}
+          <div className="row" style={{ marginTop: 6 }}>
+            <button className="btn" onClick={() => {
+              // Back into the editor and saved over the current version: the person chose theirs.
+              if (ed.current) ed.current.innerHTML = recovered.html;
+              html.current = recovered.html;
+              setTitle(recovered.title);
+              latest.current = { ...latest.current, title: recovered.title };
+              edited();
+              setRecovered(null);
+              void save({}, true);
+            }}>{t("Restore my text")}</button>
+            <button className="btn" onClick={() => { dropUnsaved(note.id); setRecovered(null); }}>{t("Discard it")}</button>
           </div>
         </div>}
         {!ro && <div className="fmtbar" style={{ padding: 0, border: 0 }}>

@@ -6,6 +6,7 @@ import { Modal, useToast, pressable } from "../mail/ui";
 import { askConfirm, askPrompt, errText } from "./dialogs";
 import { useEmptyNames } from "./emptyNames";
 import { fetchPages } from "./paging";
+import { num } from "../time";
 import { t as tr } from "../i18n";
 
 interface Bm { id: string; url: string; title: string; description: string; collection: string; tags: string[]; favorite: boolean; createdAt: string }
@@ -167,7 +168,7 @@ export function BookmarksApp() {
               </div>
             ))}
           </div>
-          {truncated && filter.kind !== "shared" && shown.length > 0 && <div className="muted" style={{ padding: 10, fontSize: 12 }}>{tr("Showing the first {n} bookmarks. Search to find the others.", { n: (BOOKMARKS_PAGE * 10).toLocaleString() })}</div>}
+          {truncated && filter.kind !== "shared" && shown.length > 0 && <div className="muted" style={{ padding: 10, fontSize: 12 }}>{tr("Showing the first {n} bookmarks. Search to find the others.", { n: num(BOOKMARKS_PAGE * 10) })}</div>}
           {shown.length === 0 && <div className="empty"><Bookmark size={34} strokeWidth={1.4} /><div>{q ? tr("No bookmarks match your search.") : tr("No bookmarks here yet.")}</div></div>}
         </div>
       </div>

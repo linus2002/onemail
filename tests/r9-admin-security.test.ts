@@ -21,7 +21,7 @@ import { addAccounts, CONNECT_FAILED, testConnection } from "@/server/admin/migr
 import { setSourceFactory } from "@/server/migration/source";
 import { saveDirectoryConfig } from "@/server/directory/sync";
 import { patchUser } from "@/server/directory/scim";
-import { claimToken, claimUnverifiedDomain } from "@/server/admin/domain-dns";
+import { claimTokenFor, claimUnverifiedDomain } from "@/server/admin/domain-dns";
 import { createFirstOrganization, firstOrgInputFromEnv } from "@/server/admin/first-org";
 import { sendMessage, type ComposeInput } from "@/server/mail/compose-service";
 import { setTransport } from "@/server/mail/delivery";
@@ -90,14 +90,14 @@ describe("journaling address (H1)", () => {
 });
 
 describe("invitations with a custom admin role (H2, L6)", () => {
-  it("an administrator can't resend or revoke an invitation for an eDiscovery role", async () => {
+  it("an administrator can't resend an invitation for an eDiscovery role", async () => {
     const sup = await adminContext(ids.sup!);
     const role = await createRole(sup, { name: "Investigators", permissions: ["ediscovery"] });
     const inv = await createInvitation(sup, { displayName: "Ivy", localPart: "ivy", domainId, role: "user" }, { customRoleId: role.id });
     const resend = await call("adm", "POST", `admin/invitations/${inv.id}/resend`);
     expect(resend.status).toBe(403);
     expect(resend.json.url).toBeUndefined();
-    expect((await call("adm", "DELETE", `admin/invitations/${inv.id}`)).status).toBe(403);
+    // Revoking it is allowed (it only takes access away): tests/r10-admin.test.ts.
     const ok = await call("sup", "POST", `admin/invitations/${inv.id}/resend`);
     expect(ok.status).toBe(200);
     expect(ok.json.url).toMatch(/\/invite\//);
@@ -145,8 +145,10 @@ describe("allowed IP addresses (M1)", () => {
   it("only the super admin changes them; other settings still save", async () => {
     const cur = (await call("adm", "GET", "admin/security")).json;
     expect(cur.canChangeIp).toBe(false);
+    // Whatever another administrator's page sends for the list, the stored one stays (tests/r10-admin.test.ts L2).
     const locked = await call("adm", "PUT", "admin/security", { ...cur.settings, ipRestriction: { enabled: true, allowed: ["127.0.0.1", "203.0.113.0/24"] } });
-    expect(locked.status).toBe(403);
+    expect(locked.status).toBe(200);
+    expect(locked.json.ipRestriction).toEqual(cur.settings.ipRestriction);
     const other = await call("adm", "PUT", "admin/security", { ...cur.settings, password: { ...cur.settings.password, minLength: 12 } });
     expect(other.status).toBe(200);
   });
@@ -195,11 +197,12 @@ describe("restoring a deleted administrator (L1)", () => {
 });
 
 describe("SCIM on administrators (L2)", () => {
-  it("leaves an administrator's name and directory id alone", async () => {
-    await patchUser(orgId, ids.sup!, { Operations: [{ op: "replace", path: "displayName", value: "Mallory" }, { op: "replace", path: "externalId", value: "evil" }] });
+  it("leaves an administrator's name and directory id alone (a first directory id is stored, never replaced)", async () => {
+    await patchUser(orgId, ids.sup!, { Operations: [{ op: "replace", path: "displayName", value: "Mallory" }, { op: "replace", path: "externalId", value: "first" }] });
+    await patchUser(orgId, ids.sup!, { Operations: [{ op: "replace", path: "externalId", value: "evil" }] });
     const u = await getDb().query.users.findFirst({ where: eq(schema.users.id, ids.sup!) });
     expect(u!.displayName).toBe("Sue Per");
-    expect(u!.scimExternalId).toBeNull();
+    expect(u!.scimExternalId).toBe("first");
     await patchUser(orgId, ids.pat!, { Operations: [{ op: "replace", path: "displayName", value: "Pat Renamed" }] });
     expect((await getDb().query.users.findFirst({ where: eq(schema.users.id, ids.pat!) }))!.displayName).toBe("Pat Renamed");
   });
@@ -224,15 +227,14 @@ describe("claiming a domain another organization never verified (L4)", () => {
     const other = await register({ orgName: "Squat", domain: "squat-home.test", localPart: "sq", displayName: "Sq", password: PW }, client);
     await getDb().insert(schema.domains).values({ orgId: other.org.id, name: "wanted.test", verificationToken: "bishnoi-verify=theirs" });
     const ctx = { orgId, userId: ids.sup! };
-    const token = claimToken(orgId, "wanted.test");
+    const token = await claimTokenFor(orgId, "wanted.test");
     await expect(claimUnverifiedDomain(ctx, "wanted.test", { txt: async () => [] })).rejects.toThrow(token);
     const d = await claimUnverifiedDomain(ctx, "wanted.test", { txt: async () => [[token]] });
     expect(d.orgId).toBe(orgId);
     expect(d.verifiedAt).toBeTruthy();
-    // Their own primary domain has a mailbox on it, and a verified domain is never taken.
-    await expect(claimUnverifiedDomain(ctx, "squat-home.test", { txt: async () => [[claimToken(orgId, "squat-home.test")]] })).rejects.toThrow(/already registered/);
+    // A verified domain is never taken (taking over one that is in use: tests/r10-admin.test.ts).
     await getDb().update(schema.domains).set({ verifiedAt: new Date() }).where(eq(schema.domains.name, "squat-home.test"));
-    await expect(claimUnverifiedDomain(ctx, "squat-home.test", { txt: async () => [[claimToken(orgId, "squat-home.test")]] })).rejects.toThrow(/already registered/);
+    await expect(claimUnverifiedDomain(ctx, "squat-home.test", { txt: async () => [[await claimTokenFor(orgId, "squat-home.test")]] })).rejects.toThrow(/already registered/);
   });
 });
 

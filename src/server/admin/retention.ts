@@ -7,6 +7,7 @@ import { z } from "zod";
 import { getDb, schema } from "../db";
 import { AppError, notFound } from "../platform/errors";
 import { audit } from "../platform/audit";
+import { lockOrgPolicies, setOrgPolicy } from "../platform/org-policies";
 import { applyPolicy, previewPolicy, RETENTION_FOLDERS, retentionForOrg, retentionSettingsSchema, runRetention, parseRetention } from "../mail/retention";
 import { adminContext, type AdminCtx } from "./admin";
 import type { RouteRegistrar } from "../api/router";
@@ -77,19 +78,20 @@ export async function retentionOverview(ctx: AdminCtx) {
 }
 
 export async function updateRetentionSettings(ctx: AdminCtx, raw: unknown) {
-  const db = getDb();
-  // Partial update: settings not sent stay as they are.
-  const current = parseRetention(((await db.query.organizations.findFirst({ where: eq(schema.organizations.id, ctx.orgId) }))?.policies as { retention?: unknown } | undefined)?.retention);
-  const next = retentionSettingsSchema.parse({ ...current, ...(raw as object) });
-  if (next.minimumDays) {
-    const short = await db.query.retentionPolicies.findFirst({ where: and(eq(schema.retentionPolicies.orgId, ctx.orgId), eq(schema.retentionPolicies.enabled, true)) , orderBy: asc(schema.retentionPolicies.days) });
-    if (short && short.days < next.minimumDays) throw new AppError("invalid_input", `The rule "${short.name}" deletes mail after ${short.days} days. Lengthen or turn it off first.`);
-  }
-  const org = await db.query.organizations.findFirst({ where: eq(schema.organizations.id, ctx.orgId) });
-  if (!org) throw notFound("Organization");
-  await db.update(schema.organizations).set({ policies: { ...org.policies, retention: next }, updatedAt: new Date() }).where(eq(schema.organizations.id, ctx.orgId));
-  await audit({ orgId: ctx.orgId, actorUserId: ctx.userId, action: "admin.retention.settings", targetType: "org", targetId: ctx.orgId, meta: next });
-  return next;
+  return getDb().transaction(async (db) => {
+    // Partial update: settings not sent stay as they are (read under a lock, written back as this key only).
+    const policies = await lockOrgPolicies(db, ctx.orgId);
+    if (!policies) throw notFound("Organization");
+    const current = parseRetention((policies as { retention?: unknown }).retention);
+    const next = retentionSettingsSchema.parse({ ...current, ...(raw as object) });
+    if (next.minimumDays) {
+      const short = await db.query.retentionPolicies.findFirst({ where: and(eq(schema.retentionPolicies.orgId, ctx.orgId), eq(schema.retentionPolicies.enabled, true)) , orderBy: asc(schema.retentionPolicies.days) });
+      if (short && short.days < next.minimumDays) throw new AppError("invalid_input", `The rule "${short.name}" deletes mail after ${short.days} days. Lengthen or turn it off first.`);
+    }
+    await setOrgPolicy(db, ctx.orgId, "retention", next);
+    await audit({ orgId: ctx.orgId, actorUserId: ctx.userId, action: "admin.retention.settings", targetType: "org", targetId: ctx.orgId, meta: next }, db);
+    return next;
+  });
 }
 
 export async function createRule(ctx: AdminCtx, raw: unknown) {

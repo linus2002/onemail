@@ -4,8 +4,17 @@ set -e
 
 role="${1:-web}"
 export BISHNOI_ROLE="$role"
-# Read by the HEALTHCHECK. A one-off create-org run inside a running web container must not overwrite it.
-if [ "$role" != create-org ]; then echo "$role" > /tmp/bishnoi-role; fi
+# The container's role, read by the HEALTHCHECK (web is checked over HTTP, the others are healthy while running).
+# Written only for a long-running service started as the container's own command (tini, PID 1, is our parent, or we
+# are PID 1 ourselves without tini): a
+# one-off "bishnoi-entrypoint migrate" or "create-org" run with docker exec inside a running web container has
+# another parent and must not overwrite it, or the healthcheck would stop checking web.
+role_file="${BISHNOI_ROLE_FILE:-/tmp/bishnoi-role}"
+case "$role" in
+  web|worker|smtp|mail-access|dav)
+    if [ "$PPID" = 1 ] || [ "$$" = 1 ]; then echo "$role" > "$role_file"; fi
+    ;;
+esac
 
 if [ -z "$DATABASE_URL" ]; then
   echo "[bishnoi] DATABASE_URL is not set" >&2

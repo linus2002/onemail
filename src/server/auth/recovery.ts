@@ -260,6 +260,9 @@ export async function adminResetLink(ctx: AdminCtx, userId: string) {
   if (!member) throw notFound("User");
   if (member.role === "super_admin") throw new AppError("forbidden", "The super administrator's password can only be reset by the super administrator");
   if (member.role === "admin" && ctx.role !== "super_admin") throw new AppError("forbidden", "Only the super administrator can reset another administrator's password");
+  // A custom role with access the actor lacks (eDiscovery): resetting its holder's password would hand it over.
+  const { roleBeyondActor, ROLE_BEYOND_ACTOR_ERROR } = await import("../admin/roles");
+  if (await roleBeyondActor(ctx, member.customRoleId)) throw new AppError("forbidden", ROLE_BEYOND_ACTOR_ERROR);
   const user = await db.query.users.findFirst({ where: eq(U.id, userId) });
   if (!user || user.status !== "active") throw new AppError("invalid_input", "Only active users can have their password reset");
   if (user.directoryManaged) throw new AppError("invalid_input", "This person's password is managed by your directory. Reset it there.");

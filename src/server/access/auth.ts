@@ -117,12 +117,15 @@ export async function clientCredentialStamp(userId: string, cred: string | { app
     : cred.appPasswordId ? sql`exists(select 1 from app_passwords a where a.user_id = u.id and a.id = ${cred.appPasswordId})` : sql`false`;
   const { rows } = await getDb().execute(sql`select u.status, u.password_changed_at, u.created_at, u.must_change_password, u.imap_enabled, u.directory_managed,
       (select string_agg(m.status::text, ',') from org_members m where m.user_id = u.id) as member,
-      (select m.role::text from org_members m where m.user_id = u.id limit 1) as role,
-      (select o.policies from org_members m join organizations o on o.id = m.org_id where m.user_id = u.id limit 1) as policies,
+      pm.role, pm.policies,
       (u.totp_enabled_at is not null or exists (select 1 from webauthn_credentials w where w.user_id = u.id)) as mfa,
       ${groupRequiresMfaSql(sql`u.id`)} as group_mfa,
       ${app} as app
-    from users u where u.id = ${userId}`);
+    from users u
+    -- The same membership as membershipOf (oldest first), so role and policies always come from one organization.
+    left join lateral (select m.role::text as role, o.policies from org_members m join organizations o on o.id = m.org_id
+      where m.user_id = u.id order by m.created_at, m.org_id limit 1) pm on true
+    where u.id = ${userId}`);
   const r = rows[0] as Record<string, unknown> | undefined;
   if (!r) return null;
   // Signed in with the account password: what the organization requires of the account (two-factor, password

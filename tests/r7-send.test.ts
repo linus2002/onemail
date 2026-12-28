@@ -6,7 +6,7 @@
 import "./helpers";
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { and, eq } from "drizzle-orm";
-import { drainJobs, resetDb, verifyDomains } from "./helpers";
+import { drainJobs, resetDb, resetRelayBreaker, verifyDomains } from "./helpers";
 import { register } from "@/server/auth/service";
 import { listAccessibleMailboxes, requireMailbox, type MailboxContext } from "@/server/auth/authz";
 import { saveDraft, sendMessage, sendState, sendingStatus, type ComposeInput } from "@/server/mail/compose-service";
@@ -139,6 +139,7 @@ describe("relay failures that aren't about the recipients", () => {
     expect(await runQueue("mail.deliver", 1)).toEqual(["retry"]);
     expect((await deliveriesOf(messageId)).map((d) => d.state)).toEqual(["deferred", "deferred"]);
     behaviour = (to) => ({ accepted: to, rejected: [] });
+    await resetRelayBreaker(); // tenth audit: the relay isn't tried again before its pause is over
     await runQueue("mail.deliver");
     expect((await deliveriesOf(messageId)).every((d) => d.state === "sent")).toBe(true);
   });

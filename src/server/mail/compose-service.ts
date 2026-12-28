@@ -189,12 +189,19 @@ export async function sendMessage(ctx: MailboxContext, raw: ComposeInput, opts: 
 }
 
 export type SendResult = { messageId: string; sendAt: string; undoSeconds: number; repeated?: boolean };
-/** A send of this key that already happened, answered as it was (repeated: true), by the server's clock now. */
+/**
+ * A send of this key that already happened, answered as it was (repeated: true), by the server's clock now. Not when
+ * that send was undone since (the message is back in Drafts): the claim is given back and the request goes ahead.
+ */
 async function sentWithKey(ctx: MailboxContext, key: string): Promise<SendResult | null> {
-  const { onceRef } = await import("./once");
+  const { onceRef, releaseOnce } = await import("./once");
   const messageId = await onceRef(key);
   if (!messageId) return null;
-  const msg = await getDb().query.messages.findFirst({ where: and(eq(m.id, messageId), eq(m.mailboxId, ctx.mailboxId)), columns: { scheduledSendAt: true, sentAt: true } });
+  const msg = await getDb().query.messages.findFirst({ where: and(eq(m.id, messageId), eq(m.mailboxId, ctx.mailboxId)), columns: { scheduledSendAt: true, sentAt: true, folderId: true } });
+  if (msg) {
+    const folder = await getDb().query.folders.findFirst({ where: eq(schema.folders.id, msg.folderId), columns: { kind: true } });
+    if (folder?.kind === "drafts") { await releaseOnce(key); return null; }
+  }
   const at = msg?.scheduledSendAt ?? msg?.sentAt ?? new Date();
   return { messageId, sendAt: at.toISOString(), undoSeconds: Math.max(0, Math.round((at.getTime() - Date.now()) / 1000)), repeated: true };
 }
@@ -386,11 +393,12 @@ export async function sendState(ctx: MailboxContext, messageId: string): Promise
   }
   if (folder?.kind === "drafts") return { state: "draft", overdue: false, serverTime };
   if (!msg.sentAt) return { state: "gone", overdue: false, serverTime };
-  // Local recipients' copies (their job lists the delivery) are put in their mailboxes right after sending, or by the
-  // safety-net job a minute later: only one that failed (deferred) holds the message; one not marked yet doesn't.
+  // Local recipients' copies (deliveries.local) are put in their mailboxes right after sending, or by the safety-net
+  // job a minute later: only one that failed (deferred) holds the message; one not marked yet doesn't. Rows made before
+  // migration 0114 don't say (null): for those only, their local delivery job is looked for.
   const open = await db.select({
     state: schema.deliveries.state, lastError: schema.deliveries.lastError,
-    local: sql<boolean>`exists (select 1 from jobs j where j.queue = 'mail.deliver_local' and j.payload->'deliveryIds' @> jsonb_build_array("deliveries"."id"::text))`,
+    local: sql<boolean>`coalesce("deliveries"."local", exists (select 1 from jobs j where j.queue = 'mail.deliver_local' and j.payload->'deliveryIds' @> jsonb_build_array("deliveries"."id"::text)))`,
   }).from(schema.deliveries)
     .where(and(eq(schema.deliveries.messageId, messageId), inArray(schema.deliveries.state, ["queued", "deferred", "sending"])))
     .then((rows) => rows.filter((d) => !d.local || d.state === "deferred"));

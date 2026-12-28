@@ -30,6 +30,8 @@ import { enqueue, type JobHandler } from "../platform/jobs";
 import { decryptSecret, encryptSecret, verifyPassword } from "../security/crypto";
 import { dropDelegatedForwardingForUser } from "../auth/authz";
 import { createMailbox } from "../org/provisioning";
+import { allowUnverifiedDomainAccounts } from "../env";
+import type { DirectoryChange } from "../admin/super-alert";
 import { directoryFactory, parseLdapUrl, PRESETS, type DirectoryConnection, type DirectoryEntry, type DirectoryGroup } from "./ldap";
 import { deleteProvisionedGroup, findProvisioned, ownMailboxesOf, setProvisionedMembers, upsertProvisionedGroup } from "../admin/group-provisioning";
 
@@ -67,7 +69,18 @@ const configInput = z.object({
   enabled: z.boolean().default(false),
 });
 
-const connectionOf = (c: typeof D.$inferSelect): DirectoryConnection => ({
+/** Settings without encryption (plain ldap://, no StartTLS), refused in production unless DIRECTORY_ALLOW_PLAINTEXT=true. */
+export const plaintextBlocked = (c: { url: string; startTls: boolean }) => {
+  try { return !parseLdapUrl(c.url).secure && !c.startTls && !directoryPlaintextAllowed(); } catch { return false; }
+};
+export const DIRECTORY_PLAINTEXT_BLOCKED = "The directory connection isn't encrypted (ldap:// without StartTLS), which this server no longer allows: passwords would cross the network in clear text. Switch to ldaps:// or turn on StartTLS in Admin console → Directory sync.";
+
+/** The connection settings, refused when they would send passwords unencrypted (saved before that was refused). */
+const connectionOf = (c: typeof D.$inferSelect): DirectoryConnection => {
+  if (plaintextBlocked(c)) throw new AppError("invalid_input", DIRECTORY_PLAINTEXT_BLOCKED);
+  return connectionFields(c);
+};
+const connectionFields = (c: typeof D.$inferSelect): DirectoryConnection => ({
   url: c.url, startTls: c.startTls, bindDn: c.bindDn, bindPassword: decryptSecret(c.bindPasswordEnc), baseDn: c.baseDn, userFilter: c.userFilter,
   attributes: { ...PRESETS.ad.attributes, ...(c.attributes as Partial<DirectoryConnection["attributes"]>) }, groupDn: c.groupDn,
 });
@@ -82,7 +95,7 @@ export async function directoryOverview(orgId: string) {
   const c = await getDb().query.directoryConfigs.findFirst({ where: eq(D.orgId, orgId) });
   const [{ n }] = await getDb().select({ n: sql<number>`count(*)::int` }).from(schema.users).innerJoin(schema.orgMembers, eq(schema.orgMembers.userId, schema.users.id))
     .where(and(eq(schema.orgMembers.orgId, orgId), eq(schema.users.directoryManaged, true))) as [{ n: number }];
-  return { config: publicConfig(c) ?? null, managedUsers: n, presets: PRESETS };
+  return { config: publicConfig(c) ?? null, managedUsers: n, presets: PRESETS, plaintextBlocked: c ? plaintextBlocked(c) : false };
 }
 
 /** Plain ldap:// without StartTLS: only outside production, or with DIRECTORY_ALLOW_PLAINTEXT=true. */
@@ -116,11 +129,21 @@ export async function saveDirectoryConfig(orgId: string, actorUserId: string, ra
     ? await db.update(D).set(values).where(eq(D.id, existing.id)).returning()
     : await db.insert(D).values({ orgId, ...values }).returning();
   await audit({ orgId, actorUserId, action: "admin.directory.update", targetType: "org", targetId: orgId, meta: { url: v.url, baseDn: v.baseDn, enabled: v.enabled, passwordChanged: Boolean(v.bindPassword) } });
+  const { alertSuperAdmins } = await import("../admin/super-alert");
+  const alert = (a: Parameters<typeof alertSuperAdmins>[1]) => alertSuperAdmins(orgId, a).catch((e: unknown) => console.error("[directory] couldn't alert the super admin:", e));
   if (!existing || existing.url !== v.url) {
     // People's passwords are checked against this server: the super admin hears about every new one.
-    const { alertSuperAdmins, actorLabel } = await import("../admin/super-alert");
-    await alertSuperAdmins(orgId, { kind: "admin.directory_server", title: `Directory sync now uses the server ${v.url}`, body: `Changed by ${await actorLabel(actorUserId)}. People's passwords are checked against this server. If you didn't expect this, review Admin console → Directory sync.`, actorUserId });
+    await alert({ kind: "admin.directory_server", template: "directoryServer", values: { url: v.url }, actorUserId });
   }
+  // Other changes that decide who gets an account and which accounts the directory takes over.
+  const changes: DirectoryChange[] = [];
+  if (values.enabled && !existing?.enabled) changes.push("enabled");
+  if (values.linkExisting && (!existing || !existing.linkExisting)) changes.push("linkExisting");
+  if (existing && existing.baseDn !== values.baseDn) changes.push("baseDn");
+  if (existing && existing.userFilter !== values.userFilter) changes.push("userFilter");
+  const sorted = (a: unknown) => JSON.stringify(Object.entries((a ?? {}) as Record<string, unknown>).sort(([x], [y]) => x.localeCompare(y)));
+  if (existing && sorted(existing.attributes) !== sorted(values.attributes)) changes.push("attributes");
+  if (changes.length) await alert({ kind: "admin.directory_settings", template: "directorySettings", changes, actorUserId });
   if (row!.enabled) await enqueue(DIRECTORY_QUEUE, { orgId }, { dedupeKey: `dir:${orgId}`, maxAttempts: 3 });
   return publicConfig(row!)!;
 }
@@ -251,6 +274,7 @@ export async function syncDirectory(orgId: string, actorUserId: string | null, o
     const taken = (await db.query.mailboxes.findFirst({ where: eq(schema.mailboxes.address, e.email) })) ?? (await db.query.mailboxAliases.findFirst({ where: eq(schema.mailboxAliases.address, e.email) }))
       ?? (await db.query.mailGroups.findFirst({ where: eq(schema.mailGroups.address, e.email) })) ?? (await db.query.users.findFirst({ where: eq(schema.users.email, e.email) }));
     if (taken) { add("skipped", report.skipped, { email: e.email, reason: "The address is already used by a mailbox, alias or group" }); continue; }
+    if (!domain.verifiedAt && !allowUnverifiedDomainAccounts()) { add("skipped", report.skipped, { email: e.email, reason: "The domain isn't verified yet" }); continue; }
     if (!dry) {
       await db.transaction(async (tx) => {
         const [u] = await tx.insert(schema.users).values({ email: e.email, passwordHash: DIRECTORY_PASSWORD_HASH, displayName: (e.name || e.email).slice(0, 100), emailVerifiedAt: new Date(), directoryManaged: true, directoryDn: e.dn, directoryId: e.id }).returning({ id: schema.users.id });
@@ -293,6 +317,8 @@ export async function checkDirectoryPassword(user: { id: string; directoryDn: st
   const c = m ? await db.query.directoryConfigs.findFirst({ where: eq(D.orgId, m.orgId) }) : undefined;
   // Sign-in works whenever a directory is connected; "enabled" only controls the automatic schedule.
   if (!c) throw new AppError("forbidden", "Your organization's directory is no longer connected. Contact your administrator.");
+  // Never send someone's password over an unencrypted connection.
+  if (plaintextBlocked(c)) throw new AppError("internal", "Your organization's directory can't be reached right now. Try again in a few minutes.");
   try {
     return await directoryFactory().verifyPassword(connectionOf(c), user.directoryDn ?? "", password);
   } catch {

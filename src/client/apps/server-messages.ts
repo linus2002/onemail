@@ -61,10 +61,18 @@ export const FIXED = [
   "Use ldaps:// or turn on StartTLS: without encryption, passwords would cross the network in clear text",
   "Enter the service account's password again: it's needed whenever the server, the service account or StartTLS changes",
   "Only the super admin can change the allowed IP addresses",
-  "A role limited to some domains or groups can't include eDiscovery, retention, migration, shared mailboxes, groups, spam control or backups: they act on the whole organization",
   "Couldn't connect to the server. Check the server name, port and security setting.",
   "Only the super admin can restore an administrator",
   "It wasn't sent because the account that sent it is suspended or deleted.",
+  // Tenth audit, admin console (admin/roles.ts, org/provisioning.ts, directory/sync.ts, mail/sender-active.ts).
+  "Only the super admin can manage someone whose admin role includes access you don't have",
+  "A role limited to some domains or groups can only include Users and Reports: the other areas act on the whole organization",
+  "Verify this domain (Admin console → Domains) before adding people, groups or addresses on it",
+  "The directory connection isn't encrypted (ldap:// without StartTLS), which this server no longer allows: passwords would cross the network in clear text. Switch to ldaps:// or turn on StartTLS in Admin console → Directory sync.",
+  "It wasn't sent because the person who sent it can no longer send from this mailbox.",
+  // Tenth audit (mail/sending-alerts.ts, admin/status.ts): organizations are told only that the server holds their mail.
+  "Outgoing mail is temporarily held by the server; the server operator has been notified",
+  "Held mail is sent automatically once the server can send again. Nothing needs to be changed in your organization.",
 ] as const;
 
 /**
@@ -186,8 +194,15 @@ export const PATTERNS = [
   "Directory sync now uses the server {url}",
   "Changed by {name}. If you didn't expect this, turn journaling off in Admin console → Retention.",
   "Changed by {name}. People's passwords are checked against this server. If you didn't expect this, review Admin console → Directory sync.",
+  "Changed by {name}. These settings decide who gets an account and which accounts the directory controls. If you didn't expect this, review Admin console → Directory sync.",
   "Changed by {name}.",
   "Another organization added {domain} but hasn't verified it. To claim it, publish a TXT record on {domain} with the value {token}, then add the domain again.",
+  // Tenth audit: claiming a domain at sign-up (admin/domain-dns.ts) and the super admin's notifications
+  // (admin/super-alert.ts).
+  "Another organization added {domain} but hasn't verified it. To claim it, publish a TXT record on {domain} with the value {token}, then sign up again with the same address and password.",
+  "Directory sync settings were changed: {changes}",
+  "Another organization proved it owns {domain} and took it over",
+  "Your organization never verified {domain}. Its addresses, including people's sign-in addresses, were moved to {placeholder} (same names before the @). Review Admin console → Domains.",
   // The relay's own answer after the administrators' note (mail/sending-alerts.ts relayRefusedBody).
   "{message} The relay answered: {detail}",
 ] as const;

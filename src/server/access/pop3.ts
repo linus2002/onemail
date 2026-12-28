@@ -7,7 +7,7 @@
  */
 import net from "node:net";
 import tls from "node:tls";
-import { limitConnections } from "./limits";
+import { limitConnections, preAuthDeadlineMs } from "./limits";
 import { and, eq, inArray } from "drizzle-orm";
 import { getDb, schema } from "../db";
 import { publish } from "../platform/realtime";
@@ -43,7 +43,7 @@ class PopSession {
     this.secure = Boolean(opts.implicitTls);
     this.listen(socket);
     this.touch();
-    this.authDeadline = setTimeout(() => { if (!this.user) { this.socket.end("-ERR Sign-in took too long\r\n"); this.socket.destroy(); } }, Number(process.env.MAIL_PREAUTH_DEADLINE_MS || 60_000));
+    this.authDeadline = setTimeout(() => { if (!this.user) { this.socket.end("-ERR Sign-in took too long\r\n"); this.socket.destroy(); } }, preAuthDeadlineMs());
     this.send(`+OK ${opts.hostname ?? "Bishnoi"} POP3 ready`);
   }
   /** Data, errors and close for the connection (again on the TLS socket after STLS: an unhandled "error" would end the process). */
@@ -66,6 +66,9 @@ class PopSession {
     this.busy = true;
     try {
       for (let nl = this.buf.indexOf("\n"); nl >= 0; nl = this.buf.indexOf("\n")) {
+        // The connection is ending (sign-in no longer valid, QUIT, too many failures): pipelined lines after that
+        // aren't run, so nothing is done for a session that has been signed out.
+        if (this.socket.writableEnded || this.socket.destroyed) { this.buf = ""; break; }
         const line = this.buf.slice(0, nl).replace(/\r$/, "");
         this.buf = this.buf.slice(nl + 1);
         if (line.length > 512) { this.send("-ERR Line too long"); continue; }

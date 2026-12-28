@@ -8,7 +8,7 @@
  * and api/http.ts (per-request IP check and required account actions).
  */
 import { BlockList, isIP } from "node:net";
-import { and, desc, eq, gt, inArray, isNull, ne } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, isNull, ne } from "drizzle-orm";
 import { z } from "zod";
 import { getDb, schema } from "../db";
 import { AppError } from "../platform/errors";
@@ -74,7 +74,8 @@ export async function assertIntegration(userId: string, what: Integration) {
 }
 
 export async function membershipOf(userId: string) {
-  const m = await getDb().query.orgMembers.findFirst({ where: eq(schema.orgMembers.userId, userId) });
+  // Oldest membership first (a stable choice; access/auth.ts clientCredentialStamp picks the same one).
+  const m = await getDb().query.orgMembers.findFirst({ where: eq(schema.orgMembers.userId, userId), orderBy: [asc(schema.orgMembers.createdAt), asc(schema.orgMembers.orgId)] });
   return m ? { orgId: m.orgId, role: m.role } : null;
 }
 

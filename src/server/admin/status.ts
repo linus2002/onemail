@@ -10,6 +10,7 @@ import { and, eq, sql } from "drizzle-orm";
 import { getDb, schema } from "../db";
 import { env } from "../env";
 import { relayConfigProblem } from "../mail/delivery";
+import { ADMIN_RELAY_HELD } from "../mail/sending-alerts";
 import { SERVICE_KINDS, STALE_MS } from "../platform/heartbeat";
 import { backupHealth } from "./backups";
 import { listingsFor } from "../mail/reputation";
@@ -35,7 +36,8 @@ export async function systemStatus(ctx: AdminCtx, now = new Date()) {
     const mine = beats.filter((b) => b.kind === kind);
     const live = mine.filter((b) => now.getTime() - b.lastSeenAt.getTime() < STALE_MS);
     const lastSeenAt = mine.reduce<Date | null>((a, b) => (!a || b.lastSeenAt > a ? b.lastSeenAt : a), null);
-    // Inbound SMTP running without TLS (its certificate can't be read): "unreadable" or "not-configured".
+    // Inbound SMTP running without TLS (its certificate can't be read): "unreadable" or "not-configured"; dav refusing
+    // every request (no TLS, no trusted proxy): "dav-insecure".
     const tlsProblem = live.find((b) => b.tlsProblem)?.tlsProblem ?? null;
     return { kind, label: SERVICE_LABEL[kind]!, running: live.length, lastSeenAt, hosts: [...new Set(live.map((b) => b.host))], tlsProblem };
   });
@@ -50,6 +52,11 @@ export async function systemStatus(ctx: AdminCtx, now = new Date()) {
     problems.push({ level: "critical", text: smtp.tlsProblem === "unreadable"
       ? "Incoming mail (SMTP) is running without TLS: its certificate (SMTP_TLS_KEY / SMTP_TLS_CERT) can't be read. Senders that require TLS can't deliver; MTA-STS policies are served as \"testing\" until it's fixed. See the smtp log and DEPLOYMENT.md → TLS certificates."
       : "Incoming mail (SMTP) is running without TLS: no certificate is set (SMTP_TLS_KEY / SMTP_TLS_CERT). Senders that require TLS can't deliver; MTA-STS policies are served as \"testing\" until it's fixed. See DEPLOYMENT.md → TLS certificates." });
+  }
+
+  const dav = services.find((s) => s.kind === "dav")!;
+  if (dav.tlsProblem === "dav-insecure") {
+    problems.push({ level: "critical", text: "Calendar and contacts sync refuses every app: it has no TLS certificate and no trusted HTTPS proxy in front. Set DAV_PUBLIC_URL to its https:// address behind your proxy (or TRUSTED_PROXIES, or DAV_TLS_KEY / DAV_TLS_CERT) and restart dav. See DEPLOYMENT.md." });
   }
 
   // ---------------- job queue (platform)
@@ -80,8 +87,10 @@ export async function systemStatus(ctx: AdminCtx, now = new Date()) {
     select coalesce(left(d.last_error, 160), 'waiting') as reason, count(*)::int as n
     from deliveries d join messages m on m.id = d.message_id join mailboxes b on b.id = m.mailbox_id
     where d.state = 'deferred' and b.org_id = ${ctx.orgId} group by 1 order by 2 desc limit 5`)).rows;
-  const relay = relayConfigProblem();
-  if (relay) problems.push({ level: "critical", text: relay });
+  // Outgoing mail held by the server (its relay settings, or the relay refusing its login): the plain note only. The
+  // details are the operator's (server log, OPERATOR_EMAIL): on a shared server this admin is a tenant.
+  const { relayRefusing } = await import("../mail/relay-breaker");
+  if (relayConfigProblem() || (await relayRefusing().catch(() => false))) problems.push({ level: "critical", text: ADMIN_RELAY_HELD });
   const stuckHours = dl?.oldest_deferred ? (now.getTime() - new Date(dl.oldest_deferred).getTime()) / 3600_000 : 0;
   if (stuckHours >= 1) {
     const one = dl!.deferred === 1, why = stuckReasons[0]?.reason;
@@ -110,6 +119,13 @@ export async function systemStatus(ctx: AdminCtx, now = new Date()) {
   const backupAgeH = backups.lastSnapshotAt ? (now.getTime() - new Date(backups.lastSnapshotAt).getTime()) / 3600_000 : null;
   if (!backups.enabled) problems.push({ level: "warning", text: "Mailbox backups are turned off on this server (BACKUP=off)." });
   else if (backupAgeH !== null && backupAgeH > 36) say("warning", "The last mailbox backup was {hours} hours ago.", { hours: Math.round(backupAgeH) });
+
+  // ---------------- directory sync saved without encryption, which production now refuses (directory/sync.ts)
+  const dir = await db.query.directoryConfigs.findFirst({ where: eq(schema.directoryConfigs.orgId, ctx.orgId), columns: { url: true, startTls: true } });
+  if (dir) {
+    const { plaintextBlocked, DIRECTORY_PLAINTEXT_BLOCKED } = await import("../directory/sync");
+    if (plaintextBlocked(dir)) problems.push({ level: "critical", text: DIRECTORY_PLAINTEXT_BLOCKED });
+  }
 
   // ---------------- domains
   const domains = await db.select({ name: schema.domains.name, verifiedAt: schema.domains.verifiedAt, check: schema.domains.lastDnsCheck, dkim: schema.domains.dkimVerifiedAt })

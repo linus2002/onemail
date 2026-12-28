@@ -164,6 +164,15 @@ export const webauthnLoginChallenges = pgTable("webauthn_login_challenges", {
   expiresAt: ts("expires_at").notNull(),
 }, (t) => [index("webauthn_login_challenges_expires_idx").on(t.expiresAt)]);
 
+/** Rate limits shared by every app instance (platform/shared-rate-limit.ts), migration 0116. `key` is hashed. */
+export const rateLimitCounters = pgTable("rate_limit_counters", {
+  bucket: text("bucket").notNull(),
+  key: text("key").notNull(),
+  windowStart: ts("window_start").notNull(),
+  hits: integer("hits").notNull().default(0),
+  expiresAt: ts("expires_at").notNull(),
+}, (t) => [primaryKey({ name: "rate_limit_counters_pkey", columns: [t.bucket, t.key, t.windowStart] }), index("rate_limit_counters_expires_idx").on(t.expiresAt)]);
+
 export const loginEvents = pgTable("login_events", {
   id: id(),
   userId: uuid("user_id").references(() => users.id, { onDelete: "cascade" }),
@@ -234,6 +243,8 @@ export const adminRoles = pgTable("admin_roles", {
   /** Scope: when either list is set, the role covers only people on these domains or in these groups. */
   scopeDomainIds: jsonb("scope_domain_ids").$type<string[]>().notNull().default([]),
   scopeGroupIds: jsonb("scope_group_ids").$type<string[]>().notNull().default([]),
+  /** Areas taken out because the role is scoped and they act on the whole organization (drizzle/0113); shown in Roles. */
+  removedPermissions: jsonb("removed_permissions").$type<string[]>().notNull().default([]),
   createdAt: createdAt(),
   updatedAt: updatedAt(),
 }, (t) => [uniqueIndex("admin_roles_unique_name").on(t.orgId, sql`lower(${t.name})`)]);
@@ -336,6 +347,21 @@ export const orgMembers = pgTable("org_members", {
   status: memberStatus("status").notNull().default("active"),
   createdAt: createdAt(),
 }, (t) => [primaryKey({ columns: [t.orgId, t.userId] }), index("org_members_user_idx").on(t.userId)]);
+
+/**
+ * Claiming a domain another organization added but never verified (admin/domain-dns.ts): the random TXT value to
+ * publish, per claiming organization, or per sign-up (email plus a hash of the chosen password) when orgId is null.
+ */
+export const domainClaims = pgTable("domain_claims", {
+  id: id(),
+  orgId: uuid("org_id").references(() => organizations.id, { onDelete: "cascade" }),
+  name: citext("name").notNull(),
+  token: text("token").notNull(),
+  email: citext("email"),
+  secretHash: text("secret_hash"),
+  expiresAt: ts("expires_at").notNull(),
+  createdAt: createdAt(),
+}, (t) => [index("domain_claims_name_idx").on(t.name, t.orgId)]);
 
 export const domains = pgTable("domains", {
   id: id(),
@@ -733,6 +759,12 @@ export const easDevices = pgTable("eas_devices", {
   policyKey: text("policy_key"),
   /** The temporary key of Provision phase 1, until the device acknowledges the policy with it. */
   pendingPolicyKey: text("pending_policy_key"),
+  /** When the temporary key was handed out: a repeated phase 1 within minutes gets the same key (concurrent requests). */
+  pendingPolicyKeyAt: ts("pending_policy_key_at"),
+  /** How the device last signed in: the app password's id (revoked with Block, and after a wipe), or null. */
+  appPasswordId: uuid("app_password_id"),
+  /** "app_password" or "password" (the account password: blocking the device doesn't stop that password). */
+  signedInWith: text("signed_in_with").$type<"app_password" | "password">(),
   /** allowed; blocked (403); wipe_pending (the next Provision tells it to wipe); wiped (it confirmed; then refused). */
   status: text("status").$type<"allowed" | "blocked" | "wipe_pending" | "wiped">().notNull().default("allowed"),
   wipeRequestedAt: ts("wipe_requested_at"),
@@ -1002,9 +1034,13 @@ export const messages = pgTable("messages", {
   index("messages_snooze_idx").on(t.snoozedUntil).where(sql`${t.snoozedUntil} is not null`),
   index("messages_scheduled_send_idx").on(t.scheduledSendAt).where(sql`${t.scheduledSendAt} is not null`),
   index("messages_search_idx").using("gin", t.searchVector),
+  // "Subject contains" searches (ilike '%word%'), migration 0116.
+  index("messages_subject_trgm_idx").using("gin", t.subject.op("gin_trgm_ops")),
   index("messages_imap_idx").on(t.folderId, t.imapUid),
   index("messages_folder_modseq_idx").on(t.folderId, t.imapModseq),
   index("messages_category_idx").on(t.mailboxId, t.category, t.receivedAt.desc()).where(sql`${t.category} is not null`),
+  // The newsletter re-check walks newsletters in id order (mail/smart-views.ts recheckNewsletters), migration 0114.
+  index("messages_newsletter_id_idx").on(t.id).where(sql`${t.category} = 'newsletter'`),
 ]);
 
 /** App passwords: for mail clients (IMAP, POP, SMTP), required when two-factor is on. Only a SHA-256 is stored. */
@@ -1039,7 +1075,9 @@ export const attachments = pgTable("attachments", {
   createdAt: createdAt(),
 }, (t) => [index("attachments_message_idx").on(t.messageId), index("attachments_mailbox_idx").on(t.mailboxId, t.createdAt),
   // The attachments browser (mail/attachment-files.ts): a mailbox's files, joined to their messages.
-  index("attachments_mailbox_files_idx").on(t.mailboxId, t.messageId).where(sql`${t.isInline} = false`)]);
+  index("attachments_mailbox_files_idx").on(t.mailboxId, t.messageId).where(sql`${t.isInline} = false`),
+  // Uploads not in a message yet (mail/pending-uploads.ts), migration 0116.
+  index("attachments_unattached_idx").on(t.mailboxId, t.createdAt).where(sql`${t.messageId} is null`)]);
 
 export const deliveries = pgTable("deliveries", {
   id: id(),
@@ -1050,6 +1088,11 @@ export const deliveries = pgTable("deliveries", {
   lastError: text("last_error"),
   remoteResponse: text("remote_response"),
   nextAttemptAt: ts("next_attempt_at").notNull().defaultNow(),
+  /**
+   * A local recipient's copy (delivered into their mailbox here) rather than a remote delivery; set when the delivery
+   * is created (migration 0114). Null for rows made before: not known (sendState then looks at the jobs).
+   */
+  local: boolean("local"),
   updatedAt: updatedAt(),
 }, (t) => [index("deliveries_message_idx").on(t.messageId)]);
 
@@ -1637,6 +1680,12 @@ export const events = pgTable("events", {
   timezone: text("timezone").notNull().default("UTC"),
   rrule: text("rrule"), // RFC 5545 subset: FREQ, INTERVAL, COUNT, UNTIL, BYDAY
   exdates: jsonb("exdates").$type<string[]>().notNull().default([]),
+  /**
+   * Invitation copies: the organizer's own cancelled dates (EXDATE) as last received. The copy's other exdates are
+   * the person's own (dates they declined, dates kept as changed events), so an organizer who restores a date
+   * shows it again while the person's own declines stay. Empty for events the user organizes.
+   */
+  organizerExdates: jsonb("organizer_exdates").$type<string[]>().notNull().default([]),
   reminderMinutes: integer("reminder_minutes"),
   /** busy | free | out_of_office (out of office can turn on the vacation reply). */
   showAs: text("show_as").notNull().default("busy"),
@@ -2057,6 +2106,19 @@ export const pgpPublicKeys = pgTable("pgp_public_keys", {
   source: text("source").$type<"autocrypt" | "import" | "wkd">().notNull(),
   lastSeenAt: ts("last_seen_at").notNull().defaultNow(),
 }, (t) => [uniqueIndex("pgp_public_keys_idx").on(t.orgId, t.email, t.fingerprint)]);
+
+/**
+ * The server's relay refusing our login (535), one row (id 1, migration 0114): until when held deliveries don't try it
+ * (mail/relay-breaker.ts). probe_at: one delivery is trying it now; detail: the relay's answer, for the operator only.
+ */
+export const relayBreaker = pgTable("relay_breaker", {
+  id: integer("id").primaryKey().default(1),
+  failures: integer("failures").notNull().default(0),
+  refusedUntil: ts("refused_until"),
+  probeAt: ts("probe_at"),
+  detail: text("detail"),
+  updatedAt: ts("updated_at").notNull().defaultNow(),
+});
 
 /** Side effects of handling one message that must happen once even when it is handled again (mail/once.ts). */
 export const mailOnce = pgTable("mail_once", {

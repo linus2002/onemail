@@ -11,6 +11,7 @@ import { Modal, useToast, LoadingMail } from "./ui";
 import { fmt as fmtDate } from "../time";
 import { askConfirm, askPassword, askPrompt, errText as serverErrText } from "../apps/dialogs";
 import { t as tr } from "../i18n";
+import { offerSignInAgain } from "./with-password";
 
 const I = { size: 16, strokeWidth: 1.6 } as const;
 export const errText = (e: unknown) =>
@@ -133,11 +134,13 @@ export function TwoFactorSettings() {
   if (!st) return <LoadingMail compact />;
 
   const withCodes = (r: { recoveryCodes?: string[] }) => { if (r.recoveryCodes?.length) setCodes(r.recoveryCodes); };
+  /** Accounts without a password need a recent sign-in for these changes: offered right away, else the error is shown. */
+  const fail = (e: unknown) => { void offerSignInAgain(e).then((handled) => { if (!handled) toast({ text: errText(e), kind: "error" }); }); };
   /** Asks for the password only when the account has one (accounts made by single sign-on don't). */
   const guarded = async (a: NonNullable<typeof confirmAction>) => {
     if (st.passwordRequired) { setConfirmAction(a); return; }
     if (!await askConfirm(a.text, { title: a.title, ok: a.confirm, danger: a.danger })) return;
-    void a.run(undefined).then(() => { toast({ text: a.ok }); load(); }, (e) => toast({ text: errText(e), kind: "error" }));
+    void a.run(undefined).then(() => { toast({ text: a.ok }); load(); }, fail);
   };
   const lastOne = (st.totp ? 1 : 0) + st.passkeys.length === 1;
   const lastWarning = lastOne ? ` ${st.required ? tr("Your organization requires two-factor, so add another method first.") : tr("This is your last method: two-factor turns off and your recovery codes stop working.")}` : "";
@@ -149,7 +152,7 @@ export function TwoFactorSettings() {
     const password = st.passwordRequired ? await askPassword(tr("Your password"), { title: "Confirm it's you", ok: "Continue" }) : undefined;
     if (password === null) return;
     setBusy(true);
-    try { withCodes(await addPasskey(name.trim(), password)); toast({ text: tr("Passkey added") }); load(); } catch (e) { toast({ text: errText(e), kind: "error" }); } finally { setBusy(false); }
+    try { withCodes(await addPasskey(name.trim(), password)); toast({ text: tr("Passkey added") }); load(); } catch (e) { fail(e); } finally { setBusy(false); }
   };
 
   return (
@@ -159,6 +162,7 @@ export function TwoFactorSettings() {
         <span>{st.enabled ? tr("Two-factor authentication is on.") : tr("Two-factor authentication is off.")}</span>
         {st.required && <span className="muted">{tr("Required by your organization.")}</span>}
       </div>
+      {!st.passwordRequired && <div className="muted" style={{ fontSize: 12 }}>{tr("You sign in with single sign-on, so changes here need a recent sign-in: within 10 minutes of signing in.")}</div>}
       {!st.enabled && <div className="muted" style={{ fontSize: 12 }}>{tr("Add a passkey or an authenticator app. Then signing in needs your password and that second step, so a stolen password alone isn't enough.")}</div>}
 
       {/* passkeys and security keys */}
@@ -199,7 +203,7 @@ export function TwoFactorSettings() {
               if (password === null) return;
               setBusy(true);
               try { setTotpSetup(await api<{ secret: string; uri: string }>("me/mfa/setup", { body: password === undefined ? {} : { password } })); }
-              catch (e) { toast({ text: errText(e), kind: "error" }); }
+              catch (e) { fail(e); }
               finally { setBusy(false); }
             }}>{tr("Set up")}</button>}
         </div>

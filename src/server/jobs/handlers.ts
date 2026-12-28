@@ -65,7 +65,7 @@ import { purgeExpiredTokens } from "../api/tokens";
 import { pruneHeartbeats } from "../platform/heartbeat";
 import { sweepChatFiles } from "../chat/service";
 import { backfillStep as smartViewBackfillStep, recheckStep as smartViewRecheckStep } from "../mail/smart-views";
-import { SEND_SENDER_INACTIVE, senderStillActive } from "../mail/sender-active";
+import { senderProblem } from "../mail/sender-active";
 
 const m = schema.messages;
 const str = (v: unknown) => (typeof v === "string" ? v : "");
@@ -140,7 +140,9 @@ async function sendFromOutbox(p: Record<string, unknown>, mailboxId: string, mes
   const msg = await db.query.messages.findFirst({ where: and(eq(m.id, messageId), eq(m.mailboxId, mailboxId)) });
   if (!msg || msg.folderId !== outbox.id) return; // cancelled (undo) or already processed
   // Scheduled by someone since suspended or deleted (or the mailbox disabled): back to Drafts, not sent.
-  if (!(await senderStillActive(mailboxId, msg.sentByUserId))) { await returnToDrafts(mailboxId, messageId, SEND_SENDER_INACTIVE); return; }
+  // … or who can no longer send from this mailbox (mail/sender-active.ts).
+  const blocked = await senderProblem(mailboxId, msg.sentByUserId);
+  if (blocked) { await returnToDrafts(mailboxId, messageId, blocked); return; }
   const { raw, messageIdHeader, envelope } = await buildMime(messageId);
   const { key } = await blobStore().put(raw);
 
@@ -185,13 +187,13 @@ async function sendFromOutbox(p: Record<string, unknown>, mailboxId: string, mes
       if (valid.length) await tx.insert(schema.messageTags).values(valid.map((t) => ({ messageId, tagId: t.id }))).onConflictDoNothing();
     }
     if (remote.length) {
-      const rows = await tx.insert(schema.deliveries).values(remote.map((recipient) => ({ messageId, recipient }))).returning({ id: schema.deliveries.id });
+      const rows = await tx.insert(schema.deliveries).values(remote.map((recipient) => ({ messageId, recipient, local: false }))).returning({ id: schema.deliveries.id });
       await enqueue("mail.deliver", { messageId, deliveryIds: rows.map((r) => r.id) }, { tx, maxAttempts: 12 });
     }
     let job: { messageId: string; deliveryIds: string[]; mailFrom: string } | null = null;
     if (local.length) {
       // Queued, not "sent": marked once each recipient really has it. The job is the safety net; it's tried right below first.
-      const rows = await tx.insert(schema.deliveries).values(local.map((recipient) => ({ messageId, recipient }))).returning({ id: schema.deliveries.id });
+      const rows = await tx.insert(schema.deliveries).values(local.map((recipient) => ({ messageId, recipient, local: true }))).returning({ id: schema.deliveries.id });
       job = { messageId, deliveryIds: rows.map((r) => r.id), mailFrom: envelope.from };
       await enqueue(LOCAL_DELIVERY_QUEUE, job, { tx, maxAttempts: 10, runAt: new Date(Date.now() + 60_000) });
     }
@@ -558,6 +560,8 @@ const maintenance: JobHandler = async (_p, ctx) => {
   await step("once-only claims prune", () => pruneOnce());
   await step("expired sign-in links purge", () => purgeAuthTokens());
   await step("chat file drafts sweep", () => sweepChatFiles());
+  await step("unsent uploads purge", async () => (await import("../mail/pending-uploads")).pruneUnattachedUploads()); // uploads no message took within a day
+  await step("shared rate limit counters prune", async () => (await import("../platform/shared-rate-limit")).pruneRateLimits());
   await step("stuck Outbox messages", () => returnStuckOutbox());
   await step("smart views backfill", () => smartViewBackfillStep()); // older mail, a few batches per run until done once
   await step("smart views re-check", () => smartViewRecheckStep()); // newsletters sorted by older rules (migration 0110), once

@@ -34,6 +34,7 @@ import { openBuffer, randomToken, sealBuffer } from "../security/crypto";
 import { createHash } from "node:crypto";
 import { ingestRaw } from "../mail/ingest";
 import type { AdminCtx } from "./admin";
+import { roleBeyondActor } from "./roles";
 
 export const BACKUP_QUEUE = "backup.run";
 export const RESTORE_QUEUE = "backup.restore";
@@ -312,7 +313,10 @@ export async function restoreDeletedUser(ctx: AdminCtx, userId: string) {
   // administrator, only the super admin may.
   if (member.role !== "user" || member.customRoleId) {
     if (!ctx.full) throw new AppError("forbidden", "Only a full administrator can restore an administrator");
-    if (ctx.role !== "super_admin") throw new AppError("forbidden", "Only the super admin can restore an administrator");
+    // Administrators: the super admin only. A custom-role holder: any full administrator, unless the role gives
+    // access they don't have themselves (eDiscovery).
+    if (member.role !== "user" && ctx.role !== "super_admin") throw new AppError("forbidden", "Only the super admin can restore an administrator");
+    if (await roleBeyondActor(ctx, member.customRoleId)) throw new AppError("forbidden", "Only the super admin can restore an administrator");
   }
   await db.transaction(async (tx) => {
     await tx.update(schema.users).set({ status: "active", updatedAt: new Date() }).where(eq(schema.users.id, userId));

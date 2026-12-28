@@ -19,8 +19,8 @@ export const can = (perm: string) => access.permissions.includes(perm);
 export const accessNow = () => access;
 
 type Perm = { key: string; label: string; help: string; sensitive?: boolean };
-const WHOLE_ORG = ["ediscovery", "retention", "migration", "shared", "groups", "spam", "backups"];
-interface Role { id: string; name: string; description: string; permissions: string[]; readOnly?: string[]; scopeDomainIds?: string[]; scopeGroupIds?: string[]; members: number }
+const WHOLE_ORG = ["ediscovery", "retention", "migration", "shared", "groups", "spam", "backups", "directory", "security", "domains", "audit", "policies", "org"];
+interface Role { id: string; name: string; description: string; permissions: string[]; readOnly?: string[]; scopeDomainIds?: string[]; scopeGroupIds?: string[]; members: number; adjusted?: boolean; removedPermissions?: string[] }
 
 export function RolesSection() {
   const toast = useToast();
@@ -47,7 +47,8 @@ export function RolesSection() {
           <tbody>{d.roles.map((r) => (
             <tr key={r.id}>
               <td><div>{r.name}</div>{r.description && <div className="muted" style={{ fontSize: 11.5 }}>{r.description}</div>}</td>
-              <td className="muted" style={{ fontSize: 12 }}>{r.permissions.map(label).join(", ")}</td>
+              <td className="muted" style={{ fontSize: 12 }}>{r.permissions.map(label).join(", ")}
+                {r.adjusted && <div className="error" style={{ fontSize: 11.5 }} title={t("Areas that act on the whole organization can't go with a domain or group scope. Edit the role to review it.")}>{t("Removed because the role is limited to some domains or groups: {areas}", { areas: (r.removedPermissions ?? []).map(label).join(", ") })}</div>}</td>
               <td className="num">{r.members}</td>
               <td style={{ whiteSpace: "nowrap", width: 1 }}>
                 <button className="icon-btn sm" title={t("Edit")} onClick={() => setEditing(r)}><Pencil size={15} /></button>{" "}
@@ -117,7 +118,7 @@ function RoleModal({ catalog, role, onClose, onSaved }: { catalog: Perm[]; role:
           {domains.map((d) => <label key={d.id} className="row" style={{ display: "flex" }}><input type="checkbox" className="check" checked={scopeDomains.has(d.id)} onChange={() => toggle(setScopeDomains, d.id)} />{t("People on {domain}", { domain: d.name })}</label>)}
           {groups.map((g) => <label key={g.id} className="row" style={{ display: "flex" }}><input type="checkbox" className="check" checked={scopeGroups.has(g.id)} onChange={() => toggle(setScopeGroups, g.id)} />{t("Members of {group}", { group: g.name })} <span className="muted" style={{ fontSize: 11.5 }}>{g.address}</span></label>)}
         </div>
-        {wholeOrgConflict && <div className="error" style={{ fontSize: 11.5 }}>{t("A role limited to some domains or groups can't include eDiscovery, retention, migration, shared mailboxes, groups, spam control or backups: they act on the whole organization")}</div>}
+        {wholeOrgConflict && <div className="error" style={{ fontSize: 11.5 }}>{t("A role limited to some domains or groups can only include Users and Reports: the other areas act on the whole organization")}</div>}
         {error && <div className="error">{error}</div>}
         <div className="row" style={{ justifyContent: "flex-end" }}><button type="button" className="btn" onClick={onClose}>{t("Cancel")}</button><button className="btn btn-primary" disabled={busy || !perms.size || wholeOrgConflict}>{role ? t("Save") : t("Create role")}</button></div>
       </form>

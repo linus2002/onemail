@@ -19,6 +19,8 @@ import { orgDomainNames } from "./policy";
 import { domainOf } from "./address";
 import { env } from "../env";
 import { AppError } from "../platform/errors";
+import { audit } from "../platform/audit";
+import { lockOrgPolicies, setOrgPolicy } from "../platform/org-policies";
 
 export const JOURNAL_QUEUE = "mail.journal";
 /** A sent message whose journaling failed inside the send transaction (jobs/handlers.ts send). */
@@ -50,19 +52,23 @@ export const JOURNAL_ADDRESS_FORBIDDEN = "Only the super admin (or an admin role
 
 export async function setJournalSettings(ctx: { orgId: string; userId?: string; permissions?: ReadonlySet<string> }, raw: unknown) {
   const v = journalSettingsSchema.parse(raw);
-  const org = (await getDb().query.organizations.findFirst({ where: eq(schema.organizations.id, ctx.orgId) }))!;
-  const before = journalSettingsSchema.safeParse((org.policies as { journal?: unknown }).journal ?? {});
-  const previous = before.success ? before.data.address : null;
-  if (v.address && v.address !== previous && !mayChangeJournalAddress(ctx)) {
-    throw new AppError("forbidden", JOURNAL_ADDRESS_FORBIDDEN);
-  }
-  await getDb().update(schema.organizations).set({ policies: { ...org.policies, journal: v }, updatedAt: new Date() }).where(eq(schema.organizations.id, ctx.orgId));
+  // Under a lock on the organization's settings: the address compared is the one being replaced.
+  const previous = await getDb().transaction(async (tx) => {
+    const policies = await lockOrgPolicies(tx, ctx.orgId);
+    const before = journalSettingsSchema.safeParse((policies as { journal?: unknown } | null)?.journal ?? {});
+    const previous = before.success ? before.data.address : null;
+    if (v.address && v.address !== previous && !mayChangeJournalAddress(ctx)) throw new AppError("forbidden", JOURNAL_ADDRESS_FORBIDDEN);
+    await setOrgPolicy(tx, ctx.orgId, "journal", v);
+    // Recorded with the change, before the super admin is told (which may fail on its own).
+    await audit({ orgId: ctx.orgId, actorUserId: ctx.userId ?? null, action: "admin.journal.update", targetType: "org", targetId: ctx.orgId, meta: v }, tx);
+    return previous;
+  });
   if (v.address !== previous) {
-    const { alertSuperAdmins, actorLabel } = await import("../admin/super-alert");
-    const by = ctx.userId ? await actorLabel(ctx.userId) : "an administrator";
+    const { alertSuperAdmins } = await import("../admin/super-alert");
     await alertSuperAdmins(ctx.orgId, v.address
-      ? { kind: "admin.journal_changed", title: `Journaling now sends a copy of the organization's mail to ${v.address}`, body: `Changed by ${by}. If you didn't expect this, turn journaling off in Admin console → Retention.`, actorUserId: ctx.userId }
-      : { kind: "admin.journal_changed", title: `Journaling was turned off (it sent copies to ${previous})`, body: `Changed by ${by}.`, actorUserId: ctx.userId });
+      ? { kind: "admin.journal_changed", template: "journalOn", values: { address: v.address }, actorUserId: ctx.userId }
+      : { kind: "admin.journal_changed", template: "journalOff", values: { address: previous ?? "" }, actorUserId: ctx.userId })
+      .catch((e: unknown) => console.error("[journal] couldn't tell the super admin about a journaling change:", e));
   }
   return v;
 }

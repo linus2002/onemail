@@ -45,8 +45,18 @@ export function proxyTrust(opts: { tls: boolean; trustedProxies?: string; public
       },
     };
   }
-  if (opts.publicUrl?.startsWith("https://")) return { trusted: fromPrivateNetwork, mode: "private" };
+  // The scheme in any case ("HTTPS://dav.example.com/" is as good), and surrounding spaces from an env file ignored.
+  if (/^https:\/\//i.test(opts.publicUrl?.trim() ?? "")) return { trusted: fromPrivateNetwork, mode: "private" };
   return { trusted: () => false, mode: "none" };
+}
+
+/**
+ * The dav service can't take passwords at all: production, no TLS of its own and no proxy trusted. Reported in its
+ * heartbeat (tlsProblem) so Admin console → Status shows it, besides the ERROR in its log at startup.
+ */
+export const DAV_INSECURE = "dav-insecure";
+export function davInsecure(opts: { production: boolean; tls: boolean; proxies: ProxyTrust }): boolean {
+  return opts.production && !opts.tls && opts.proxies.mode === "none";
 }
 
 /**

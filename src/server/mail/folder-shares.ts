@@ -23,6 +23,7 @@ import { publish } from "../platform/realtime";
 import { audit } from "../platform/audit";
 import { templateFolderIds } from "../org/provisioning";
 import { applyAction, getMessage, listMessages, listQuerySchema, type ActionResult } from "./mailbox-service";
+import { withoutOperators } from "./search-query";
 
 export type FolderSharePermission = "read" | "write" | "delete";
 export const permissionSchema = z.enum(["read", "write", "delete"]);
@@ -160,6 +161,11 @@ const sharedListSchema = listQuerySchema.pick({ q: true, sort: true, cursor: tru
 
 export async function listSharedMessages(s: SharedFolderContext, query: Record<string, string>) {
   const q = sharedListSchema.parse(query);
+  // Tags are the owner's own (not shown here): searching by them would reveal which messages carry which tag.
+  if (q.q?.trim()) {
+    q.q = withoutOperators(q.q, ["tag", "label"]);
+    if (!q.q) return { items: [], nextCursor: null };
+  }
   const res = await listMessages(s.mailboxId, listQuerySchema.parse({ ...q, view: "folder", folderId: s.folderId, conversation: false }));
   return { ...res, items: res.items.map((i) => ({ ...i, conversationId: null, threadCount: 1, tagIds: [], assignedUserId: null, handled: false })) };
 }

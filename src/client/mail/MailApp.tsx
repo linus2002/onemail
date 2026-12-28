@@ -655,20 +655,46 @@ function Workspace({ firstMe }: { firstMe: unknown }) {
   const refreshRef = useRef(refresh);
   refreshRef.current = refresh;
 
-  /** Whether this browser gets push notifications (then the service worker shows them, not the tab). */
+  /**
+   * Whether this browser gets push notifications for the person signed in (then the service worker shows them, not
+   * the tab). Not just any subscription in the browser: it must be one of theirs on the server (it may be someone
+   * else's who used this browser, or removed on the server) and push allowed by the organization's policy, else
+   * no push arrives and the tab must notify itself.
+   */
   const pushOnRef = useRef(false);
   useEffect(() => {
     let live = true;
-    const check = () => { void currentSubscription().then((s) => { if (live) pushOnRef.current = !!s; }, () => undefined); };
-    check();
+    pushOnRef.current = false;
+    if (!userId) return;
+    const check = async () => {
+      try {
+        const sub = await currentSubscription();
+        const on = sub ? await api<{ devices: { endpoint: string }[]; allowed: boolean }>("me/push").then((r) => r.allowed && r.devices.some((d) => d.endpoint === sub.endpoint)) : false;
+        if (live) pushOnRef.current = on;
+      } catch { if (live) pushOnRef.current = false; }
+    };
+    void check();
     // Turned on or off in Settings meanwhile: checked again when the tab is left.
-    document.addEventListener("visibilitychange", check);
-    return () => { live = false; document.removeEventListener("visibilitychange", check); };
-  }, []);
+    const onVisibility = () => void check();
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => { live = false; document.removeEventListener("visibilitychange", onVisibility); };
+  }, [userId]);
   /** goView (below): a "g" chord leaves a shared folder or a message tab for the folder it names. */
   const goViewRef = useRef<(v: View) => void>(() => undefined);
-  /** Opens new mail from a desktop notification: its folder (if it's one of mine), then the message. */
-  const openNewMail = useStable((folderId: string, messageId: string) => switchApp("mail", () => { if (foldersRef.current.some((x) => x.id === folderId)) goViewRef.current({ kind: "folder", folderId }); setPendingMsg(messageId); }));
+  /**
+   * Opens new mail from a desktop notification: its folder (if it's one of mine), then the message. The notification
+   * names its mailbox: when another one is shown by now, that mailbox is opened first (the message is then found once
+   * its folders load); one no longer open to the person is only explained.
+   */
+  const openNewMail = useStable((boxId: string, folderId: string, messageId: string) => switchApp("mail", () => {
+    if (boxId && boxId !== mailboxIdRef.current) {
+      if (!me?.mailboxes.some((m) => m.id === boxId)) { toast({ text: tr("You no longer have access to that mailbox") }); return; }
+      switchMailbox(boxId, () => setPendingMsg(messageId));
+      return;
+    }
+    if (foldersRef.current.some((x) => x.id === folderId)) goViewRef.current({ kind: "folder", folderId });
+    setPendingMsg(messageId);
+  }));
 
   // ---------------------------------------------------------------- realtime (SSE, deduped, debounced, auto-reconnect)
   useEffect(() => {
@@ -693,7 +719,7 @@ function Workspace({ firstMe }: { firstMe: unknown }) {
       // doesn't put up a second notification under the same tag that would replace it.
       if (ev.type === "mail.new" && evFolder && p && box && tabNotifies(p, box, evFolder) && !(pushOnRef.current && p.notifications.newMail) && document.hidden && "Notification" in window && Notification.permission === "granted") {
         const n = new Notification(ev.from || tr("New message"), { body: ev.subject, tag: ev.messageId });
-        n.onclick = () => { window.focus(); openNewMail(ev.folderId, ev.messageId); n.close(); };
+        n.onclick = () => { window.focus(); openNewMail(ev.mailboxId, ev.folderId, ev.messageId); n.close(); };
       }
       schedule();
     };

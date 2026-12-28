@@ -23,7 +23,7 @@ import { getDb, schema } from "../db";
 import type { Attendee } from "../db/schema";
 import { authenticateClient, ClientAuthError, clientCredentialStamp, type ClientUser } from "../access/auth";
 import { calendarAccess, sharedWithMe, type CalendarLevel } from "../apps/calendar-sharing";
-import { deleteEvent, primaryMailbox, respondFromEvent, scheduleReminder } from "../apps/calendar-service";
+import { calendarCancellations, deleteEvent, primaryMailbox, respondFromEvent, scheduleReminder } from "../apps/calendar-service";
 import { isOverrideOf, overrideUid, seriesOfOverride } from "../apps/recurrence";
 import { ensureDefaultCalendar } from "../apps/routes";
 import { enqueue } from "../platform/jobs";
@@ -743,7 +743,10 @@ async function remove(user: ClientUser, t: Target, req: DavRequest): Promise<Dav
     const cal = await calendarOf(user.userId, t.calendarId);
     if (cal.level !== "owner" || cal.calendar.userId !== user.userId) throw new DavError(403, "Only the owner can delete a calendar", davError(NS.d, "need-privileges"));
     if (cal.calendar.isDefault) throw new DavError(403, "The default calendar can't be deleted", davError(NS.d, "need-privileges"));
+    // Guests of the events organized in it hear they're cancelled, as when it's deleted on the web (after the delete).
+    const sendCancellations = await calendarCancellations(user.userId, cal.calendar.id);
     await getDb().delete(schema.calendars).where(eq(schema.calendars.id, cal.calendar.id));
+    await sendCancellations();
     return { status: 204 };
   }
   throw new DavError(403, "This can't be deleted", davError(NS.d, "need-privileges"));

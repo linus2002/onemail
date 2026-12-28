@@ -15,7 +15,7 @@ import { GIVE_UP_EARLY_AFTER_MS, OUTGOING_PAUSED, setTransport, type SmtpSendRes
 import { setUserSmtp } from "@/server/mail/send-as";
 import { claimJobs, runJob } from "@/server/platform/jobs";
 import { handlers } from "@/server/jobs/handlers";
-import { ADMIN_RELAY_REFUSED, ADMIN_RELAY_REFUSED_HELP, alertAdminsOnce } from "@/server/mail/sending-alerts";
+import { ADMIN_RELAY_HELD, ADMIN_RELAY_HELD_BODY, alertAdminsOnce } from "@/server/mail/sending-alerts";
 import { encryptSecret } from "@/server/security/crypto";
 import { getDb, getPool, schema } from "@/server/db";
 import { setLanguage } from "@/client/i18n";
@@ -64,10 +64,12 @@ beforeEach(async () => {
   await getPool().query("delete from jobs");
   await getPool().query("delete from mail_once");
   await getDb().delete(schema.notifications);
+  await getPool().query("delete from relay_breaker");
 });
+afterAll(async () => { await getPool().query("delete from relay_breaker"); });
 
 describe("the server's relay refusing us", () => {
-  it("a refused login holds the mail (paused), tells the administrators once with the relay's answer, and sends once fixed", async () => {
+  it("a refused login holds the mail (paused), tells the administrators once (a plain note), and sends once fixed", async () => {
     behaviour = relayRefusal("535 5.7.8 Authentication failed", "AUTH PLAIN", "EAUTH");
     const { messageId } = await sendMessage(alice.ctx, compose({ to: "far@remote.example", subject: "Wrong relay password" }), { undoSeconds: 0 });
     await runQueue("mail.send");
@@ -77,26 +79,31 @@ describe("the server's relay refusing us", () => {
     expect(await bounces()).toBe(0);
     const notes = await getDb().select().from(schema.notifications).where(eq(schema.notifications.kind, "admin.sending_stopped"));
     expect(notes).toHaveLength(1);
-    expect(notes[0]).toMatchObject({ userId: alice.userId, title: ADMIN_RELAY_REFUSED });
-    expect(notes[0]!.body).toBe(`${ADMIN_RELAY_REFUSED_HELP} The relay answered: 535 5.7.8 Authentication failed`);
+    // Tenth audit: organizations get a plain note, never the relay's answer (that is the operator's).
+    expect(notes[0]).toMatchObject({ userId: alice.userId, title: ADMIN_RELAY_HELD, body: ADMIN_RELAY_HELD_BODY });
     setLanguage("de");
-    expect(translateServerMessage(notes[0]!.body!)).toMatch(/^Prüfen Sie .* Antwort des Relays: 535 5\.7\.8 Authentication failed$/);
-    expect(translateServerMessage(ADMIN_RELAY_REFUSED)).toMatch(/Mail-Relay/);
+    expect(translateServerMessage(ADMIN_RELAY_HELD)).toMatch(/Serverbetreiber/);
     setLanguage("en");
 
     behaviour = (to) => ({ accepted: to, rejected: [] });
+    // The relay isn't tried again before its pause is over (relay-breaker.ts): end it.
+    await getPool().query("update relay_breaker set refused_until = now() - interval '1 second'");
     await runQueue("mail.deliver");
     expect((await deliveriesOf(messageId))[0]).toMatchObject({ state: "sent" });
     expect(await sendState(alice.ctx, messageId)).toMatchObject({ state: "sent" });
   });
 
-  it("a sender refused at MAIL FROM by the relay is held the same way, not bounced", async () => {
+  it("a sender refused at MAIL FROM by the relay is about that sender: retried, then failed an hour after sending (tenth audit)", async () => {
     behaviour = relayRefusal("550 5.7.1 Sender not permitted", "MAIL FROM", "EENVELOPE");
     const { messageId } = await sendMessage(alice.ctx, compose({ to: "far@remote.example", subject: "Sender refused" }), { undoSeconds: 0 });
     await runQueue("mail.send");
-    await runQueue("mail.deliver", 4);
-    expect((await deliveriesOf(messageId))[0]).toMatchObject({ state: "deferred", lastError: OUTGOING_PAUSED });
+    await runQueue("mail.deliver", 2);
+    expect((await deliveriesOf(messageId))[0]).toMatchObject({ state: "deferred", lastError: "550 5.7.1 Sender not permitted" });
     expect(await bounces()).toBe(0);
+    await getDb().update(m).set({ sentAt: new Date(Date.now() - GIVE_UP_EARLY_AFTER_MS - 60_000) }).where(eq(m.id, messageId));
+    await runQueue("mail.deliver", 2);
+    expect((await deliveriesOf(messageId))[0]).toMatchObject({ state: "failed" });
+    expect(await bounces()).toBe(1);
   });
 
   it("direct delivery: a receiving server refusing our sender is retried like any temporary refusal", async () => {

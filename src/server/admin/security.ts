@@ -10,7 +10,8 @@ import { getDb, schema } from "../db";
 import { AppError, notFound } from "../platform/errors";
 import { audit } from "../platform/audit";
 import { clientInfo } from "../api/http";
-import { ipAllowed, mfaRequired, passwordExpired, securityForOrg, securitySchema, type SecuritySettings } from "../auth/security-policy";
+import { ipAllowed, mfaRequired, parseSecurity, passwordExpired, securityForOrg, securitySchema, type SecuritySettings } from "../auth/security-policy";
+import { lockOrgPolicies, setOrgPolicy } from "../platform/org-policies";
 import { adminContext, assertMayActOnAdmin, memberOf, type AdminCtx } from "./admin";
 import type { RouteRegistrar } from "../api/router";
 
@@ -35,24 +36,27 @@ export async function securityOverview(ctx: AdminCtx, currentIp: string | null) 
 export async function updateSecurity(ctx: AdminCtx, raw: unknown, currentIp: string | null): Promise<SecuritySettings> {
   const next = securitySchema.parse(raw);
   next.ipRestriction.allowed = [...new Set(next.ipRestriction.allowed.map((s) => s.trim().toLowerCase()))];
-  // The allowed-IP list applies to everyone, the super admin included: only the super admin changes it, so no other
-  // administrator can lock them out (the check below only covers the address of whoever saves).
-  const current = (await securityForOrg(ctx.orgId)).ipRestriction;
-  const ipChanged = current.enabled !== next.ipRestriction.enabled
-    || (next.ipRestriction.enabled && [...current.allowed].sort().join("\n") !== [...next.ipRestriction.allowed].sort().join("\n"));
-  if (ipChanged && ctx.role !== "super_admin") throw new AppError("forbidden", "Only the super admin can change the allowed IP addresses");
-  if (next.ipRestriction.enabled) {
-    if (!next.ipRestriction.allowed.length) throw new AppError("invalid_input", "Add at least one allowed IP address or range before turning on the restriction");
-    // Lock-out guard: the admin saving the policy must still be able to reach the app.
-    if (!currentIp) throw new AppError("invalid_input", "Your current IP address could not be determined, so the restriction cannot be turned on safely from this connection");
-    if (!ipAllowed(next.ipRestriction, currentIp)) throw new AppError("invalid_input", `Your current IP address (${currentIp}) is not in the allowed list. Add it first, or you would lose access.`);
-  }
-  const db = getDb();
-  const org = await db.query.organizations.findFirst({ where: eq(schema.organizations.id, ctx.orgId) });
-  if (!org) throw notFound("Organization");
-  await db.update(schema.organizations).set({ policies: { ...org.policies, security: next }, updatedAt: new Date() }).where(eq(schema.organizations.id, ctx.orgId));
-  await audit({ orgId: ctx.orgId, actorUserId: ctx.userId, action: "admin.security.update", targetType: "org", targetId: ctx.orgId, meta: next });
-  return next;
+  return getDb().transaction(async (tx) => {
+    // Compared with the stored settings under a lock, so a save in between can't slip past the checks below.
+    const policies = await lockOrgPolicies(tx, ctx.orgId);
+    if (!policies) throw notFound("Organization");
+    const current = parseSecurity((policies as { security?: unknown }).security).ipRestriction;
+    // The allowed-IP list applies to everyone, the super admin included: only the super admin changes it, so no
+    // other administrator can lock them out. For anyone else the stored list stays as it is, whatever the page sent
+    // (a page opened before the super admin changed it still saves the other settings).
+    if (ctx.role !== "super_admin") next.ipRestriction = current;
+    const ipChanged = current.enabled !== next.ipRestriction.enabled
+      || (next.ipRestriction.enabled && [...current.allowed].sort().join("\n") !== [...next.ipRestriction.allowed].sort().join("\n"));
+    if (ipChanged && next.ipRestriction.enabled) {
+      if (!next.ipRestriction.allowed.length) throw new AppError("invalid_input", "Add at least one allowed IP address or range before turning on the restriction");
+      // Lock-out guard: the admin saving the policy must still be able to reach the app.
+      if (!currentIp) throw new AppError("invalid_input", "Your current IP address could not be determined, so the restriction cannot be turned on safely from this connection");
+      if (!ipAllowed(next.ipRestriction, currentIp)) throw new AppError("invalid_input", `Your current IP address (${currentIp}) is not in the allowed list. Add it first, or you would lose access.`);
+    }
+    await setOrgPolicy(tx, ctx.orgId, "security", next);
+    await audit({ orgId: ctx.orgId, actorUserId: ctx.userId, action: "admin.security.update", targetType: "org", targetId: ctx.orgId, meta: next }, tx);
+    return next;
+  });
 }
 
 export async function orgSignIns(ctx: AdminCtx, opts: { failedOnly?: boolean; limit?: number } = {}) {
@@ -66,7 +70,7 @@ export async function orgSignIns(ctx: AdminCtx, opts: { failedOnly?: boolean; li
 }
 
 export async function requirePasswordChange(ctx: AdminCtx, userId: string) {
-  assertMayActOnAdmin(ctx, { userId, role: (await memberOf(ctx, userId)).role }, "require a new password from");
+  await assertMayActOnAdmin(ctx, await memberOf(ctx, userId), "require a new password from");
   await getDb().update(schema.users).set({ mustChangePassword: true }).where(eq(schema.users.id, userId));
   await audit({ orgId: ctx.orgId, actorUserId: ctx.userId, action: "admin.user.require_password_change", targetType: "user", targetId: userId });
 }

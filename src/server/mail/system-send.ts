@@ -57,7 +57,7 @@ export async function sendSystemMessage(mailboxId: string, raw: Buffer, from: st
         rawBlobKey: key, sizeBytes: raw.length, isRead: true, sentAt: new Date(), snippet: meta.snippet ?? "(automatic message)",
       }).returning({ id: schema.messages.id });
       await tx.update(schema.mailboxes).set({ usedBytes: sql`${schema.mailboxes.usedBytes} + ${raw.length}` }).where(eq(schema.mailboxes.id, mailboxId));
-      const rows = await tx.insert(schema.deliveries).values(remote.map((recipient) => ({ messageId: row!.id, recipient }))).returning({ id: schema.deliveries.id });
+      const rows = await tx.insert(schema.deliveries).values(remote.map((recipient) => ({ messageId: row!.id, recipient, local: false }))).returning({ id: schema.deliveries.id });
       await enqueue("mail.deliver", { messageId: row!.id, deliveryIds: rows.map((r) => r.id) }, { tx, maxAttempts: 12 });
     });
   }

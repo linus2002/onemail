@@ -50,12 +50,13 @@ export async function workerOutgoingPaused(): Promise<boolean | null> {
 }
 
 /**
- * Whether a running inbound SMTP process reports that it has no TLS (no readable certificate): senders that require
- * TLS (an MTA-STS policy in enforce mode) can't deliver to it.
+ * Whether every running inbound SMTP process reports that it has no TLS (no readable certificate): senders that
+ * require TLS (an MTA-STS policy in enforce mode) can't deliver at all. One instance of several without its
+ * certificate doesn't downgrade the published policy for all of them (Admin console → Status still shows it).
  */
 export async function inboundTlsMissing(): Promise<boolean> {
   const { rows } = await getDb().execute<{ missing: boolean | null }>(sql`
-    select bool_or(tls_problem is not null) as missing from service_heartbeats
+    select bool_and(tls_problem is not null) as missing from service_heartbeats
     where kind = 'smtp' and last_seen_at > now() - make_interval(secs => ${STALE_MS / 1000})`);
   return Boolean(rows[0]?.missing);
 }

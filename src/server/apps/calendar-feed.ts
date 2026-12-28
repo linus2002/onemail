@@ -9,7 +9,7 @@
  *   making a new one replaces it, and turning it off ends it at once.
  * - Repeating events keep their rule and cancelled dates, so subscribers see the same days.
  */
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { NextResponse } from "next/server";
 import { getDb, schema } from "../db";
 import { notFound } from "../platform/errors";
@@ -38,11 +38,19 @@ export async function removeFeed(userId: string, calendarId: string) {
   return { ok: true };
 }
 
-/** The public feed. Unknown or ended links look the same: 404. */
+/** The owner may still use Bishnoi: their account and every organization membership active (not suspended or deleted). */
+async function ownerActive(userId: string): Promise<boolean> {
+  const { rows } = await getDb().execute<{ ok: boolean }>(sql`
+    select (u.status = 'active' and not exists (select 1 from org_members m where m.user_id = u.id and m.status = 'suspended')) as ok
+    from users u where u.id = ${userId}`);
+  return rows[0]?.ok === true;
+}
+
+/** The public feed. Unknown or ended links, and links of a suspended or deleted owner, look the same: 404. */
 export async function feedResponse(file: string): Promise<NextResponse> {
   const token = /^([A-Za-z0-9_-]{16,128})\.ics$/.exec(file)?.[1];
   const c = token ? await getDb().query.calendars.findFirst({ where: eq(C.feedTokenHash, sha256Hex(token)) }) : undefined;
-  if (!c || !c.userId) return new NextResponse("Not found", { status: 404, headers: { "Content-Type": "text/plain" } });
+  if (!c || !c.userId || !(await ownerActive(c.userId))) return new NextResponse("Not found", { status: 404, headers: { "Content-Type": "text/plain" } });
   const rows = await getDb().select().from(schema.events).where(eq(schema.events.calendarId, c.id));
   // Invitations the owner declined aren't on their calendar.
   const owner = await getDb().query.users.findFirst({ where: eq(schema.users.id, c.userId), columns: { email: true } });

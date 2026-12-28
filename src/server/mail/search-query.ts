@@ -19,6 +19,18 @@ export type SearchTerm =
   | { kind: "date"; op: "before" | "after"; date: Date }
   | { kind: "size"; op: "larger" | "smaller"; bytes: number };
 
+/** Most terms a mailbox search may have (mailbox-service listMessages refuses more). */
+export const MAX_SEARCH_TERMS = 10;
+
+/**
+ * The query without the given operators (e.g. "tag", "label"), for searches where those refer to someone else's
+ * private state (a folder shared with you: the owner's tags aren't shown, so they can't be searched either).
+ */
+export function withoutOperators(q: string, keys: string[]): string {
+  const re = new RegExp(`^-?(?:${keys.join("|")}):`, "i");
+  return tokenize(q.trim()).filter((t) => !re.test(t)).join(" ");
+}
+
 export interface ParsedQuery {
   terms: SearchTerm[];
   errors: string[];

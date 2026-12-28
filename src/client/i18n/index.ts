@@ -74,14 +74,15 @@ function remember(out: string, en: string) {
 }
 
 /**
- * The English wording of a text translated recently, or of one that starts with such a text (a translated
- * sentence with more appended). Undefined when the text isn't a recent translation, e.g. already English.
+ * The English wording of a text translated recently, or of one that starts with such a text followed by a line break
+ * (the `${t("…")}\n\n…` pattern: a translated sentence with details appended). Text merely sharing a beginning with
+ * a translation doesn't count. Undefined when the text isn't a recent translation, e.g. already English.
  */
 export function englishOf(text: string): string | undefined {
   const exact = ENGLISH_OF.get(text);
   if (exact !== undefined) return exact;
   let best = "";
-  for (const k of ENGLISH_OF.keys()) if (k.length > best.length && k.length >= 12 && text.startsWith(k)) best = k;
+  for (const k of ENGLISH_OF.keys()) if (k.length > best.length && k.length >= 12 && text.startsWith(k) && text.charAt(k.length) === "\n") best = k;
   return best ? ENGLISH_OF.get(best)! + text.slice(best.length) : undefined;
 }
 

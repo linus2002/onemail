@@ -10,8 +10,9 @@ import { getDb, schema } from "../db";
 import { AppError } from "../platform/errors";
 import { audit } from "../platform/audit";
 import { encryptSecret, generateTotpSecret, hashPassword, hashToken, randomToken, totpUri, verifyPassword } from "../security/crypto";
-import { completeWithCode, confirmTotp, hasSecondFactor, methodsFor, removeTotp, secondFactorSql, type MfaMethods } from "./mfa";
+import { completeWithCode, confirmTotp, hasSecondFactor, methodsFor, MFA_PENDING_TTL_MS, removeTotp, secondFactorSql, type MfaMethods } from "./mfa";
 import { createOrganizationWithOwner } from "../org/provisioning";
+import { notifyDomainLost, signupDomainClaim, type Resolvers } from "../admin/domain-dns";
 import { checkDirectoryPassword } from "../directory/sync";
 import { passwordSignInBlocked } from "../sso/saml";
 import { allowPublicSignup } from "../env";
@@ -56,10 +57,17 @@ export async function assertSignupAllowed(client: ClientInfo): Promise<void> {
   if ((r?.n ?? 0) >= MAX_SIGNUPS_PER_IP_HOUR) throw new AppError("rate_limited", "Too many new organizations were created from your network. Try again in an hour.");
 }
 
-export async function register(input: z.infer<typeof registerSchema>, client: ClientInfo) {
+/**
+ * resolvers: DNS lookups for claiming a domain another organization added but never verified (tests replace them).
+ */
+export async function register(input: z.infer<typeof registerSchema>, client: ClientInfo, opts: { resolvers?: Pick<Resolvers, "txt"> } = {}) {
   await assertPasswordAllowed(DEFAULT_SECURITY, input.password);
+  // The domain is held by another organization: refused when they verified it; when they didn't, this sign-up
+  // takes it over once its TXT record proves ownership (the error says which record to publish).
+  const claim = await signupDomainClaim({ domain: input.domain, email: `${input.localPart}@${input.domain}`, password: input.password }, opts.resolvers);
   const passwordHash = await hashPassword(input.password);
-  const result = await createOrganizationWithOwner({ ...input, passwordHash });
+  const result = await createOrganizationWithOwner({ ...input, passwordHash }, claim ? { claim } : {});
+  if (result.claimed) await notifyDomainLost(result.claimed);
   await audit({ orgId: result.org.id, actorUserId: result.user.id, action: "org.create", targetType: "organization", targetId: result.org.id, ip: client.ip });
   const session = await createSession(result.user.id, client, false);
   return { ...result, session };
@@ -69,7 +77,8 @@ export async function createSession(userId: string, client: ClientInfo, mfaPendi
   const token = randomToken(32);
   const [row] = await getDb().insert(schema.sessions).values({
     userId, tokenHash: hashToken(token), mfaPending, ip: client.ip, userAgent: client.userAgent?.slice(0, 500) ?? null,
-    expiresAt: new Date(Date.now() + SESSION_TTL_MS),
+    // A sign-in waiting for two-factor is short-lived; completing it issues a new token with the full lifetime (mfa.ts).
+    expiresAt: new Date(Date.now() + (mfaPending ? MFA_PENDING_TTL_MS : SESSION_TTL_MS)),
   }).returning();
   // A complete sign-in counts against the organization's device limit; one waiting for two-factor counts once it finishes.
   if (!mfaPending) await enforceSessionCap(userId, row!.id);
@@ -119,8 +128,9 @@ export async function login(email: string, password: string, client: ClientInfo)
 }
 
 /** Second step with an authenticator-app code. Passkeys and recovery codes: see mfa.ts. */
-export async function completeMfa(token: string, code: string): Promise<void> {
-  await completeWithCode(token, code);
+/** Completes a sign-in waiting for two-factor. Returns the session's new token (the pending one stops working). */
+export async function completeMfa(token: string, code: string): Promise<string> {
+  return (await completeWithCode(token, code)).token;
 }
 
 export interface SessionUser {
@@ -284,6 +294,6 @@ export async function confirmTotpSetup(userId: string, code: string): Promise<{ 
 }
 
 /** Removes the authenticator app (needs the password). Refused if it is the last method and the organization requires two-factor. */
-export async function disableTotp(userId: string, password: string): Promise<void> {
-  await removeTotp(userId, password);
+export async function disableTotp(userId: string, password: string, sessionId?: string): Promise<void> {
+  await removeTotp(userId, password, sessionId);
 }

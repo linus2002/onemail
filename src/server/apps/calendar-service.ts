@@ -71,6 +71,20 @@ const allDayDates = (e: ItipEvent) => { const t = allDayUtc(e, e.timeZone); retu
 
 const mergeExdates = (...lists: (string[] | undefined)[]) => [...new Set(lists.flatMap((l) => l ?? []))].slice(0, 1000);
 
+/**
+ * An invitation copy's cancelled dates once the organizer sends the series again: the organizer's own, exactly as
+ * sent now (a date they restored shows again), plus the person's own ones (dates they declined, dates kept as changed
+ * events: whatever wasn't in the organizer's last list), moved along when the series moved. `moved` maps the person's
+ * dates that moved, for renameOverrides.
+ */
+export function copyExdates(copy: (Timing & { exdates: string[]; organizerExdates?: string[] | null }) | undefined, next: Timing, organizer: string[] | undefined) {
+  if (!next.rrule) return { exdates: [] as string[], organizerExdates: [] as string[], moved: new Map<string, string>() };
+  const theirs = new Set(copy?.organizerExdates ?? []);
+  const personal = copy ? copy.exdates.filter((x) => !theirs.has(x)) : [];
+  const r = copy && personal.length ? remapExceptions({ ...copy, exdates: personal }, next) : { exdates: [] as string[], moved: new Map<string, string>() };
+  return { exdates: mergeExdates(organizer, r.exdates), organizerExdates: mergeExdates(organizer), moved: r.moved };
+}
+
 const dedupeAttendees =(list: Attendee[], organizer?: string) =>
   [...new Map(list.filter((a) => a.email.toLowerCase() !== organizer?.toLowerCase()).map((a) => [a.email.toLowerCase(), { ...a, email: a.email.toLowerCase() }])).values()];
 
@@ -190,12 +204,7 @@ export async function updateEvent(userId: string, id: string, given: EventInput)
   const carried = remapExceptions(event, fields);
   const row = await db.transaction(async (tx) => {
     const [r] = await tx.update(schema.events).set({ ...fields, exdates: carried.exdates, attendees, sequence: changed || removed.length ? event.sequence + 1 : event.sequence, updatedAt: new Date() }).where(eq(schema.events.id, id)).returning();
-    // Changed dates kept as their own events (from a device: uid#recurrence-id) now stand for the moved date.
-    // In two steps, so a date moving onto another one's old place (a move by exactly a week) never meets it.
-    const renames = [...carried.moved].map(([from, to]) => ({ from: overrideUid(event.uid, new Date(from)), to: overrideUid(event.uid, new Date(to)), tmp: `${crypto.randomUUID()}#moving` }));
-    for (const step of [["from", "tmp"], ["tmp", "to"]] as const) {
-      for (const r of renames) await tx.update(schema.events).set({ uid: r[step[1]], updatedAt: new Date() }).where(and(eq(schema.events.calendarId, event.calendarId), eq(schema.events.uid, r[step[0]])));
-    }
+    await renameOverrides(tx, event.calendarId, event.uid, carried.moved);
     // Bookings move with the event; a new time that clashes refuses the change.
     const keep = resourceIds ?? (await tx.select({ id: schema.resourceBookings.resourceId }).from(schema.resourceBookings).where(eq(schema.resourceBookings.eventId, id))).map((b) => b.id);
     if (keep.length || resourceIds) await bookResources(tx, await orgOf(userId), r!, keep);
@@ -207,6 +216,36 @@ export async function updateEvent(userId: string, id: string, given: EventInput)
   if (to.length) await enqueue("calendar.invite", { eventId: id, method: "REQUEST", to });
   if (removed.length) await enqueue("calendar.invite", { method: "CANCEL", to: removed, snapshot: snapshot(row!), ownerId: userId });
   return row!;
+}
+
+/**
+ * Changed dates kept as their own events (uid#recurrence-id, from a device or an organizer's invitation) now stand
+ * for the moved date (`moved`, from remapExceptions). In two steps, so a date moving onto another one's old place
+ * (a move by exactly a week) never meets it. A rename onto a date that already has its own changed event (one that
+ * isn't moving away itself) is skipped, as is a second one onto the same date: never two events with one uid.
+ */
+export async function renameOverrides(tx: Tx, calendarId: string, uid: string, moved: Map<string, string>) {
+  if (!moved.size) return;
+  const all = [...moved].map(([from, to]) => ({ from: overrideUid(uid, new Date(from)), to: overrideUid(uid, new Date(to)) }));
+  const existing = new Set((await tx.select({ uid: schema.events.uid }).from(schema.events)
+    .where(and(eq(schema.events.calendarId, calendarId), inArray(schema.events.uid, [...all.map((r) => r.from), ...all.map((r) => r.to)])))).map((r) => r.uid));
+  // A skipped rename leaves its event where it is, which may block another one onto that date: settled until none changes.
+  let picked = all.filter((r) => existing.has(r.from));
+  for (;;) {
+    const moving = new Set(picked.map((r) => r.from));
+    const seen = new Set<string>();
+    const next = picked.filter((r) => {
+      if ((existing.has(r.to) && !moving.has(r.to)) || seen.has(r.to)) return false;
+      seen.add(r.to);
+      return true;
+    });
+    if (next.length === picked.length) break;
+    picked = next;
+  }
+  const renames = picked.map((r) => ({ ...r, tmp: `${crypto.randomUUID()}#moving` }));
+  for (const step of [["from", "tmp"], ["tmp", "to"]] as const) {
+    for (const r of renames) await tx.update(schema.events).set({ uid: r[step[1]], updatedAt: new Date() }).where(and(eq(schema.events.calendarId, calendarId), eq(schema.events.uid, r[step[0]])));
+  }
 }
 
 type Timing = Pick<EventRow, "startsAt" | "rrule" | "allDay"> & { timezone?: string | null };
@@ -238,12 +277,17 @@ export function remapExceptions(prev: Timing & { exdates: string[] }, next: Timi
     if (same) { out.push(x); continue; }
     const w = new Date(wallMs(d, fromZone) + step);
     const shifted = fromWall(toZone, w.getUTCFullYear(), w.getUTCMonth() + 1, w.getUTCDate(), w.getUTCHours(), w.getUTCMinutes(), w.getUTCSeconds());
-    const keep = isOccurrence(next, shifted) ? shifted : isOccurrence(next, d) ? d : null;
+    // Unmoved dates (only the rule or zone changed) may stay where they are; once the series moved, the old instant
+    // is some other meeting's date (e.g. the next week's), which the person never cancelled: dropped instead.
+    const keep = isOccurrence(next, shifted) ? shifted : step === 0 && isOccurrence(next, d) ? d : null;
     if (!keep) continue;
-    out.push(keep.toISOString());
-    if (keep.getTime() !== d.getTime()) moved.set(d.toISOString(), keep.toISOString());
+    const k = keep.toISOString();
+    // Two cancelled dates landing on the same one keep a single entry, and only the first carries its changed date along.
+    if (out.includes(k)) continue;
+    out.push(k);
+    if (keep.getTime() !== d.getTime()) moved.set(d.toISOString(), k);
   }
-  return { exdates: [...new Set(out)], moved };
+  return { exdates: out, moved };
 }
 
 /** Whether an edit changes what guests were invited to (so it needs a new SEQUENCE and an updated invitation). */
@@ -283,13 +327,24 @@ export async function deleteEvent(userId: string, id: string, occurrence: string
  * when each is deleted on its own. Only events still to come (a series with a date ahead); past ones stay quiet.
  */
 export async function cancelCalendarInvitations(userId: string, calendarId: string, now = new Date()) {
+  await (await calendarCancellations(userId, calendarId, now))();
+}
+
+/**
+ * The cancellations for a calendar about to be deleted (see cancelCalendarInvitations), worked out while its events
+ * are still there; the returned function sends them. Call it once the delete has succeeded, so a delete that fails
+ * tells nobody their meeting is off.
+ */
+export async function calendarCancellations(userId: string, calendarId: string, now = new Date()): Promise<() => Promise<void>> {
   const rows = await getDb().select().from(schema.events).where(and(eq(schema.events.calendarId, calendarId), sql`${schema.events.organizer} is null`, sql`jsonb_array_length(${schema.events.attendees}) > 0`));
+  const jobs: Record<string, unknown>[] = [];
   for (const e of rows) {
     const rule = safeRRule(e.rrule);
     const ahead = rule ? expand(e.startsAt, rule, now, new Date(8.64e15), e.endsAt.getTime() - e.startsAt.getTime(), e.exdates, 1, occurrenceZone(e)).length > 0 : e.endsAt > now;
     if (!ahead) continue;
-    await enqueue("calendar.invite", { method: "CANCEL", to: e.attendees.map((a) => a.email), snapshot: snapshot({ ...e, sequence: e.sequence + 1 }), ownerId: userId });
+    jobs.push({ method: "CANCEL", to: e.attendees.map((a) => a.email), snapshot: snapshot({ ...e, sequence: e.sequence + 1 }), ownerId: userId });
   }
+  return async () => { for (const j of jobs) await enqueue("calendar.invite", j); };
 }
 
 // ================================================================ reminders
@@ -397,7 +452,12 @@ export const inviteJob: JobHandler = async (p) => {
   if (!mb) return;
   const organizer = { email: mb.address, name: mb.displayName };
   const recurrenceId = p.recurrenceId ? new Date(String(p.recurrenceId)) : null;
-  const ics = buildItip(method, toItip(event, organizer, recurrenceId));
+  // A series' changed dates (kept as uid#date events, e.g. moved on a phone) go along as such, not as cancelled dates.
+  const changedDates = method === "REQUEST" && event.rrule && !recurrenceId
+    ? (await db.select().from(schema.events).where(and(eq(schema.events.calendarId, event.calendarId), isOverrideOf(event.uid), sql`${schema.events.organizer} is null`)))
+      .flatMap((o) => { const rid = new Date(o.uid.slice(event!.uid.length + 1)); return Number.isNaN(rid.getTime()) ? [] : [toItip({ ...o, sequence: event!.sequence }, organizer, rid)]; })
+    : [];
+  const ics = buildItip(method, toItip(event, organizer, recurrenceId), changedDates);
   const when = fmtWhen(event.startsAt, event.endsAt, event.allDay, event.timezone);
   const prefix = method === "CANCEL" ? "Cancelled" : method === "DECLINECOUNTER" ? "Time kept" : event.sequence > 0 ? "Updated invitation" : "Invitation";
   const subject = `${prefix}: ${event.title} @ ${when}`;
@@ -551,16 +611,24 @@ export async function rsvp(userId: string, mailboxId: string, messageId: string,
     for (const o of (await userOverrides(userId, ev.uid)).filter((e) => e.organizer)) await db.delete(schema.events).where(eq(schema.events.id, o.id));
   } else {
     const rrule = acceptedRRule(ev.rrule);
+    // All-day dates carry no zone: they're this person's days (busy times and reminders follow their local midnight).
+    const timezone = ev.timeZone ?? (ev.allDay ? await userZone(userId) : existing?.timezone) ?? "UTC";
+    // The organizer's cancelled dates, and those this person declined on their own (moved along if the series moved).
+    const dates = copyExdates(existing, { ...allDayDates(ev), rrule, allDay: ev.allDay, timezone: ev.timeZone ?? existing?.timezone ?? timezone }, ev.exdates);
     const fields = {
       title: ev.title, description: ev.description, location: ev.location, ...allDayDates(ev), allDay: ev.allDay, rrule,
-      // The organizer's cancelled dates, and those this person declined on their own (moved along if the series moved).
-      exdates: rrule ? mergeExdates(ev.exdates, existing ? remapExceptions(existing, { ...allDayDates(ev), rrule, allDay: ev.allDay, timezone: ev.timeZone ?? existing.timezone }).exdates : []) : [],
-      // All-day dates carry no zone: they're this person's days (busy times and reminders follow their local midnight).
-      timezone: ev.timeZone ?? (ev.allDay ? await userZone(userId) : existing?.timezone) ?? "UTC", attendees, organizer: ev.organizer.email, sequence: ev.sequence, updatedAt: new Date(),
+      exdates: dates.exdates, organizerExdates: dates.organizerExdates,
+      timezone, attendees, organizer: ev.organizer.email, sequence: ev.sequence, updatedAt: new Date(),
     };
-    const [row] = existing
-      ? await db.update(schema.events).set(fields).where(eq(schema.events.id, existing.id)).returning()
-      : await db.insert(schema.events).values({ ...fields, uid: ev.uid, calendarId: (await defaultCalendarId(userId)), reminderMinutes: 15 }).returning();
+    const calendarId = existing?.calendarId ?? await defaultCalendarId(userId);
+    const row = await db.transaction(async (tx) => {
+      const [r] = existing
+        ? await tx.update(schema.events).set(fields).where(eq(schema.events.id, existing.id)).returning()
+        : await tx.insert(schema.events).values({ ...fields, uid: ev.uid, calendarId, reminderMinutes: 15 }).returning();
+      // The person's changed dates of the series follow it when it moved, as on the organizer's side.
+      if (existing) await renameOverrides(tx, existing.calendarId, ev.uid, dates.moved);
+      return r;
+    });
     await scheduleReminder(row!);
     // Changed dates sent along with the series (RECURRENCE-ID) are kept as their own events.
     if (row!.rrule) {
@@ -722,7 +790,7 @@ export const itipJob: JobHandler = async (p) => {
   // Attendee side: only the organizer may cancel or update their event.
   const copies = events.filter((e) => e.organizer?.toLowerCase() === sender && itip.event.organizer?.email === sender);
   // Changed dates of a repeating event the person keeps as their own events, from this organizer only.
-  const overrides = (await userOverrides(owner.userId, itip.event.uid)).filter((e) => e.organizer?.toLowerCase() === sender);
+  let overrides = (await userOverrides(owner.userId, itip.event.uid)).filter((e) => e.organizer?.toLowerCase() === sender);
   if (itip.method === "CANCEL") {
     // A CANCEL may name single dates (RECURRENCE-ID) or, without one, the whole event.
     const whole = itip.events.some((x) => !x.recurrenceId);
@@ -732,7 +800,11 @@ export const itipJob: JobHandler = async (p) => {
     for (const e of copies) {
       hit = true;
       // Single dates of a repeating event: hide those occurrences; otherwise the whole event goes.
-      if (!whole && rids.length && e.rrule) await db.update(schema.events).set({ exdates: [...new Set([...e.exdates, ...rids.map((r) => r.toISOString())])], sequence: Math.max(e.sequence, seq), updatedAt: new Date() }).where(eq(schema.events.id, e.id));
+      // Those are the organizer's cancelled dates (organizerExdates): a later update without them shows them again.
+      if (!whole && rids.length && e.rrule) {
+        const gone = rids.map((r) => r.toISOString());
+        await db.update(schema.events).set({ exdates: mergeExdates(e.exdates, gone), organizerExdates: mergeExdates(e.organizerExdates, gone), sequence: Math.max(e.sequence, seq), updatedAt: new Date() }).where(eq(schema.events.id, e.id));
+      }
       else await db.delete(schema.events).where(eq(schema.events.id, e.id));
     }
     const ridKeys = new Set(rids.map((r) => overrideUid(itip.event.uid, r)));
@@ -752,14 +824,23 @@ export const itipJob: JobHandler = async (p) => {
     if (master) {
       for (const e of copies.filter((x) => master.sequence > x.sequence)) {
         const rrule = acceptedRRule(master.rrule), timezone = master.timeZone ?? e.timezone;
-        const [row] = await db.update(schema.events).set({
-          title: master.title, description: master.description, location: master.location, ...allDayDates(master),
-          allDay: master.allDay, rrule, timezone, sequence: master.sequence, updatedAt: new Date(),
-          exdates: rrule ? mergeExdates(master.exdates, remapExceptions(e, { ...allDayDates(master), rrule, allDay: master.allDay, timezone }).exdates) : [],
-          attendees: withMyStatus(master, e.attendees),
-        }).where(eq(schema.events.id, e.id)).returning();
+        // The organizer's cancelled dates as sent now, and the person's own (moved along if the series moved).
+        const dates = copyExdates(e, { ...allDayDates(master), rrule, allDay: master.allDay, timezone }, master.exdates);
+        const row = await db.transaction(async (tx) => {
+          const [r] = await tx.update(schema.events).set({
+            title: master.title, description: master.description, location: master.location, ...allDayDates(master),
+            allDay: master.allDay, rrule, timezone, sequence: master.sequence, updatedAt: new Date(),
+            exdates: dates.exdates, organizerExdates: dates.organizerExdates,
+            attendees: withMyStatus(master, e.attendees),
+          }).where(eq(schema.events.id, e.id)).returning();
+          // The person's changed dates (uid#date) follow the moved series, as updateEvent does for the organizer.
+          await renameOverrides(tx, e.calendarId, e.uid, dates.moved);
+          return r;
+        });
         await scheduleReminder(row!);
       }
+      // Changed dates may have just been renamed: read them again for the dates sent along below.
+      if (copies.length) overrides = (await userOverrides(owner.userId, itip.event.uid)).filter((e) => e.organizer?.toLowerCase() === sender);
     }
     // One changed date (RECURRENCE-ID, no RRULE): never replaces the series; that date becomes its own event.
     for (const ov of itip.events.filter((x) => x.recurrenceId && x.organizer?.email === sender)) {

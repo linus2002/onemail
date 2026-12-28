@@ -50,9 +50,15 @@ x-common-env: &common-env
   SMTP_RELAY_PASS: ${SMTP_RELAY_PASS:-}
   SMTP_RELAY_SECURE: ${SMTP_RELAY_SECURE:-false}
   SMTP_RELAY_REQUIRE_TLS: ${SMTP_RELAY_REQUIRE_TLS:-}
+  # Held outgoing mail (relay settings, relay refusing the login) fails this many hours after sending (default 72).
+  RELAY_HOLD_MAX_HOURS: ${RELAY_HOLD_MAX_HOURS:-}
+  # The server operator: told by email, once a day, what holds outgoing mail (the relay's answer). Organizations'
+  # administrators only get a plain note. Best a mailbox on this server.
+  OPERATOR_EMAIL: ${OPERATOR_EMAIL:-}
   SMTP_MAX_MESSAGE_BYTES: ${SMTP_MAX_MESSAGE_BYTES:-}
   SMTP_SOCKET_TIMEOUT_MS: ${SMTP_SOCKET_TIMEOUT_MS:-}
   MERGE_SEND_GAP_MS: ${MERGE_SEND_GAP_MS:-}
+  PST_IMPORT_MAX_BYTES: ${PST_IMPORT_MAX_BYTES:-}
   DNS_SERVERS: ${DNS_SERVERS:-}
   TLSRPT_ORG_NAME: ${TLSRPT_ORG_NAME:-}
   TLSRPT_CONTACT: ${TLSRPT_CONTACT:-}
@@ -81,6 +87,8 @@ x-common-env: &common-env
   DB_CONNECT_TIMEOUT_MS: ${DB_CONNECT_TIMEOUT_MS:-}
   API_TOKEN_RATE_PER_MINUTE: ${API_TOKEN_RATE_PER_MINUTE:-}
   JMAP_MAX_STREAMS_PER_USER: ${JMAP_MAX_STREAMS_PER_USER:-}
+  # ActiveSync: false lets devices that can't provision (accept the policy) sync anyway; wipes are still enforced.
+  EAS_REQUIRE_PROVISIONING: ${EAS_REQUIRE_PROVISIONING:-}
   JOB_TIMEOUT_MINUTES: ${JOB_TIMEOUT_MINUTES:-}
   LONG_JOB_TIMEOUT_HOURS: ${LONG_JOB_TIMEOUT_HOURS:-}
   BACKUP: ${BACKUP:-}
@@ -98,6 +106,7 @@ x-common-env: &common-env
   # domains that aren't verified ("true").
   ALLOW_PRIVATE_MX: ${ALLOW_PRIVATE_MX:-}
   ALLOW_UNVERIFIED_SENDING: ${ALLOW_UNVERIFIED_SENDING:-}
+  ALLOW_UNVERIFIED_DOMAIN_ACCOUNTS: ${ALLOW_UNVERIFIED_DOMAIN_ACCOUNTS:-}
 
 # The image is built once, by "web"; the other services run that same image. pull_policy: never stops compose from
 # looking for it in a registry (it only exists locally). See DEPLOYMENT.md → "One image, built once".
@@ -227,6 +236,8 @@ services:
       - ${CERTS_DIR:-/data/bishnoi/certs}:/app/certs:ro
 
   # CalDAV and CardDAV for calendar and contacts apps, behind Coolify's HTTPS proxy on its own domain.
+  # Needs DAV_PUBLIC_URL=https://... (or TRUSTED_PROXIES): without it dav starts but refuses every app, with an
+  # ERROR in its log and an alert in Admin console -> Status.
   dav:
     <<: *app-image
     command: ["dav"]

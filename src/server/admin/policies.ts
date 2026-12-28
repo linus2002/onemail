@@ -9,6 +9,7 @@ import { z } from "zod";
 import { getDb, schema } from "../db";
 import { AppError, notFound } from "../platform/errors";
 import { audit } from "../platform/audit";
+import { lockOrgPolicies, setOrgPolicy } from "../platform/org-policies";
 import { blobStore } from "../platform/storage";
 import { ingestRaw } from "../mail/ingest";
 import { DEFAULT_RULES, orgSpam, parseListValue, parseRules, parseSpamSettings, policyRulesSchema, spamSettingsSchema } from "../mail/policy";
@@ -145,15 +146,18 @@ export async function spamOverview(ctx: AdminCtx) {
 }
 
 export async function updateSpamSettings(ctx: AdminCtx, raw: unknown) {
-  const db = getDb();
-  const org = await db.query.organizations.findFirst({ where: eq(schema.organizations.id, ctx.orgId) });
-  if (!org) throw notFound("Organization");
-  const current = parseSpamSettings((org.policies as { spam?: unknown }).spam);
-  const next = spamSettingsSchema.parse({ ...current, ...z.record(z.string(), z.unknown()).parse(raw) });
-  if (next.highScore <= next.threshold) throw new AppError("invalid_input", "The high-score level must be above the spam level");
-  await db.update(schema.organizations).set({ policies: { ...org.policies, spam: next }, updatedAt: new Date() }).where(eq(schema.organizations.id, ctx.orgId));
-  await audit({ orgId: ctx.orgId, actorUserId: ctx.userId, action: "admin.spam.update", targetType: "org", targetId: ctx.orgId, meta: next });
-  return next;
+  const patch = z.record(z.string(), z.unknown()).parse(raw);
+  return getDb().transaction(async (tx) => {
+    // Read under a lock and written back as this key only, so a save of another area meanwhile isn't undone.
+    const policies = await lockOrgPolicies(tx, ctx.orgId);
+    if (!policies) throw notFound("Organization");
+    const current = parseSpamSettings((policies as { spam?: unknown }).spam);
+    const next = spamSettingsSchema.parse({ ...current, ...patch });
+    if (next.highScore <= next.threshold) throw new AppError("invalid_input", "The high-score level must be above the spam level");
+    await setOrgPolicy(tx, ctx.orgId, "spam", next);
+    await audit({ orgId: ctx.orgId, actorUserId: ctx.userId, action: "admin.spam.update", targetType: "org", targetId: ctx.orgId, meta: next }, tx);
+    return next;
+  });
 }
 
 export async function addListEntry(ctx: AdminCtx, input: { list: "allow" | "block"; value: string; note?: string }) {

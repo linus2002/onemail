@@ -23,6 +23,8 @@ export function NotificationPanel({ notes, recent, onReload, onOpenNote, onOpenM
   const [older, setOlder] = useState<Note[]>([]);
   const [end, setEnd] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
+  /** The panel closed because something in it was opened (a message, an event): that takes focus, not the bell. */
+  const opened = useRef(false);
   useEffect(() => {
     // The bell toggles the panel itself, so a press on it isn't "outside".
     // Nor is a press in a dialog opened from the panel ("Clear all notifications?").
@@ -39,14 +41,15 @@ export function NotificationPanel({ notes, recent, onReload, onOpenNote, onOpenM
     return () => { window.removeEventListener("mousedown", away); window.removeEventListener("keydown", esc, true); };
   }, [onClose]);
   // Focus moves into the panel when it opens (its heading, so the first press of Tab reaches the filters), and back
-  // to the bell when it closes, unless the person has meanwhile moved on to something else.
+  // to the bell when it's dismissed (Esc, a click outside, the bell), unless the person has meanwhile moved on to
+  // something else. Not when it closed because something in it was opened: focus belongs to what opened.
   const headRef = useRef<HTMLHeadingElement>(null);
   useEffect(() => {
     headRef.current?.focus();
     const panel = ref.current;
     return () => {
       const a = document.activeElement;
-      if (!a || a === document.body || panel?.contains(a)) document.querySelector<HTMLElement>("[data-notif-toggle]")?.focus();
+      if (!opened.current && (!a || a === document.body || panel?.contains(a))) document.querySelector<HTMLElement>("[data-notif-toggle]")?.focus();
     };
   }, []);
 
@@ -66,6 +69,7 @@ export function NotificationPanel({ notes, recent, onReload, onOpenNote, onOpenM
   const open = async (n: Note) => {
     if (!n.readAt) await api(`notifications/${n.id}/read`, { method: "POST" }).catch(() => undefined);
     onReload();
+    opened.current = true;
     onOpenNote(n);
     onClose();
   };
@@ -88,7 +92,7 @@ export function NotificationPanel({ notes, recent, onReload, onOpenNote, onOpenM
           <>
             <div className="notif-section">{tr("New mail")}</div>
             {recent.map((m, i) => (
-              <button key={i} className="notif-item unread" onClick={() => { onOpenMail(m); onClose(); }}>
+              <button key={i} className="notif-item unread" onClick={() => { opened.current = true; onOpenMail(m); onClose(); }}>
                 <span className="dot" aria-hidden /><span className="t">{m.from}</span><span className="b">{m.subject || tr("(no subject)")}</span>
               </button>
             ))}

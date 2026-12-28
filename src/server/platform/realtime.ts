@@ -23,6 +23,8 @@ export type RealtimeEvent =
     members?: true; left?: string[] }
   /** These people's chat access changed (joined, added, left, removed, suspended, deleted): streams reload their chat membership. Never sent on to clients. */
   | { type: "chat.access"; userIds: string[] }
+  /** An ActiveSync device was removed, blocked or wiped (access/eas/server.ts): every process ends its waiting Ping / Sync. */
+  | { type: "eas.device"; userId: string; deviceId: string; action: "remove" | "block" | "wipe" }
   /** Someone is typing in a conversation (never stored), in its thread of parentId when set. Sent on like chat.changed, minus the typist themselves. */
   | { type: "chat.typing"; conversationId: string; orgId?: string; parentId?: string | null; userId: string; name: string; userIds?: string[] };
 

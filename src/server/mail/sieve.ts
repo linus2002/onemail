@@ -28,6 +28,8 @@ export const MAX_SCRIPT_BYTES = 64 * 1024;
 export const MAX_SIEVE_SCRIPTS = 20;
 /** "fileinto" creates missing folders only while the mailbox has fewer folders than this. */
 export const MAX_SIEVE_FOLDERS = 1000;
+/** AppError details of the folder-cap refusal, told apart from the scripts cap (both are "quota_exceeded"). */
+export const SIEVE_FOLDER_CAP = "sieve_folder_cap";
 export const SIEVE_EXTENSIONS = ["fileinto", "imap4flags"];
 
 // ---------------------------------------------------------------- lexer
@@ -324,13 +326,24 @@ export async function getScript(mailboxId: string, name: string) {
 export async function putScript(mailboxId: string, name: string, content: string) {
   validName(name);
   compileSieve(content); // throws SieveError for anything unsupported
+  const rules = compileSieve(content);
   const db = getDb();
-  if (!(await getScript(mailboxId, name))) {
+  const existing = await getScript(mailboxId, name);
+  if (!existing) {
     const [{ n }] = await db.select({ n: sql<number>`count(*)::int` }).from(S).where(eq(S.mailboxId, mailboxId)) as [{ n: number }];
     if (n >= MAX_SIEVE_SCRIPTS) throw new AppError("quota_exceeded", `A mailbox can keep at most ${MAX_SIEVE_SCRIPTS} scripts. Delete one you no longer use.`);
   }
+  // Replacing the active script: the folders it needs are checked before anything is saved or created, so a refusal
+  // leaves the old script, its filters and the folders as they were.
+  if (existing?.active) await checkFolderRoom(mailboxId, rules);
   const [row] = await db.insert(S).values({ mailboxId, name, content }).onConflictDoUpdate({ target: [S.mailboxId, S.name], set: { content, updatedAt: new Date() } }).returning();
-  if (row!.active) await materialize(mailboxId, row!);
+  if (row!.active) {
+    try { await materialize(mailboxId, row!); } catch (e) {
+      // Folders filled up meanwhile (another script or app): put the previous script back, its filters still match it.
+      if (existing && e instanceof AppError && e.code === "quota_exceeded") await db.update(S).set({ content: existing.content, updatedAt: existing.updatedAt }).where(eq(S.id, existing.id));
+      throw e;
+    }
+  }
   return row!;
 }
 
@@ -339,6 +352,8 @@ export async function setActive(mailboxId: string, name: string) {
   const db = getDb();
   const target = name ? await getScript(mailboxId, name) : null;
   if (name && !target) throw new AppError("not_found", "There is no script with that name");
+  // Refused before the previous script is turned off, so a script that can't be applied changes nothing.
+  if (target) await checkFolderRoom(mailboxId, compileSieve(target.content));
   await db.transaction(async (tx) => {
     await tx.update(S).set({ active: false }).where(and(eq(S.mailboxId, mailboxId), target ? ne(S.id, target.id) : undefined));
     await tx.delete(schema.filters).where(and(eq(schema.filters.mailboxId, mailboxId), sql`${schema.filters.sieveScriptId} is not null`, target ? ne(schema.filters.sieveScriptId, target.id) : undefined));
@@ -361,16 +376,46 @@ export async function renameScript(mailboxId: string, from: string, to: string) 
   if (!res.length) throw new AppError("not_found", "There is no script with that name");
 }
 
+const pathParts = (path: string) => path.split(/[/.]/).map((p) => p.trim()).filter(Boolean);
+const folderCapError = (existing: number, missing: number) => new AppError("quota_exceeded",
+  `The script files mail into ${missing === 1 ? "a folder that doesn't" : `${missing} folders that don't`} exist, and this mailbox already has ${existing} folders (at most ${MAX_SIEVE_FOLDERS}). Create the folders first or use existing ones.`,
+  SIEVE_FOLDER_CAP);
+
+/**
+ * Counts the folders the rules' fileinto targets would create and refuses (nothing written yet) when the mailbox
+ * would pass MAX_SIEVE_FOLDERS: checked before a script is stored or activated, so a refusal never leaves a script
+ * saved without its filters or only some of its folders created.
+ */
+async function checkFolderRoom(mailboxId: string, rules: SieveRule[]) {
+  const paths = [...new Set(rules.flatMap((r) => r.actions.flatMap((a) => (a.type === "fileinto" ? [a.folder] : []))))];
+  if (!paths.length) return;
+  const rows = await getDb().select({ id: schema.folders.id, parentId: schema.folders.parentId, name: schema.folders.name }).from(schema.folders).where(eq(schema.folders.mailboxId, mailboxId));
+  const byName = new Map(rows.map((f) => [`${f.parentId ?? ""}\0${f.name.toLowerCase()}`, f.id]));
+  const toCreate = new Set<string>();
+  for (const path of paths) {
+    let parent = "", missing: string | null = null;
+    for (const part of pathParts(path)) {
+      if (missing === null) {
+        const id = byName.get(`${parent}\0${part.toLowerCase()}`);
+        if (id) { parent = id; continue; }
+        missing = parent;
+      }
+      missing += `\0${part.toLowerCase()}`;
+      toCreate.add(missing);
+    }
+  }
+  if (toCreate.size && rows.length + toCreate.size > MAX_SIEVE_FOLDERS) throw folderCapError(rows.length, toCreate.size);
+}
+
 /** Folder for "fileinto": an existing folder by name or path (A/B or A.B), else created under the top level. */
 async function folderFor(mailboxId: string, path: string): Promise<string> {
   const db = getDb();
-  const parts = path.split(/[/.]/).map((p) => p.trim()).filter(Boolean);
   let parent: string | null = null;
-  for (const part of parts) {
+  for (const part of pathParts(path)) {
     const found: { id: string } | undefined = await db.query.folders.findFirst({ where: and(eq(schema.folders.mailboxId, mailboxId), parent ? eq(schema.folders.parentId, parent) : isNull(schema.folders.parentId), sql`lower(${schema.folders.name}) = lower(${part})`), columns: { id: true } });
     if (!found) {
       const [{ n }] = await db.select({ n: sql<number>`count(*)::int` }).from(schema.folders).where(eq(schema.folders.mailboxId, mailboxId)) as [{ n: number }];
-      if (n >= MAX_SIEVE_FOLDERS) throw new AppError("quota_exceeded", `The script files mail into a folder that doesn't exist, and this mailbox already has ${MAX_SIEVE_FOLDERS} folders. Create the folder first or use an existing one.`);
+      if (n >= MAX_SIEVE_FOLDERS) throw folderCapError(n, 1);
     }
     parent = found ? found.id : (await db.insert(schema.folders).values({ mailboxId, parentId: parent, name: part.slice(0, 200), kind: "custom", position: 1000 }).returning({ id: schema.folders.id }))[0]!.id;
   }

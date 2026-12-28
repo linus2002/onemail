@@ -8,13 +8,14 @@ import { browserNavigation, clientInfo, errorResponse } from "@/server/api/http"
 import { listAccessibleMailboxes } from "@/server/auth/authz";
 import { subscribe, type StampedEvent } from "@/server/platform/realtime";
 import { jmapAuth, states, statesChanged } from "@/server/access/jmap";
+import { numEnv } from "@/server/env";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 const REVALIDATE_MS = 5 * 60_000;
 /** Open event streams per person in this process (JMAP_MAX_STREAMS_PER_USER): each holds a subscription and timers. */
-const MAX_STREAMS_PER_USER = Number(process.env.JMAP_MAX_STREAMS_PER_USER || 10);
+const MAX_STREAMS_PER_USER = Math.floor(numEnv("JMAP_MAX_STREAMS_PER_USER", 10, { min: 1 }));
 const openStreams = new Map<string, number>();
 
 export async function GET(req: NextRequest) {

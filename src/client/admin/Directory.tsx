@@ -19,7 +19,7 @@ interface Config {
   enabled: boolean; url: string; startTls: boolean; bindDn: string; baseDn: string; userFilter: string; attributes: Attrs; groupDn: string | null; syncGroups?: boolean; groupFilter?: string | null;
   createUsers: boolean; linkExisting: boolean; onRemoved: "suspend" | "ignore"; intervalHours: number; lastRunAt: string | null; lastStatus: string | null; lastError: string | null; lastReport: Report | null;
 }
-interface Overview { config: Config | null; managedUsers: number; presets: Record<"ad" | "openldap", { userFilter: string; groupFilter: string; attributes: Attrs }> }
+interface Overview { config: Config | null; managedUsers: number; plaintextBlocked?: boolean; presets: Record<"ad" | "openldap", { userFilter: string; groupFilter: string; attributes: Attrs }> }
 
 const LABELS: [keyof Report["counts"], string][] = [["created", "New accounts"], ["linked", "Linked to existing accounts"], ["updated", "Names updated"], ["suspended", "Suspended"], ["restored", "Restored"], ["skipped", "Skipped"]];
 
@@ -92,6 +92,7 @@ export function DirectorySection() {
       <div className="row" style={{ justifyContent: "space-between" }}><h2>{tr("Directory sync")}</h2>
         {c && <span className={`att-status ${c.enabled ? "accepted" : ""}`}>{c.enabled ? tr("On · every {n} h", { n: c.intervalHours }) : tr("Off")}</span>}</div>
       <div className="muted">{tr("Keep people in step with your LDAP or Active Directory: new directory users get a mailbox, name changes follow, and people disabled or removed in the directory are suspended (and restored if they come back). Synced people sign in with their directory password; two-factor still applies. The super admin always keeps a Bishnoi password.")}</div>
+      {d.plaintextBlocked && <div className="error" role="alert">{tr("The directory connection isn't encrypted (ldap:// without StartTLS), which this server no longer allows: passwords would cross the network in clear text. Switch to ldaps:// or turn on StartTLS in Admin console → Directory sync.")}</div>}
 
       <div className="admin-card">
         <div className="row" style={{ flexWrap: "wrap" }}><span className="muted">{tr("Directory type:")}</span>

@@ -64,7 +64,13 @@ export async function revokeShare(ctx: MailboxContext, userId: string, shareId: 
 async function usableShare(token: string, viewer: { userId: string } | null) {
   const db = getDb();
   const share = await db.query.messageShares.findFirst({ where: eq(S.tokenHash, hashToken(token)) });
-  if (!share || share.revokedAt || (share.expiresAt && share.expiresAt < new Date())) throw notFound("Link");
+  if (!share || share.revokedAt || (share.expiresAt && share.expiresAt < new Date()) || !share.createdBy) throw notFound("Link");
+  // A disabled mailbox, or a sharer who is suspended, deleted or no longer in the organization, ends their links.
+  const { rows } = await db.execute<{ ok: boolean }>(sql`
+    select (mb.disabled_at is null and u.status = 'active' and m.status = 'active') as ok
+    from mailboxes mb, users u, org_members m
+    where mb.id = ${share.mailboxId} and u.id = ${share.createdBy} and m.user_id = u.id and m.org_id = ${share.orgId}`);
+  if (rows[0]?.ok !== true) throw notFound("Link");
   if (share.access === "org") {
     if (!viewer) throw new AppError("unauthenticated", "Sign in to open this link");
     const member = await db.query.orgMembers.findFirst({ where: and(eq(schema.orgMembers.userId, viewer.userId), eq(schema.orgMembers.orgId, share.orgId), eq(schema.orgMembers.status, "active")) });

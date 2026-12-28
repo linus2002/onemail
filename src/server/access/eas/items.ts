@@ -12,7 +12,8 @@ import { el, opt, child, kids, textOf, type WNode } from "./wbxml";
 import { decodeTimeZone, encodeTimeZone, zoneFromDevice } from "./timezone";
 
 const M = schema.messages, F = schema.folders;
-export type EasUser = { userId: string; email: string; displayName: string; mailboxId: string; orgId: string };
+/** appPasswordId: the app password that signed in (null: the account password), as authenticateClient gives it. */
+export type EasUser = { userId: string; email: string; displayName: string; mailboxId: string; orgId: string; appPasswordId?: string | null };
 
 // ================================================================ folders
 

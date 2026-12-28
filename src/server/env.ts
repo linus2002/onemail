@@ -131,6 +131,17 @@ export function allowUnverifiedSending(): boolean {
   return flag(process.env.ALLOW_UNVERIFIED_SENDING) ?? process.env.NODE_ENV === "test";
 }
 
+/**
+ * Whether people, groups and addresses may be created on a domain the organization hasn't verified yet (the
+ * sign-up owner's own mailbox is always allowed). Default: off in production (or on a public address), on
+ * elsewhere, so a local server with made-up domains still works. Otherwise anyone could squat a domain they don't
+ * own by filling it with mailboxes.
+ */
+export function allowUnverifiedDomainAccounts(): boolean {
+  const publicOrigin = Boolean(process.env.APP_ORIGIN) && !isPrivateOrigin(process.env.APP_ORIGIN!);
+  return flag(process.env.ALLOW_UNVERIFIED_DOMAIN_ACCOUNTS) ?? (process.env.NODE_ENV === "test" || !(isProduction() || publicOrigin));
+}
+
 /** Outbound delivery has nowhere to go: relay mode without a relay host. */
 export function outboundUnconfigured(): boolean {
   return (process.env.OUTBOUND_MODE || "relay") === "relay" && !process.env.SMTP_RELAY_HOST;
@@ -150,8 +161,10 @@ export function assertProductionMailSafety(): void {
 const warnedNumbers = new Set<string>();
 /**
  * A numeric setting read live from the environment. Unset or empty: the default. 0 is a value like any other (so
- * MERGE_SEND_GAP_MS=0 means no gap, not the default). Something that isn't a number, or is below `min`, logs a
- * warning (once per name) and uses the default.
+ * MERGE_SEND_GAP_MS=0 means no gap, not the default), unless `min` rules it out: settings where 0 would break things
+ * set one (timeouts: 0 means "no timeout" to some clients, so DB_CONNECT_TIMEOUT_MS and SMTP_SOCKET_TIMEOUT_MS need
+ * at least 1000 ms; BLOB_GC_GRACE_HOURS at least 1, or files of a message still being stored could be collected).
+ * Something that isn't a number, or is below `min`, logs a warning (once per name) and uses the default.
  */
 export function numEnv(name: string, fallback: number, opts: { min?: number } = {}): number {
   const raw = process.env[name];

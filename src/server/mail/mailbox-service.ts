@@ -18,7 +18,7 @@ import { publish } from "../platform/realtime";
 import { enqueue } from "../platform/jobs";
 import { audit } from "../platform/audit";
 import { folderByKind, templateFolderIds } from "../org/provisioning";
-import { highlightTerms, parseSearchQuery, type SearchHighlight, type SearchTerm } from "./search-query";
+import { highlightTerms, MAX_SEARCH_TERMS, parseSearchQuery, type SearchHighlight, type SearchTerm } from "./search-query";
 import { assertDeletable, notProtectedSql, protectionFor } from "./retention";
 import { brandLogoFor } from "./bimi";
 
@@ -179,12 +179,26 @@ export interface ListItem {
 function encodeCursor(v: string | number, id: string) {
   return Buffer.from(JSON.stringify([v, id])).toString("base64url");
 }
-function decodeCursor(c: string): [string | number, string] | null {
+export const SEARCH_TIMEOUT_MS = 10_000;
+export const SEARCH_TOO_SLOW = "The search took too long. Narrow it down: add a sender, a date or a folder.";
+/** Keep the number in step with MAX_SEARCH_TERMS (a fixed text, so the interface has its translation). */
+export const TOO_MANY_SEARCH_TERMS = "Use at most 10 search terms. Remove some and try again.";
+/** Postgres "query_canceled" (statement_timeout), wherever the driver put the code. */
+const isQueryCancelled = (e: unknown) => {
+  const x = e as { code?: string; cause?: { code?: string } } | null;
+  return x?.code === "57014" || x?.cause?.code === "57014";
+};
+
+/** A cursor from encodeCursor; anything else (edited by hand, cut short) is a 400, not a database error. */
+function decodeCursor(c: string, bySize: boolean): [string | number, string] {
   try {
     const v = JSON.parse(Buffer.from(c, "base64url").toString()) as unknown;
-    if (Array.isArray(v) && v.length === 2 && typeof v[1] === "string") return [v[0] as string | number, v[1]];
+    if (Array.isArray(v) && v.length === 2 && typeof v[1] === "string" && z.string().uuid().safeParse(v[1]).success) {
+      if (bySize ? Number.isFinite(Number(v[0])) && (typeof v[0] === "number" || typeof v[0] === "string")
+        : (typeof v[0] === "string" || typeof v[0] === "number") && !Number.isNaN(new Date(v[0]).getTime())) return [v[0] as string | number, v[1]];
+    }
   } catch { /* fallthrough */ }
-  return null;
+  throw new AppError("invalid_input", "Invalid cursor");
 }
 
 /** SQL conditions for parsed search terms. mailboxId = null searches across mailboxes (eDiscovery): folders are matched per message. */
@@ -274,6 +288,8 @@ export async function listMessages(mailboxId: string, q: ListQuery, viewerUserId
   }
   if (searching) {
     const parsed = parseSearchQuery(q.q!);
+    // Each term is another condition over the whole mailbox: a few are plenty, many are just slow.
+    if (parsed.terms.length > MAX_SEARCH_TERMS) throw new AppError("invalid_input", TOO_MANY_SEARCH_TERMS);
     errors = parsed.errors.length ? parsed.errors : undefined;
     highlight = highlightTerms(parsed.terms);
     where.push(...(await searchConditions(mailboxId, parsed.terms)));
@@ -284,7 +300,7 @@ export async function listMessages(mailboxId: string, q: ListQuery, viewerUserId
   // Conversation grouping and size sorting are mutually exclusive (as in the reference product).
   const grouped = q.conversation && !bySize && !searching;
   const sortCol = bySize ? sql`size_bytes` : sql`received_at`;
-  const cursor = q.cursor ? decodeCursor(q.cursor) : null;
+  const cursor = q.cursor ? decodeCursor(q.cursor, bySize) : null;
   const cmp = ascending ? sql`>` : sql`<`;
   const cursorCond = cursor
     ? sql`and (${sortCol}, id) ${cmp} (${bySize ? Number(cursor[0]) : new Date(String(cursor[0]))}, ${cursor[1]}::uuid)`
@@ -301,10 +317,17 @@ export async function listMessages(mailboxId: string, q: ListQuery, viewerUserId
           from messages where ${whereSql} order by coalesce(conversation_id, id), received_at desc`
     : sql`select ${cols}, 1 as thread_count from messages where ${whereSql}`;
 
-  const rows = await db.execute<Record<string, unknown>>(sql`
+  const listSql = sql`
     select * from (${base}) x where true ${cursorCond}
     order by ${sortCol} ${dir}, id ${dir}
-    limit ${q.limit + 1}`);
+    limit ${q.limit + 1}`;
+  // A search is stopped after SEARCH_TIMEOUT_MS (a costly one can't keep a database connection busy for minutes).
+  const rows = searching
+    ? await db.transaction(async (tx) => {
+      await tx.execute(sql.raw(`set local statement_timeout = ${SEARCH_TIMEOUT_MS}`));
+      return tx.execute<Record<string, unknown>>(listSql);
+    }).catch((e: unknown) => { throw isQueryCancelled(e) ? new AppError("unavailable", SEARCH_TOO_SLOW) : e; })
+    : await db.execute<Record<string, unknown>>(listSql);
 
   const page = rows.rows.slice(0, q.limit);
   const ids = page.map((r) => r.id as string);

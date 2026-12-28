@@ -7,8 +7,9 @@
  *   (crypto.keyedHash), and each code works once.
  * - A sign-in waiting for its second factor allows 5 attempts in all (code, recovery code or passkey);
  *   the 5th wrong one cancels it. Attempts are reserved atomically, so parallel guesses don't get extra tries.
- * - Removing a factor, or making new recovery codes, needs the account password. Accounts created by
- *   single sign-on have no Bishnoi password; for them the signed-in session is the proof.
+ * - Adding a passkey, removing a factor, or making new recovery codes, needs the account password. Accounts created
+ *   by single sign-on have no Bishnoi password; they need a sign-in in the last 10 minutes instead.
+ * - A sign-in waiting for its second factor lasts 10 minutes; completing it issues a new session token.
  * - WebAuthn challenges are single-use, tied to the session, and expire after 5 minutes. The relying
  *   party is APP_ORIGIN (its hostname is the RP ID).
  */
@@ -24,7 +25,7 @@ import { getDb, schema, type Tx } from "../db";
 import { env } from "../env";
 import { AppError, notFound } from "../platform/errors";
 import { audit } from "../platform/audit";
-import { decryptSecret, hashToken, keyedHash, matchTotpStep, verifyPassword, verifyTotp } from "../security/crypto";
+import { decryptSecret, hashToken, keyedHash, matchTotpStep, randomToken, verifyPassword, verifyTotp } from "../security/crypto";
 import { checkDirectoryPassword } from "../directory/sync";
 import { enforceSessionCap, membershipOf, mfaRequired, securityForOrg } from "./security-policy";
 import { checkCurrentPassword } from "./throttle";
@@ -37,6 +38,10 @@ export const RECOVERY_CODE_COUNT = 10;
 export const MAX_MFA_ATTEMPTS = 5;
 export const MAX_PASSKEYS = 20;
 const CHALLENGE_TTL_MS = 5 * 60_000;
+/** Same as auth/service SESSION_TTL_MS (not imported: service imports this module). */
+const FULL_SESSION_TTL_MS = 30 * 24 * 3600_000;
+/** How long a sign-in may wait for its second factor. */
+export const MFA_PENDING_TTL_MS = 10 * 60_000;
 /** No 0/o, 1/l/i: easy to read back from paper. 31 symbols, 10 per code ≈ 49.5 bits. */
 const ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789";
 const U = schema.users;
@@ -95,6 +100,16 @@ export async function assertPassword(user: typeof U.$inferSelect, password: stri
   if (!ok) throw new AppError("invalid_input", "Password is incorrect");
 }
 
+/**
+ * Proof for adding or removing a second factor and for new recovery codes: the password, or for an account without
+ * one (single sign-on) a sign-in in the last few minutes (assertReauthenticated), so an old stolen session can't.
+ */
+async function assertFactorChange(user: typeof U.$inferSelect, sessionId: string | undefined, password: string | undefined) {
+  if (hasPassword(user)) return assertPassword(user, password);
+  const { assertReauthenticated } = await import("./service");
+  await assertReauthenticated(user, { sessionId: sessionId ?? "" });
+}
+
 async function loadUser(userId: string) {
   const user = await getDb().query.users.findFirst({ where: eq(U.id, userId) });
   if (!user) throw notFound("User");
@@ -132,10 +147,10 @@ async function issueRecoveryCodes(db: Db, userId: string): Promise<string[]> {
 }
 
 /** New set of codes (the old ones stop working). Needs two-factor on and the password. */
-export async function regenerateRecoveryCodes(userId: string, password: string | undefined): Promise<string[]> {
+export async function regenerateRecoveryCodes(userId: string, password: string | undefined, sessionId?: string): Promise<string[]> {
   const user = await loadUser(userId);
   if (!(await hasSecondFactor(user))) throw new AppError("invalid_input", "Turn on two-factor authentication first");
-  await assertPassword(user, password);
+  await assertFactorChange(user, sessionId, password);
   const codes = await issueRecoveryCodes(getDb(), userId);
   await audit({ orgId: await orgIdOf(userId), actorUserId: userId, action: "user.mfa_recovery_codes", targetType: "user", targetId: userId });
   return codes;
@@ -167,9 +182,9 @@ export async function confirmTotp(userId: string, code: string): Promise<{ recov
   return { recoveryCodes };
 }
 
-export async function removeTotp(userId: string, password: string | undefined) {
+export async function removeTotp(userId: string, password: string | undefined, sessionId?: string) {
   const user = await loadUser(userId);
-  await assertPassword(user, password);
+  await assertFactorChange(user, sessionId, password);
   if (!user.totpEnabledAt) throw new AppError("invalid_input", "The authenticator app isn't set up");
   const [p] = await getDb().select({ n: count() }).from(C).where(eq(C.userId, userId));
   if (!p?.n) await assertMayRemoveLastFactor(userId);
@@ -197,7 +212,7 @@ async function takeChallenge(sessionId: string, purpose: "register" | "authentic
 /** A passkey signs in on its own, so adding one needs the password (a stolen session can't plant one to keep access). */
 export async function passkeyRegistrationOptions(userId: string, sessionId: string, password: string | undefined) {
   const user = await loadUser(userId);
-  await assertPassword(user, password);
+  await assertFactorChange(user, sessionId, password);
   const existing = await getDb().select({ id: C.credentialId, transports: C.transports }).from(C).where(eq(C.userId, userId));
   if (existing.length >= MAX_PASSKEYS) throw new AppError("invalid_input", `You can add up to ${MAX_PASSKEYS} passkeys and security keys`);
   const rp = relyingParty();
@@ -250,9 +265,9 @@ export async function renamePasskey(userId: string, id: string, rawName: unknown
   if (!rows.length) throw notFound("Passkey");
 }
 
-export async function removePasskey(userId: string, id: string, password: string | undefined) {
+export async function removePasskey(userId: string, id: string, password: string | undefined, sessionId?: string) {
   const user = await loadUser(userId);
-  await assertPassword(user, password);
+  await assertFactorChange(user, sessionId, password);
   const cred = await getDb().query.webauthnCredentials.findFirst({ where: and(eq(C.id, id), eq(C.userId, userId)) });
   if (!cred) throw notFound("Passkey");
   const [p] = await getDb().select({ n: count() }).from(C).where(eq(C.userId, userId));
@@ -307,12 +322,18 @@ async function failed(s: Pending, used: number, email: string, reason: string, m
   throw new AppError("unauthenticated", `${message} (${MAX_MFA_ATTEMPTS - used} ${MAX_MFA_ATTEMPTS - used === 1 ? "try" : "tries"} left)`);
 }
 
-async function succeeded(s: Pending, email: string, method: "totp" | "passkey" | "recovery_code") {
-  const rows = await getDb().update(schema.sessions).set({ mfaPending: false, mfaFailures: 0, lastSeenAt: new Date() })
+/**
+ * The sign-in is complete: the session gets a new token (the one that waited for two-factor stops working, so a
+ * token seen before the second step is worth nothing) and a full session lifetime. Returns the new token.
+ */
+async function succeeded(s: Pending, email: string, method: "totp" | "passkey" | "recovery_code"): Promise<string> {
+  const token = randomToken(32);
+  const rows = await getDb().update(schema.sessions).set({ mfaPending: false, mfaFailures: 0, lastSeenAt: new Date(), tokenHash: hashToken(token), expiresAt: new Date(Date.now() + FULL_SESSION_TTL_MS) })
     .where(and(eq(schema.sessions.id, s.id), eq(schema.sessions.mfaPending, true), isNull(schema.sessions.revokedAt))).returning({ id: schema.sessions.id });
   if (!rows.length) throw expired();
   await getDb().insert(schema.loginEvents).values({ userId: s.userId, email, success: true, reason: `mfa_${method}`, ip: s.ip, userAgent: s.userAgent });
   await enforceSessionCap(s.userId, s.id);
+  return token;
 }
 
 export async function completeWithCode(token: string, code: string) {
@@ -326,7 +347,7 @@ export async function completeWithCode(token: string, code: string) {
   const fresh = await getDb().update(schema.users).set({ totpLastStep: step })
     .where(and(eq(schema.users.id, user.id), sql`(${schema.users.totpLastStep} is null or ${schema.users.totpLastStep} < ${step})`)).returning({ id: schema.users.id });
   if (!fresh.length) return failed(s, used, user.email, "totp_reused", "That code was already used. Wait for the next one");
-  await succeeded(s, user.email, "totp");
+  return { token: await succeeded(s, user.email, "totp") };
 }
 
 export async function completeWithRecoveryCode(token: string, code: string) {
@@ -343,7 +364,7 @@ export async function completeWithRecoveryCode(token: string, code: string) {
     returning jsonb_array_length(recovery_codes_hash)::int as "left"`);
   const row = res.rows[0];
   if (!row) return failed(s, used, user.email, "bad_recovery_code", "That recovery code is incorrect or already used");
-  await succeeded(s, user.email, "recovery_code");
+  const newToken = await succeeded(s, user.email, "recovery_code");
   await audit({ orgId: await orgIdOf(user.id), actorUserId: user.id, action: "user.mfa_recovery_code_used", targetType: "user", targetId: user.id, ip: s.ip, meta: { left: row.left } });
   const { queueAccountEmail } = await import("./recovery");
   const member = await membershipOf(user.id);
@@ -353,7 +374,7 @@ export async function completeWithRecoveryCode(token: string, code: string) {
     ...(row.left <= 3 ? ["", "Make a new set in Settings → Security & sessions before you run out."] : []),
     "", "If this wasn't you, change your password and contact your administrator right away.",
   ]);
-  return { recoveryCodesLeft: row.left };
+  return { recoveryCodesLeft: row.left, token: newToken };
 }
 
 export async function passkeySignInOptions(token: string) {
@@ -386,7 +407,7 @@ export async function completeWithPasskey(token: string, response: Authenticatio
     return failed(s, used, user.email, "bad_passkey", "The passkey couldn't be verified");
   }
   await getDb().update(C).set({ counter: newCounter, lastUsedAt: new Date() }).where(eq(C.id, cred.id));
-  await succeeded(s, user.email, "passkey");
+  return { token: await succeeded(s, user.email, "passkey") };
 }
 
 export async function pendingMethods(token: string): Promise<MfaMethods> {
@@ -406,6 +427,8 @@ export async function adminResetMfa(ctx: AdminCtx, targetId: string) {
   if (!member) throw notFound("User");
   if (member.role === "super_admin") throw new AppError("forbidden", "The super administrator's two-factor settings can only be changed by the super administrator");
   if (member.role === "admin" && ctx.role !== "super_admin") throw new AppError("forbidden", "Only the super administrator can reset another administrator's two-factor authentication");
+  const { roleBeyondActor, ROLE_BEYOND_ACTOR_ERROR } = await import("../admin/roles");
+  if (await roleBeyondActor(ctx, member.customRoleId)) throw new AppError("forbidden", ROLE_BEYOND_ACTOR_ERROR);
   const user = await loadUser(targetId);
   if (!(await hasSecondFactor(user))) throw new AppError("invalid_input", "This person doesn't have two-factor authentication on");
   await db.transaction(async (tx) => {

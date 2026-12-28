@@ -68,8 +68,9 @@ describe("authentication", () => {
     expect(r.status).toBe("mfa_required");
     expect(await resolveSession(r.token)).toBeNull();
     await expect(completeMfa(r.token, "000000")).rejects.toThrow();
-    await completeMfa(r.token, totp(secret));
-    expect((await resolveSession(r.token))?.userId).toBe(bob.userId);
+    const signedIn = await completeMfa(r.token, totp(secret));
+    expect((await resolveSession(signedIn))?.userId).toBe(bob.userId);
+    expect(await resolveSession(r.token)).toBeNull(); // the token that waited for two-factor was replaced
   });
   it("isolates tenants: a user cannot open another org's mailbox", async () => {
     await expect(requireMailbox(bob.userId, alice.ctx.mailboxId, "read")).rejects.toThrow(/not found/);

@@ -23,7 +23,8 @@ import { audit } from "../platform/audit";
 import { hashPassword } from "../security/crypto";
 import { passwordProblem, securityForOrg } from "../auth/security-policy";
 import { adoptInvitationEmail } from "../auth/recovery";
-import { createMailbox } from "../org/provisioning";
+import { createMailbox, UNVERIFIED_DOMAIN_ERROR } from "../org/provisioning";
+import { allowUnverifiedDomainAccounts } from "../env";
 import { parseCsvRows } from "../apps/formats";
 import { assertAddressFree, createInvitation, type AdminCtx } from "./admin";
 
@@ -66,7 +67,7 @@ export async function parseImport(ctx: AdminCtx, csv: string, mode: "invite" | "
   if (body.length > max) throw new AppError("invalid_input", `${mode === "create" ? "Creating accounts" : "Inviting"} works for up to ${max} people at a time. This file has ${body.length}; split it into smaller files.`);
 
   const db = getDb();
-  const domains = await db.select({ id: schema.domains.id, name: schema.domains.name, isPrimary: schema.domains.isPrimary }).from(schema.domains).where(eq(schema.domains.orgId, ctx.orgId));
+  const domains = await db.select({ id: schema.domains.id, name: schema.domains.name, isPrimary: schema.domains.isPrimary, verifiedAt: schema.domains.verifiedAt }).from(schema.domains).where(eq(schema.domains.orgId, ctx.orgId));
   const primary = domains.find((d) => d.isPrimary) ?? domains[0];
   const roles = await db.select({ id: schema.adminRoles.id, name: schema.adminRoles.name, permissions: schema.adminRoles.permissions }).from(schema.adminRoles).where(eq(schema.adminRoles.orgId, ctx.orgId));
   const policy = (await securityForOrg(ctx.orgId)).password;
@@ -83,6 +84,7 @@ export async function parseImport(ctx: AdminCtx, csv: string, mode: "invite" | "
     if (!rawEmail) errors.push("Email is missing");
     else if (!localRe.test(localPart)) errors.push("The part before @ can only use letters, numbers, dots, dashes or underscores");
     if (rawEmail && !domain) errors.push(`${domainName || "(no domain)"} isn't one of your organization's domains`);
+    if (domain && !domain.verifiedAt && !allowUnverifiedDomainAccounts()) errors.push(UNVERIFIED_DOMAIN_ERROR);
     const address = domain ? `${localPart}@${domain.name}`.toLowerCase() : rawEmail;
     const displayName = (get(r, col.name) || `${get(r, col.first)} ${get(r, col.last)}`).trim().slice(0, 100);
     if (!displayName) errors.push("Name is missing");

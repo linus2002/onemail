@@ -65,19 +65,27 @@ const TRANSACTION_COMMAND = /^(CONN|API|GREETING|EHLO|HELO|LHLO|STARTTLS|AUTH|MA
 /**
  * How long after the message was sent a refusal that won't fix itself soon (giveUpEarly) from the sender's own
  * outgoing server (Send mail as, through their SMTP account) is given up and the sender told, instead of being retried
- * for the whole ~15 hours of a delivery job. By time, not attempts: the first retries come within minutes.
- * The server's own relay refusing us is never given up: that is the server's setting (deliverRemote holds the mail).
+ * for the whole ~15 hours of a delivery job. By time, not attempts: the first retries come within minutes. The same
+ * goes for the server's relay refusing a sender at MAIL FROM (SES or SendGrid refusing an unverified sender domain):
+ * that is about this sender, not everyone's mail. The relay refusing our login is the server's setting: deliverRemote
+ * holds the mail (at most RELAY_HOLD_MAX_HOURS).
  */
 export const GIVE_UP_EARLY_AFTER_MS = 60 * 60_000;
+
+/** How long mail held by the server (relay settings, relay refusing our login) waits before it fails, from sending. */
+export const relayHoldMaxMs = () => numEnv("RELAY_HOLD_MAX_HOURS", 72, { min: 1 }) * 3600_000;
+/** What the sender's bounce says about mail held by the server for too long (no server details). */
+export const heldTooLong = (hours: number) => `451 4.3.2 Outgoing mail was held by the server for more than ${hours} hours and was given up`;
 
 /**
  * An SMTP error as a recipient outcome. Only a 5xx answer to a recipient (RCPT TO) or to the message (DATA) is
  * permanent; a 5xx while connecting, greeting, authenticating or at MAIL FROM (a relay refusing our login, "554 no
  * service") says nothing about the recipients, so it is temporary: retried, never bounced at once.
  * Two of those are about us and rarely pass by themselves: a login refused (535) and a sender refused at MAIL FROM
- * (5.1.x / 5.7.x, "550 5.7.1 sender not permitted"). They are marked giveUpEarly. Through the sender's own SMTP
- * account (Send mail as) that fails the delivery (and tells the sender) GIVE_UP_EARLY_AFTER_MS after sending; through
- * the server's relay it holds outgoing mail and tells administrators (deliverRemote). Connection, greeting, TLS and
+ * (5.1.x / 5.7.x, "550 5.7.1 sender not permitted"). They are marked giveUpEarly: the delivery fails (and the sender
+ * is told) GIVE_UP_EARLY_AFTER_MS after sending, through the sender's own SMTP account (Send mail as) and, for a
+ * sender refused, through the server's relay. The server's relay refusing our login (refusalKind "auth") holds
+ * outgoing mail instead and tells the operator (deliverRemote, relay-breaker.ts). Connection, greeting, TLS and
  * timeout problems stay temporary.
  */
 export function errInfo(err: unknown): { response: string; permanent: boolean; giveUpEarly: boolean } {
@@ -85,13 +93,21 @@ export function errInfo(err: unknown): { response: string; permanent: boolean; g
   const code = e.responseCode ?? 0;
   const response = e.response ?? e.message ?? String(err);
   const wholeTransaction = (e.code !== undefined && TRANSACTION_CODES.has(e.code)) || (typeof e.command === "string" && TRANSACTION_COMMAND.test(e.command));
-  const authRefused = e.code === "EAUTH" && (code === 535 || /^535\b/.test(response));
-  const senderRefused = typeof e.command === "string" && /^MAIL\b/i.test(e.command) && code >= 500 && code < 600 && /\b5\.[17]\.\d{1,3}\b/.test(response);
-  return { response, permanent: !wholeTransaction && code >= 500 && code < 600, giveUpEarly: authRefused || senderRefused };
+  return { response, permanent: !wholeTransaction && code >= 500 && code < 600, giveUpEarly: refusalKind(err) !== null };
+}
+
+/** A refusal about us rather than the recipients: our login (535) or the sender at MAIL FROM (5.1.x / 5.7.x). */
+export function refusalKind(err: unknown): "auth" | "sender" | null {
+  const e = err as { responseCode?: number; response?: string; message?: string; code?: string; command?: string };
+  const code = e.responseCode ?? 0;
+  const response = e.response ?? e.message ?? String(err);
+  if (e.code === "EAUTH" && (code === 535 || /^535\b/.test(response))) return "auth";
+  if (typeof e.command === "string" && /^MAIL\b/i.test(e.command) && code >= 500 && code < 600 && /\b5\.[17]\.\d{1,3}\b/.test(response)) return "sender";
+  return null;
 }
 
 /** Socket timeouts for outbound SMTP: below the job engine's stale-lock threshold (running jobs also refresh their lock). */
-const SOCKET_TIMEOUT_MS = numEnv("SMTP_SOCKET_TIMEOUT_MS", 180_000, { min: 0 });
+const SOCKET_TIMEOUT_MS = numEnv("SMTP_SOCKET_TIMEOUT_MS", 180_000, { min: 1000 });
 const timeouts = () => ({ connectionTimeout: 60_000, greetingTimeout: 60_000, socketTimeout: SOCKET_TIMEOUT_MS, dnsTimeout: 30_000 });
 
 const isLoopbackHost = (h: string) => /^(localhost|127(\.\d{1,3}){3}|::1|\[::1\])$/i.test(h.trim());
@@ -352,22 +368,45 @@ export async function deliverRemote(payload: { messageId: string; deliveryIds: s
   // mail doesn't bounce after the retries run out), and the sender sees a plain note, not the setting names.
   const configProblem = smtp ? null : transport.paused?.() ?? null;
   /**
-   * Held by the server (its settings, or its relay refusing our login or sender): every pending delivery waits,
-   * without using attempts, the sender sees the plain note, and the administrators of the organization whose mail is
-   * held are told (once a day), as that note says.
+   * Held by the server (its settings, or its relay refusing our login): every pending delivery waits, without using
+   * attempts, the sender sees the plain note, and the administrators of the organization whose mail is held are told
+   * (once a day), as that note says; the operator gets the details (sending-alerts.ts). Mail held longer than
+   * RELAY_HOLD_MAX_HOURS after sending fails instead, and the sender gets the usual bounce.
    */
-  const hold = async (problem: "relay" | "relay_refused", reason: string, detail?: string): Promise<never> => {
+  const hold = async (problem: "relay" | "relay_refused", reason: string, opts: { detail?: string; delayMs?: number } = {}): Promise<void> => {
+    const maxMs = relayHoldMaxMs();
+    const since = (msg.sentAt ?? msg.createdAt).getTime();
+    if (Date.now() - since >= maxMs) {
+      const response = heldTooLong(Math.round(maxMs / 3600_000));
+      console.error(`[deliver] message ${msg.id} held for too long (${reason}): failed`);
+      await db.transaction(async (tx) => {
+        await tx.update(schema.deliveries).set({ state: "failed", remoteResponse: response, lastError: response, updatedAt: new Date() }).where(inArray(schema.deliveries.id, pending.map((p) => p.id)));
+        await queueBounce(tx, msg.mailboxId, msg, pending.map((p) => ({ address: p.recipient, response })));
+      });
+      await publish({ type: "mail.changed", mailboxId: msg.mailboxId, messageIds: [msg.id] });
+      return;
+    }
     await db.update(schema.deliveries).set({ state: "deferred", lastError: OUTGOING_PAUSED, updatedAt: new Date() }).where(inArray(schema.deliveries.id, pending.map((p) => p.id)));
     await publish({ type: "mail.changed", mailboxId: msg.mailboxId, messageIds: [msg.id] });
     const { alertAdminsOnce } = await import("./sending-alerts");
     const box = await db.query.mailboxes.findFirst({ where: eq(schema.mailboxes.id, msg.mailboxId), columns: { orgId: true } });
-    if (box) await alertAdminsOnce(box.orgId, problem, new Date(), detail).catch((e: unknown) => console.error("[deliver] could not tell administrators", e));
-    throw new RequeueJobError(reason);
+    if (box) await alertAdminsOnce(box.orgId, problem, new Date(), opts.detail ?? reason).catch((e: unknown) => console.error("[deliver] could not tell administrators", e));
+    // Never later than the hold's end, so mail held too long fails close to RELAY_HOLD_MAX_HOURS.
+    throw new RequeueJobError(reason, Math.max(1_000, Math.min(opts.delayMs ?? 5 * 60_000, since + maxMs - Date.now() + 1_000)));
   };
-  if (configProblem) await hold("relay", configProblem);
+  if (configProblem) return hold("relay", configProblem);
+  // The relay refusing our login: held deliveries don't connect until the pause is over; then one of them tries.
+  // (The transport throws only for the relay: direct delivery reports each domain's outcome.)
+  const viaRelay = !smtp;
+  if (viaRelay && env().OUTBOUND_MODE === "relay") {
+    const { relayGate } = await import("./relay-breaker");
+    const gate = await relayGate();
+    if (!gate.allowed) return hold("relay_refused", "The relay refused the server's login; waiting before trying again", { delayMs: gate.waitMs + Math.floor(Math.random() * 30_000) });
+  }
   const raw = await blobStore().get(msg.rawBlobKey);
   await db.update(schema.deliveries).set({ state: "sending", attempts: ctx.attempt, updatedAt: new Date() }).where(inArray(schema.deliveries.id, pending.map((p) => p.id)));
   let result: SmtpSendResult;
+  let relayKind: "auth" | "sender" | null = null;
   try {
     result = smtp ? await getUserSmtp().send(smtp, raw, { from: msg.fromAddress, to }) : await transport.send(raw, { from: envFrom, to }, await dkimFor(envFrom));
     if (smtp) await noteSendAsError(msg.mailboxId, msg.fromAddress, null);
@@ -375,19 +414,28 @@ export async function deliverRemote(payload: { messageId: string; deliveryIds: s
     // The whole attempt failed (connection, TLS, relay settings ...): the same outcome for every recipient.
     const info = errInfo(err);
     if (smtp) await noteSendAsError(msg.mailboxId, msg.fromAddress, `Sending through ${smtp.host} failed: ${info.response}`).catch(() => undefined);
-    // The server's relay refused our login or the sender (the transport throws only for the relay: direct delivery
-    // reports each domain's outcome): a server setting, so not a reason to bounce everyone's mail. Held like the
-    // settings above, and retried every few minutes until the relay takes it again.
-    if (!smtp && info.giveUpEarly) {
-      console.error(`[deliver] outgoing mail held: the relay refused it: ${info.response}`);
-      await hold("relay_refused", `The relay refused: ${info.response}`, info.response);
+    // The server's relay refused our login: a server setting, so not a reason to bounce everyone's mail. Held like the settings above;
+    // nobody tries the relay again until the pause is over (relay-breaker.ts). A sender refused at MAIL FROM is
+    // about this sender: retried, and given up an hour after sending (below), like through their own account.
+    const kind = refusalKind(err);
+    relayKind = kind;
+    if (viaRelay && kind === "auth") {
+      console.error(`[deliver] outgoing mail held: the relay refused the server's login: ${info.response}`);
+      const { relayRefused } = await import("./relay-breaker");
+      const pause = await relayRefused(info.response);
+      return hold("relay_refused", `The relay refused: ${info.response}`, { detail: info.response, delayMs: pause.until.getTime() - Date.now() + Math.floor(Math.random() * 30_000) });
     }
     result = { accepted: [], rejected: to.map((address) => ({ address, ...info })) };
   }
+  // Got past the relay's login: any pause for a refused login is over, and mail held by it can go now.
+  if (viaRelay) {
+    const { relayAccepted } = await import("./relay-breaker");
+    if (await relayAccepted().catch(() => false)) await resumePausedDeliveries().catch((e: unknown) => console.error("[deliver] could not resume held mail", e));
+  }
 
   const accepted = new Set(result.accepted.map((a) => a.toLowerCase()));
-  // Given up early only through the sender's own SMTP account, and only an hour after sending.
-  const giveUpEarly = Boolean(smtp) && msg.sentAt !== null && Date.now() - msg.sentAt.getTime() >= GIVE_UP_EARLY_AFTER_MS;
+  // Given up early only through the sender's own SMTP account or for a sender the relay refused, an hour after sending.
+  const giveUpEarly = (Boolean(smtp) || (viaRelay && relayKind === "sender")) && msg.sentAt !== null && Date.now() - msg.sentAt.getTime() >= GIVE_UP_EARLY_AFTER_MS;
   const failures: Failure[] = [];
   const deferred: string[] = [];
   await db.transaction(async (tx) => {

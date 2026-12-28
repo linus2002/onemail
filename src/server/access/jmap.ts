@@ -1014,6 +1014,7 @@ export async function accountFor(user: JmapUser, accountId: string, write = fals
 export async function upload(user: JmapUser, accountId: string, body: Buffer, contentType: string) {
   const acc = await accountFor(user, accountId, true);
   if (body.length > MAX_UPLOAD) throw new AppError("quota_exceeded", "Uploads are limited to 25 MB");
+  await (await import("../mail/pending-uploads")).assertUploadRoom(acc.id, body.length);
   const { scanUpload } = await import("../security/virus-scan");
   const scanStatus = await scanUpload(body, "upload", { orgId: acc.orgId, mailboxId: acc.id, source: "upload" });
   const { key } = await blobStore().put(body);

@@ -134,14 +134,14 @@ export async function submitRaw(user: ClientUser, mailFrom: string, rcptTo: stri
     }).returning({ id: schema.messages.id });
     await tx.update(schema.mailboxes).set({ usedBytes: sql`${schema.mailboxes.usedBytes} + ${raw.length}` }).where(eq(schema.mailboxes.id, mb.id));
     if (remote.length) {
-      const rows = await tx.insert(schema.deliveries).values(remote.map((recipient) => ({ messageId: row!.id, recipient }))).returning({ id: schema.deliveries.id });
+      const rows = await tx.insert(schema.deliveries).values(remote.map((recipient) => ({ messageId: row!.id, recipient, local: false }))).returning({ id: schema.deliveries.id });
       await enqueue("mail.deliver", { messageId: row!.id, deliveryIds: rows.map((r) => r.id) }, { tx, maxAttempts: 12 });
     }
     let job: { messageId: string; deliveryIds: string[]; mailFrom: string } | null = null;
     if (local.length) {
       // Local recipients are delivered right after the commit; the queued job retries if that fails, so the
       // app is never asked to resend (which would duplicate the Sent copy and the remote delivery).
-      const rows = await tx.insert(schema.deliveries).values(local.map((recipient) => ({ messageId: row!.id, recipient }))).returning({ id: schema.deliveries.id });
+      const rows = await tx.insert(schema.deliveries).values(local.map((recipient) => ({ messageId: row!.id, recipient, local: true }))).returning({ id: schema.deliveries.id });
       job = { messageId: row!.id, deliveryIds: rows.map((r) => r.id), mailFrom: envFrom };
       await enqueue(LOCAL_DELIVERY_QUEUE, job, { tx, maxAttempts: 10, runAt: new Date(Date.now() + 60_000) });
     }

@@ -224,9 +224,11 @@ self.addEventListener("notificationclick", (event) => {
     // This page is already open (the message's own window, clicked twice): bring it forward instead of another.
     const same = windows.find((w) => { const u = new URL(w.url); return u.pathname === target.pathname && u.search === target.search; });
     if (same) return show(same);
-    // A message opens in its own window; anything else brings an open Bishnoi mail window forward.
+    // A message opens in its own window; anything else brings the open Bishnoi mail window forward. Only the main
+    // one (exactly /mail): a message or compose window (/mail/...) doesn't have the panels, so a new main window opens
+    // (with ?panel=... it shows the panel when it loads).
     if (target.pathname === "/mail") {
-      const open = windows.find((w) => new URL(w.url).pathname === "/mail") || windows.find((w) => new URL(w.url).pathname.startsWith("/mail"));
+      const open = windows.find((w) => new URL(w.url).pathname === "/mail");
       if (open) return show(open);
     }
     return self.clients.openWindow(target.href);

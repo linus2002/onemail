@@ -4,6 +4,16 @@
  * at once. Settings: MAIL_MAX_CONNECTIONS (default 1000) and MAIL_MAX_CONNECTIONS_PER_IP (default 30).
  */
 import type net from "node:net";
+import { numEnv } from "../env";
+
+let preAuthOverride: number | null = null;
+/** Tests only: a deadline shorter than the setting allows (null: back to MAIL_PREAUTH_DEADLINE_MS). */
+export function setPreAuthDeadlineMs(ms: number | null) { preAuthOverride = ms; }
+/**
+ * From connecting to signing in, not extended by traffic: MAIL_PREAUTH_DEADLINE_MS, default 60 s, at least 5 s
+ * ("0", a typo or a tiny value would otherwise close every connection before anyone could sign in).
+ */
+export function preAuthDeadlineMs(): number { return preAuthOverride ?? numEnv("MAIL_PREAUTH_DEADLINE_MS", 60_000, { min: 5000 }); }
 
 export function limitConnections<S extends net.Server>(server: S, opts: { max?: number; perIp?: number } = {}): S {
   const max = opts.max ?? Number(process.env.MAIL_MAX_CONNECTIONS || 1000);

@@ -87,7 +87,17 @@ const SECURITY_SUBJECT = new RegExp([
   String.raw`\b(unusual|suspicious) activity (on|in|detected)\b`,
   String.raw`\b(two[- ]factor|two[- ]step|2fa|2-step verification) (was |has been |is now )?(enabled|disabled|turned on|turned off)\b`,
 ].join("|"), "i");
-const NOTIFICATION_FEEDBACK = /notif|alert|transact|security|account|receipt|order|billing|password|verif/i;
+/**
+ * A Feedback-ID naming a notification / transactional stream: one of these words as a whole part of it (parts are
+ * split at ":" and at "-", "_", ".", spaces), so "order-confirmation:shop" counts but "reorder-promo" and
+ * "accountmarketing" don't.
+ */
+const NOTIFICATION_FEEDBACK = /(^|[\s:._-])(notif\w*|alerts?|transact\w*|security|accounts?|receipts?|orders?|billing|password\w*|verif\w*)(?=$|[\s:._-])/i;
+/**
+ * Stored headers are the first 200 (plus return-path and, since they were added, the few smart views read): more than
+ * that means the list may have been cut, so a header missing from it may still have been on the message.
+ */
+export const storedHeadersComplete = (headers: readonly unknown[]): boolean => headers.length <= 200;
 
 /** Whether an address is a no-reply or system sender (rule 2 above). */
 export function isNoReplyAddress(address: string | null | undefined): boolean {
@@ -108,7 +118,7 @@ export function listPostDomain(headers: HeaderPairs): string | null {
  * The category of a received message, from its headers and sender (null: ordinary mail). `calendar`: the message
  * has a calendar part (text/calendar or .ics), which the headers alone don't show for a multipart message.
  */
-export function classifyMessage(headers: HeaderPairs, fromAddress: string | null | undefined, opts: { calendar?: boolean; subject?: string | null } = {}): MessageCategory | null {
+export function classifyMessage(headers: HeaderPairs, fromAddress: string | null | undefined, opts: { calendar?: boolean; subject?: string | null; headersComplete?: boolean } = {}): MessageCategory | null {
   const h = headerValues(headers);
   const first = (n: string) => (h.get(n)?.[0] ?? "").toLowerCase();
   const has = (n: string) => (h.get(n) ?? []).some((v) => v !== "");
@@ -136,8 +146,10 @@ export function classifyMessage(headers: HeaderPairs, fromAddress: string | null
   // A security or account subject makes bulk-looking mail a notification only with a sign that it was sent to this one
   // person on an event (not to a list): a transactional Feedback-ID, X-Auto-Response-Suppress, or no bulk marker
   // beyond a plain List-Unsubscribe (no one-click unsubscribe, no Precedence: bulk).
+  // No one-click unsubscribe counts only when the headers are known complete (headersComplete, default true): stored
+  // headers of older mail may have been cut before it.
   const transactional = NOTIFICATION_FEEDBACK.test(first("feedback-id")) || has("x-auto-response-suppress")
-    || (!has("list-unsubscribe-post") && precedence !== "bulk" && precedence !== "junk");
+    || (opts.headersComplete !== false && !has("list-unsubscribe-post") && precedence !== "bulk" && precedence !== "junk");
   // The decoded subject (ingest: the parsed one; backfill: messages.subject); the raw header may be RFC 2047-encoded
   // (=?UTF-8?Q?...?=) or no longer stored (only the first headers are kept).
   const subject = opts.subject ?? first("subject");
@@ -256,7 +268,7 @@ export async function backfillCategories(opts: { batch?: number; maxBatches?: nu
     const byCategory = new Map<MessageCategory, string[]>();
     const sorted = rows.map((r) => {
       const headers = r.headers ?? [];
-      const c = classifyMessage(headers, r.from_address, { calendar: r.calendar, subject: r.subject });
+      const c = classifyMessage(headers, r.from_address, { calendar: r.calendar, subject: r.subject, headersComplete: storedHeadersComplete(headers) });
       return { r, c, listDomain: c === "newsletter" ? listPostDomain(headers) : null };
     });
     // Internal mailing lists: one lookup for the whole batch, not one per newsletter.
@@ -318,15 +330,20 @@ export async function recheckNewsletters(opts: { batch?: number; maxBatches?: nu
     if (opts.maxBatches !== undefined && batches >= opts.maxBatches) return { scanned, moved, after, done: false };
     if (opts.untilMs !== undefined && batches > 0 && Date.now() >= opts.untilMs) return { scanned, moved, after, done: false };
     batches++;
-    const { rows } = await db.execute<{ id: string; from_address: string | null; subject: string | null; headers: [string, string][] | null }>(sql`
-      select id, from_address, subject, headers from messages
-      where id > ${after}::uuid and category = 'newsletter' and direction = 'inbound' and not category_locked and headers is not null
-        and received_at > now() - make_interval(days => ${RECHECK_DAYS})
-      order by id limit ${batch}`);
+    // Newsletters only, in id order: the partial index messages_newsletter_id_idx (migration 0114) walks just those,
+    // and a statement timeout keeps one batch from holding the hourly job (it continues from `after` next time).
+    const { rows } = await db.transaction(async (tx) => {
+      await tx.execute(sql`set local statement_timeout = '15s'`);
+      return tx.execute<{ id: string; from_address: string | null; subject: string | null; headers: [string, string][] | null }>(sql`
+        select id, from_address, subject, headers from messages
+        where id > ${after}::uuid and category = 'newsletter' and direction = 'inbound' and not category_locked and headers is not null
+          and received_at > now() - make_interval(days => ${RECHECK_DAYS})
+        order by id limit ${batch}`);
+    });
     if (!rows.length) break;
     after = rows[rows.length - 1]!.id;
     scanned += rows.length;
-    const ids = rows.filter((r) => classifyMessage(r.headers ?? [], r.from_address, { subject: r.subject }) === "notification").map((r) => r.id);
+    const ids = rows.filter((r) => classifyMessage(r.headers ?? [], r.from_address, { subject: r.subject, headersComplete: storedHeadersComplete(r.headers ?? []) }) === "notification").map((r) => r.id);
     if (ids.length) {
       const r = await db.execute(sql`update messages set category = 'notification'
         where id in (${sql.join(ids.map((id) => sql`${id}::uuid`), sql`, `)}) and category = 'newsletter' and not category_locked

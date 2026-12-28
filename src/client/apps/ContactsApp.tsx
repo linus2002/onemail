@@ -2,6 +2,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { decodeTextFile } from "../../lib/decode-text";
 import { fetchPages } from "./paging";
+import { num } from "../time";
 import { Download, Mail, Merge, Search, Star, Trash2, Upload, UserPlus, Users, X } from "lucide-react";
 import { api } from "../api";
 import { Modal, useMenu, useToast, LoadingMail, pressable } from "../mail/ui";
@@ -208,7 +209,7 @@ export function ContactsApp({ onCompose, openItemId, onOpenedItem }: { onCompose
                 </button>}
               </div>
             ))}
-            {truncated && shown.length > 0 && <div className="muted" style={{ padding: 10, fontSize: 12 }}>{t("Showing the first {n} contacts. Search to find the others.", { n: (CONTACTS_PAGE * 10).toLocaleString() })}</div>}
+            {truncated && shown.length > 0 && <div className="muted" style={{ padding: 10, fontSize: 12 }}>{t("Showing the first {n} contacts. Search to find the others.", { n: num(CONTACTS_PAGE * 10) })}</div>}
             {shown.length === 0 && loadError && <div className="empty"><Users size={34} strokeWidth={1.4} /><div>{t("Couldn't load your contacts: {error}", { error: loadError })}</div><button className="btn" onClick={() => void load()}>{t("Try again")}</button></div>}
             {shown.length === 0 && !loadError && loadedFor === null && <LoadingMail compact />}
             {shown.length === 0 && !loadError && loadedFor !== null && <div className="empty"><Users size={34} strokeWidth={1.4} /><div>{inTrash ? t("Trash is empty. Deleted contacts stay here for 30 days.") : q ? t("No contacts match your search.") : t("No contacts yet. Create one or import a vCard/CSV file.")}</div></div>}

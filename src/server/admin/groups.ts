@@ -10,6 +10,7 @@ import { AppError, notFound } from "../platform/errors";
 import { audit } from "../platform/audit";
 import { adminContext, assertAddressFree, memberOf, type AdminCtx } from "./admin";
 import type { RouteRegistrar } from "../api/router";
+import { assertDomainUsable } from "../org/provisioning";
 import { groupExtras, updateGroupExtras } from "../mail/group-delivery";
 import { closeArchive, setGroupArchive } from "../mail/group-archive";
 import { renameGroupCalendar, setGroupCalendar } from "../apps/group-calendar";
@@ -43,6 +44,7 @@ export async function addAlias(ctx: AdminCtx, userId: string, input: { localPart
   const mb = await userMailbox(ctx, userId);
   if (mb.disabledAt) throw new AppError("invalid_input", "This user's mailbox is disabled");
   const domain = await orgDomain(ctx, input.domainId);
+  await assertDomainUsable(db, domain.id);
   const address = `${input.localPart}@${domain.name}`.toLowerCase();
   await assertAddressFree(address);
   const [{ n } = { n: 0 }] = await db.select({ n: sql<number>`count(*)::int` }).from(schema.mailboxAliases).where(eq(schema.mailboxAliases.mailboxId, mb.id));
@@ -83,6 +85,7 @@ async function orgGroup(ctx: AdminCtx, groupId: string) {
 export async function createGroup(ctx: AdminCtx, raw: z.input<typeof groupSchema>, memberMailboxIds: string[] = []) {
   const input = groupSchema.parse(raw);
   const domain = await orgDomain(ctx, input.domainId);
+  await assertDomainUsable(getDb(), domain.id);
   const address = `${input.localPart}@${domain.name}`.toLowerCase();
   await assertAddressFree(address);
   const [g] = await getDb().insert(schema.mailGroups).values({

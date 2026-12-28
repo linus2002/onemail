@@ -15,12 +15,12 @@
 import { autoconfigRecords } from "../access/autoconfig";
 import { generateKeyPairSync } from "node:crypto";
 import { dnsResolver } from "../platform/dns";
-import { and, eq, isNotNull, isNull, or, sql } from "drizzle-orm";
-import { getDb, schema } from "../db";
+import { and, desc, eq, gt, isNotNull, isNull, or, sql } from "drizzle-orm";
+import { getDb, schema, type DBOrTx } from "../db";
 import { AppError, notFound } from "../platform/errors";
 import { audit } from "../platform/audit";
 import { env } from "../env";
-import { encryptSecret, keyedHash } from "../security/crypto";
+import { encryptSecret, hashPassword, randomToken, verifyPassword } from "../security/crypto";
 import { bimiLogoUrl, bimiRecordFor, isBimiRecord, parseBimiRecord } from "../mail/bimi";
 import { DEFAULT_MAX_AGE, fetchPolicyHttps, newPolicyId, parsePolicy, policyHost, servedPolicy, stsRecordId } from "../mail/mta-sts";
 import { reportAddress } from "./mail-reports";
@@ -87,6 +87,12 @@ function checkTlsRpt(found: Lookup<string>, d: Domain): RecordCheck {
     : { status: "ok", note: `Reports go to ${rua.join(", ") || "another address"}. Add mailto:${reportAddress("tls", d.name)} to see them under Reports.` };
 }
 
+/**
+ * The policy is served as "testing" instead of the configured "enforce" (mail/mta-sts.ts servedPolicy). Senders cache
+ * the policy under its id, so once TLS works again a new id makes them fetch "enforce" at once instead of within a day.
+ */
+const STS_DOWNGRADED = "Served as \"testing\" while incoming mail (SMTP) runs without a TLS certificate. Once TLS works (Admin console → Status), choose \"enforce\" again here: it gets a new policy id, and publishing that id in the _mta-sts record makes senders that cached \"testing\" fetch \"enforce\" right away.";
+
 /** MTA-STS: the TXT record carries the current policy id, and the policy file is served at mta-sts.<domain>. */
 async function checkMtaSts(found: Lookup<string>, d: Domain, fetchPolicy: (domain: string) => Promise<string>): Promise<{ txt: RecordCheck; host: RecordCheck }> {
   const sts = d.mtaSts!;
@@ -103,7 +109,7 @@ async function checkMtaSts(found: Lookup<string>, d: Domain, fetchPolicy: (domai
     const mx = env().SMTP_HOSTNAME.toLowerCase();
     host = !policy ? { status: "wrong", note: `https://mta-sts.${d.name}/.well-known/mta-sts.txt doesn't hold a valid policy.` }
       : policy.mode !== expected.mode || !policy.mx.includes(mx) ? { status: "warning", note: "The policy served there isn't Bishnoi's current one. Point the name at this server only." }
-        : expected.mode !== sts.mode ? { status: "warning", note: "Served as \"testing\" while incoming mail (SMTP) runs without a TLS certificate. It goes back to \"enforce\" once TLS works (Admin console → Status)." }
+        : expected.mode !== sts.mode ? { status: "warning", note: STS_DOWNGRADED }
           : { status: "ok" };
   } catch (e) {
     host = { status: "missing", note: `Couldn't fetch https://mta-sts.${d.name}/.well-known/mta-sts.txt (${(e as Error).message}). Point the name at ${policyHost()} and give the web server a TLS certificate for it.` };
@@ -302,42 +308,122 @@ export async function applyDnsCheck(d: Domain, check: DnsCheck, actorUserId: str
 }
 
 // ---------------------------------------------------------------- claiming a domain someone else hasn't verified
-/**
- * The ownership record an organization publishes to claim a domain another organization added but never verified.
- * Fixed per organization and domain (keyed with the server's secret), so it can be shown before the domain is added.
- */
-export const claimToken = (orgId: string, name: string) => `bishnoi-verify=${keyedHash("domain-claim", `${orgId}:${name.toLowerCase()}`).slice(0, 32)}`;
+/** How long a claim's TXT value stays good: long enough to get a DNS change made. */
+export const CLAIM_TTL_MS = 14 * 86400_000;
+const newClaimToken = () => `bishnoi-verify=${randomToken(24).toLowerCase()}`;
+const C = schema.domainClaims;
 
 /**
- * Adding a domain that another organization holds unverified: whoever proves ownership in DNS takes it. The other
- * claim is removed only if it is still unverified and nothing uses it yet (no mailboxes, groups, aliases or alias
- * domains on it); a verified domain is never taken. Returns the new domain row (already verified), or throws a
- * conflict that says which record to publish.
+ * The ownership record an organization publishes to claim a domain another organization added but never verified:
+ * random, stored per organization and domain with an expiry (asking again before it expires shows the same value).
+ */
+export async function claimTokenFor(orgId: string, name: string): Promise<string> {
+  const db = getDb();
+  const row = await db.query.domainClaims.findFirst({ where: and(eq(C.orgId, orgId), eq(C.name, name.toLowerCase()), gt(C.expiresAt, new Date())), orderBy: desc(C.createdAt) });
+  if (row) return row.token;
+  const [made] = await db.insert(C).values({ orgId, name: name.toLowerCase(), token: newClaimToken(), expiresAt: new Date(Date.now() + CLAIM_TTL_MS) }).returning();
+  return made!.token;
+}
+
+/**
+ * The same for a public sign-up, before any organization exists: tied to the address and the password chosen, so
+ * only whoever started the claim can finish it by signing up again with both.
+ */
+export async function signupClaimToken(name: string, email: string, password: string): Promise<string> {
+  const db = getDb();
+  const rows = await db.select().from(C).where(and(isNull(C.orgId), eq(C.name, name.toLowerCase()), eq(C.email, email.toLowerCase()), gt(C.expiresAt, new Date())))
+    .orderBy(desc(C.createdAt)).limit(3);
+  for (const r of rows) if (r.secretHash && await verifyPassword(password, r.secretHash)) return r.token;
+  const [made] = await db.insert(C).values({ name: name.toLowerCase(), email: email.toLowerCase(), secretHash: await hashPassword(password), token: newClaimToken(), expiresAt: new Date(Date.now() + CLAIM_TTL_MS) }).returning();
+  return made!.token;
+}
+
+const txtValues = (resolvers: Pick<Resolvers, "txt">, name: string) => resolvers.txt(name).then((rows) => rows.map((r) => r.join("")), () => [] as string[]);
+
+/**
+ * Takes a domain away from the organization that added it but never verified it (inside the claimer's
+ * transaction): its mailboxes, people's sign-in addresses, aliases and groups on the domain move to a placeholder
+ * domain <domain-with-dashes>.<its-slug>.invalid (same names before the @), so nothing is lost and nobody keeps an
+ * address on a domain they don't own. Alias domains, the catch-all and scoped admin roles follow the placeholder;
+ * pending invitations for the domain are revoked. Then the domain row goes. Both organizations get an audit entry;
+ * the caller tells the other organization's super admin once the transaction is committed (notifyDomainLost).
+ */
+export async function evictUnverifiedHolder(tx: DBOrTx, held: Domain, claimer: { orgId: string; userId: string | null }) {
+  // Still unverified, under a lock on the row.
+  const again = (await tx.execute(sql`select verified_at from domains where id = ${held.id} for update`)).rows[0] as { verified_at: Date | null } | undefined;
+  if (!again || again.verified_at) throw new AppError("conflict", "This domain is already registered");
+  const org = await tx.query.organizations.findFirst({ where: eq(schema.organizations.id, held.orgId), columns: { slug: true } });
+  let placeholder = `${held.name.toLowerCase().replace(/\./g, "-")}.${org?.slug ?? "org"}.invalid`.slice(0, 200);
+  if (await tx.query.domains.findFirst({ where: eq(schema.domains.name, placeholder) })) placeholder = `${randomToken(6).toLowerCase()}.${placeholder}`;
+  // The primary domain moves to another verified domain of theirs when there is one, else to the placeholder.
+  const otherPrimary = held.isPrimary ? (await tx.execute(sql`select id from domains where org_id = ${held.orgId} and id <> ${held.id} and verified_at is not null and alias_of_domain_id is null order by name limit 1`)).rows[0] as { id: string } | undefined : undefined;
+  const [ph] = await tx.insert(schema.domains).values({
+    orgId: held.orgId, name: placeholder, verificationToken: `bishnoi-verify=${randomToken(16)}`, isPrimary: held.isPrimary && !otherPrimary, catchAllMailboxId: held.catchAllMailboxId,
+  }).returning();
+  if (otherPrimary) await tx.update(schema.domains).set({ isPrimary: true }).where(eq(schema.domains.id, otherPrimary.id));
+  const name = held.name.toLowerCase();
+  const moveAddress = (col: string) => sql.raw(`split_part(${col}, '@', 1) || '@' || `);
+  const mailboxes = await tx.execute(sql`update mailboxes set domain_id = ${ph!.id}, address = ${moveAddress("address")}${placeholder} where domain_id = ${held.id} returning id`);
+  const users = await tx.execute(sql`update users set email = ${moveAddress("email")}${placeholder}, updated_at = now()
+    where lower(split_part(email, '@', 2)) = ${name} and id in (select user_id from org_members where org_id = ${held.orgId}) returning id`);
+  const aliases = await tx.execute(sql`update mailbox_aliases set address = ${moveAddress("address")}${placeholder}
+    where lower(split_part(address, '@', 2)) = ${name} and mailbox_id in (select id from mailboxes where org_id = ${held.orgId}) returning address`);
+  const groups = await tx.execute(sql`update mail_groups set domain_id = ${ph!.id}, address = ${moveAddress("address")}${placeholder} where domain_id = ${held.id} returning id`);
+  await tx.update(schema.domains).set({ aliasOfDomainId: ph!.id }).where(eq(schema.domains.aliasOfDomainId, held.id));
+  const invitations = await tx.execute(sql`delete from auth_tokens where kind = 'org_invite' and org_id = ${held.orgId} and used_at is null
+    and (meta->>'domainId' = ${held.id} or lower(split_part(email, '@', 2)) = ${name}) returning id`);
+  await tx.execute(sql`update admin_roles set scope_domain_ids = (select jsonb_agg(case when x = ${held.id} then ${ph!.id} else x end) from jsonb_array_elements_text(scope_domain_ids) x), updated_at = now()
+    where org_id = ${held.orgId} and scope_domain_ids ? ${held.id}`);
+  await tx.delete(schema.domains).where(eq(schema.domains.id, held.id));
+  await tx.delete(C).where(eq(C.name, name));
+  const moved = { mailboxes: mailboxes.rows.length, people: users.rows.length, aliases: aliases.rows.length, groups: groups.rows.length, invitationsRevoked: invitations.rows.length };
+  await audit({ orgId: held.orgId, action: "admin.domain.claimed_elsewhere", targetType: "domain", targetId: held.id, meta: { name, placeholder, placeholderId: ph!.id, ...moved } }, tx);
+  await audit({ orgId: claimer.orgId, actorUserId: claimer.userId, action: "admin.domain.claim", targetType: "domain", targetId: held.id, meta: { name, from: held.orgId, ...moved } }, tx);
+  return { fromOrgId: held.orgId, name, placeholder };
+}
+
+/** After a claim is committed: the organization that lost the domain hears about it. */
+export async function notifyDomainLost(c: { fromOrgId: string; name: string; placeholder: string }) {
+  const { alertSuperAdmins } = await import("./super-alert");
+  await alertSuperAdmins(c.fromOrgId, { kind: "admin.domain_claimed", template: "domainClaimed", values: { domain: c.name, placeholder: c.placeholder } })
+    .catch((e: unknown) => console.error("[domains] couldn't tell the previous holder about a claimed domain:", e));
+}
+
+/**
+ * Adding a domain that another organization holds unverified: whoever proves ownership in DNS takes it, whatever
+ * the other organization put on it meanwhile (evictUnverifiedHolder); a verified domain is never taken. Returns the
+ * new domain row (already verified), or throws a conflict that says which record to publish.
  */
 export async function claimUnverifiedDomain(ctx: Actor, name: string, resolvers: Pick<Resolvers, "txt"> = systemResolvers) {
   const db = getDb();
   const held = await db.query.domains.findFirst({ where: eq(schema.domains.name, name) });
   if (!held || held.orgId === ctx.orgId || held.verifiedAt) throw new AppError("conflict", "This domain is already registered");
-  const inUse = async (tx: Pick<typeof db, "execute">) => (await tx.execute(sql`
-    select 1 where exists (select 1 from mailboxes where domain_id = ${held.id})
-      or exists (select 1 from mail_groups where domain_id = ${held.id})
-      or exists (select 1 from domains where alias_of_domain_id = ${held.id})
-      or exists (select 1 from mailbox_aliases where address like ${"%@" + name})`)).rows.length > 0;
-  if (await inUse(db)) throw new AppError("conflict", "This domain is already registered");
-  const token = claimToken(ctx.orgId, name);
-  const found = await resolvers.txt(name).then((rows) => rows.map((r) => r.join("")), () => [] as string[]);
-  if (!found.includes(token)) throw new AppError("conflict", `Another organization added ${name} but hasn't verified it. To claim it, publish a TXT record on ${name} with the value ${token}, then add the domain again.`);
-  const d = await db.transaction(async (tx) => {
-    // Still unverified and unused, checked again under a lock on the row.
-    const again = (await tx.execute(sql`select verified_at from domains where id = ${held.id} for update`)).rows[0] as { verified_at: Date | null } | undefined;
-    if (!again || again.verified_at || await inUse(tx)) throw new AppError("conflict", "This domain is already registered");
-    await tx.delete(schema.domains).where(eq(schema.domains.id, held.id));
+  const token = await claimTokenFor(ctx.orgId, name);
+  if (!(await txtValues(resolvers, name)).includes(token)) throw new AppError("conflict", `Another organization added ${name} but hasn't verified it. To claim it, publish a TXT record on ${name} with the value ${token}, then add the domain again.`);
+  const { row, claimed } = await db.transaction(async (tx) => {
+    const claimed = await evictUnverifiedHolder(tx, held, ctx);
     const [row] = await tx.insert(schema.domains).values({ orgId: ctx.orgId, name, verificationToken: token, verifiedAt: new Date() }).returning();
-    await audit({ orgId: held.orgId, action: "admin.domain.claimed_elsewhere", targetType: "domain", targetId: held.id, meta: { name } }, tx);
-    await audit({ orgId: ctx.orgId, actorUserId: ctx.userId, action: "admin.domain.claim", targetType: "domain", targetId: row!.id, meta: { name, from: held.orgId } }, tx);
-    return row!;
+    return { row: row!, claimed };
   });
-  return d;
+  await notifyDomainLost(claimed);
+  return row;
+}
+
+/**
+ * Public sign-up on a domain another organization holds: refused when that organization verified it; when it
+ * didn't, the person proves ownership with a TXT record (shown in the error) and signs up again with the same
+ * address and password. Returns what createOrganizationWithOwner needs to take the domain over, or null when the
+ * domain is free.
+ */
+export async function signupDomainClaim(input: { domain: string; email: string; password: string }, resolvers: Pick<Resolvers, "txt"> = systemResolvers) {
+  const held = await getDb().query.domains.findFirst({ where: eq(schema.domains.name, input.domain) });
+  if (!held) return null;
+  if (held.verifiedAt) throw new AppError("conflict", "This domain is already registered by another organization");
+  const token = await signupClaimToken(input.domain, input.email, input.password);
+  if (!(await txtValues(resolvers, input.domain)).includes(token)) {
+    throw new AppError("conflict", `Another organization added ${input.domain} but hasn't verified it. To claim it, publish a TXT record on ${input.domain} with the value ${token}, then sign up again with the same address and password.`);
+  }
+  return { heldDomainId: held.id, token };
 }
 
 async function domainOf(orgId: string, domainId: string) {

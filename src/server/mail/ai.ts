@@ -11,6 +11,7 @@
 import { and, asc, eq } from "drizzle-orm";
 import { z } from "zod";
 import { getDb, schema } from "../db";
+import { setOrgPolicy } from "../platform/org-policies";
 import { AppError, notFound } from "../platform/errors";
 import { safeRequest } from "../platform/safe-http";
 import { membershipOf } from "../auth/security-policy";
@@ -72,8 +73,8 @@ export async function aiSettings(orgId: string): Promise<AiSettings> {
 
 export async function setAiSettings(ctx: { orgId: string }, raw: unknown) {
   const v = aiSettingsSchema.parse(raw);
-  const org = (await getDb().query.organizations.findFirst({ where: eq(schema.organizations.id, ctx.orgId) }))!;
-  await getDb().update(schema.organizations).set({ policies: { ...org.policies, ai: v }, updatedAt: new Date() }).where(eq(schema.organizations.id, ctx.orgId));
+  // Only this key of the organization's settings, so a save of another area at the same moment isn't undone.
+  await setOrgPolicy(getDb(), ctx.orgId, "ai", v);
   return v;
 }
 

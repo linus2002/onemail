@@ -72,8 +72,12 @@ export function thunderbirdConfig(domain: string): string {
 /** The address an Autodiscover request asks about (<EMailAddress>), or null. */
 export function autodiscoverAddress(body: string): string | null {
   const m = /<EMailAddress>\s*([^<\s]+@[^<\s]+)\s*<\/EMailAddress>/i.exec(body);
-  return m ? normalizeEmail(m[1]!) : null;
+  if (!m) return null;
+  const address = normalizeEmail(m[1]!);
+  // Only a plain address is answered (and echoed back, escaped): not markup, entities or quoted local parts.
+  return PLAIN_ADDRESS.test(address) ? address : null;
 }
+const PLAIN_ADDRESS = /^[a-z0-9!#$%*+/=?^_`{|}~.-]{1,64}@[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,63}$/i;
 
 /** Which kind of answer the request wants: Outlook's, or a phone's (Exchange ActiveSync). */
 export function autodiscoverSchema(body: string): "outlook" | "mobilesync" {

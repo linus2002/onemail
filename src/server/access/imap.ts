@@ -11,7 +11,7 @@
  */
 import net from "node:net";
 import tls from "node:tls";
-import { limitConnections } from "./limits";
+import { limitConnections, preAuthDeadlineMs } from "./limits";
 import { AppError } from "../platform/errors";
 import { subscribe, type StampedEvent } from "../platform/realtime";
 import { authenticateClient, ClientAuthError, clientCredentialStamp, type ClientUser } from "./auth";
@@ -23,8 +23,6 @@ export interface ImapOptions { tls?: { key: Buffer; cert: Buffer }; implicitTls?
 type Tok = { t: "atom"; v: string } | { t: "str"; v: string } | { t: "lit"; v: Buffer } | { t: "list"; v: Tok[] };
 const MAX_LINE = 64 * 1024;
 const AUTH_TIMEOUT_MS = 60_000;
-/** From connecting to signing in, not extended by traffic (MAIL_PREAUTH_DEADLINE_MS). */
-const preAuthDeadlineMs = () => Number(process.env.MAIL_PREAUTH_DEADLINE_MS || 60_000);
 const IDLE_TIMEOUT_MS = 30 * 60_000;
 const SESSION_TIMEOUT_MS = 30 * 60_000;
 
@@ -440,7 +438,11 @@ class Session {
       case "CREATE": await store.createFolder(userId, tv(a[0])); this.write(`${tag} OK Created\r\n`); return;
       case "DELETE": await store.deleteFolder(userId, await this.box(tv(a[0]))); this.write(`${tag} OK Deleted\r\n`); return;
       case "RENAME": await store.renameFolder(userId, await this.box(tv(a[0])), tv(a[1])); this.write(`${tag} OK Renamed\r\n`); return;
-      case "SUBSCRIBE": case "UNSUBSCRIBE": await store.setSubscribed(userId, await this.box(tv(a[0])), cmd === "SUBSCRIBE"); this.write(`${tag} OK Done\r\n`); return;
+      // RFC 3501 / 9051: NO when the subscription can't be changed (RFC 5530 NOPERM): a shared folder's is its owner's.
+      case "SUBSCRIBE": case "UNSUBSCRIBE":
+        if (await store.setSubscribed(userId, await this.box(tv(a[0])), cmd === "SUBSCRIBE")) this.write(`${tag} OK Done\r\n`);
+        else this.write(`${tag} NO [NOPERM] Only the mailbox owner can change subscriptions\r\n`);
+        return;
       case "APPEND": return this.append(tag, a);
       case "IDLE": return this.startIdle(tag);
     }

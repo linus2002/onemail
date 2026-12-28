@@ -7,7 +7,7 @@ import { resetDb } from "./helpers";
 import { changePassword, createSession, register } from "@/server/auth/service";
 import { acceptInvitation, adminContext, createInvitation, deleteUser, updateUser } from "@/server/admin/admin";
 import { adminResetMfa } from "@/server/auth/mfa";
-import { createRole, assignRole } from "@/server/admin/roles";
+import { assignRole } from "@/server/admin/roles";
 import { createAppPassword, revokeAppPassword } from "@/server/access/auth";
 import { clearDavAuthCache, handleDav } from "@/server/dav/server";
 import { createScimToken } from "@/server/directory/scim";
@@ -70,8 +70,9 @@ describe("organization signatures", () => {
   it("a scoped admin role can't preview with an out-of-scope person's details", async () => {
     const sup = await adminContext(ids.ann!);
     const [grp] = await getDb().insert(schema.mailGroups).values({ orgId, domainId, name: "Empty", address: "empty@fx.test" }).returning();
-    const role = await createRole(sup, { name: "Scoped desk", permissions: ["users", "policies"], scopeGroupIds: [grp!.id] });
-    await assignRole(sup, ids.dee!, role.id);
+    // Saved before scoped roles lost whole-organization areas such as Mail policies (roles.ts WHOLE_ORG_PERMISSIONS).
+    const [role] = await getDb().insert(schema.adminRoles).values({ orgId, name: "Scoped desk", permissions: ["users", "policies"], scopeGroupIds: [grp!.id] }).returning();
+    await assignRole(sup, ids.dee!, role!.id);
     const out = await call("dee", "POST", "admin/signatures/preview", { html: "<p>{{name}}</p>", userId: ids.eve });
     expect(out.status).toBe(403);
   });

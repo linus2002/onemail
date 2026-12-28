@@ -6,6 +6,19 @@ import { and, count, eq, sql } from "drizzle-orm";
 import { getDb, schema, type DBOrTx } from "../db";
 import { randomToken } from "../security/crypto";
 import { AppError } from "../platform/errors";
+import { allowUnverifiedDomainAccounts } from "../env";
+
+export const UNVERIFIED_DOMAIN_ERROR = "Verify this domain (Admin console → Domains) before adding people, groups or addresses on it";
+
+/**
+ * People, shared mailboxes, groups and aliases go only on domains the organization has proven it owns (see
+ * allowUnverifiedDomainAccounts): otherwise anyone could hold a domain they don't own by filling it with mailboxes.
+ */
+export async function assertDomainUsable(tx: DBOrTx, domainId: string): Promise<void> {
+  if (allowUnverifiedDomainAccounts()) return;
+  const d = await tx.query.domains.findFirst({ where: eq(schema.domains.id, domainId), columns: { verifiedAt: true } });
+  if (d && !d.verifiedAt) throw new AppError("invalid_input", UNVERIFIED_DOMAIN_ERROR);
+}
 
 export const SYSTEM_FOLDERS: { kind: (typeof schema.folderKind.enumValues)[number]; name: string }[] = [
   { kind: "inbox", name: "Inbox" },
@@ -25,7 +38,10 @@ export async function createSystemFolders(tx: DBOrTx, mailboxId: string): Promis
 export async function createMailbox(
   tx: DBOrTx,
   input: { orgId: string; domainId: string | null; address: string; displayName: string; kind?: "user" | "shared" | "group"; quotaBytes: number; ownerUserId?: string },
+  /** allowUnverified: only the sign-up owner's own mailbox, on the organization's brand-new domain. */
+  opts: { allowUnverified?: boolean } = {},
 ) {
+  if (input.domainId && !opts.allowUnverified) await assertDomainUsable(tx, input.domainId);
   const [mb] = await tx.insert(schema.mailboxes).values({
     orgId: input.orgId,
     domainId: input.domainId,
@@ -50,7 +66,7 @@ export async function createOrganizationWithOwner(input: {
   localPart: string;
   displayName: string;
   passwordHash: string;
-}, opts: { onlyIfNone?: boolean } = {}) {
+}, opts: { onlyIfNone?: boolean; claim?: { heldDomainId: string; token: string } } = {}) {
   const db = getDb();
   return db.transaction(async (tx) => {
     // Organizations are created one at a time (sign-up and scripts/create-org.ts alike), so "no organization yet"
@@ -61,25 +77,38 @@ export async function createOrganizationWithOwner(input: {
       if ((row?.n ?? 0) > 0) throw new AppError("conflict", "An organization already exists; sign in as its administrator to add more (or pass --allow-more)");
     }
     const existingDomain = await tx.query.domains.findFirst({ where: eq(schema.domains.name, input.domain) });
-    if (existingDomain) throw new AppError("conflict", "This domain is already registered by another organization");
+    // Held, unverified, by another organization: sign-up proved ownership in DNS (auth/service.ts register), so the
+    // other organization's claim is moved off the domain below, once this organization exists.
+    const takeOver = existingDomain && opts.claim?.heldDomainId === existingDomain.id && !existingDomain.verifiedAt ? existingDomain : null;
+    if (existingDomain && !takeOver) throw new AppError("conflict", "This domain is already registered by another organization");
 
     const address = `${input.localPart}@${input.domain}`.toLowerCase();
-    const existingUser = await tx.query.users.findFirst({ where: eq(schema.users.email, address) });
-    if (existingUser) throw new AppError("conflict", "An account with this address already exists");
+    const assertAddressFree = async () => {
+      if (await tx.query.users.findFirst({ where: eq(schema.users.email, address) })) throw new AppError("conflict", "An account with this address already exists");
+    };
+    // Taking a domain over moves the other organization's people off it first (below).
+    if (!takeOver) await assertAddressFree();
 
     let slug = slugify(input.orgName);
     if (await tx.query.organizations.findFirst({ where: eq(schema.organizations.slug, slug) })) slug = `${slug}-${randomToken(4).toLowerCase()}`;
 
     const [org] = await tx.insert(schema.organizations).values({ name: input.orgName, slug }).returning();
+    let claimed: { fromOrgId: string; name: string; placeholder: string } | null = null;
+    if (takeOver) {
+      const { evictUnverifiedHolder } = await import("../admin/domain-dns");
+      claimed = await evictUnverifiedHolder(tx, takeOver, { orgId: org!.id, userId: null });
+      await assertAddressFree();
+    }
     const [domain] = await tx.insert(schema.domains).values({
-      orgId: org!.id, name: input.domain.toLowerCase(), isPrimary: true, verificationToken: `bishnoi-verify=${randomToken(16)}`,
+      orgId: org!.id, name: input.domain.toLowerCase(), isPrimary: true,
+      ...(takeOver ? { verificationToken: opts.claim!.token, verifiedAt: new Date() } : { verificationToken: `bishnoi-verify=${randomToken(16)}` }),
     }).returning();
     const [user] = await tx.insert(schema.users).values({ email: address, passwordHash: input.passwordHash, displayName: input.displayName }).returning();
     await tx.insert(schema.orgMembers).values({ orgId: org!.id, userId: user!.id, role: "super_admin" });
     const mailbox = await createMailbox(tx, {
       orgId: org!.id, domainId: domain!.id, address, displayName: input.displayName, quotaBytes: org!.defaultQuotaBytes, ownerUserId: user!.id,
-    });
-    return { org: org!, domain: domain!, user: user!, mailbox };
+    }, { allowUnverified: true });
+    return { org: org!, domain: domain!, user: user!, mailbox, claimed };
   });
 }
 

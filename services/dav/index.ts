@@ -17,7 +17,7 @@ import { clientIp } from "../../src/server/api/http";
 import { handleDav } from "../../src/server/dav/server";
 import { guardProcess } from "../../src/server/access/process-guard";
 import { loadTlsFiles } from "../../src/server/access/tls-files";
-import { INSECURE_CHANNEL_MESSAGE, proxyTrust, secureChannel } from "../../src/server/access/trusted-proxies";
+import { DAV_INSECURE, davInsecure, INSECURE_CHANNEL_MESSAGE, proxyTrust, secureChannel } from "../../src/server/access/trusted-proxies";
 
 guardProcess("dav");
 
@@ -29,8 +29,9 @@ const certPath = process.env.DAV_TLS_CERT || process.env.MAIL_TLS_CERT;
 const tls = loadTlsFiles("dav", keyPath, certPath);
 const production = e.NODE_ENV === "production";
 const proxies = proxyTrust({ tls: Boolean(tls), trustedProxies: process.env.TRUSTED_PROXIES, publicUrl: process.env.DAV_PUBLIC_URL });
-if (!tls && production && proxies.mode === "none") {
-  console.error("[dav] ERROR: no TLS certificate and no trusted HTTPS proxy (set DAV_PUBLIC_URL to the https:// address behind your proxy, or TRUSTED_PROXIES): every request is refused, since apps would send passwords unencrypted");
+const insecure = davInsecure({ production, tls: Boolean(tls), proxies });
+if (insecure) {
+  console.error(`[dav] ERROR: no TLS certificate and no trusted HTTPS proxy (DAV_PUBLIC_URL is ${process.env.DAV_PUBLIC_URL?.trim() ? JSON.stringify(process.env.DAV_PUBLIC_URL) : "not set"}; set it to the https:// address behind your proxy, or set TRUSTED_PROXIES): every request is refused, since apps would send passwords unencrypted. Admin console → Status shows this too.`);
 }
 const MAX_BODY = 4 * 1024 * 1024 + 1;
 
@@ -84,5 +85,5 @@ const shutdown = async () => {
 process.on("SIGINT", shutdown);
 process.on("SIGTERM", shutdown);
 
-// Admin console → Status sees this process (src/server/platform/heartbeat.ts).
-startHeartbeat("dav");
+// Admin console → Status sees this process (src/server/platform/heartbeat.ts), and whether it refuses every app.
+startHeartbeat("dav", () => ({ tlsProblem: insecure ? DAV_INSECURE : null }));

@@ -21,7 +21,7 @@ import { countIcsEvents, parseCsv, parseIcs, parseVcf, toCsv, toIcs, toVcf, type
 import type { RouteRegistrar } from "../api/router";
 import { readFormLimited } from "../api/http";
 import { scheduleTaskReminder, scheduleNoteReminder } from "./task-service";
-import { createEvent, deleteEvent, getInvitation, rsvp, updateEvent, detachOccurrence, proposeTime, acceptProposal, declineProposal, cancelCalendarInvitations } from "./calendar-service";
+import { createEvent, deleteEvent, getInvitation, rsvp, updateEvent, detachOccurrence, proposeTime, acceptProposal, declineProposal, calendarCancellations } from "./calendar-service";
 import { messageToNote, messageToTask } from "./mail-to-app";
 import { parseBookmarkHtml, segment, toBookmarkHtml } from "./bookmark-html";
 import { bookmarkInput, registerBookmarkSharingRoutes, renameShares } from "./bookmark-sharing";
@@ -231,8 +231,10 @@ export function registerAppRoutes(route: RouteRegistrar) {
     const c = await ownCalendar(user.userId, uuid.parse(params.id));
     if (c.isDefault) throw new AppError("invalid_input", "The default calendar cannot be deleted");
     // Guests of events organized in it hear they're cancelled, as when an event is deleted on its own.
-    await cancelCalendarInvitations(user.userId, c.id);
+    // Worked out while its events are there, sent only once the delete succeeded.
+    const sendCancellations = await calendarCancellations(user.userId, c.id);
     await db().delete(schema.calendars).where(eq(schema.calendars.id, c.id));
+    await sendCancellations();
     return { ok: true };
   });
   route("GET", "calendar/events", async ({ user, query }) => {
@@ -262,7 +264,11 @@ export function registerAppRoutes(route: RouteRegistrar) {
     if (occurrence && !Number.isNaN(Date.parse(occurrence))) { await detachOccurrence(user.userId, uuid.parse(params.id), occurrence, eventSchema.parse(body)); return { ok: true }; }
     await updateEvent(user.userId, uuid.parse(params.id), await withWeekStart(user.userId, eventSchema.parse(body))); return { ok: true };
   });
-  route("DELETE", "calendar/events/:id", async ({ user, params, query }) => { await deleteEvent(user.userId, uuid.parse(params.id), query.get("occurrence")); return { ok: true }; });
+  route("DELETE", "calendar/events/:id", async ({ user, params, query }) => {
+    const occurrence = query.get("occurrence");
+    if (occurrence && Number.isNaN(Date.parse(occurrence))) throw new AppError("invalid_input", "Invalid date");
+    await deleteEvent(user.userId, uuid.parse(params.id), occurrence); return { ok: true };
+  });
 
   // ---------------- invitations (iTIP) and notifications
   route("GET", "mailboxes/:mb/messages/:id/invitation", async ({ user, params }) => {
@@ -287,9 +293,10 @@ export function registerAppRoutes(route: RouteRegistrar) {
   });
   // Notification centre: newest first, 30 at a time (?before=<iso> for older ones, ?unread=1 for unread only).
   route("GET", "notifications", async ({ user, query }) => {
-    const before = query.get("before");
+    // A date that doesn't parse is a 400 (invalid_input), not a database error.
+    const before = query.get("before") ? z.coerce.date().parse(query.get("before")) : undefined;
     const N = schema.notifications;
-    return db().select().from(N).where(and(eq(N.userId, user.userId), before ? lt(N.createdAt, new Date(before)) : undefined, query.get("unread") === "1" ? isNull(N.readAt) : undefined))
+    return db().select().from(N).where(and(eq(N.userId, user.userId), before ? lt(N.createdAt, before) : undefined, query.get("unread") === "1" ? isNull(N.readAt) : undefined))
       .orderBy(desc(N.createdAt)).limit(30);
   });
   route("POST", "notifications/:id/read", async ({ user, params }) => {
@@ -439,7 +446,11 @@ export function registerAppRoutes(route: RouteRegistrar) {
     if (base && note.updatedAt.getTime() > Date.parse(base)) throw new AppError("conflict", "This note was changed somewhere else");
     // Editors change the content; colour, pin, notebook and reminder stay the owner's.
     const patch = role === "owner" ? v : { ...(v.title !== undefined ? { title: v.title } : {}), ...(v.html !== undefined ? { html: v.html } : {}) };
-    const res = await db().update(schema.notes).set({ ...cleanNote(patch), updatedAt: new Date() }).where(eq(schema.notes.id, note.id)).returning();
+    // The check and the write are one statement: a change saved in between (another tab, a colleague) makes this one
+    // update nothing, and the person gets the conflict rather than overwriting it.
+    const res = await db().update(schema.notes).set({ ...cleanNote(patch), updatedAt: new Date() })
+      .where(and(eq(schema.notes.id, note.id), base ? sql`date_trunc('milliseconds', ${schema.notes.updatedAt}) <= ${new Date(Date.parse(base)).toISOString()}::timestamptz` : undefined)).returning();
+    if (!res.length) throw base ? new AppError("conflict", "This note was changed somewhere else") : notFound("Note");
     if (role === "owner") await scheduleNoteReminder(res[0]!);
     return { ...res[0]!, role };
   });

@@ -102,7 +102,9 @@ describe("custom admin roles", () => {
     await deleteRole(await adminContext(ids.ann!), help.id);
     expect((await call("cy", "GET", "admin/users")).status).toBe(403);
     // Promoting a role holder to admin replaces the custom role.
-    expect((await call("bo", "PATCH", `admin/users/${ids.dee}`, { role: "admin" })).status).toBe(200);
+    // (dee's role includes eDiscovery, which an administrator doesn't have: only the super admin acts on them.)
+    expect((await call("bo", "PATCH", `admin/users/${ids.dee}`, { role: "admin" })).status).toBe(403);
+    expect((await call("ann", "PATCH", `admin/users/${ids.dee}`, { role: "admin" })).status).toBe(200);
     expect((await getDb().query.orgMembers.findFirst({ where: eq(schema.orgMembers.userId, ids.dee!) }))?.customRoleId).toBeNull();
     const actions = (await getDb().select({ a: schema.auditLogs.action }).from(schema.auditLogs)).map((x) => x.a);
     expect(actions).toEqual(expect.arrayContaining(["admin.role.create", "admin.role.assign", "admin.role.delete"]));

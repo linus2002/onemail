@@ -7,9 +7,9 @@
 import net from "node:net";
 import tls from "node:tls";
 import { authenticateClient, clientCredentialStamp, type ClientUser } from "./auth";
-import { compileSieve, deleteScript, getScript, listScripts, MAX_SCRIPT_BYTES, putScript, renameScript, setActive, SIEVE_EXTENSIONS, SieveError } from "../mail/sieve";
+import { compileSieve, deleteScript, getScript, listScripts, MAX_SCRIPT_BYTES, putScript, renameScript, setActive, SIEVE_EXTENSIONS, SIEVE_FOLDER_CAP, SieveError } from "../mail/sieve";
 import { AppError } from "../platform/errors";
-import { limitConnections, MAX_COMMAND_LINE } from "./limits";
+import { limitConnections, MAX_COMMAND_LINE, preAuthDeadlineMs } from "./limits";
 
 export interface ManageSieveOptions { tls?: { key: Buffer; cert: Buffer }; implicitTls?: boolean; allowPlaintext?: boolean; hostname?: string }
 
@@ -37,7 +37,7 @@ class SieveSession {
     this.listen(socket);
     socket.on("error", () => { clearTimeout(this.timer); clearTimeout(this.authDeadline); });
     socket.on("close", () => { clearTimeout(this.timer); clearTimeout(this.authDeadline); });
-    this.authDeadline = setTimeout(() => { if (!this.user) { this.socket.end('BYE "Sign-in took too long"\r\n'); this.socket.destroy(); } }, Number(process.env.MAIL_PREAUTH_DEADLINE_MS || 60_000));
+    this.authDeadline = setTimeout(() => { if (!this.user) { this.socket.end('BYE "Sign-in took too long"\r\n'); this.socket.destroy(); } }, preAuthDeadlineMs());
     this.capabilities();
     this.send(`OK "${opts.hostname ?? "Bishnoi"} ManageSieve ready"`);
   }
@@ -202,7 +202,8 @@ class SieveSession {
       case "PUTSCRIPT":
         if (a.length < 2) return this.send('NO "PUTSCRIPT needs a name and a script"');
         try { await putScript(mb, a[0]!, a[1]!); } catch (e) {
-          if (e instanceof AppError && e.code === "quota_exceeded") return this.send(`NO (QUOTA/MAXSCRIPTS) ${quote(e.message)}`);
+          // Too many folders to create is no script quota (RFC 5804 has no code for it): a plain NO with the reason.
+          if (e instanceof AppError && e.code === "quota_exceeded") return this.send(e.details === SIEVE_FOLDER_CAP ? `NO ${quote(e.message)}` : `NO (QUOTA/MAXSCRIPTS) ${quote(e.message)}`);
           throw e;
         }
         return this.send('OK "Stored"');
@@ -210,7 +211,11 @@ class SieveSession {
         compileSieve(a[0] ?? "");
         return this.send('OK "The script is fine"');
       case "SETACTIVE":
-        await setActive(mb, a[0] ?? "");
+        try { await setActive(mb, a[0] ?? ""); } catch (e) {
+          if (e instanceof AppError && e.code === "not_found") return this.send(`NO (NONEXISTENT) ${quote(e.message)}`);
+          if (e instanceof AppError && e.code === "quota_exceeded") return this.send(`NO ${quote(e.message)}`);
+          throw e;
+        }
         return this.send('OK "Done"');
       case "DELETESCRIPT":
         try { await deleteScript(mb, a[0] ?? ""); } catch (e) {

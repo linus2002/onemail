@@ -7,7 +7,8 @@
 import "../load-env";
 import { startHeartbeat } from "../../src/server/platform/heartbeat";
 import { SMTPServer, type SMTPServerDataStream, type SMTPServerSession } from "smtp-server";
-import { env } from "../../src/server/env";
+import { env, numEnv } from "../../src/server/env";
+import { isInternalAddress } from "../../src/server/migration/source";
 import { loadTlsFiles } from "../../src/server/access/tls-files";
 import { eq } from "drizzle-orm";
 import { getDb, schema } from "../../src/server/db";
@@ -23,7 +24,21 @@ const RATE_WINDOW_MS = 60_000;
 const RATE_MAX = Number(process.env.SMTP_RATE_PER_MINUTE || 120);
 const MAX_CLIENTS = Number(process.env.SMTP_MAX_CLIENTS || 300);
 /** Open connections from one address at once (SMTP_MAX_CLIENTS_PER_IP): one sender can't hold every slot open. */
-const perIp = perIpConcurrency(Number(process.env.SMTP_MAX_CLIENTS_PER_IP || 20));
+const perIp = perIpConcurrency(numEnv("SMTP_MAX_CLIENTS_PER_IP", 20, { min: 1 }));
+/**
+ * Behind Docker's userland proxy (the default for published ports) every connection seems to come from the bridge's
+ * gateway (172.17.0.1 ...): one private address for all senders, so the per-address limits above and the rate limit
+ * throttle everyone together, and SPF checks the wrong address. Said once in the log when the first connections all
+ * come from the same private address. DEPLOYMENT.md → Inbound SMTP and real client addresses.
+ */
+const firstPeers: string[] = [];
+function notePeer(ip: string) {
+  if (firstPeers.length >= 20) return;
+  firstPeers.push(ip);
+  if (firstPeers.length === 20 && firstPeers.every((p) => p === firstPeers[0]) && isInternalAddress(ip)) {
+    console.warn(`[smtp] The first ${firstPeers.length} connections all came from ${ip}, a private address: senders' real addresses are probably hidden by Docker's userland proxy (or another NAT in front). Per-address limits (SMTP_MAX_CLIENTS_PER_IP), the rate limit and SPF then treat every sender as one. Publish port 25 with "network_mode: host" or turn off the userland proxy ("userland-proxy": false in /etc/docker/daemon.json); see DEPLOYMENT.md.`);
+  }
+}
 const hits = new Map<string, number[]>();
 /**
  * Memory for messages being received, all sessions together (SMTP_MAX_BUFFER_BYTES, 512 MB by default): each DATA
@@ -114,6 +129,7 @@ const server = new SMTPServer({
   maxClients: MAX_CLIENTS,
   logger: false,
   onConnect(session, cb) {
+    notePeer(session.remoteAddress);
     if (rateLimited(session.remoteAddress)) return cb(Object.assign(new Error("Too many connections, slow down"), { responseCode: 421 }));
     if (!perIp.take(session.id, session.remoteAddress)) return cb(Object.assign(new Error("4.7.0 Too many connections from your address, try again later"), { responseCode: 421 }));
     cb();

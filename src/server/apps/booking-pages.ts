@@ -20,7 +20,7 @@ import { getDb, schema, type DBOrTx } from "../db";
 import { env } from "../env";
 import { AppError, notFound } from "../platform/errors";
 import { fromWall, isValidTimeZone, wallOf } from "../../lib/time";
-import { SlidingWindow } from "../platform/rate-limit";
+import { takeShared } from "../platform/shared-rate-limit";
 import { busySpan, expand, occurrenceZone, parseRRule } from "./recurrence";
 import { announceEvent, insertEvent, prepareEvent } from "./calendar-service";
 import { publish } from "../platform/realtime";
@@ -219,8 +219,8 @@ function readToken(token: string, now = Date.now()) {
 /** Confirmation emails a page / an owner may cause per day, and per visitor address and page. */
 export const BOOKING_CAPS = { requestsPerPage: 30, requestsPerOwner: 60, requestsPerAddress: 3, bookingsPerOwner: 40 };
 const DAY_MS = 86400_000;
-const requestHits = new SlidingWindow(DAY_MS, 20_000);
-const takeDaily = (key: string, limit: number) => requestHits.take(key, limit);
+/** Counted across app instances (platform/shared-rate-limit.ts). */
+const takeDaily = (key: string, limit: number) => takeShared("booking-daily", key, limit, DAY_MS);
 const tooMany = () => new AppError("rate_limited", "This booking page has had too many requests today. Try again tomorrow.");
 
 const fmtWhen = (start: Date, end: Date, tz: string) => {
@@ -241,8 +241,8 @@ export async function requestBooking(slug: string, raw: unknown) {
   const len = page.durationMinutes * 60_000;
   const free = await freeSlots(page, new Date(v.startsAt.getTime() - 1), new Date(v.startsAt.getTime() + len + 1));
   if (!free.some((d) => d.getTime() === v.startsAt.getTime())) throw new AppError("conflict", "That time was just taken or isn't available any more. Choose another.");
-  if (!takeDaily(`addr:${page.id}:${v.email}`, BOOKING_CAPS.requestsPerAddress)) throw new AppError("rate_limited", "A confirmation email was already sent to this address several times today. Check your inbox, or try again tomorrow.");
-  if (!takeDaily(`page:${page.id}`, BOOKING_CAPS.requestsPerPage) || !takeDaily(`owner:${page.userId}`, BOOKING_CAPS.requestsPerOwner)) throw tooMany();
+  if (!(await takeDaily(`addr:${page.id}:${v.email}`, BOOKING_CAPS.requestsPerAddress))) throw new AppError("rate_limited", "A confirmation email was already sent to this address several times today. Check your inbox, or try again tomorrow.");
+  if (!(await takeDaily(`page:${page.id}`, BOOKING_CAPS.requestsPerPage)) || !(await takeDaily(`owner:${page.userId}`, BOOKING_CAPS.requestsPerOwner))) throw tooMany();
   const token = bookingToken(page, v);
   const link = `${env().APP_ORIGIN.replace(/\/$/, "")}/book/${encodeURIComponent(page.slug)}/confirm?token=${token}`;
   const endsAt = new Date(v.startsAt.getTime() + len);

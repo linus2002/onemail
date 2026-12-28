@@ -51,8 +51,8 @@ const ADMIN_PERMISSIONS = PERMISSION_KEYS.filter((p) => p !== "ediscovery");
  * Areas that act on the whole organization whatever the role's scope (anyone's mail, every mailbox, org-wide
  * lists): a role limited to some domains or groups can't include them.
  */
-export const WHOLE_ORG_PERMISSIONS: Permission[] = ["ediscovery", "retention", "migration", "shared", "groups", "spam", "backups"];
-export const SCOPED_WHOLE_ORG_ERROR = "A role limited to some domains or groups can't include eDiscovery, retention, migration, shared mailboxes, groups, spam control or backups: they act on the whole organization";
+export const WHOLE_ORG_PERMISSIONS: Permission[] = ["ediscovery", "retention", "migration", "shared", "groups", "spam", "backups", "directory", "security", "domains", "audit", "policies", "org"];
+export const SCOPED_WHOLE_ORG_ERROR = "A role limited to some domains or groups can only include Users and Reports: the other areas act on the whole organization";
 
 export type RoleScope = { domainIds: string[]; groupIds: string[] };
 export type Access = { full: boolean; permissions: Set<Permission>; readOnly: Set<Permission>; scope: RoleScope | null; customRoleId: string | null; customRoleName: string | null };
@@ -174,6 +174,32 @@ export async function assertCustomRoleTarget(ctx: AdminCtx, method: string, patt
   if (target && (target.role !== "user" || target.customRoleId)) throw new AppError("forbidden", "Your admin role can only manage people who don't have admin access");
 }
 
+// ---------------------------------------------------------------- acting on someone else's account
+/**
+ * Whether a custom admin role gives something the acting administrator doesn't have themselves (eDiscovery, for a
+ * plain administrator). Acting on such a person's account (password reset link, two-factor reset, suspending,
+ * deleting, signing out, devices, aliases, …) would let the administrator take that access over, so only the super
+ * admin may. Also decides who may resend an invitation carrying such a role.
+ */
+export async function roleBeyondActor(ctx: Pick<AdminCtx, "orgId" | "role" | "permissions">, customRoleId: string | null | undefined): Promise<boolean> {
+  if (ctx.role === "super_admin" || !customRoleId) return false;
+  const role = await getDb().query.adminRoles.findFirst({ where: and(eq(schema.adminRoles.id, customRoleId), eq(schema.adminRoles.orgId, ctx.orgId)) });
+  return Boolean(role?.permissions.some((p) => !(ctx.permissions as ReadonlySet<string>).has(p)));
+}
+export const ROLE_BEYOND_ACTOR_ERROR = "Only the super admin can manage someone whose admin role includes access you don't have";
+
+/**
+ * The one check before an administrator acts on another person's account: never the super administrator (except
+ * themselves), another administrator only by the super administrator, and a custom-role holder whose role reaches
+ * beyond the actor's own access only by the super administrator. `what` completes "Only the super administrator
+ * can … another administrator".
+ */
+export async function assertMayActOnAccount(ctx: Pick<AdminCtx, "orgId" | "role" | "userId" | "permissions">, target: { userId: string; role: string; customRoleId?: string | null }, what: string) {
+  if (target.userId === ctx.userId) return;
+  if (target.role === "super_admin" || (target.role === "admin" && ctx.role !== "super_admin")) throw new AppError("forbidden", `Only the super administrator can ${what} another administrator`);
+  if (await roleBeyondActor(ctx, target.customRoleId)) throw new AppError("forbidden", ROLE_BEYOND_ACTOR_ERROR);
+}
+
 // ---------------------------------------------------------------- roles CRUD + assignment
 const permList = z.array(z.enum(PERMISSION_KEYS as [Permission, ...Permission[]])).max(PERMISSION_KEYS.length);
 const idList = z.array(z.string().uuid()).max(200);
@@ -192,7 +218,9 @@ async function checkRoleShape(ctx: AdminCtx, v: { permissions?: string[]; readOn
   const perms = v.permissions ?? current?.permissions ?? [];
   if (v.readOnly?.some((p) => !perms.includes(p))) throw new AppError("invalid_input", "Read-only areas must be among the role's areas");
   const scoped = (v.scopeDomainIds ?? current?.scopeDomainIds ?? []).length + (v.scopeGroupIds ?? current?.scopeGroupIds ?? []).length > 0;
-  if (scoped && perms.some((p) => (WHOLE_ORG_PERMISSIONS as string[]).includes(p))) throw new AppError("invalid_input", SCOPED_WHOLE_ORG_ERROR);
+  // Only when the areas or the scope change: renaming a role saved before the rules changed must still work.
+  const shapeChanges = !current || v.permissions !== undefined || v.scopeDomainIds !== undefined || v.scopeGroupIds !== undefined;
+  if (shapeChanges && scoped && perms.some((p) => (WHOLE_ORG_PERMISSIONS as string[]).includes(p))) throw new AppError("invalid_input", SCOPED_WHOLE_ORG_ERROR);
   const db = getDb();
   if (v.scopeDomainIds?.length) {
     const n = (await db.select({ id: schema.domains.id }).from(schema.domains).where(and(eq(schema.domains.orgId, ctx.orgId), inArray(schema.domains.id, v.scopeDomainIds)))).length;
@@ -221,7 +249,8 @@ export async function listRoles(ctx: AdminCtx) {
   const roles = await db.select().from(R).where(eq(R.orgId, ctx.orgId)).orderBy(asc(R.name));
   const counts = await db.select({ id: schema.orgMembers.customRoleId, n: sql<number>`count(*)::int` }).from(schema.orgMembers)
     .where(and(eq(schema.orgMembers.orgId, ctx.orgId), eq(schema.orgMembers.role, "user"))).groupBy(schema.orgMembers.customRoleId);
-  return { catalog: PERMISSIONS, roles: roles.map((r) => ({ ...r, members: counts.find((c) => c.id === r.id)?.n ?? 0 })) };
+  // adjusted: areas taken out of a scoped role when those areas stopped being allowed with a scope (drizzle/0113).
+  return { catalog: PERMISSIONS, roles: roles.map((r) => ({ ...r, members: counts.find((c) => c.id === r.id)?.n ?? 0, adjusted: r.removedPermissions.length > 0 })) };
 }
 
 export async function createRole(ctx: AdminCtx, raw: unknown) {
@@ -248,7 +277,9 @@ export async function updateRole(ctx: AdminCtx, id: string, raw: unknown) {
   if (v.permissions) superOnly(ctx, v.permissions);
   await checkRoleShape(ctx, { ...v, readOnly: v.readOnly ?? (v.permissions ? r.readOnly.filter((p) => v.permissions!.includes(p as Permission)) : undefined) }, r);
   const readOnly = v.readOnly ?? (v.permissions ? r.readOnly.filter((p) => v.permissions!.includes(p as Permission)) : undefined);
-  await getDb().update(R).set({ ...v, ...(v.permissions ? { permissions: [...new Set(v.permissions)] } : {}), ...(readOnly ? { readOnly: [...new Set(readOnly)] } : {}), updatedAt: new Date() }).where(eq(R.id, r.id));
+  // Saving the role's areas or scope again acknowledges a past adjustment (the Roles page stops pointing it out).
+  const reviewed = v.permissions !== undefined || v.scopeDomainIds !== undefined || v.scopeGroupIds !== undefined;
+  await getDb().update(R).set({ ...v, ...(v.permissions ? { permissions: [...new Set(v.permissions)] } : {}), ...(readOnly ? { readOnly: [...new Set(readOnly)] } : {}), ...(reviewed ? { removedPermissions: [] } : {}), updatedAt: new Date() }).where(eq(R.id, r.id));
   await audit({ orgId: ctx.orgId, actorUserId: ctx.userId, action: "admin.role.update", targetType: "admin_role", targetId: r.id, meta: { name: v.name ?? r.name, permissions: v.permissions } });
 }
 

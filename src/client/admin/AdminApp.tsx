@@ -77,7 +77,7 @@ const ACTION: Record<string, string> = {
   "admin.directory.update": "Changed directory sync settings", "admin.directory.sync": "Synced users from the directory", "admin.directory.remove": "Disconnected the directory",
   "admin.sso.update": "Changed single sign-on settings", "admin.sso.remove": "Removed single sign-on", "user.sso_provision": "Account created at first single sign-on",
   "admin.user.export": "Exported the user list", "admin.user.import": "Imported users from CSV",
-  "admin.role.create": "Created an admin role", "admin.role.update": "Changed an admin role", "admin.role.delete": "Deleted an admin role", "admin.role.assign": "Changed someone's admin role",
+  "admin.role.create": "Created an admin role", "admin.role.update": "Changed an admin role", "admin.role.delete": "Deleted an admin role", "admin.role.assign": "Changed someone's admin role", "admin.role.scope_adjusted": "Removed whole-organization areas from a scoped admin role", "admin.domain.claim": "Claimed a domain another organization never verified", "admin.domain.claimed_elsewhere": "Lost an unverified domain to another organization",
   "admin.shared.create": "Created a shared mailbox", "admin.shared.update": "Updated a shared mailbox", "admin.shared.disable": "Turned off a shared mailbox",
   "admin.shared.enable": "Turned on a shared mailbox", "admin.shared.members_add": "Added shared mailbox members", "admin.shared.member_access": "Changed a shared mailbox member's access",
   "admin.shared.member_remove": "Removed a shared mailbox member",

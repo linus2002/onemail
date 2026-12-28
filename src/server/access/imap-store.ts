@@ -426,14 +426,15 @@ export async function renameFolder(userId: string, box: Box, newPath: string) {
 
 /**
  * Subscription is a property of the folder, which everyone with access to the mailbox sees: only the mailbox's
- * owner changes it. For anyone else (a delegate or a read-only sharee) it's accepted and changes nothing.
+ * owner changes it. False for anyone else (a delegate or a read-only sharee): nothing changes, and IMAP answers NO.
  */
-export async function setSubscribed(userId: string, box: Box, subscribed: boolean) {
-  if (!box.folderId) return;
+export async function setSubscribed(userId: string, box: Box, subscribed: boolean): Promise<boolean> {
+  if (!box.folderId) return true;
   const own = await getDb().select({ id: schema.mailboxAccess.mailboxId }).from(schema.mailboxAccess)
     .where(and(eq(schema.mailboxAccess.userId, userId), eq(schema.mailboxAccess.mailboxId, box.mailboxId), eq(schema.mailboxAccess.permission, "owner"))).limit(1);
-  if (!own.length) return;
+  if (!own.length) return false;
   await getDb().update(F).set({ subscribed }).where(eq(F.id, box.folderId));
+  return true;
 }
 
 // ---------------------------------------------------------------- search

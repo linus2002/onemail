@@ -81,8 +81,9 @@ describe("recovery codes", () => {
     const code = first.recoveryCodes![3]!;
     const p1 = await pending("ben@vault.test");
     expect(p1.methods).toEqual({ totp: true, passkey: true, recoveryCode: true });
-    expect(await completeWithRecoveryCode(p1.token, code.toUpperCase())).toEqual({ recoveryCodesLeft: 9 });
-    expect(await resolveSession(p1.token)).not.toBeNull();
+    const used = await completeWithRecoveryCode(p1.token, code.toUpperCase());
+    expect(used.recoveryCodesLeft).toBe(9);
+    expect(await resolveSession(used.token)).not.toBeNull();
 
     const p2 = await pending("ben@vault.test");
     await expect(completeWithRecoveryCode(p2.token, code)).rejects.toThrow(/incorrect or already used/);
@@ -105,8 +106,8 @@ describe("recovery codes", () => {
 
 async function signedInAfterMfa(email: string, secret: string) {
   const p = await pending(email);
-  await completeMfa(p.token, totp(secret));
-  return { token: p.token, sessionId: await sessionIdOf(p.token) };
+  const token = await completeMfa(p.token, totp(secret));
+  return { token, sessionId: await sessionIdOf(token) };
 }
 
 describe("the second step of signing in", () => {
@@ -156,8 +157,8 @@ describe("passkeys", () => {
     expect(p.methods).toEqual({ totp: false, passkey: true, recoveryCode: true });
     const opts = await passkeySignInOptions(p.token);
     expect(opts.allowCredentials?.map((c) => c.id)).toEqual([b64(key.id)]);
-    await completeWithPasskey(p.token, key.assert(opts.challenge) as never);
-    expect((await resolveSession(p.token))?.userId).toBe(benId);
+    const { token } = await completeWithPasskey(p.token, key.assert(opts.challenge) as never);
+    expect((await resolveSession(token))?.userId).toBe(benId);
     expect((await mfaStatus(benId)).passkeys[0]!.lastUsedAt).not.toBeNull();
   });
 
@@ -238,9 +239,9 @@ describe("devices and sessions", () => {
     const first = await signedInAfterMfa("ben@vault.test", secret);
     const p = await pending("ben@vault.test"); // password only: the first device stays signed in
     expect(await resolveSession(first.token)).not.toBeNull();
-    await completeMfa(p.token, totp(secret, Date.now() + 30_000)); // the next code: each one works once
+    const second = await completeMfa(p.token, totp(secret, Date.now() + 30_000)); // the next code: each one works once
     expect(await resolveSession(first.token)).toBeNull();
-    expect(await resolveSession(p.token)).not.toBeNull();
+    expect(await resolveSession(second)).not.toBeNull();
   });
 
   it("signs out every other device", async () => {

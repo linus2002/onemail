@@ -16,6 +16,8 @@ import { and, eq, inArray, sql } from "drizzle-orm";
 import { getDb, schema } from "../db";
 import { audit } from "../platform/audit";
 import { AppError } from "../platform/errors";
+import { allowUnverifiedDomainAccounts } from "../env";
+import { UNVERIFIED_DOMAIN_ERROR } from "../org/provisioning";
 
 export type GroupSource = "scim" | "directory";
 const G = schema.mailGroups;
@@ -35,7 +37,9 @@ async function addressTaken(address: string) {
 /** A free address for a new provisioned group (and the domain it's on). */
 async function chooseAddress(orgId: string, name: string, preferred?: string | null): Promise<{ address: string; domainId: string }> {
   const domains = await getDb().select().from(schema.domains).where(eq(schema.domains.orgId, orgId));
-  const own = domains.filter((d) => !d.aliasOfDomainId);
+  // Only domains the organization has verified (see allowUnverifiedDomainAccounts).
+  const own = domains.filter((d) => !d.aliasOfDomainId && (d.verifiedAt || allowUnverifiedDomainAccounts()));
+  if (!own.length && domains.length) throw new AppError("invalid_input", UNVERIFIED_DOMAIN_ERROR);
   if (preferred) {
     const p = preferred.trim().toLowerCase();
     const d = own.find((x) => p.endsWith(`@${x.name.toLowerCase()}`));

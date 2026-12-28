@@ -10,7 +10,7 @@ import { acceptInvitation, adminContext, createInvitation } from "@/server/admin
 import { createShared } from "@/server/admin/shared";
 import { authenticateClient, ClientAuthError, clientCredentialStamp, createAppPassword, MFA_REQUIRED_MESSAGE, PASSWORD_EXPIRED_MESSAGE, revokeAppPassword } from "@/server/access/auth";
 import { MAX_MIME_DEPTH, bodyStructure, joinParts, parseMime } from "@/server/access/mime";
-import { perIpConcurrency } from "@/server/access/limits";
+import { perIpConcurrency, setPreAuthDeadlineMs } from "@/server/access/limits";
 import { proxyTrust, secureChannel } from "@/server/access/trusted-proxies";
 import { listBoxes, setSubscribed } from "@/server/access/imap-store";
 import { createImapServer } from "@/server/access/imap";
@@ -133,7 +133,7 @@ describe("connection limits (M4)", () => {
   });
 
   it("closes IMAP, POP3 and ManageSieve connections that don't sign in in time, however much they send", async () => {
-    process.env.MAIL_PREAUTH_DEADLINE_MS = "400";
+    setPreAuthDeadlineMs(400);
     try {
       for (const server of [createImapServer({ allowPlaintext: true }), createPop3Server({ allowPlaintext: true }), createManageSieveServer({ allowPlaintext: true })]) {
         servers.push(server);
@@ -147,14 +147,14 @@ describe("connection limits (M4)", () => {
         expect(c.closed()).toBe(true);
         c.sock.destroy();
       }
-    } finally { delete process.env.MAIL_PREAUTH_DEADLINE_MS; }
+    } finally { setPreAuthDeadlineMs(null); }
   });
 });
 
 describe("shared folders, POP3 and ManageSieve sessions (L1, L3, L4)", () => {
   it("only the owner changes a folder's subscription", async () => {
     const box = (await listBoxes(benId)).find((b) => b.mailboxId === supportMb && b.folderId)!;
-    await setSubscribed(benId, box, false);
+    expect(await setSubscribed(benId, box, false)).toBe(false); // IMAP answers NO [NOPERM]
     const f = await getDb().query.folders.findFirst({ where: eq(schema.folders.id, box.folderId!) });
     expect(f!.subscribed).toBe(true);
   });
@@ -249,7 +249,8 @@ describe("JMAP (L5, L6)", () => {
 describe("ActiveSync policy and wipe (M2)", () => {
   const AUTH = `Basic ${Buffer.from(`ann@acc.test:${PW}`).toString("base64")}`;
   async function eas(cmd: string, doc: WNode | null, policyKey?: string, device = "WIPEME") {
-    const h: Record<string, string> = { authorization: AUTH, "ms-asprotocolversion": "14.1", "content-type": "application/vnd.ms-sync.wbxml", ...(policyKey ? { "x-ms-policykey": policyKey } : {}) };
+    // 12.1: "provision first" is HTTP 449 (protocol 14 answers 200 with Status 142/144 instead: r10-access.test.ts).
+    const h: Record<string, string> = { authorization: AUTH, "ms-asprotocolversion": "12.1", "content-type": "application/vnd.ms-sync.wbxml", ...(policyKey ? { "x-ms-policykey": policyKey } : {}) };
     const r = await handleEas({ method: "POST", query: `?Cmd=${cmd}&User=ann&DeviceId=${device}&DeviceType=iPhone`, headers: { get: (k: string) => h[k.toLowerCase()] ?? null }, body: doc ? encode(doc) : Buffer.alloc(0), ip: "127.0.0.1" });
     return { status: r.status, doc: r.body?.length ? decode(r.body) : null };
   }

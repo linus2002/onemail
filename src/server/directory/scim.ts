@@ -18,7 +18,7 @@ import { and, asc, eq, ilike, isNull, sql } from "drizzle-orm";
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { getDb, schema } from "../db";
-import { env } from "../env";
+import { allowUnverifiedDomainAccounts, env } from "../env";
 import { AppError } from "../platform/errors";
 import { audit } from "../platform/audit";
 import { hashToken, randomToken } from "../security/crypto";
@@ -160,6 +160,8 @@ export async function createUser(orgId: string, raw: unknown) {
   let domain = domains.find((d) => d.name.toLowerCase() === domainName);
   if (domain?.aliasOfDomainId) domain = domains.find((d) => d.id === domain!.aliasOfDomainId);
   if (!domain) throw new ScimError(400, `${domainName} isn't one of this organization's domains`, "invalidValue");
+  // Accounts go only on domains the organization has verified (org/provisioning.ts assertDomainUsable).
+  if (!domain.verifiedAt && !allowUnverifiedDomainAccounts()) throw new ScimError(400, `${domain.name} isn't verified yet: verify it in the admin console before provisioning people on it`, "invalidValue");
   const address = `${local}@${domain.name}`.toLowerCase();
   const taken = (await db.query.mailboxes.findFirst({ where: eq(schema.mailboxes.address, address) })) ?? (await db.query.mailboxAliases.findFirst({ where: eq(schema.mailboxAliases.address, address) }))
     ?? (await db.query.mailGroups.findFirst({ where: eq(schema.mailGroups.address, address) })) ?? (await db.query.users.findFirst({ where: eq(U.email, address) }));
@@ -204,6 +206,9 @@ async function applyChanges(orgId: string, x: Member, c: { displayName?: string;
   // rename them or relink them to another directory identity. Identity providers push whole records, so their
   // name and externalId are left as they are without failing the request (a real change of "active" still fails).
   if (x.m.role !== "user" || x.m.customRoleId) {
+    // First link only: an administrator never linked to the directory gets its id (so the identity provider finds
+    // them again); an existing link is never replaced.
+    if (c.externalId && !x.u.scimExternalId) await getDb().update(U).set({ scimExternalId: c.externalId, updatedAt: new Date() }).where(and(eq(U.id, x.u.id), isNull(U.scimExternalId)));
     if (c.active !== undefined) await setActive(orgId, x, c.active);
     return;
   }
